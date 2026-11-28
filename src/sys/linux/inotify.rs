@@ -228,7 +228,7 @@ impl InotifyWatcher {
         });
         let sh = shared.clone();
         let thread = std::thread::Builder::new()
-            .name("csync-inotify".into())
+            .name("proj-inotify".into())
             .spawn(move || reader(ino, &sh, &tx))?;
         Ok(Self {
             shared,
@@ -511,7 +511,7 @@ mod tests {
     }
 
     fn tmp(tag: &str) -> Tmp {
-        let p = std::env::temp_dir().join(format!("csync-sys-ino-{tag}-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("proj-sys-ino-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         Tmp(std::fs::canonicalize(p).unwrap())

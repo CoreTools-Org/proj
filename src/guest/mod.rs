@@ -574,14 +574,14 @@ mod live {
         let rules_join = {
             let (c, st) = (core.clone(), rules.clone());
             thread::Builder::new()
-                .name("csync-rules".into())
+                .name("proj-rules".into())
                 .spawn(move || rules_worker(&c, &st, &rules_rx))?
         };
         // last: a failed spawn here drops rules_tx, which ends the rules worker
         let settle_join = {
             let (c, jobs) = (core.clone(), core.writer.jobs());
             thread::Builder::new()
-                .name("csync-settle".into())
+                .name("proj-settle".into())
                 .spawn(move || fs::settle_loop(&c, &jobs))?
         };
         let (dial_tx, dial_rx) = bounded(1);
@@ -1014,7 +1014,7 @@ mod live {
                 self.bus.clone(),
             );
             let spawned = thread::Builder::new()
-                .name("csync-dial".into())
+                .name("proj-dial".into())
                 .spawn(move || {
                     let mut backoff = BACKOFF_MIN;
                     wait_or_stop(&stop, Instant::now() + first_wait);
@@ -1268,7 +1268,7 @@ mod live {
                 self.rules_tx.clone(),
             );
             let spawned = thread::Builder::new()
-                .name("csync-hashes".into())
+                .name("proj-hashes".into())
                 .spawn(move || {
                     let _run = PullRun(run);
                     let rule_files = pull_pending(&core, &stop);
@@ -1322,7 +1322,7 @@ mod live {
             #[cfg(target_os = "linux")]
             let (inj, thread, back) = Injector::start(&self.cfg.mount, self.core.tree.clone())?;
             #[cfg(target_os = "macos")]
-            let volname = self.project.as_ref().map_or("csync", Name::as_str);
+            let volname = self.project.as_ref().map_or("proj", Name::as_str);
             #[cfg(target_os = "macos")]
             let m = fs::mount(
                 self.core.clone(),
@@ -1348,7 +1348,7 @@ mod live {
             let (tx, rx) = unbounded();
             let (core, inval) = (self.core.clone(), m.inval());
             let join = thread::Builder::new()
-                .name("csync-notify".into())
+                .name("proj-notify".into())
                 .spawn(move || notify_loop(&core, &inval, &rx))?;
             self.notify = Some(Notify { tx, join });
             self.mounted = Some(m);
@@ -2125,7 +2125,7 @@ mod live {
         fn rig(files: &[(u64, &[u8])], nodes: &[(&str, u64, u64)]) -> Rig {
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let dir = Dir(std::env::temp_dir().join(format!(
-                "csync-rules-{}-{}",
+                "proj-rules-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Relaxed)
             )));

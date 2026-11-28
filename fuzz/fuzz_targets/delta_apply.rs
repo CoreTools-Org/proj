@@ -1,5 +1,5 @@
 #![no_main]
-use csync::{
+use proj::{
     delta::{apply, check, encode, literals, sigs},
     proto::DeltaOp,
 };

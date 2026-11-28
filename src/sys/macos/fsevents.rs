@@ -423,7 +423,7 @@ impl FsEventsWatcher {
             }),
         });
         let mut w = Self {
-            queue: DispatchQueue::new("csync.fsevents", None),
+            queue: DispatchQueue::new("proj.fsevents", None),
             stream: None,
             shared,
             tx,

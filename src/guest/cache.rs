@@ -1867,7 +1867,7 @@ impl Batch {
                     (
                         p,
                         std::thread::Builder::new()
-                            .name("csync-land".into())
+                            .name("proj-land".into())
                             .spawn_scoped(sc, move || land(p)),
                     )
                 })
@@ -1985,7 +1985,7 @@ impl BlobCache {
         rustix::fs::flock(&root, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "the blob cache is in use by another csync process",
+                "the blob cache is in use by another proj process",
             )
         })?;
         let tmp = subdir(&root, "tmp")?;
@@ -2363,7 +2363,7 @@ mod tests {
     fn tmpdir(tag: &str) -> Dir {
         static N: AtomicU64 = AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "csync-cache-{tag}-{}-{}",
+            "proj-cache-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));

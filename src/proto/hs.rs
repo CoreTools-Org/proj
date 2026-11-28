@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub const PATTERN_PAIR: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 pub const PATTERN_RESUME: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 pub const HS_MSG_MAX: usize = 1_024;
-pub const SAS_CONTEXT: &str = "csync 2026-11 pairing sas v1";
+pub const SAS_CONTEXT: &str = "proj 2026-11 pairing sas v1";
 pub const PAIR_TIMEOUT_S: u64 = 120;
 
 #[repr(u8)]
@@ -24,7 +24,7 @@ impl HsMode {
 }
 
 pub fn prologue(mode: HsMode) -> [u8; 11] {
-    let mut p = *b"csync/1\0\0\0\0";
+    let mut p = *b"proj/1\0\0\0\0\0";
     p[8] = mode as u8;
     p[9..11].copy_from_slice(&PROTO.to_le_bytes());
     p
@@ -103,7 +103,7 @@ mod tests {
         let p = prologue(HsMode::Pair);
         let r = prologue(HsMode::Resume);
         assert_ne!(p, r);
-        assert_eq!(&p[..8], b"csync/1\0");
+        assert_eq!(&p[..8], b"proj/1\0\0");
         assert_eq!(p[8], 1);
         assert_eq!(r[8], 2);
         assert_eq!(u16::from_le_bytes([p[9], p[10]]), PROTO);

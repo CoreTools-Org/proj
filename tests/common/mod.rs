@@ -27,15 +27,15 @@ pub const SYNC: Duration = Duration::from_secs(20);
 pub const RECONNECT: Duration = Duration::from_secs(60);
 
 pub fn bin() -> Option<PathBuf> {
-    let Some(bin) = std::env::var_os("CSYNC_BIN").map(PathBuf::from) else {
-        eprintln!("skip: set CSYNC_BIN to a built csync binary to run this test");
+    let Some(bin) = std::env::var_os("PROJ_BIN").map(PathBuf::from) else {
+        eprintln!("skip: set PROJ_BIN to a built proj binary to run this test");
         return None;
     };
     assert!(
         Path::new("/dev/fuse").exists(),
         "/dev/fuse is missing; load the fuse module"
     );
-    Some(fs::canonicalize(&bin).unwrap_or_else(|e| panic!("CSYNC_BIN {}: {e}", bin.display())))
+    Some(fs::canonicalize(&bin).unwrap_or_else(|e| panic!("PROJ_BIN {}: {e}", bin.display())))
 }
 
 pub fn env_u64(name: &str, default: u64) -> u64 {
@@ -49,7 +49,7 @@ pub struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub fn new(tag: &str) -> Self {
-        let base = std::env::var_os("CSYNC_TEST_TMP")
+        let base = std::env::var_os("PROJ_TEST_TMP")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         Self::new_in(&base, tag)
@@ -60,7 +60,7 @@ impl TempDir {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let p = base.join(format!("csync-{tag}-{}-{nanos}", std::process::id()));
+        let p = base.join(format!("proj-{tag}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&p).expect("create temp dir");
         Self(p)
     }
@@ -136,7 +136,7 @@ impl Proc {
     pub fn spawn(name: &str, bin: &Path, home: &Path, args: &[&str]) -> Self {
         let mut child = Command::new(bin)
             .args(args)
-            .env("CSYNC_HOME", home)
+            .env("PROJ_HOME", home)
             .env("NO_COLOR", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -148,7 +148,7 @@ impl Proc {
         let stdin = child.stdin.take();
         let log = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::channel();
-        let quiet = std::env::var_os("CSYNC_QUIET").is_some();
+        let quiet = std::env::var_os("PROJ_QUIET").is_some();
         let (n1, l1) = (name.to_owned(), log.clone());
         thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -286,16 +286,16 @@ impl Drop for Proc {
     }
 }
 
-pub fn csync(bin: &Path, home: &Path, args: &[&str]) -> String {
+pub fn proj(bin: &Path, home: &Path, args: &[&str]) -> String {
     let out = Command::new(bin)
         .args(args)
-        .env("CSYNC_HOME", home)
+        .env("PROJ_HOME", home)
         .stdin(Stdio::null())
         .output()
-        .expect("run csync");
+        .expect("run proj");
     assert!(
         out.status.success(),
-        "csync {args:?} failed: {}",
+        "proj {args:?} failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout)
@@ -391,7 +391,7 @@ impl World {
         let host_home = tmp.0.join("host-home");
         fs::create_dir_all(&proj).unwrap();
         populate(&proj);
-        let host_key = csync(&bin, &host_home, &["key", "show"]);
+        let host_key = proj(&bin, &host_home, &["key", "show"]);
         let addr = format!("127.0.0.1:{}", free_port());
         Self {
             bin,
@@ -407,13 +407,13 @@ impl World {
     pub fn guest(&mut self, label: &str) -> Guest {
         let home = self.tmp.0.join(format!("{label}-home"));
         let mnt = self.tmp.0.join(format!("{label}-mnt"));
-        let gk = csync(&self.bin, &home, &["key", "show"]);
-        csync(
+        let gk = proj(&self.bin, &home, &["key", "show"]);
+        proj(
             &self.bin,
             &self.host_home,
             &["trust", "add", &gk, "--role", "guest", "--name", label],
         );
-        csync(
+        proj(
             &self.bin,
             &home,
             &[
@@ -643,7 +643,7 @@ pub fn stray_names(root: &Path) -> Vec<String> {
     };
     for k in t.keys() {
         let n = k.rsplit('/').next().unwrap_or(k);
-        if n.starts_with(".csync~")
+        if n.starts_with(".proj~")
             || n.ends_with(".orig")
             || n.ends_with(".rej")
             || n.ends_with(".bak")

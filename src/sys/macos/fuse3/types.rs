@@ -409,7 +409,7 @@ impl Request {
     }
 }
 
-// capabilities the facade never grants: libfuse offers them but csync has no implementation behind them
+// capabilities the facade never grants: libfuse offers them but proj has no implementation behind them
 const UNSUPPORTED: InitFlags = InitFlags::FUSE_PASSTHROUGH
     .union(InitFlags::FUSE_WRITEBACK_CACHE)
     .union(InitFlags::FUSE_MAX_PAGES)

@@ -1032,7 +1032,7 @@ fn project(s: &UiSnapshot) -> String {
 }
 
 fn wordmark(buf: &mut Buffer, x: u16, y: u16, right: u16, s: &UiSnapshot, t: &Theme) -> u16 {
-    let x = gradient(buf, x, y, "csync", right, t, t.bold);
+    let x = gradient(buf, x, y, "proj", right, t, t.bold);
     put(buf, x, y, &format!(" {}", role_word(s)), right, t.dim)
 }
 
@@ -1243,7 +1243,7 @@ fn guests(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
         );
         if s.listen.is_some() && inner.height > 1 {
             let x = put(buf, inner.x + 2, inner.y + 1, "on the guest run ", r, t.dim);
-            put(buf, x, inner.y + 1, "csync join", r, t.accent);
+            put(buf, x, inner.y + 1, "proj join", r, t.accent);
         }
         return;
     }
@@ -1982,7 +1982,7 @@ fn hosts(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     if s.hosts.is_empty() {
         let mid = inner.y + inner.height.saturating_sub(2) / 2;
         let msg = if s.discovering {
-            "looking for csync hosts"
+            "looking for proj hosts"
         } else {
             "starting"
         };
@@ -2002,7 +2002,7 @@ fn hosts(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
                 buf,
                 inner,
                 mid + 1,
-                "start one on the Mac with  csync host",
+                "start one on the Mac with  proj host",
                 t.faint,
             );
         }
@@ -2424,7 +2424,7 @@ fn live_row(buf: &mut Buffer, area: Rect, row: Row, s: &UiSnapshot, vs: &ViewSta
             let v = if g.passthrough {
                 "kernel passthrough"
             } else {
-                "served by csync"
+                "served by proj"
             };
             let x = put(buf, x, y, v, r, t.dim);
             if !g.backend.is_empty() {
@@ -3069,7 +3069,7 @@ mod tests {
         }
         let t = text(&buf);
         assert!(
-            t.contains("csync host") && t.contains("Guests") && t.contains("Activity"),
+            t.contains("proj host") && t.contains("Guests") && t.contains("Activity"),
             "{t}"
         );
         assert!(t.contains("[2Jmain.rs") && t.contains("refused"), "{t}");

@@ -762,7 +762,7 @@ impl Pipe {
             conn: None,
         };
         let join = std::thread::Builder::new()
-            .name("csync-pipe".into())
+            .name("proj-pipe".into())
             .spawn(move || worker.run())?;
         Ok(Arc::new(Self {
             sh,

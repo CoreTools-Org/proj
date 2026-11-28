@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAGIC: [u8; 6] = *b"CSYNC\0";
+const MAGIC: [u8; 6] = *b"PROJ\0\0";
 pub const FORMAT: u16 = 1;
 const HEADER: usize = 64;
 pub const LOAD_MAX: u64 = 2 << 30;
@@ -444,7 +444,7 @@ mod tests {
 
     fn tmp_dir() -> PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "csync-persist-{}-{}",
+            "proj-persist-{}-{}",
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));

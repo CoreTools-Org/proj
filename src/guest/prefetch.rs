@@ -477,7 +477,7 @@ impl Prefetch {
             prog: progress.clone(),
         };
         let join = std::thread::Builder::new()
-            .name("csync-prefetch".into())
+            .name("proj-prefetch".into())
             .spawn(move || w.run())?;
         Ok(Self {
             sh,
@@ -1066,7 +1066,7 @@ impl Worker {
                     (
                         b,
                         std::thread::Builder::new()
-                            .name("csync-prefetch-ver".into())
+                            .name("proj-prefetch-ver".into())
                             .spawn_scoped(sc, move || call(b)),
                     )
                 })
@@ -1114,7 +1114,7 @@ impl Worker {
             let job = Arc::new(Mutex::new(Some((batch, r))));
             let (lsh, ljob) = (sh.clone(), job.clone());
             let spawned = std::thread::Builder::new()
-                .name("csync-land".into())
+                .name("proj-land".into())
                 .spawn(move || {
                     if !hot {
                         lower_priority();
@@ -1161,7 +1161,7 @@ mod tests {
     fn tmpdir() -> Dir {
         static N: AtomicU64 = AtomicU64::new(0);
         let p = std::env::temp_dir().join(format!(
-            "csync-prefetch-{}-{}",
+            "proj-prefetch-{}-{}",
             std::process::id(),
             N.fetch_add(1, Relaxed)
         ));

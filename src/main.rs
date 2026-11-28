@@ -4,5 +4,5 @@ use mimalloc::MiMalloc;
 static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> std::process::ExitCode {
-    csync::cli::run()
+    proj::cli::run()
 }

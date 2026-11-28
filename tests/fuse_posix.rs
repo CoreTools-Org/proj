@@ -23,7 +23,7 @@ linux_test!(
     unlink_open_file_overlay,
     unlink_open_file_synced,
     replaced_read_only_open_synced,
-    overlay_create_mode_ignores_csync_umask,
+    overlay_create_mode_ignores_proj_umask,
     overlay_file_over_2gib_keeps_size,
     symlink_times_nofollow_synced,
     overlay_user_xattrs,
@@ -484,8 +484,8 @@ mod posix {
         e.host_has("src/ro", b"new bytes");
     }
 
-    // the overlay creates its backing file under csync's own umask, so umask 002 users lose group write
-    pub fn overlay_create_mode_ignores_csync_umask() {
+    // the overlay creates its backing file under proj's own umask, so umask 002 users lose group write
+    pub fn overlay_create_mode_ignores_proj_umask() {
         let Some(e) = Env::up("posix-umask") else {
             return;
         };
@@ -845,7 +845,7 @@ mod posix {
         fn leftovers(dir: &Path, found: &mut Vec<PathBuf>) {
             for ent in fs::read_dir(dir).unwrap() {
                 let ent = ent.unwrap();
-                if ent.file_name().to_string_lossy().starts_with(".csync~") {
+                if ent.file_name().to_string_lossy().starts_with(".proj~") {
                     found.push(ent.path());
                 }
                 if ent.file_type().unwrap().is_dir() {

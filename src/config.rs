@@ -43,9 +43,9 @@ fn home() -> io::Result<PathBuf> {
 }
 
 impl Dirs {
-    // CSYNC_HOME roots all three directories, which keeps several identities apart on one machine
+    // PROJ_HOME roots all three directories, which keeps several identities apart on one machine
     pub fn discover() -> io::Result<Self> {
-        if let Some(base) = abs_env("CSYNC_HOME") {
+        if let Some(base) = abs_env("PROJ_HOME") {
             return Ok(Self::under(&base));
         }
         Self::platform(&home()?)
@@ -61,11 +61,11 @@ impl Dirs {
 
     #[cfg(target_os = "macos")]
     fn platform(home: &Path) -> io::Result<Self> {
-        let support = home.join("Library/Application Support/csync");
+        let support = home.join("Library/Application Support/proj");
         Ok(Self {
             state: support.join("state"),
             config: support,
-            cache: home.join("Library/Caches/csync"),
+            cache: home.join("Library/Caches/proj"),
         })
     }
 
@@ -74,7 +74,7 @@ impl Dirs {
         let xdg = |key: &str, fallback: &str| {
             abs_env(key)
                 .unwrap_or_else(|| home.join(fallback))
-                .join("csync")
+                .join("proj")
         };
         Ok(Self {
             config: xdg("XDG_CONFIG_HOME", ".config"),
@@ -115,7 +115,7 @@ impl Dirs {
     }
 
     fn fallback_run_dir() -> PathBuf {
-        env::temp_dir().join(format!("csync-{}", rustix::process::getuid().as_raw()))
+        env::temp_dir().join(format!("proj-{}", rustix::process::getuid().as_raw()))
     }
 
     pub fn run_dirs(&self) -> [PathBuf; 2] {
@@ -150,7 +150,7 @@ impl Dirs {
         Err(err.unwrap_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "control socket path is too long; set CSYNC_HOME to a shorter directory",
+                "control socket path is too long; set PROJ_HOME to a shorter directory",
             )
         }))
     }
@@ -326,7 +326,7 @@ pub fn machine_name(arg: Option<&str>) -> Result<Name, String> {
         .map(|o| clean_label(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
     let short = detected.split('.').next().unwrap_or("").to_string();
-    Ok(Name::new(&short).unwrap_or_else(|_| static_name("csync")))
+    Ok(Name::new(&short).unwrap_or_else(|_| static_name("proj")))
 }
 
 pub struct GuestCfg {

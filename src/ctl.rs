@@ -115,7 +115,7 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
             if UnixStream::connect(path).is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
-                    "another csync host is already running",
+                    "another proj host is already running",
                 ));
             }
             fs::remove_file(path)?;
@@ -141,7 +141,7 @@ fn spawn(path: &Path, l: UnixListener, handler: Handler) -> io::Result<CtlServer
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     let thread = thread::Builder::new()
-        .name("csync-ctl".into())
+        .name("proj-ctl".into())
         .spawn(move || serve_loop(l, handler, s))?;
     Ok(CtlServer {
         path: path.to_path_buf(),
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn serve_first_skips_a_dir_that_cannot_hold_the_socket() {
-        let base = std::env::temp_dir().join(format!("csync-ctl-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("proj-ctl-{}", std::process::id()));
         let good = base.join("run");
         fs::DirBuilder::new()
             .recursive(true)

@@ -457,7 +457,7 @@ mod nested {
                 base
             };
             refused(
-                &fs::write(base.join("csync_new"), "x"),
+                &fs::write(base.join("proj_new"), "x"),
                 &format!("create beside {dir}/{file}"),
             );
             assert_eq!(
@@ -465,7 +465,7 @@ mod nested {
                 Some(before),
                 "{dir}/{file} on the host"
             );
-            assert!(!proj.join(dir).join("csync_new").exists());
+            assert!(!proj.join(dir).join("proj_new").exists());
         }
         let link = m.join(SUB).join(".git");
         refused(

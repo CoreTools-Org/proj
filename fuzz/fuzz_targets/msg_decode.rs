@@ -1,5 +1,5 @@
 #![no_main]
-use csync::proto::frame::{Decoder, Encoder, Frame, decode_msg};
+use proj::proto::frame::{Decoder, Encoder, Frame, decode_msg};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

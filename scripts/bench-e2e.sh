@@ -4,7 +4,7 @@
 set -u
 apt-get update -qq >/dev/null && apt-get install -y -qq fuse3 inotify-tools git ripgrep >/dev/null 2>&1
 cd /src && cargo build --release --locked 2>&1 | tail -1
-BIN=/target/release/csync
+BIN=/target/release/proj
 T() { local s e; s=$(date +%s%N); "$@" >/dev/null 2>&1; e=$(date +%s%N); echo $(( (e-s)/1000000 )); }
 rm -rf /data && mkdir -p /data/proj /data/mnt /data/hh /data/gh
 for d in $(ls -d /corpus/*/* | head -${CRATES:-1500}); do cp -a "$d" /data/proj/ 2>/dev/null; done
@@ -14,15 +14,15 @@ echo "corpus files (non-.git): $FILES"
 echo "native find ms: $(T find /data/proj -type f)"
 echo "native git status ms: $(cd /data/proj && T git status --porcelain)"
 echo "native rg ms: $(T rg -c 'fn ' /data/proj --no-ignore -g '!.git')"
-HK=$(CSYNC_HOME=/data/hh $BIN key show); GK=$(CSYNC_HOME=/data/gh $BIN key show)
-CSYNC_HOME=/data/hh $BIN trust add "$GK" --role guest --name g >/dev/null
-CSYNC_HOME=/data/gh $BIN trust add "$HK" --role host --name h >/dev/null
+HK=$(PROJ_HOME=/data/hh $BIN key show); GK=$(PROJ_HOME=/data/gh $BIN key show)
+PROJ_HOME=/data/hh $BIN trust add "$GK" --role guest --name g >/dev/null
+PROJ_HOME=/data/gh $BIN trust add "$HK" --role host --name h >/dev/null
 HS=$(date +%s%N)
-(tail -f /dev/null | CSYNC_HOME=/data/hh $BIN --no-tui host /data/proj --listen 127.0.0.1:47000 --no-pair --no-mdns > /data/host.log 2>&1) &
+(tail -f /dev/null | PROJ_HOME=/data/hh $BIN --no-tui host /data/proj --listen 127.0.0.1:47000 --no-pair --no-mdns > /data/host.log 2>&1) &
 while ! grep -E 'stats files=[1-9]' /data/host.log >/dev/null 2>&1; do sleep 0.02; done
 echo "host start to indexed ms: $(( ($(date +%s%N)-HS)/1000000 ))"
 JS=$(date +%s%N)
-(tail -f /dev/null | CSYNC_HOME=/data/gh $BIN --no-tui join /data/mnt --connect 127.0.0.1:47000 --host h > /data/guest.log 2>&1) &
+(tail -f /dev/null | PROJ_HOME=/data/gh $BIN --no-tui join /data/mnt --connect 127.0.0.1:47000 --host h > /data/guest.log 2>&1) &
 while ! mountpoint -q /data/mnt; do sleep 0.005; done
 echo "join to mounted ms: $(( ($(date +%s%N)-JS)/1000000 ))"
 echo "guest find (cold) ms: $(T find /data/mnt -type f)"
@@ -64,14 +64,14 @@ for i in $(seq 1 60); do S0=$(date +%s%N); echo "g$i" > $W; E0=$(date +%s%N); LA
 printf '%s\n' "${LAT[@]}" | sort -n | awk '{a[NR]=$1} END{print "guest write+close us: p50="a[int(NR*0.5)+1]" p90="a[int(NR*0.9)+1]" max="a[NR]}'
 LAT=(); for i in $(seq 1 60); do S0=$(date +%s%N); echo "t$i" > $W.tmp; mv $W.tmp $W; E0=$(date +%s%N); LAT+=($(( (E0-S0)/1000 ))); done
 printf '%s\n' "${LAT[@]}" | sort -n | awk '{a[NR]=$1} END{print "guest atomic save us: p50="a[int(NR*0.5)+1]" p90="a[int(NR*0.9)+1]" max="a[NR]}'
-HP=$(pgrep -f 'csync.*host' | head -1); GP=$(pgrep -f 'csync.*join' | head -1)
+HP=$(pgrep -f 'proj.*host' | head -1); GP=$(pgrep -f 'proj.*join' | head -1)
 jif() { awk '{print $14+$15}' /proc/$1/stat; }
 ctx() { awk '/voluntary_ctxt_switches/ && !/nonvol/ {print $2}' /proc/$1/status; }
 CLK=$(getconf CLK_TCK)
 sleep 3; a=$(jif $HP); b=$(jif $GP); c=$(ctx $HP); d=$(ctx $GP); sleep 5
 echo "idle 5s: host cpu_ms=$(( ($(jif $HP)-a)*1000/CLK )) wakeups/s=$(( ($(ctx $HP)-c)/5 )); guest cpu_ms=$(( ($(jif $GP)-b)*1000/CLK )) wakeups/s=$(( ($(ctx $GP)-d)/5 )); host rss_kb=$(awk '/VmRSS/{print $2}' /proc/$HP/status) guest rss_kb=$(awk '/VmRSS/{print $2}' /proc/$GP/status)"
 a=$(jif $HP); S0=$(date +%s%N); mkdir -p /data/proj/target/storm; for i in $(seq 1 300); do mkdir -p /data/proj/target/storm/d$i; for j in $(seq 1 100); do : > /data/proj/target/storm/d$i/f$j; done; done; E0=$(date +%s%N); sleep 2
-echo "storm: 30000 ignored files in $(( (E0-S0)/1000000 )) ms; host csync cpu_ms=$(( ($(jif $HP)-a)*1000/CLK ))"
+echo "storm: 30000 ignored files in $(( (E0-S0)/1000000 )) ms; host proj cpu_ms=$(( ($(jif $HP)-a)*1000/CLK ))"
 cd /data/proj && git ls-files | grep -v '^\.' | head -3000 > /data/churn.lst
 LASTF=$(tail -1 /data/churn.lst); a=$(jif $HP); g=$(jif $GP); S0=$(date +%s%N)
 while read -r f; do echo "// churn" >> "$f"; done < /data/churn.lst
@@ -93,4 +93,4 @@ echo "guest read 512MiB warm: $(( (E1-S0)/1000000 )) ms"
 S0=$(date +%s%N); dd if=/data/mnt/big.bin of=/data/mnt/big2.bin bs=1M 2>/dev/null; sync; until [ "$(stat -c %s /data/proj/big2.bin 2>/dev/null)" = 536870912 ]; do sleep 0.02; done; E1=$(date +%s%N)
 echo "guest write 512MiB to host: $(( (E1-S0)/1000000 )) ms ($(( 512*1000/ ((E1-S0)/1000000) )) MiB/s)"
 echo "host log errors: $(grep -ciE 'error|panic' /data/host.log)"
-cp /data/host.log /data/guest.log /out/ 2>/dev/null; fusermount3 -u /data/mnt 2>/dev/null; pkill -f csync; sleep 0.5
+cp /data/host.log /data/guest.log /out/ 2>/dev/null; fusermount3 -u /data/mnt 2>/dev/null; pkill -f proj; sleep 0.5

@@ -33,7 +33,7 @@ jobs:
           test -c /dev/fuse || sudo modprobe fuse
           test -c /dev/fuse
       - run: rustup toolchain install stable --profile minimal
-      # the corpus is the source of csync's own dependencies: real crates, a few hundred directories
+      # the corpus is the source of proj's own dependencies: real crates, a few hundred directories
       - run: cargo fetch --locked
       - name: three runs
         shell: bash

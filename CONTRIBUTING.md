@@ -1,13 +1,13 @@
 # Contributing
 
-csync serves a project from a macOS or Linux host to a Linux guest over FUSE. Two rules come before everything else:
+proj serves a project from a macOS or Linux host to a Linux guest over FUSE. Two rules come before everything else:
 a guest must never reach outside the project root, and the guest mount should feel like a local disk.
 
 ## Build and test
 
 ```sh
-git clone https://github.com/Seggys116/csync
-cd csync
+git clone https://github.com/Seggys116/proj
+cd proj
 cargo build
 cargo test
 ```
@@ -27,7 +27,7 @@ musl release binaries, and runs the FUSE integration tests against them as both 
 
 ## FUSE integration tests
 
-`tests/fuse_it.rs` drives a real host and guest against the binary named by `CSYNC_BIN`. It needs Linux with
+`tests/fuse_it.rs` drives a real host and guest against the binary named by `PROJ_BIN`. It needs Linux with
 `/dev/fuse` and `fusermount3`. On macOS, run it in Docker:
 
 ```sh
@@ -38,7 +38,7 @@ docker run --rm -it --device /dev/fuse --cap-add SYS_ADMIN \
     t="$(uname -m)-unknown-linux-musl"
     rustup target add "$t"
     cargo build --locked --release --target "$t"
-    CSYNC_BIN="/target/$t/release/csync" cargo test --locked --test fuse_it -- --test-threads=1'
+    PROJ_BIN="/target/$t/release/proj" cargo test --locked --test fuse_it -- --test-threads=1'
 ```
 
 `CARGO_TARGET_DIR` keeps the Linux build out of your local `target/`. The container runs as root, which matches the

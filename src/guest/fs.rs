@@ -1563,7 +1563,7 @@ impl Core {
 
 // the kernel refuses any open of an inode that has a backing file unless it passes through to that same
 // file, so only files whose backing cannot change while open get one: a synced blob is replaced under
-// its readers by every host edit and guest write, so those are served by csync instead
+// its readers by every host edit and guest write, so those are served by proj instead
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BKey {
     Staged(u32),
@@ -1861,7 +1861,7 @@ impl GuestFs {
             let (tx, rx) = crossbeam_channel::unbounded();
             let core = self.core.clone();
             let spawned = std::thread::Builder::new()
-                .name("csync-trunc".into())
+                .name("proj-trunc".into())
                 .spawn(move || hold_loop(&core, &rx));
             if let Ok(join) = spawned {
                 *g = Some(Hold { tx, join });
@@ -5765,9 +5765,9 @@ fn unescape_mountinfo(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-// a csync mount listed in mountinfo at this path
+// a proj mount listed in mountinfo at this path
 #[cfg(target_os = "linux")]
-fn csync_mounted_at(at: &Path) -> bool {
+fn proj_mounted_at(at: &Path) -> bool {
     let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return false;
     };
@@ -5780,7 +5780,7 @@ fn csync_mounted_at(at: &Path) -> bool {
         pre.split(' ')
             .nth(4)
             .is_some_and(|mp| Path::new(&unescape_mountinfo(mp)) == at)
-            && (fstype == "fuse.csync" || (fstype.starts_with("fuse") && source == "csync"))
+            && (fstype == "fuse.proj" || (fstype.starts_with("fuse") && source == "proj"))
     })
 }
 
@@ -5791,7 +5791,7 @@ pub fn clear_stale(at: &Path) {
     let stale = match std::fs::metadata(at) {
         Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => true,
         _ => {
-            csync_mounted_at(at)
+            proj_mounted_at(at)
                 && rustix::fs::statfs(at).is_err_and(|e| e == rustix::io::Errno::NOTCONN)
         }
     };
@@ -5810,8 +5810,8 @@ pub fn mount(core: Arc<Core>, at: &Path, allow_other: bool) -> io::Result<Mounte
     clear_stale(at);
     let mut cfg = Config::default();
     cfg.mount_options = vec![
-        MountOption::FSName("csync".into()),
-        MountOption::Subtype("csync".into()),
+        MountOption::FSName("proj".into()),
+        MountOption::Subtype("proj".into()),
         MountOption::DefaultPermissions,
         MountOption::NoDev,
         MountOption::NoSuid,
@@ -6186,7 +6186,7 @@ mod tests {
     fn rig(tag: &str) -> Rig {
         static N: AtomicU64 = AtomicU64::new(0);
         let base = std::env::temp_dir().join(format!(
-            "csync-fs-{tag}-{}-{}",
+            "proj-fs-{tag}-{}-{}",
             std::process::id(),
             N.fetch_add(1, Relaxed)
         ));

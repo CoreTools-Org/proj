@@ -17,7 +17,7 @@ body:
   - type: textarea
     id: doctor
     attributes:
-      label: Output of `csync doctor` on both machines
+      label: Output of `proj doctor` on both machines
       description: Remove anything you consider private, such as project paths or peer names.
       render: text
     validations:
@@ -25,7 +25,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: csync version and platforms
-      placeholder: "csync 0.1.0, host macOS 15 arm64, guest Ubuntu 24.04 aarch64 (kernel 6.8)"
+      label: proj version and platforms
+      placeholder: "proj 0.1.0, host macOS 15 arm64, guest Ubuntu 24.04 aarch64 (kernel 6.8)"
     validations:
       required: true

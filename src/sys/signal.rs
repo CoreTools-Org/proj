@@ -62,7 +62,7 @@ pub fn signals() -> io::Result<Receiver<i32>> {
 
     let (tx, rx) = unbounded();
     std::thread::Builder::new()
-        .name("csync-signals".into())
+        .name("proj-signals".into())
         .spawn(move || {
             let mut buf = [0u8; 64];
             loop {

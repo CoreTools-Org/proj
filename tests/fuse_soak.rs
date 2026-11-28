@@ -1,5 +1,5 @@
 // randomised differential soak: a host and a guest edit the same tree at once, then both sides must agree exactly
-// CSYNC_SOAK_SECS (default 20), CSYNC_SOAK_SEED to replay, CSYNC_SOAK_RATE ops per second per side (default 20)
+// PROJ_SOAK_SECS (default 20), PROJ_SOAK_SEED to replay, PROJ_SOAK_RATE ops per second per side (default 20)
 
 #[test]
 fn fuse_soak() {
@@ -646,10 +646,10 @@ mod soak {
         if bin().is_none() {
             return;
         }
-        let secs = env_u64("CSYNC_SOAK_SECS", 20);
-        let rate = env_u64("CSYNC_SOAK_RATE", 20);
-        let seed = seed_from_env("CSYNC_SOAK_SEED");
-        eprintln!("soak: seed={seed} secs={secs} rate={rate} (replay with CSYNC_SOAK_SEED={seed})");
+        let secs = env_u64("PROJ_SOAK_SECS", 20);
+        let rate = env_u64("PROJ_SOAK_RATE", 20);
+        let seed = seed_from_env("PROJ_SOAK_SEED");
+        eprintln!("soak: seed={seed} secs={secs} rate={rate} (replay with PROJ_SOAK_SEED={seed})");
 
         let mut w = World::new("soak", |p| {
             write_project(p);

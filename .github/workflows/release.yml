@@ -94,13 +94,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          name="csync-$TARGET"
+          name="proj-$TARGET"
           stage="$RUNNER_TEMP/$name"
           mkdir -p "$stage" dist
-          cp "target/$TARGET/release/csync" LICENSE README.md "$stage/"
-          chmod 755 "$stage/csync"
+          cp "target/$TARGET/release/proj" LICENSE README.md "$stage/"
+          chmod 755 "$stage/proj"
           # flat archive with exactly these three entries; install.sh rejects anything else
-          COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C "$stage" csync LICENSE README.md
+          COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C "$stage" proj LICENSE README.md
           cd dist
           if command -v sha256sum >/dev/null; then
             sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
@@ -111,13 +111,13 @@ jobs:
       - if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/csync-${{ matrix.target }}.tar.gz
+          subject-path: dist/proj-${{ matrix.target }}.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: csync-${{ matrix.target }}
+          name: proj-${{ matrix.target }}
           path: |
-            dist/csync-${{ matrix.target }}.tar.gz
-            dist/csync-${{ matrix.target }}.tar.gz.sha256
+            dist/proj-${{ matrix.target }}.tar.gz
+            dist/proj-${{ matrix.target }}.tar.gz.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -132,13 +132,13 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
-          pattern: csync-*
+          pattern: proj-*
           merge-multiple: true
       - name: checksums
         working-directory: dist
         run: |
           sha256sum -c ./*.sha256
-          sha256sum csync-*.tar.gz > SHA256SUMS
+          sha256sum proj-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
       - name: create release
         env:

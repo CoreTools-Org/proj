@@ -1154,7 +1154,7 @@ pub fn mount<F: Filesystem>(
     shared.set_session(Some(se));
     let loop_shared = Arc::clone(&shared);
     let spawned = thread::Builder::new()
-        .name("csync-fuse".to_owned())
+        .name("proj-fuse".to_owned())
         .spawn(move || {
             let rc = run_loop(lib, se);
             *lock(&loop_shared.done) = Some(rc);
@@ -1311,7 +1311,7 @@ mod tests {
     #[test]
     fn the_mount_table_lists_the_root_volume_but_not_a_made_up_path() {
         assert!(still_mounted(Path::new("/")));
-        assert!(!still_mounted(Path::new("/csync-no-such-mount-point")));
+        assert!(!still_mounted(Path::new("/proj-no-such-mount-point")));
     }
 
     #[test]

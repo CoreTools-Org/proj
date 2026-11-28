@@ -404,7 +404,7 @@ pub(crate) fn start(core: Arc<Core>, threads: usize) -> Hasher {
     for i in 0..threads {
         let (c, p) = (core.clone(), plan.clone());
         if let Ok(h) = thread::Builder::new()
-            .name(format!("csync-hash-{i}"))
+            .name(format!("proj-hash-{i}"))
             .spawn(move || worker(&c, &p))
         {
             handles.push(h);
@@ -474,7 +474,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let p = std::env::temp_dir().join(format!(
-            "csync-hash-{}-{:016x}",
+            "proj-hash-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));

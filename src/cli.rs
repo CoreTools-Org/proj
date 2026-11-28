@@ -35,10 +35,10 @@ const CTL_REPLY_TIMEOUT: Duration = Duration::from_secs(4);
 
 const AFTER_HELP: &str = "\
 Typical use:
-  on the Mac, in the project:   csync host
-  on a Linux or macOS guest:    csync join            (pick the host, compare the pairing code)
+  on the Mac, in the project:   proj host
+  on a Linux or macOS guest:    proj join            (pick the host, compare the pairing code)
 
-Without a terminal (or with --no-tui) csync prints one status record per line
+Without a terminal (or with --no-tui) proj prints one status record per line
 (`kind key=value ...`, values percent-escaped) and reads commands from stdin:
   accept [ID] | reject [ID] | confirm yes|no | join N | revoke ID | status | quit
 
@@ -47,7 +47,7 @@ Exit codes: 0 ok, 1 failure, 2 usage, 3 environment (FUSE, mount point, platform
 (`update --check`), 130 interrupted.";
 
 #[derive(Parser, Debug)]
-#[command(name = "csync", version, about = "Two-way code sync for a macOS host and a Linux or macOS FUSE guest", after_help = AFTER_HELP)]
+#[command(name = "proj", version, about = "Two-way code sync for a macOS host and a Linux or macOS FUSE guest", after_help = AFTER_HELP)]
 pub struct Cli {
     #[arg(
         long,
@@ -153,13 +153,13 @@ pub enum Cmd {
         #[arg(long, help = "Print the results as JSON")]
         json: bool,
     },
-    #[command(about = "Show the state of running csync sessions")]
+    #[command(about = "Show the state of running proj sessions")]
     Status {
         #[arg(long, help = "Print JSON")]
         json: bool,
     },
     #[command(
-        about = "Install the latest csync release over this binary (checked against the release's SHA-256)"
+        about = "Install the latest proj release over this binary (checked against the release's SHA-256)"
     )]
     Update {
         #[arg(
@@ -198,7 +198,7 @@ pub enum RoleArg {
 
 #[derive(Subcommand, Debug)]
 pub enum TrustCmd {
-    #[command(about = "Trust a pre-shared peer key (from `csync key show` on the other machine)")]
+    #[command(about = "Trust a pre-shared peer key (from `proj key show` on the other machine)")]
     Add {
         #[arg(value_name = "KEY")]
         key: String,
@@ -341,16 +341,16 @@ pub fn run() -> ExitCode {
     match r {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("csync: {}", e.msg);
+            eprintln!("proj: {}", e.msg);
             ExitCode::from(e.code)
         }
     }
 }
 
 fn setup_dirs() -> Result<Dirs, Coded> {
-    let dirs = Dirs::discover().map_err(ctx("cannot locate the csync directories"))?;
+    let dirs = Dirs::discover().map_err(ctx("cannot locate the proj directories"))?;
     dirs.ensure()
-        .map_err(ctx("cannot prepare the csync directories"))?;
+        .map_err(ctx("cannot prepare the proj directories"))?;
     Ok(dirs)
 }
 
@@ -446,7 +446,7 @@ fn drive(
     let signals = crate::sys::signals().map_err(ctx("cannot install signal handlers"))?;
     let (done_tx, done_rx) = bounded(1);
     let worker = thread::Builder::new()
-        .name("csync-session".into())
+        .name("proj-session".into())
         .spawn(move || {
             let g = DoneGuard(Some(done_tx));
             g.finish(work());
@@ -463,7 +463,7 @@ fn drive(
         match tui::run_interactive(bus, wake, cmds, &mut ends) {
             Ok(r) => r,
             Err(e) => {
-                eprintln!("csync: terminal unavailable ({e}); using line output");
+                eprintln!("proj: terminal unavailable ({e}); using line output");
                 tui::run_headless(bus, wake, cmds, &mut ends)
             }
         }
@@ -623,7 +623,7 @@ fn connect_key(trust: &Trust, sel: Option<&str>, repair: bool) -> Result<Option<
             [one] => Ok(Some(one.key)),
             _ => Err(coded(
                 EXIT_USAGE,
-                "several hosts are trusted: pass --host NAME to pick one (csync trust list shows them)",
+                "several hosts are trusted: pass --host NAME to pick one (proj trust list shows them)",
             )),
         },
     }
@@ -790,7 +790,7 @@ fn run_guest(cfg: GuestCfg, bus: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
     let _ = (cfg, bus, cmds);
     Err(coded_io(
         EXIT_ENV,
-        "csync join mounts with FUSE and runs on Linux or macOS only",
+        "proj join mounts with FUSE and runs on Linux or macOS only",
     ))
 }
 
@@ -798,7 +798,7 @@ fn cmd_join(a: JoinArgs, headless: bool) -> Result<u8, Coded> {
     if !cfg!(any(target_os = "linux", target_os = "macos")) {
         return Err(coded(
             EXIT_ENV,
-            "csync join mounts with FUSE and runs on Linux or macOS only",
+            "proj join mounts with FUSE and runs on Linux or macOS only",
         ));
     }
     #[cfg(target_os = "macos")]
@@ -923,7 +923,7 @@ fn cmd_forget(sel: &str) -> Result<u8, Coded> {
     }
     if gone.is_empty() {
         if live == 0 {
-            eprintln!("csync: no trusted peer matches '{}'", view::clean(sel, 64));
+            eprintln!("proj: no trusted peer matches '{}'", view::clean(sel, 64));
             return Ok(EXIT_NO_MATCH);
         }
         println!("forgot {live} peer(s) in running sessions");
@@ -942,7 +942,7 @@ fn cmd_trust_add(key: &str, role: RoleArg, name: Option<&str>) -> Result<u8, Cod
     let key = PeerKey::from_b64(key).ok_or_else(|| {
         coded(
             EXIT_USAGE,
-            "not a csync public key: expected the 44-character output of csync key show",
+            "not a proj public key: expected the 44-character output of proj key show",
         )
     })?;
     let role = match role {
@@ -954,7 +954,7 @@ fn cmd_trust_add(key: &str, role: RoleArg, name: Option<&str>) -> Result<u8, Cod
     if key == identity.public {
         return Err(coded(
             EXIT_USAGE,
-            "that is this machine's own key; run csync key show on the other machine",
+            "that is this machine's own key; run proj key show on the other machine",
         ));
     }
     let name = match name {
@@ -985,7 +985,7 @@ fn cmd_trust_list() -> Result<u8, Coded> {
         Trust::load(dirs.trust_dir()).map_err(|e| coded(EXIT_ENV, format!("trust store: {e}")))?;
     let entries = trust.entries();
     if entries.is_empty() {
-        eprintln!("csync: no trusted peers");
+        eprintln!("proj: no trusted peers");
         return Ok(EXIT_NO_MATCH);
     }
     for e in entries {
@@ -1012,7 +1012,7 @@ fn cmd_key_show(fingerprint: bool) -> Result<u8, Coded> {
 }
 
 fn cmd_doctor(mount: Option<PathBuf>, allow_other: bool, json: bool) -> Result<u8, Coded> {
-    let dirs = Dirs::discover().map_err(ctx("cannot locate the csync directories"))?;
+    let dirs = Dirs::discover().map_err(ctx("cannot locate the proj directories"))?;
     let checks = doctor::run(&dirs, &doctor::Opts { mount, allow_other });
     if json {
         println!("{}", doctor::render_json(&checks));
@@ -1116,7 +1116,7 @@ pub fn human_status(report: &str) -> String {
 }
 
 fn cmd_status(json: bool) -> Result<u8, Coded> {
-    let dirs = Dirs::discover().map_err(ctx("cannot locate the csync directories"))?;
+    let dirs = Dirs::discover().map_err(ctx("cannot locate the proj directories"))?;
     let reports: Vec<String> = dirs
         .ctl_sockets()
         .iter()
@@ -1127,7 +1127,7 @@ fn cmd_status(json: bool) -> Result<u8, Coded> {
         let objs: Vec<String> = reports.iter().map(|r| tui::report_json(r)).collect();
         println!("[{}]", objs.join(","));
     } else if reports.is_empty() {
-        eprintln!("csync: no running csync session");
+        eprintln!("proj: no running proj session");
     } else {
         let text: Vec<String> = reports.iter().map(|r| human_status(r)).collect();
         print!("{}", text.join("\n"));
@@ -1198,7 +1198,7 @@ mod tests {
     #[test]
     fn parses_the_documented_commands() {
         let c = Cli::try_parse_from([
-            "csync",
+            "proj",
             "--no-tui",
             "join",
             "/mnt/p",
@@ -1222,31 +1222,31 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(Cli::try_parse_from(["csync", "join", "--cache-size", "1K"]).is_err());
-        assert!(Cli::try_parse_from(["csync", "trust", "add", "k"]).is_err());
-        assert!(Cli::try_parse_from(["csync", "trust", "add", "k", "--role", "guest"]).is_ok());
+        assert!(Cli::try_parse_from(["proj", "join", "--cache-size", "1K"]).is_err());
+        assert!(Cli::try_parse_from(["proj", "trust", "add", "k"]).is_err());
+        assert!(Cli::try_parse_from(["proj", "trust", "add", "k", "--role", "guest"]).is_ok());
         assert!(
-            Cli::try_parse_from(["csync", "host", ".", "--no-pair", "--listen", "127.0.0.1:0"])
+            Cli::try_parse_from(["proj", "host", ".", "--no-pair", "--listen", "127.0.0.1:0"])
                 .is_ok()
         );
-        assert!(Cli::try_parse_from(["csync", "status", "--json"]).is_ok());
-        assert!(Cli::try_parse_from(["csync", "bench", "--quick"]).is_ok());
+        assert!(Cli::try_parse_from(["proj", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["proj", "bench", "--quick"]).is_ok());
     }
 
     #[test]
     fn parses_the_update_flags() {
-        match Cli::try_parse_from(["csync", "update"]).unwrap().cmd {
+        match Cli::try_parse_from(["proj", "update"]).unwrap().cmd {
             Cmd::Update { check, version } => assert_eq!((check, version), (false, None)),
             other => panic!("{other:?}"),
         }
-        match Cli::try_parse_from(["csync", "update", "--check"])
+        match Cli::try_parse_from(["proj", "update", "--check"])
             .unwrap()
             .cmd
         {
             Cmd::Update { check, version } => assert_eq!((check, version), (true, None)),
             other => panic!("{other:?}"),
         }
-        match Cli::try_parse_from(["csync", "update", "--version", "v0.1.0"])
+        match Cli::try_parse_from(["proj", "update", "--version", "v0.1.0"])
             .unwrap()
             .cmd
         {
@@ -1255,8 +1255,8 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(Cli::try_parse_from(["csync", "update", "--check", "--version", "1.0.0"]).is_err());
-        assert!(Cli::try_parse_from(["csync", "update", "--version"]).is_err());
+        assert!(Cli::try_parse_from(["proj", "update", "--check", "--version", "1.0.0"]).is_err());
+        assert!(Cli::try_parse_from(["proj", "update", "--version"]).is_err());
     }
 
     #[test]

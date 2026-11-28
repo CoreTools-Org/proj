@@ -1,5 +1,5 @@
-// the macos guest end to end on one mac: `csync host` on a temp project and `csync join` mounting it through macfuse
-// (fskit backend). needs CSYNC_BIN (the macos build) and an installed, enabled macfuse; prints `skip:` and runs nothing otherwise
+// the macos guest end to end on one mac: `proj host` on a temp project and `proj join` mounting it through macfuse
+// (fskit backend). needs PROJ_BIN (the macos build) and an installed, enabled macfuse; prints `skip:` and runs nothing otherwise
 
 #[test]
 fn fuse_macguest() {
@@ -11,7 +11,7 @@ fn fuse_macguest() {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use csync::sys::{WatchEvent, start_watcher};
+    use proj::sys::{WatchEvent, start_watcher};
     use std::{
         fs,
         io::{BufRead, BufReader, Write},
@@ -42,7 +42,7 @@ mod mac {
         fn spawn(name: &str, bin: &Path, home: &Path, args: &[&str]) -> Self {
             let mut child = Command::new(bin)
                 .args(args)
-                .env("CSYNC_HOME", home)
+                .env("PROJ_HOME", home)
                 .env("NO_COLOR", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -171,15 +171,15 @@ mod mac {
             .unwrap_or_default()
     }
 
-    fn csync(bin: &Path, home: &Path, args: &[&str]) -> String {
+    fn run_proj(bin: &Path, home: &Path, args: &[&str]) -> String {
         let out = Command::new(bin)
             .args(args)
-            .env("CSYNC_HOME", home)
+            .env("PROJ_HOME", home)
             .output()
-            .expect("run csync");
+            .expect("run proj");
         assert!(
             out.status.success(),
-            "csync {args:?} failed: {}",
+            "proj {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
@@ -229,7 +229,7 @@ mod mac {
 
     // watches `root` with the crate's own fsevents watcher; `seen` reports whether an event for `name` arrives
     struct Watch {
-        _w: Box<dyn csync::sys::Watcher>,
+        _w: Box<dyn proj::sys::Watcher>,
         rx: crossbeam_channel::Receiver<Vec<WatchEvent>>,
     }
 
@@ -421,18 +421,18 @@ mod mac {
     }
 
     pub fn run() {
-        let Some(bin) = std::env::var_os("CSYNC_BIN").map(PathBuf::from) else {
-            eprintln!("skip: set CSYNC_BIN to the macos csync build");
+        let Some(bin) = std::env::var_os("PROJ_BIN").map(PathBuf::from) else {
+            eprintln!("skip: set PROJ_BIN to the macos proj build");
             return;
         };
         if !Path::new("/Library/Filesystems/macfuse.fs").is_dir() {
             eprintln!("skip: macFUSE is not installed");
             return;
         }
-        let bin = fs::canonicalize(&bin).unwrap_or_else(|e| panic!("CSYNC_BIN: {e}"));
+        let bin = fs::canonicalize(&bin).unwrap_or_else(|e| panic!("PROJ_BIN: {e}"));
         let tmp = fs::canonicalize(std::env::temp_dir())
             .unwrap()
-            .join(format!("csync-mg-{}", std::process::id()));
+            .join(format!("proj-mg-{}", std::process::id()));
         let _clean = Clean(tmp.clone());
         let proj = tmp.join("proj");
         let mnt = tmp.join("mnt");
@@ -456,15 +456,15 @@ mod mac {
         }
         let _unmount = Unmount(mnt.clone());
 
-        let hk = csync(&bin, &hh, &["key", "show"]);
-        let gk = csync(&bin, &gh, &["key", "show"]);
-        let host_fpr = csync(&bin, &hh, &["key", "show", "--fingerprint"]);
-        csync(
+        let hk = run_proj(&bin, &hh, &["key", "show"]);
+        let gk = run_proj(&bin, &gh, &["key", "show"]);
+        let host_fpr = run_proj(&bin, &hh, &["key", "show", "--fingerprint"]);
+        run_proj(
             &bin,
             &hh,
             &["trust", "add", &gk, "--role", "guest", "--name", "g"],
         );
-        csync(
+        run_proj(
             &bin,
             &gh,
             &["trust", "add", &hk, "--role", "host", "--name", "h"],

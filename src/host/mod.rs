@@ -1314,29 +1314,29 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
 
     let (stop_tx, stop_rx) = bounded::<()>(1);
     let applier = apply::Applier::new(core.clone(), watcher, ev_rx, stop_rx, index_path);
-    let apply_h = spawn("csync-apply", move || applier.run())?;
+    let apply_h = spawn("proj-apply", move || applier.run())?;
     let (job_tx, job_rx) = bounded::<commit::Job>(COMMIT_QUEUE);
     let commit_h = {
         let c = core.clone();
-        spawn("csync-commit", move || commit::run(&c, &job_rx))?
+        spawn("proj-commit", move || commit::run(&c, &job_rx))?
     };
     let (fetch_tx, fetch_rx) = bounded::<serve::FetchJob>(FETCH_QUEUE);
     let mut fetch_hs = Vec::with_capacity(FETCH_THREADS);
     for _ in 0..FETCH_THREADS {
         let (c, rx) = (core.clone(), fetch_rx.clone());
-        fetch_hs.push(spawn("csync-fetch", move || serve::run(&c, &rx))?);
+        fetch_hs.push(spawn("proj-fetch", move || serve::run(&c, &rx))?);
     }
     drop(fetch_rx);
     let (light_tx, light_rx) = bounded::<serve::FetchJob>(FETCH_QUEUE);
     let mut light_hs = Vec::with_capacity(LIGHT_THREADS);
     for _ in 0..LIGHT_THREADS {
         let (c, rx) = (core.clone(), light_rx.clone());
-        light_hs.push(spawn("csync-light", move || serve::run(&c, &rx))?);
+        light_hs.push(spawn("proj-light", move || serve::run(&c, &rx))?);
     }
     drop(light_rx);
     {
         let c = core.clone();
-        spawn("csync-sweep", move || sweep_temps(&c, started))?;
+        spawn("proj-sweep", move || sweep_temps(&c, started))?;
     }
     let hasher = hasher::start(core.clone(), HASH_THREADS);
 
@@ -1451,7 +1451,7 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
     });
     if core.is_lost() {
         return Err(io::Error::other(
-            "the project root was moved, removed or replaced; start csync again on the new tree",
+            "the project root was moved, removed or replaced; start proj again on the new tree",
         ));
     }
     Ok(())
@@ -1670,7 +1670,7 @@ impl Host {
             live: false,
             last_ping: Instant::now(),
         };
-        match spawn("csync-guest", move || ctx.run(early)) {
+        match spawn("proj-guest", move || ctx.run(early)) {
             Ok(h) => self.sessions.push(h),
             Err(_) => {
                 g.link.close(CloseReason::Local);
@@ -2164,7 +2164,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let p = std::env::temp_dir().join(format!(
-            "csync-order-{}-{:016x}",
+            "proj-order-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));
@@ -2425,7 +2425,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let p = std::env::temp_dir().join(format!(
-            "csync-verify-{}-{:016x}",
+            "proj-verify-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));

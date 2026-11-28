@@ -1,5 +1,5 @@
 #![no_main]
-use csync::proto::{DEPTH_MAX, LinkTarget, NAME_MAX, Name, PATH_MAX, RelPath, path::TMP_PREFIX};
+use proj::proto::{DEPTH_MAX, LinkTarget, NAME_MAX, Name, PATH_MAX, RelPath, path::TMP_PREFIX};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

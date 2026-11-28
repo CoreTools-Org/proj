@@ -1558,7 +1558,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let p = std::env::temp_dir().join(format!(
-            "csync-commit-{tag}-{}-{:016x}",
+            "proj-commit-{tag}-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));
@@ -2087,7 +2087,7 @@ mod tests {
         let fd = fs::File::open(&f).unwrap();
         if rustix::fs::fsetxattr(
             &fd,
-            "user.csync-tag",
+            "user.proj-tag",
             b"red",
             rustix::fs::XattrFlags::empty(),
         )
@@ -2104,7 +2104,7 @@ mod tests {
         assert_eq!(fs::read(&f).unwrap(), b"v2");
         let fd = fs::File::open(&f).unwrap();
         let mut v = [0u8; 16];
-        let n = rustix::fs::fgetxattr(&fd, "user.csync-tag", &mut v[..]).unwrap();
+        let n = rustix::fs::fgetxattr(&fd, "user.proj-tag", &mut v[..]).unwrap();
         assert_eq!(&v[..n], b"red");
     }
 

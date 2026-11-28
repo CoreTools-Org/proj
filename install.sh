@@ -1,13 +1,13 @@
 #!/bin/sh
-# installs the latest csync release; CSYNC_VERSION pins a release, CSYNC_INSTALL_DIR overrides ~/.local/bin
+# installs the latest proj release; PROJ_VERSION pins a release, PROJ_INSTALL_DIR overrides ~/.local/bin
 set -eu
 
-REPO="Seggys116/csync"
-DEST="${CSYNC_INSTALL_DIR:-$HOME/.local/bin}"
-VERSION="${CSYNC_VERSION:-latest}"
+REPO="Seggys116/proj"
+DEST="${PROJ_INSTALL_DIR:-$HOME/.local/bin}"
+VERSION="${PROJ_VERSION:-latest}"
 
-say() { printf 'csync-install: %s\n' "$*"; }
-die() { printf 'csync-install: error: %s\n' "$*" >&2; exit 1; }
+say() { printf 'proj-install: %s\n' "$*"; }
+die() { printf 'proj-install: error: %s\n' "$*" >&2; exit 1; }
 
 fetch() {
   if command -v curl >/dev/null 2>&1; then
@@ -32,7 +32,7 @@ sha256() {
 case "$(uname -s)" in
   Darwin) os="apple-darwin" ;;
   Linux) os="unknown-linux-musl" ;;
-  *) die "unsupported OS $(uname -s); csync runs on macOS and Linux" ;;
+  *) die "unsupported OS $(uname -s); proj runs on macOS and Linux" ;;
 esac
 
 case "$(uname -m)" in
@@ -47,16 +47,16 @@ if [ "$os" = apple-darwin ] && [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.pro
 fi
 
 target="$arch-$os"
-archive="csync-$target.tar.gz"
+archive="proj-$target.tar.gz"
 
 case "$VERSION" in
   latest) base="https://github.com/$REPO/releases/latest/download" ;;
-  *[!0-9A-Za-z.+-]* | "") die "invalid CSYNC_VERSION '$VERSION'" ;;
+  *[!0-9A-Za-z.+-]* | "") die "invalid PROJ_VERSION '$VERSION'" ;;
   v*) base="https://github.com/$REPO/releases/download/$VERSION" ;;
   *) base="https://github.com/$REPO/releases/download/v$VERSION" ;;
 esac
 
-tmp="$(mktemp -d 2>/dev/null || mktemp -d -t csync)"
+tmp="$(mktemp -d 2>/dev/null || mktemp -d -t proj)"
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' INT TERM
 
@@ -73,27 +73,27 @@ actual="$(sha256 "$tmp/$archive")"
 [ "$expected" = "$actual" ] || die "checksum mismatch (expected $expected, got $actual)"
 
 listing="$(tar -tzf "$tmp/$archive" | sed 's|^\./||' | LC_ALL=C sort | tr '\n' ' ')"
-[ "$listing" = "LICENSE README.md csync " ] || die "unexpected archive contents: $listing"
+[ "$listing" = "LICENSE README.md proj " ] || die "unexpected archive contents: $listing"
 
 mkdir "$tmp/x"
 tar -xzf "$tmp/$archive" -C "$tmp/x"
-if [ ! -f "$tmp/x/csync" ] || [ -L "$tmp/x/csync" ]; then
-  die "archive csync is not a regular file"
+if [ ! -f "$tmp/x/proj" ] || [ -L "$tmp/x/proj" ]; then
+  die "archive proj is not a regular file"
 fi
 
 mkdir -p "$DEST"
-cp "$tmp/x/csync" "$DEST/csync.new"
-chmod 755 "$DEST/csync.new"
-mv -f "$DEST/csync.new" "$DEST/csync"
+cp "$tmp/x/proj" "$DEST/proj.new"
+chmod 755 "$DEST/proj.new"
+mv -f "$DEST/proj.new" "$DEST/proj"
 
-say "installed $("$DEST/csync" --version 2>/dev/null || echo csync) to $DEST"
+say "installed $("$DEST/proj" --version 2>/dev/null || echo proj) to $DEST"
 case ":$PATH:" in
   *":$DEST:"*) ;;
   *) say "add it to PATH:  export PATH=\"$DEST:\$PATH\"" ;;
 esac
 
 if [ "$os" = unknown-linux-musl ]; then
-  say "'csync join' needs fuse3 (fusermount3) on this machine"
+  say "'proj join' needs fuse3 (fusermount3) on this machine"
   if ! command -v fusermount3 >/dev/null 2>&1; then
     say "fusermount3 not found; install fuse3 with your package manager:"
     say "  Debian/Ubuntu:  sudo apt install fuse3"
@@ -103,4 +103,4 @@ if [ "$os" = unknown-linux-musl ]; then
     say "  openSUSE:       sudo zypper install fuse3"
   fi
 fi
-say "run 'csync doctor' to check your environment"
+say "run 'proj doctor' to check your environment"

@@ -1097,7 +1097,7 @@ mod tests {
 
         let mut ctx = r.dir_ctx(&RelPath::root());
         assert_eq!(
-            r.classify_in(&mut ctx, ".csync~1234", false),
+            r.classify_in(&mut ctx, ".proj~1234", false),
             Class::Internal
         );
         assert!(r.remove_repo(&rp("a")));
@@ -1117,7 +1117,7 @@ mod tests {
             &[
                 (".GIT/config", false, Synced),
                 (".ENV", false, Synced),
-                (".CSYNC~1", false, Synced),
+                (".PROJ~1", false, Synced),
             ],
         );
         assert!(!r.is_rule_file(&rp("a/.GITIGNORE")));
@@ -1132,14 +1132,14 @@ mod tests {
                 ("sub/.gIt/config", false, GitRo),
                 (".gi\u{200c}t/config", false, GitRo),
                 ("\u{feff}.git/config", false, GitRo),
-                (".CSYNC~1", false, Internal),
-                (".c\u{17f}ync~1", false, Internal),
-                ("d/.Csync~x", true, Internal),
+                (".PROJ~1", false, Internal),
+                (".pr\u{200c}oj~1", false, Internal),
+                ("d/.Proj~x", true, Internal),
                 (".ENV", false, Ignored),
                 ("SECRETS/key.pem", false, Ignored),
                 (".github/x", false, Synced),
                 (".gitx", false, Synced),
-                (".csync", false, Synced),
+                (".proj", false, Synced),
                 ("src/main.rs", false, Synced),
             ],
         );

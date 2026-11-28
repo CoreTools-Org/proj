@@ -869,7 +869,7 @@ mod tests {
 
     #[test]
     fn scan_matches_std_fs_and_rescans_warm() {
-        let root = std::env::temp_dir().join(format!("csync-scan-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("proj-scan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("src/deep/er")).unwrap();
         fs::create_dir_all(root.join("build/out")).unwrap();
@@ -1078,7 +1078,7 @@ mod tests {
 
     #[test]
     fn parallel_walk_equals_sequential_reference() {
-        let root = std::env::temp_dir().join(format!("csync-scan-ref-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("proj-scan-ref-{}", std::process::id()));
         build_tree(&root);
 
         let mut rules = Rules::new(&[]);

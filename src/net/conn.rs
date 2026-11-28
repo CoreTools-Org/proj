@@ -373,7 +373,7 @@ fn start(stream: TcpStream, est: Established, hello: HsHello) -> io::Result<Sess
         shared,
     };
     thread::Builder::new()
-        .name("csync-net-wr".into())
+        .name("proj-net-wr".into())
         .spawn(move || w.run())?;
     let r = Reader {
         sock: stream,
@@ -382,7 +382,7 @@ fn start(stream: TcpStream, est: Established, hello: HsHello) -> io::Result<Sess
         sig: sig.clone(),
     };
     if let Err(e) = thread::Builder::new()
-        .name("csync-net-rd".into())
+        .name("proj-net-rd".into())
         .spawn(move || r.run())
     {
         sig.close(CloseReason::Local, false);
@@ -969,7 +969,7 @@ pub fn dial(addr: SocketAddr, id: &Identity, how: Dial, me: &HsHello) -> Result<
     let mut io = Timed::new(&s, HS_TIMEOUT, None);
     let (est, hello) = noise::initiate(&mut io, id, pin.as_ref(), me).map_err(hs_err)?;
     if hello.role != Role::Host {
-        return Err(NetError::Handshake("peer is not a csync host"));
+        return Err(NetError::Handshake("peer is not a proj host"));
     }
     start(s, est, hello).map_err(NetError::Io)
 }
@@ -1251,7 +1251,7 @@ fn accept_loop(l: TcpListener, ctx: Arc<Ctx>, stop: Arc<AtomicBool>) {
             continue;
         };
         let _ = thread::Builder::new()
-            .name("csync-hs".into())
+            .name("proj-hs".into())
             .spawn(move || {
                 let c = &guard.ctx;
                 match handshake_in(s, ip, c) {
@@ -1296,7 +1296,7 @@ impl Listener {
         sock.listen(128)?;
         let l: TcpListener = sock.into();
         let local = l.local_addr()?;
-        let name = Name::new(&format!("csync-{}", &id.public.fpr_hex()[..8]))
+        let name = Name::new(&format!("proj-{}", &id.public.fpr_hex()[..8]))
             .map_err(|_| io::Error::other("host name"))?;
         let (tx, rx) = bounded(ACCEPT_QUEUE);
         let now = Instant::now();
@@ -1324,7 +1324,7 @@ impl Listener {
         let stop = Arc::new(AtomicBool::new(false));
         let (c, s) = (ctx.clone(), stop.clone());
         thread::Builder::new()
-            .name("csync-accept".into())
+            .name("proj-accept".into())
             .spawn(move || accept_loop(l, c, s))?;
         Ok(Self {
             addr: local,
@@ -1757,7 +1757,7 @@ pub(crate) mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let d =
-            std::env::temp_dir().join(format!("csync-test-conn-{}", crate::crypto::trust::hex(&r)));
+            std::env::temp_dir().join(format!("proj-test-conn-{}", crate::crypto::trust::hex(&r)));
         let trust = Arc::new(Trust::load(&d).unwrap());
         let id = Arc::new(Identity::generate().unwrap());
         let addr = "127.0.0.1:0".parse().unwrap();

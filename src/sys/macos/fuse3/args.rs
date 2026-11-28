@@ -27,7 +27,7 @@ fn clean_volname(name: &str) -> String {
         .map(|c| if c == ',' || c == '\0' { '_' } else { c })
         .collect();
     if clean.is_empty() {
-        "csync".to_owned()
+        "proj".to_owned()
     } else {
         clean
     }
@@ -35,7 +35,7 @@ fn clean_volname(name: &str) -> String {
 
 pub(super) fn mount_args(opts: &MountOpts, backend: Backend) -> Vec<CString> {
     let mut options = format!(
-        "fsname=csync,volname={},default_permissions,nodev,nosuid,noatime,noappledouble,noapplexattr,nobrowse,iosize={},daemon_timeout={}",
+        "fsname=proj,volname={},default_permissions,nodev,nosuid,noatime,noappledouble,noapplexattr,nobrowse,iosize={},daemon_timeout={}",
         clean_volname(&opts.volname),
         opts.iosize,
         opts.daemon_timeout
@@ -43,7 +43,7 @@ pub(super) fn mount_args(opts: &MountOpts, backend: Backend) -> Vec<CString> {
     if opts.allow_other {
         options.push_str(",allow_other");
     }
-    let mut args = vec![c_arg("csync")];
+    let mut args = vec![c_arg("proj")];
     if backend == Backend::FsKit {
         args.push(c_arg("-o"));
         args.push(c_arg("backend=fskit"));
@@ -72,13 +72,13 @@ mod tests {
             .collect()
     }
 
-    const BASE: &str = "fsname=csync,volname=proj,default_permissions,nodev,nosuid,noatime,noappledouble,noapplexattr,nobrowse,iosize=1048576,daemon_timeout=60";
+    const BASE: &str = "fsname=proj,volname=proj,default_permissions,nodev,nosuid,noatime,noappledouble,noapplexattr,nobrowse,iosize=1048576,daemon_timeout=60";
 
     #[test]
     fn kext_args_carry_only_the_option_string() {
         assert_eq!(
             strings(&mount_args(&opts(), Backend::Kext)),
-            ["csync", "-o", BASE]
+            ["proj", "-o", BASE]
         );
     }
 
@@ -86,7 +86,7 @@ mod tests {
     fn fskit_args_select_the_backend_first() {
         assert_eq!(
             strings(&mount_args(&opts(), Backend::FsKit)),
-            ["csync", "-o", "backend=fskit", "-o", BASE]
+            ["proj", "-o", "backend=fskit", "-o", BASE]
         );
     }
 
@@ -115,7 +115,7 @@ mod tests {
             ..opts()
         };
         let args = strings(&mount_args(&o, Backend::Kext));
-        assert!(args[2].starts_with("fsname=csync,volname=a_b_c,default_permissions,"));
+        assert!(args[2].starts_with("fsname=proj,volname=a_b_c,default_permissions,"));
     }
 
     #[test]
@@ -125,7 +125,7 @@ mod tests {
             ..opts()
         };
         let args = strings(&mount_args(&o, Backend::Kext));
-        assert!(args[2].starts_with("fsname=csync,volname=csync,default_permissions,"));
+        assert!(args[2].starts_with("fsname=proj,volname=proj,default_permissions,"));
     }
 
     #[test]

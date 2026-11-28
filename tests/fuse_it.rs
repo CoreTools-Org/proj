@@ -43,7 +43,7 @@ mod linux {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let p = base.join(format!("csync-it-{}-{nanos}", std::process::id()));
+            let p = base.join(format!("proj-it-{}-{nanos}", std::process::id()));
             fs::create_dir_all(&p).expect("create temp dir");
             Self(p)
         }
@@ -118,7 +118,7 @@ mod linux {
         fn spawn(name: &'static str, bin: &Path, home: &Path, args: &[&str]) -> Self {
             let mut child = Command::new(bin)
                 .args(args)
-                .env("CSYNC_HOME", home)
+                .env("PROJ_HOME", home)
                 .env("NO_COLOR", "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -206,16 +206,16 @@ mod linux {
         }
     }
 
-    fn csync(bin: &Path, home: &Path, args: &[&str]) -> String {
+    fn proj(bin: &Path, home: &Path, args: &[&str]) -> String {
         let out = Command::new(bin)
             .args(args)
-            .env("CSYNC_HOME", home)
+            .env("PROJ_HOME", home)
             .stdin(Stdio::null())
             .output()
-            .expect("run csync");
+            .expect("run proj");
         assert!(
             out.status.success(),
-            "csync {args:?} failed: {}",
+            "proj {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout)
@@ -269,7 +269,7 @@ mod linux {
         all_names(dir, &mut names);
         for n in &names {
             assert!(
-                !n.starts_with(".csync~"),
+                !n.starts_with(".proj~"),
                 "stray staging file {n} in {}",
                 dir.display()
             );
@@ -424,14 +424,12 @@ mod linux {
     }
 
     pub fn run() {
-        let Some(bin) = std::env::var_os("CSYNC_BIN").map(PathBuf::from) else {
-            eprintln!(
-                "skip: set CSYNC_BIN to a built csync binary to run the FUSE integration test"
-            );
+        let Some(bin) = std::env::var_os("PROJ_BIN").map(PathBuf::from) else {
+            eprintln!("skip: set PROJ_BIN to a built proj binary to run the FUSE integration test");
             return;
         };
         let bin =
-            fs::canonicalize(&bin).unwrap_or_else(|e| panic!("CSYNC_BIN {}: {e}", bin.display()));
+            fs::canonicalize(&bin).unwrap_or_else(|e| panic!("PROJ_BIN {}: {e}", bin.display()));
         assert!(
             Path::new("/dev/fuse").exists(),
             "/dev/fuse is missing; load the fuse module"
@@ -445,16 +443,16 @@ mod linux {
         let _unmount = Unmount(mnt.clone());
         write_project(&proj);
 
-        let hk = csync(&bin, &host_home, &["key", "show"]);
-        let gk = csync(&bin, &guest_home, &["key", "show"]);
+        let hk = proj(&bin, &host_home, &["key", "show"]);
+        let gk = proj(&bin, &guest_home, &["key", "show"]);
         assert_eq!(hk.len(), 44, "host key {hk:?}");
         assert_ne!(hk, gk);
-        csync(
+        proj(
             &bin,
             &host_home,
             &["trust", "add", &gk, "--role", "guest", "--name", "it-guest"],
         );
-        csync(
+        proj(
             &bin,
             &guest_home,
             &["trust", "add", &hk, "--role", "host", "--name", "it-host"],
@@ -641,7 +639,7 @@ mod linux {
         );
 
         // .git is readable and read-only; its modes lack write bits, so default_permissions
-        // refuses a non-root writer with EACCES before csync's own EROFS check is reached
+        // refuses a non-root writer with EACCES before proj's own EROFS check is reached
         assert_eq!(
             read(&mnt.join(".git/HEAD")).as_deref(),
             Some("ref: refs/heads/main\n")
@@ -832,17 +830,17 @@ mod linux {
     }
 
     fn fingerprint(bin: &Path, home: &Path) -> String {
-        csync(bin, home, &["key", "show", "--fingerprint"])
+        proj(bin, home, &["key", "show", "--fingerprint"])
     }
 
     // (role, fpr, name) for each trusted peer; an empty store exits 6
     fn trusted(bin: &Path, home: &Path) -> Vec<(String, String, String)> {
         let out = Command::new(bin)
             .args(["trust", "list"])
-            .env("CSYNC_HOME", home)
+            .env("PROJ_HOME", home)
             .stdin(Stdio::null())
             .output()
-            .expect("run csync trust list");
+            .expect("run proj trust list");
         match out.status.code() {
             Some(0) => String::from_utf8(out.stdout)
                 .expect("utf-8 output")
@@ -858,7 +856,7 @@ mod linux {
                 .collect(),
             Some(6) => Vec::new(),
             c => panic!(
-                "csync trust list exited {c:?}: {}",
+                "proj trust list exited {c:?}: {}",
                 String::from_utf8_lossy(&out.stderr)
             ),
         }
@@ -913,12 +911,12 @@ mod linux {
     }
 
     pub fn run_pairing() {
-        let Some(bin) = std::env::var_os("CSYNC_BIN").map(PathBuf::from) else {
-            eprintln!("skip: set CSYNC_BIN to a built csync binary to run the FUSE pairing test");
+        let Some(bin) = std::env::var_os("PROJ_BIN").map(PathBuf::from) else {
+            eprintln!("skip: set PROJ_BIN to a built proj binary to run the FUSE pairing test");
             return;
         };
         let bin =
-            fs::canonicalize(&bin).unwrap_or_else(|e| panic!("CSYNC_BIN {}: {e}", bin.display()));
+            fs::canonicalize(&bin).unwrap_or_else(|e| panic!("PROJ_BIN {}: {e}", bin.display()));
         assert!(
             Path::new("/dev/fuse").exists(),
             "/dev/fuse is missing; load the fuse module"
@@ -1074,7 +1072,7 @@ mod linux {
             "a revoked guest must not reconnect"
         );
 
-        // csync forget against the running host does the same
+        // proj forget against the running host does the same
         let (g4, m4) = (&homes[3], &mnts[3]);
         let mut fourth = join(&bin, g4, m4, &addr, "it-guest4");
         pairing_codes(&mut host, &mut fourth);
@@ -1083,7 +1081,7 @@ mod linux {
         wait_mount(&mut fourth, m4);
         let g4f = fingerprint(&bin, g4);
         assert!(trusts(&bin, &host_home, &g4f));
-        csync(&bin, &host_home, &["forget", "it-guest4"]);
+        proj(&bin, &host_home, &["forget", "it-guest4"]);
         assert_eq!(
             fourth.exit_code(RECONNECT),
             Some(EXIT_AUTH),
@@ -1101,7 +1099,7 @@ mod linux {
             "a forgotten guest must not reconnect"
         );
 
-        // csync forget on the guest ends its live session the same way
+        // proj forget on the guest ends its live session the same way
         let (g2, m2) = (&homes[1], &mnts[1]);
         let mut second = join(&bin, g2, m2, &addr, "it-guest2");
         pairing_codes(&mut host, &mut second);
@@ -1109,7 +1107,7 @@ mod linux {
         second.say("confirm yes");
         wait_mount(&mut second, m2);
         assert!(trusts(&bin, g2, &hf));
-        csync(&bin, g2, &["forget", &hf]);
+        proj(&bin, g2, &["forget", &hf]);
         assert_eq!(
             second.exit_code(SYNC),
             Some(EXIT_AUTH),

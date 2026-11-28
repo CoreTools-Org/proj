@@ -12,7 +12,7 @@
     "--no-mdns"
    ],
    "env": {
-    "CSYNC_HOME": "${CAP_HOME}"
+    "PROJ_HOME": "${CAP_HOME}"
    }
   },
   "guest": {
@@ -21,13 +21,13 @@
     "exec",
     "-it",
     "-e",
-    "CSYNC_HOME=/gh",
+    "PROJ_HOME=/gh",
     "-e",
     "COLORTERM=truecolor",
     "-e",
     "TERM=xterm-256color",
-    "csync-cap-guest",
-    "csync",
+    "proj-cap-guest",
+    "proj",
     "join",
     "/root/orbit",
     "--connect",
@@ -50,7 +50,7 @@
    "run": [
     "docker",
     "exec",
-    "csync-cap-guest",
+    "proj-cap-guest",
     "sh",
     "-c",
     "umount /root/orbit 2>/dev/null; rm -rf /gh /root/orbit; mkdir -p /root/orbit"
@@ -156,7 +156,7 @@
    "run": [
     "docker",
     "exec",
-    "csync-cap-guest",
+    "proj-cap-guest",
     "sh",
     "-c",
     "cd /root/orbit && cat $(git ls-files) > /dev/null; git status -s; git log --oneline | cat"
@@ -171,7 +171,7 @@
    "run": [
     "docker",
     "exec",
-    "csync-cap-guest",
+    "proj-cap-guest",
     "sh",
     "-c",
     "cd /root/orbit && printf '// retry with backoff\\n' >> src/engine/retry_1.rs; printf '# guide 4\\n' > docs/guide_4.md"
@@ -198,7 +198,7 @@
    "run": [
     "docker",
     "exec",
-    "csync-cap-guest",
+    "proj-cap-guest",
     "sh",
     "-c",
     "cd /root/orbit && mv docs/guide_3.md docs/setup.md; printf 'retries = 5\\n' > settings.toml"
@@ -213,7 +213,7 @@
    "run": [
     "docker",
     "exec",
-    "csync-cap-guest",
+    "proj-cap-guest",
     "sh",
     "-c",
     "cd /root/orbit && sh -c 'sed 1s/a/A/ notes.txt > .notes.tmp; sleep 4; mv .notes.tmp notes.txt'"
@@ -240,7 +240,7 @@
    "run": [
     "docker",
     "exec",
-    "csync-cap-guest",
+    "proj-cap-guest",
     "sh",
     "-c",
     "cd /root/orbit && sh -c 'cp todo.txt .todo.tmp; printf \"guest\\n\" > .todo.tmp; sleep 4; mv .todo.tmp todo.txt'"
@@ -359,9 +359,9 @@
    "file": "${CAP_OUT}/tui-host-waiting.svg",
    "pane": "host",
    "to": "waited",
-   "title": "csync host",
+   "title": "proj host",
    "pause": 1.5,
-   "label": "csync host screen while it waits for a guest to connect"
+   "label": "proj host screen while it waits for a guest to connect"
   },
   {
    "file": "${CAP_OUT}/tui-host-pairing.svg",
@@ -370,9 +370,9 @@
    "from_offset": -0.8,
    "to": "live",
    "to_offset": 2,
-   "title": "csync host",
+   "title": "proj host",
    "pause": 3,
-   "label": "csync host screen: a pairing request arrives with a large verification code, the host accepts and the guest goes live",
+   "label": "proj host screen: a pairing request arrives with a large verification code, the host accepts and the guest goes live",
    "still": "accepted",
    "still_offset": -0.4
   },
@@ -383,9 +383,9 @@
    "from_offset": -1.0,
    "to": "e1",
    "to_offset": 2,
-   "title": "csync host",
+   "title": "proj host",
    "pause": 3,
-   "label": "csync host screen with a live guest, counters and an activity list showing a clean merge and a refused edit"
+   "label": "proj host screen with a live guest, counters and an activity list showing a clean merge and a refused edit"
   },
   {
    "file": "${CAP_OUT}/tui-guest-dither.svg",
@@ -393,10 +393,10 @@
    "from": "g0",
    "to": "live",
    "to_offset": 2,
-   "title": "csync join",
+   "title": "proj join",
    "pause": 3,
    "fps": 12,
-   "label": "csync join screen dissolving between connect, code confirmation and live, with the same code the host shows",
+   "label": "proj join screen dissolving between connect, code confirmation and live, with the same code the host shows",
    "still": "accepted",
    "still_offset": -0.4
   },
@@ -407,9 +407,9 @@
    "from_offset": -1.0,
    "to": "e1",
    "to_offset": 2,
-   "title": "csync join",
+   "title": "proj join",
    "pause": 3,
-   "label": "csync join screen with a live session: link latency, cache, edit counters and the activity list"
+   "label": "proj join screen with a live session: link latency, cache, edit counters and the activity list"
   },
   {
    "file": "${CAP_OUT}/tui-guest-diff.svg",
@@ -418,9 +418,9 @@
    "from_offset": -0.5,
    "to": "d1",
    "to_offset": 0.5,
-   "title": "csync join",
+   "title": "proj join",
    "pause": 3,
-   "label": "csync join screen with the activity list and a diff of a host edit opened from it",
+   "label": "proj join screen with the activity list and a diff of a host edit opened from it",
    "still": "d0",
    "still_offset": 4.0
   }

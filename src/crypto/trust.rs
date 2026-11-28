@@ -477,7 +477,7 @@ mod tests {
     fn tmpdir(tag: &str) -> PathBuf {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
-        let d = std::env::temp_dir().join(format!("csync-test-{tag}-{}", hex(&r)));
+        let d = std::env::temp_dir().join(format!("proj-test-{tag}-{}", hex(&r)));
         DirBuilder::new().mode(0o700).create(&d).unwrap();
         d
     }

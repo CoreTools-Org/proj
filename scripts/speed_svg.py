@@ -38,7 +38,7 @@ desc = ("Medians of three runs on a GitHub-hosted runner with a real host and a 
         "3,000 host files changed and seen by the guest in 138 ms, 2,000 small guest files all on the host in 491 ms, "
         "first read of 512 MiB in 531 ms, writing 512 MiB to the host in 10 s.")
 a(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="t d" font-family="{FONT}">')
-a('<title id="t">csync speed</title>')
+a('<title id="t">proj speed</title>')
 a(f'<desc id="d">{desc}</desc>')
 a(f'<rect width="{W}" height="{H}" rx="18" fill="#0d1117"/><rect x="1" y="1" width="{W-2}" height="{H-2}" rx="17" fill="none" stroke="#30363d" stroke-width="2"/>')
 a('<text x="32" y="38" font-size="13" font-weight="700" fill="#c9d1d9">how fast it is</text>')

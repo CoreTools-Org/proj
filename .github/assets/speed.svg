@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 548" width="960" height="548" role="img" aria-labelledby="t d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono',monospace">
-<title id="t">csync speed</title>
+<title id="t">proj speed</title>
 <desc id="d">Medians of three runs on a GitHub-hosted runner with a real host and a real FUSE guest in one container, 15,959 files. find over the tree: native 55 ms, first run 1598 ms, repeat 754 ms. git status: native 70 ms, first run 196 ms, repeat 114 ms. rg over the tree: native 116 ms, first run 881 ms, repeat 225 ms. Host edit to guest inotify event 1.4 ms median and 3.2 ms p90. Write and close on the guest 1.2 ms, save through a temp file and rename 2.3 ms, join to a usable mount 129 ms, idle 0 CPU and 0 wakeups. 3,000 host files changed and seen by the guest in 138 ms, 2,000 small guest files all on the host in 491 ms, first read of 512 MiB in 531 ms, writing 512 MiB to the host in 10 s.</desc>
 <rect width="960" height="548" rx="18" fill="#0d1117"/><rect x="1" y="1" width="958" height="546" rx="17" fill="none" stroke="#30363d" stroke-width="2"/>
 <text x="32" y="38" font-size="13" font-weight="700" fill="#c9d1d9">how fast it is</text>

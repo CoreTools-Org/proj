@@ -25,14 +25,14 @@ use std::{
 
 const DIR: &str = ".TemporaryItems";
 // os junk, so the guest keeps it in the overlay and it never syncs
-pub const FILE: &str = "csync-probe";
-const MOVED: &str = "csync-probe-moved";
-const PATH: &str = ".TemporaryItems/csync-probe";
-const MOVED_PATH: &str = ".TemporaryItems/csync-probe-moved";
+pub const FILE: &str = "proj-probe";
+const MOVED: &str = "proj-probe-moved";
+const PATH: &str = ".TemporaryItems/proj-probe";
+const MOVED_PATH: &str = ".TemporaryItems/proj-probe-moved";
 const ATTR_SIZE: u64 = 100;
 const TRUNC_SIZE: u64 = 321;
-const MARK_A: [u8; 8] = *b"csyncAAA";
-const MARK_B: [u8; 8] = *b"csyncBBB";
+const MARK_A: [u8; 8] = *b"projAAAA";
+const MARK_B: [u8; 8] = *b"projBBBB";
 const SHORT_TTL_MS: u64 = 1_000;
 const UNSET: u64 = u64::MAX;
 
@@ -72,7 +72,7 @@ impl From<super::fuse::Backend> for BackendKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ident {
-    // a request's process id is csync's own, and only the injector thread touches the mount
+    // a request's process id is proj's own, and only the injector thread touches the mount
     Pid,
     // requests carry no usable process id (fskit sends 0), so the injector arms what it is about to do and a request is
     // its own only while an exact description of it is armed
@@ -81,7 +81,7 @@ pub enum Ident {
     Claim,
 }
 
-// how stale kernel state is made current: the kernel is told, csync's own calls through the mount do it, or nothing replays
+// how stale kernel state is made current: the kernel is told, proj's own calls through the mount do it, or nothing replays
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Via {
     Native,

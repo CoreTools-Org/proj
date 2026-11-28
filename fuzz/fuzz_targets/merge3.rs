@@ -1,5 +1,5 @@
 #![no_main]
-use csync::{
+use proj::{
     merge::{MergeError, merge3},
     proto::MERGE_MAX,
 };

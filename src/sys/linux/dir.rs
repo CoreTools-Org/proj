@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn read_dir_plus_agrees_with_std() {
-        let root = std::env::temp_dir().join(format!("csync-sys-linuxdir-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("proj-sys-linuxdir-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("sub")).unwrap();
         fs::create_dir_all(root.join("sub2")).unwrap();
@@ -99,7 +99,7 @@ mod tests {
             .unwrap();
         }
         symlink("sub", root.join("link")).unwrap();
-        fs::write(root.join(".csync~tmp"), b"internal").unwrap();
+        fs::write(root.join(".proj~tmp"), b"internal").unwrap();
 
         let fd = rustix::fs::open(
             &root,
@@ -126,7 +126,7 @@ mod tests {
         for de in fs::read_dir(&root).unwrap() {
             let de = de.unwrap();
             let name = de.file_name().into_string().unwrap();
-            if name.starts_with(".csync~") {
+            if name.starts_with(".proj~") {
                 assert!(!by.contains_key(&name));
                 continue;
             }

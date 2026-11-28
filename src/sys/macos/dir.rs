@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn stored_names_follow_case_and_normalisation_renames() {
-        let root = std::env::temp_dir().join(format!("csync-sys-spell-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("proj-sys-spell-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("cafe\u{301}.txt"), b"nfd").unwrap();
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn read_dir_plus_agrees_with_std() {
-        let root = std::env::temp_dir().join(format!("csync-sys-macdir-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("proj-sys-macdir-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("sub")).unwrap();
         for i in 0..700 {
@@ -276,7 +276,7 @@ mod tests {
             .unwrap();
         }
         symlink("sub", root.join("link")).unwrap();
-        fs::write(root.join(".csync~tmp"), b"internal").unwrap();
+        fs::write(root.join(".proj~tmp"), b"internal").unwrap();
 
         let fd = rustix::fs::open(
             &root,
@@ -298,7 +298,7 @@ mod tests {
         for de in fs::read_dir(&root).unwrap() {
             let de = de.unwrap();
             let name = de.file_name().into_string().unwrap();
-            if name.starts_with(".csync~") {
+            if name.starts_with(".proj~") {
                 assert!(!by.contains_key(&name));
                 continue;
             }

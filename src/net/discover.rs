@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-pub const SERVICE: &str = "_csync._tcp.local.";
+pub const SERVICE: &str = "_proj._tcp.local.";
 const TXT_PROJECT: &str = "p";
 const TXT_PROTO: &str = "v";
 const TXT_FPR: &str = "k";
@@ -103,7 +103,7 @@ pub struct Advert {
 pub fn advertise(project: &Name, port: u16, key: &PeerKey, all_ifaces: bool) -> io::Result<Advert> {
     let fpr = key.fpr_hex();
     let instance = format!("{}-{}", truncate(project.as_str(), LABEL_MAX), &fpr[..8]);
-    let host = format!("csync-{fpr}.local.");
+    let host = format!("proj-{fpr}.local.");
     let mut props = HashMap::new();
     props.insert(
         TXT_PROJECT.to_string(),
@@ -209,7 +209,7 @@ pub fn browse(all_ifaces: bool) -> io::Result<Browser> {
     };
     let (tx, rx) = bounded(EVENTS_MAX);
     let spawned = thread::Builder::new()
-        .name("csync-mdns".into())
+        .name("proj-mdns".into())
         .spawn(move || {
             while let Ok(ev) = events.recv() {
                 let out = match ev {

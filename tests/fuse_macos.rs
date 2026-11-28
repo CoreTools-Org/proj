@@ -1,6 +1,6 @@
 // a real macos host on apfs with a linux guest in docker: case and unicode folding, macos metadata files,
-// extended attributes. needs CSYNC_BIN (the macos build) and CSYNC_GUEST_IMAGE (an image with fuse3 and a
-// linux csync at CSYNC_GUEST_BIN, default /usr/local/bin/csync; CSYNC_GUEST_VOLUME adds a `-v` mount for it)
+// extended attributes. needs PROJ_BIN (the macos build) and PROJ_GUEST_IMAGE (an image with fuse3 and a
+// linux proj at PROJ_GUEST_BIN, default /usr/local/bin/proj; PROJ_GUEST_VOLUME adds a `-v` mount for it)
 
 #[test]
 fn fuse_macos() {
@@ -79,13 +79,13 @@ mod mac {
         panic!("timed out: {what}");
     }
 
-    fn csync(bin: &Path, home: &Path, args: &[&str]) -> String {
+    fn run_proj(bin: &Path, home: &Path, args: &[&str]) -> String {
         let out = Command::new(bin)
             .args(args)
-            .env("CSYNC_HOME", home)
+            .env("PROJ_HOME", home)
             .output()
-            .expect("run csync");
-        assert!(out.status.success(), "csync {args:?} failed");
+            .expect("run proj");
+        assert!(out.status.success(), "proj {args:?} failed");
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     }
 
@@ -110,12 +110,12 @@ mod mac {
     }
 
     pub fn run() {
-        let Some(bin) = std::env::var_os("CSYNC_BIN").map(PathBuf::from) else {
-            eprintln!("skip: set CSYNC_BIN to the macos csync build");
+        let Some(bin) = std::env::var_os("PROJ_BIN").map(PathBuf::from) else {
+            eprintln!("skip: set PROJ_BIN to the macos proj build");
             return;
         };
-        let Ok(image) = std::env::var("CSYNC_GUEST_IMAGE") else {
-            eprintln!("skip: set CSYNC_GUEST_IMAGE to a linux image with fuse3 and csync");
+        let Ok(image) = std::env::var("PROJ_GUEST_IMAGE") else {
+            eprintln!("skip: set PROJ_GUEST_IMAGE to a linux image with fuse3 and proj");
             return;
         };
         if !Command::new("docker")
@@ -126,11 +126,10 @@ mod mac {
             eprintln!("skip: docker is not available");
             return;
         }
-        let gbin =
-            std::env::var("CSYNC_GUEST_BIN").unwrap_or_else(|_| "/usr/local/bin/csync".into());
+        let gbin = std::env::var("PROJ_GUEST_BIN").unwrap_or_else(|_| "/usr/local/bin/proj".into());
         let tmp = fs::canonicalize(std::env::temp_dir())
             .unwrap()
-            .join(format!("csync-macos-{}", std::process::id()));
+            .join(format!("proj-macos-{}", std::process::id()));
         let _clean = Clean(tmp.clone());
         let proj = tmp.join("proj \u{e9}");
         let hh = tmp.join("host-home");
@@ -145,19 +144,19 @@ mod mac {
         let tagged = fs::File::open(proj.join("tagged.txt")).unwrap();
         rustix::fs::fsetxattr(
             &tagged,
-            "com.csync.test",
+            "com.proj.test",
             b"red",
             rustix::fs::XattrFlags::empty(),
         )
         .unwrap();
         drop(tagged);
 
-        let hk = csync(&bin, &hh, &["key", "show"]);
+        let hk = run_proj(&bin, &hh, &["key", "show"]);
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .unwrap()
             .port();
-        let name = format!("csync-macos-it-{}", std::process::id());
+        let name = format!("proj-macos-it-{}", std::process::id());
         let script = format!(
             "{gbin} trust add {hk} --role host --name h >/dev/null && {gbin} key show && read _ && \
              mkdir -p /mnt/p && exec {gbin} --no-tui join /mnt/p --connect host.docker.internal:{port} --host h"
@@ -175,9 +174,9 @@ mod mac {
             "--security-opt",
             "apparmor:unconfined",
             "-e",
-            "CSYNC_HOME=/gh",
+            "PROJ_HOME=/gh",
         ];
-        let vol = std::env::var("CSYNC_GUEST_VOLUME").ok();
+        let vol = std::env::var("PROJ_GUEST_VOLUME").ok();
         if let Some(v) = &vol {
             args.extend(["-v", v.as_str()]);
         }
@@ -193,7 +192,7 @@ mod mac {
         let mut gin: ChildStdin = guest.0.stdin.take().unwrap();
         let grx = lines(&mut guest.0);
         let gk = wait_for(&grx, "the guest key", |l| l.len() == 44);
-        csync(
+        run_proj(
             &bin,
             &hh,
             &["trust", "add", &gk, "--role", "guest", "--name", "g"],
@@ -211,7 +210,7 @@ mod mac {
                 "--no-mdns",
                 "--no-pair",
             ])
-            .env("CSYNC_HOME", &hh)
+            .env("PROJ_HOME", &hh)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -282,7 +281,7 @@ mod mac {
         });
         let f = fs::File::open(proj.join("tagged.txt")).unwrap();
         let mut v = [0u8; 8];
-        let n = rustix::fs::fgetxattr(&f, "com.csync.test", &mut v[..]).unwrap();
+        let n = rustix::fs::fgetxattr(&f, "com.proj.test", &mut v[..]).unwrap();
         assert_eq!(&v[..n], b"red");
 
         // finder churn on metadata files is not synced

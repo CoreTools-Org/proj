@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 484" width="960" height="484" role="img" aria-labelledby="t d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono',monospace">
-<title id="t">csync security layers</title>
+<title id="t">proj security layers</title>
 <desc id="d">Six layers stand between a hostile network and the project tree, and each one stops a named attack. One: Noise XX pairing with an 8 character code that a human compares, which stops a man in the middle on first contact. Two: pinned keys with Noise IK on every later connection, which stops an impostor host and replay. Three: every file operation is opened beneath the project root without following symlinks, which stops path escapes. Four: gitignored files never leave the host, which stops secrets leaking. Five: .git is read-only to the guest, which stops history rewrites. Six: every length is bounded before anything is allocated, which stops a peer exhausting memory. Also: rate limits per address, private key files, bytes checked with BLAKE3, and a guest that keeps nothing after it leaves.</desc>
 <rect width="960" height="484" rx="18" fill="#0d1117"/>
 <rect x="1" y="1" width="958" height="482" rx="17" fill="none" stroke="#30363d" stroke-width="2"/>

@@ -1,24 +1,24 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/Seggys116/csync/main/.github/assets/hero.svg" alt="csync: a macOS host and a Linux guest sharing one project tree over an encrypted link" width="880">
+<img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/hero.svg" alt="proj: a macOS host and a Linux guest sharing one project tree over an encrypted link" width="880">
 
 **Two machines, one working tree, no pull requests.**
 
-[![CI](https://github.com/Seggys116/csync/actions/workflows/ci.yml/badge.svg)](https://github.com/Seggys116/csync/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2dd4bf.svg)](https://github.com/Seggys116/csync/blob/main/LICENSE)
+[![CI](https://github.com/Seggys116/proj/actions/workflows/ci.yml/badge.svg)](https://github.com/Seggys116/proj/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2dd4bf.svg)](https://github.com/Seggys116/proj/blob/main/LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-a78bfa.svg)](https://www.rust-lang.org)
 ![Host](https://img.shields.io/badge/host-macOS%20%7C%20Linux-30363d.svg)
 ![Guest](https://img.shields.io/badge/guest-Linux%20(FUSE)%20%7C%20macOS%20(experimental)-30363d.svg)
 
 [Install](#install) · [Use](#use) · [How it works](#how-it-works) · [Conflicts](#conflicts) · [Speed](#speed) · [Security](#security) · [Docs](#docs)
 
-<img src="https://raw.githubusercontent.com/Seggys116/csync/main/.github/assets/divider.svg" alt="" width="880">
+<img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/divider.svg" alt="" width="880">
 
 </div>
 
 <br>
 
-csync lets two coding agents work on one project at the same time: one on a Mac, one on a Linux machine. The Mac
+proj lets two coding agents work on one project at the same time: one on a Mac, one on a Linux machine. The Mac
 holds the real files. The Linux machine mounts them as a normal directory, so `cargo build`, `rg`, `git status` and
 editors work there without a copy that can drift. Edits from either side show up on the other side within
 milliseconds, including inotify events, so file watchers keep working.
@@ -40,30 +40,30 @@ change.
 **macOS and Linux**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Seggys116/csync/main/install.sh | sh
+curl -fsSL https://proj.sh | sh
 ```
 
-The script downloads the latest release for your machine, checks its SHA-256 and installs `csync` to `~/.local/bin`
-(`CSYNC_INSTALL_DIR` changes that, `CSYNC_VERSION` pins a release). Prebuilt binaries cover macOS (Apple silicon and
+The script downloads the latest release for your machine, checks its SHA-256 and installs `proj` to `~/.local/bin`
+(`PROJ_INSTALL_DIR` changes that, `PROJ_VERSION` pins a release). Prebuilt binaries cover macOS (Apple silicon and
 Intel) and Linux (x86_64 and arm64, static).
 
 **Update**
 
 ```sh
-csync update
+proj update
 ```
 
 This installs the latest release over the running binary with the same checks as the install script: HTTPS from the
 GitHub release only, the archive verified against its published SHA-256, and the new binary run once before it replaces
-the old one. `csync update --check` prints the current and latest versions and exits with 10 when an update is
-available; `csync update --version X` installs a specific release, older ones included. It needs `curl` and `tar`.
+the old one. `proj update --check` prints the current and latest versions and exits with 10 when an update is
+available; `proj update --version X` installs a specific release, older ones included. It needs `curl` and `tar`.
 Running host and join sessions keep the old version until you restart them. A binary that a package manager owns, or
 in a directory you cannot write, is left alone with a message.
 
 **From source**
 
 ```sh
-cargo install --git https://github.com/Seggys116/csync
+cargo install --git https://github.com/Seggys116/proj
 ```
 
 A Linux guest needs `fuse3` (`fusermount3`). On Debian or Ubuntu: `sudo apt install fuse3`.
@@ -72,41 +72,41 @@ A macOS guest is experimental and has not been verified against a real macFUSE m
 later (https://macfuse.github.io) and one of two backends, tried in this order: the FSKit extension, which needs macOS
 15.4 or later and must be enabled in System Settings > General > Login Items & Extensions > File System Extensions, or
 the kernel extension, which must be allowed in System Settings > Privacy & Security (Reduced Security on Apple
-silicon). `csync join` loads macFUSE's `libfuse3` at run time and prints what is missing if it cannot.
+silicon). `proj join` loads macFUSE's `libfuse3` at run time and prints what is missing if it cannot.
 
-Run `csync doctor` on each machine to check the setup; it prints a fix for anything missing.
+Run `proj doctor` on each machine to check the setup; it prints a fix for anything missing.
 
 ## Use
 
 On the Mac, in the project:
 
 ```sh
-csync host
+proj host
 ```
 
 On the Linux machine:
 
 ```sh
-csync join
+proj join
 ```
 
 The guest lists the hosts it finds on the network (Bonjour). Pick one and press Enter. Both screens show the same
 short code. Check that they match, press `a` on the host and `y` on the guest, and the project is mounted.
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/csync/main/.github/assets/pairing.svg" alt="Joining takes three steps: the host waits, the guest joins, both compare a code and the host accepts" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/pairing.svg" alt="Joining takes three steps: the host waits, the guest joins, both compare a code and the host accepts" width="880"></p>
 
-The code is only asked for once. After that the two machines recognise each other by key, so `csync join` mounts
-straight away. Across a VPN or when mDNS is blocked, use `csync join --connect HOST:47474`. Without a terminal,
+The code is only asked for once. After that the two machines recognise each other by key, so `proj join` mounts
+straight away. Across a VPN or when mDNS is blocked, use `proj join --connect HOST:47474`. Without a terminal,
 `--no-tui` prints one status line per event and takes commands on stdin, which is what scripts and agents use.
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/csync/main/.github/assets/tui-host-pairing.svg" alt="The host screen showing a pairing request with a large verification code and a countdown" width="760"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/tui-host-pairing.svg" alt="The host screen showing a pairing request with a large verification code and a countdown" width="760"></p>
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/csync/main/.github/assets/tui-guest-live.svg" alt="The guest screen showing a live session with link latency, cache and edit counters" width="760"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/tui-guest-live.svg" alt="The guest screen showing a live session with link latency, cache and edit counters" width="760"></p>
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/csync/main/.github/assets/tui-guest-diff.svg" alt="The guest screen with the activity list and a diff of a host edit opened from it" width="760"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/tui-guest-diff.svg" alt="The guest screen with the activity list and a diff of a host edit opened from it" width="760"></p>
 
 The screens above are captures of a macOS host and a Linux guest running against each other. The interface animates
-only while something is changing and stops all timers when the terminal loses focus, so an idle `csync` costs nothing.
+only while something is changing and stops all timers when the terminal loses focus, so an idle `proj` costs nothing.
 
 Both screens list recent changes in an Activity panel. Select a row with the arrow keys or the mouse and press Enter,
 or click it again, to see a diff of that change. A guest diffs the version before the change against the one after it; the host, which
@@ -114,7 +114,7 @@ keeps no history, compares the working tree against git HEAD and labels it that 
 
 ## How it works
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/csync/main/.github/assets/flow.svg" alt="The host watches the disk and keeps an index; the guest mounts it over FUSE with an in-memory tree, a blob cache and a local overlay; metadata, reads and writes travel over one encrypted link" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/flow.svg" alt="The host watches the disk and keeps an index; the guest mounts it over FUSE with an in-memory tree, a blob cache and a local overlay; metadata, reads and writes travel over one encrypted link" width="880"></p>
 
 The host runs one file-system watcher on the project root (FSEvents on macOS, inotify on Linux) and keeps an index of
 every synced file. The guest receives that index when it joins, so `stat`, `readdir` and `git status` are answered
@@ -130,7 +130,7 @@ history. `git status` on the guest is fast with no extra git settings.
 
 ## Conflicts
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/csync/main/.github/assets/merge.svg" alt="Both sides edit a file: non-overlapping hunks merge cleanly, overlapping hunks refuse the later edit with ECANCELED and leave no extra files" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/merge.svg" alt="Both sides edit a file: non-overlapping hunks merge cleanly, overlapping hunks refuse the later edit with ECANCELED and leave no extra files" width="880"></p>
 
 Every write is a compare-and-swap against the version the writer started from. If the file moved on, the guest
 fetches the new version, runs a three-way merge, and tries again. If the merge is clean, both edits land. If it is
@@ -139,17 +139,17 @@ nothing else is written anywhere. Editors that save through a temporary file and
 
 ## Speed
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/csync/main/.github/assets/speed.svg" alt="Medians of three runs on a hosted runner: find, git status and rg through the mount compared with native, first run and repeat, then latency for edits, writes, saves and joining, and throughput for bulk changes and a 512 MiB file" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/speed.svg" alt="Medians of three runs on a hosted runner: find, git status and rg through the mount compared with native, first run and repeat, then latency for edits, writes, saves and joining, and throughput for bulk changes and a 512 MiB file" width="880"></p>
 
-Measured end to end by the `bench` workflow (`scripts/bench-e2e.sh`): a real host and a real FUSE guest in one container on a GitHub-hosted runner, over loopback, on a checkout of 15,959 files (the source of csync's own dependencies). Medians of three runs, with the fastest and slowest shown as whiskers. "Native" is the same command run directly on the host's directory. Every join starts with an empty cache, so "first run" is what a new session sees and "repeat" is a repeat inside the same session.
+Measured end to end by the `bench` workflow (`scripts/bench-e2e.sh`): a real host and a real FUSE guest in one container on a GitHub-hosted runner, over loopback, on a checkout of 15,959 files (the source of proj's own dependencies). Medians of three runs, with the fastest and slowest shown as whiskers. "Native" is the same command run directly on the host's directory. Every join starts with an empty cache, so "first run" is what a new session sees and "repeat" is a repeat inside the same session.
 
 The runner is a small shared machine and the host, the guest and the background hasher all run on its few cores, so the first-run numbers swing from run to run (the first `find` took between 1,189 and 1,733 ms). Real networks add their round-trip time to the first reads of uncached files. Writing a large file to the host is the slowest path here, at about 51 MiB/s against about 960 MiB/s for reading one.
 
-A 30,000-file write storm inside an ignored `target/` directory costs the host 0 ms of CPU on Linux. On macOS the host uses a single FSEvents stream on the project root with the usual build directories excluded; with a project open, `fseventsd` uses about the same CPU as it would without csync. `csync bench` runs the micro-benchmarks.
+A 30,000-file write storm inside an ignored `target/` directory costs the host 0 ms of CPU on Linux. On macOS the host uses a single FSEvents stream on the project root with the usual build directories excluded; with a project open, `fseventsd` uses about the same CPU as it would without proj. `proj bench` runs the micro-benchmarks.
 
 ## Security
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/csync/main/.github/assets/security.svg" alt="Layers of protection: Noise pairing, pinned keys, confinement to the project root, gitignored files stay home, read-only .git, bounded parsing" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/security.svg" alt="Layers of protection: Noise pairing, pinned keys, confinement to the project root, gitignored files stay home, read-only .git, bounded parsing" width="880"></p>
 
 Connections use the Noise protocol (X25519, ChaCha20-Poly1305, BLAKE2s). First contact is a Noise XX handshake
 that you confirm by comparing a short code on both screens; later connections use the pinned keys. A paired guest can
@@ -163,7 +163,7 @@ in [SECURITY.md](SECURITY.md). Report problems privately through GitHub security
 - The guest runs on Linux, and experimentally on macOS through macFUSE 5.5 or later; the macOS guest has not been
   verified against a real mount, and everything measured here is from a Linux guest. A Linux host works, mainly so the
   tests can run host and guest on one machine.
-- One project per `csync host` process.
+- One project per `proj host` process.
 - Paths deeper than 128 directories, and symlinks that would point outside the project root, are refused.
 - Kernel passthrough, used for ignored files and for synced files while a guest writes them, needs `CAP_SYS_ADMIN`
   and a supporting file system; without it, their data goes through the daemon.

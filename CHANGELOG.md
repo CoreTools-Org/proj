@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+* csync is now proj (proj.sh). The binary and crate are `proj`, the environment variables start with `PROJ_`, the
+  configuration, state and cache directories are named `proj`, the mDNS service is `_proj._tcp.local.`, the
+  handshake and reserved temporary files (`.proj~...`) use the new name, and release archives are `proj-<target>.tar.gz`.
+  There is no migration: install proj, pair again, and remove the old `csync` binary and its directories.
 * Git on a guest no longer reports a corrupt index, commit-graph or missing objects while the host commits and repacks.
   A `.git` file the host replaces now appears as a new file to everything that opens it afterwards, so a process that
   still has the old version open keeps reading consistent bytes, a directory removed and made again no longer brings
@@ -33,7 +37,7 @@
   accept, confirm, revoke and quit keys, keeps redrawing (and rings the bell for a pairing request) while the pane is
   unfocused, keeps the most important status rows on short terminals, shows the filename of long paths, and uses fixed
   accent colours on 16-colour terminals.
-* `csync join` can run on macOS (experimental, not yet verified against a real macFUSE mount). It needs macFUSE 5.5
+* `proj join` can run on macOS (experimental, not yet verified against a real macFUSE mount). It needs macFUSE 5.5
   or later and mounts with the FSKit backend first, falling back to the kernel extension. There is no kernel
   passthrough, writeback cache or `readdirplus` on macOS, and ignored paths live in a directory named
   `overlay.noindex` so that Spotlight skips it.
@@ -41,10 +45,10 @@
   it opens its root (it used to open the directory under the mount and replay nothing), recognises its own requests by
   an exact armed window since FSKit sends pid 0, and a rewound directory read lists again. The session line reports
   `backend=` and `inval=`.
-* csync loads macFUSE's `libfuse3` at run time through its own binding, so the binary needs nothing installed to build
-  or to run `csync host`.
-* `csync join` on macOS removes a `.DS_Store` that is the only entry of the mount point instead of refusing it.
-* `csync doctor` checks the macFUSE install and version, `libfuse3`, the FSKit extension, the kernel extension, the
+* proj loads macFUSE's `libfuse3` at run time through its own binding, so the binary needs nothing installed to build
+  or to run `proj host`.
+* `proj join` on macOS removes a `.DS_Store` that is the only entry of the mount point instead of refusing it.
+* `proj doctor` checks the macFUSE install and version, `libfuse3`, the FSKit extension, the kernel extension, the
   macOS version, stale mounts and clonefile support on a Mac.
 * The host indexes a project without reading file contents. The scan is a parallel metadata walk that records stat
   keys only; a non-empty file is indexed as pending, and two low-priority host threads fill in the hashes in the
@@ -52,12 +56,12 @@
   indexed tree took about 0.6 to 1.5 s, against about 6 to 7 s when every file was hashed during the scan. A guest
   that opens a file whose hash is not known yet asks the host to resolve it, with the bytes inline up to 48 KiB, and
   writes to such a file are checked against the entry's version. The protocol version is now 2: a host and guest from
-  0.1.0 cannot talk to this release (the handshake fails without naming the version), so run `csync update` on both
+  0.1.0 cannot talk to this release (the handshake fails without naming the version), so run `proj update` on both
   machines.
-* `csync update` installs the latest release over the running binary, with the install script's checks (HTTPS from
+* `proj update` installs the latest release over the running binary, with the install script's checks (HTTPS from
   the GitHub release, SHA-256 of the archive, exact archive contents). `--check` reports the latest version and exits
   with 10 when an update is available; `--version X` installs a specific release.
-* A guest keeps nothing between sessions. When `csync join` ends it unmounts and then deletes everything it stored for
+* A guest keeps nothing between sessions. When `proj join` ends it unmounts and then deletes everything it stored for
   that host: the blob cache, the ignored-path overlay (build outputs, `node_modules`, virtual environments) and the
   session marker. The tree is no longer saved as `tree.rkyv`. Every join starts from a fresh host snapshot, so a file the host
   deleted on purpose can no longer be restored or sent back. If the mount cannot be released nothing is deleted and

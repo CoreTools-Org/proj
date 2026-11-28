@@ -1,4 +1,4 @@
-// csync's own binding to macfuse's libfuse3 low-level api, shaped like the part of fuser 0.19 that the guest uses
+// proj's own binding to macfuse's libfuse3 low-level api, shaped like the part of fuser 0.19 that the guest uses
 
 mod args;
 mod ffi;

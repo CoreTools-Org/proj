@@ -5,7 +5,7 @@ use serde::{
 };
 use std::{borrow::Cow, fmt};
 
-pub const TMP_PREFIX: &str = ".csync~";
+pub const TMP_PREFIX: &str = ".proj~";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathError {
@@ -267,14 +267,14 @@ mod tests {
         assert_eq!(Name::new(".."), Err(PathError::Dot));
         assert_eq!(Name::new("a/b"), Err(PathError::Slash));
         assert_eq!(Name::new("a\0b"), Err(PathError::Nul));
-        assert_eq!(Name::new(".csync~tmp1"), Err(PathError::Reserved));
+        assert_eq!(Name::new(".proj~tmp1"), Err(PathError::Reserved));
         assert_eq!(
             Name::new(&"x".repeat(NAME_MAX + 1)),
             Err(PathError::TooLong)
         );
         assert!(Name::new(&"x".repeat(NAME_MAX)).is_ok());
         assert!(Name::new("...").is_ok());
-        assert!(Name::new(".csync").is_ok());
+        assert!(Name::new(".proj").is_ok());
     }
 
     #[test]
@@ -296,7 +296,7 @@ mod tests {
         ] {
             assert!(RelPath::new(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(RelPath::new("a/.csync~x/b"), Err(PathError::Reserved));
+        assert_eq!(RelPath::new("a/.proj~x/b"), Err(PathError::Reserved));
         assert!(RelPath::new("").unwrap().is_root());
         let p = RelPath::new("a/b..c/..d").unwrap();
         assert_eq!(p.components().collect::<Vec<_>>(), ["a", "b..c", "..d"]);
@@ -417,7 +417,7 @@ mod tests {
         assert!(postcard::from_bytes::<RelPath>(&bad).is_err());
         let nul = postcard::to_stdvec("a\0").unwrap();
         assert!(postcard::from_bytes::<Name>(&nul).is_err());
-        let res = postcard::to_stdvec(".csync~1").unwrap();
+        let res = postcard::to_stdvec(".proj~1").unwrap();
         assert!(postcard::from_bytes::<Name>(&res).is_err());
         let ok = postcard::to_stdvec(&RelPath::new("a/b").unwrap()).unwrap();
         assert_eq!(

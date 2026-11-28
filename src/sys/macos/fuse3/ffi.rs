@@ -183,7 +183,7 @@ pub(super) struct LibfuseVersion {
 
 type Unused = Option<unsafe extern "C" fn()>;
 
-// every slot of struct fuse_lowlevel_ops in header order; slots csync does not serve stay null
+// every slot of struct fuse_lowlevel_ops in header order; slots proj does not serve stay null
 #[repr(C)]
 #[derive(Default)]
 pub(super) struct LowlevelOps {
@@ -753,7 +753,7 @@ mod tests {
         );
 
         let dir =
-            TempDir(std::env::temp_dir().join(format!("csync-fuse3-abi-{}", std::process::id())));
+            TempDir(std::env::temp_dir().join(format!("proj-fuse3-abi-{}", std::process::id())));
         fs::create_dir_all(&dir.0).unwrap();
         let src = dir.0.join("layout.c");
         let bin = dir.0.join("layout");

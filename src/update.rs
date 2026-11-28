@@ -1,4 +1,4 @@
-// self-update with the install script's trust model: https from github.com/Seggys116/csync releases only,
+// self-update with the install script's trust model: https from github.com/Seggys116/proj releases only,
 // the archive checked against the release's .sha256 file and its listing before anything is installed
 
 use crate::cli::{Coded, EXIT_ENV, EXIT_FAIL, EXIT_OK, EXIT_UPDATE_AVAILABLE, EXIT_USAGE};
@@ -21,11 +21,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RELEASES: &str = "https://github.com/Seggys116/csync/releases";
-const TAG_PREFIX: &str = "https://github.com/Seggys116/csync/releases/tag/";
-const INSTALL_URL: &str = "https://raw.githubusercontent.com/Seggys116/csync/main/install.sh";
+const RELEASES: &str = "https://github.com/Seggys116/proj/releases";
+const TAG_PREFIX: &str = "https://github.com/Seggys116/proj/releases/tag/";
+const INSTALL_URL: &str = "https://proj.sh";
 // the three entries every release archive has, in byte order
-const ARCHIVE_ENTRIES: [&str; 3] = ["LICENSE", "README.md", "csync"];
+const ARCHIVE_ENTRIES: [&str; 3] = ["LICENSE", "README.md", "proj"];
 const SMALL_TIMEOUT: Duration = Duration::from_secs(60);
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(300);
 const TAR_TIMEOUT: Duration = Duration::from_secs(120);
@@ -145,7 +145,7 @@ pub fn strip_v(s: &str) -> &str {
     s.strip_prefix('v').unwrap_or(s)
 }
 
-// the same charset install.sh accepts for CSYNC_VERSION, plus a version that parses
+// the same charset install.sh accepts for PROJ_VERSION, plus a version that parses
 pub fn parse_release(input: &str) -> Result<Release, String> {
     let ok = !input.is_empty()
         && input
@@ -181,7 +181,7 @@ pub fn release_target(os: &str, arch: &str, translated: bool) -> Result<String, 
     let os = match os {
         "macos" => "apple-darwin",
         "linux" => "unknown-linux-musl",
-        o => return Err(format!("unsupported OS {o}; csync runs on macOS and Linux")),
+        o => return Err(format!("unsupported OS {o}; proj runs on macOS and Linux")),
     };
     let arch = match arch {
         "aarch64" | "arm64" => "aarch64",
@@ -197,7 +197,7 @@ pub fn release_target(os: &str, arch: &str, translated: bool) -> Result<String, 
 }
 
 pub fn archive_name(target: &str) -> String {
-    format!("csync-{target}.tar.gz")
+    format!("proj-{target}.tar.gz")
 }
 
 // the first line of a .sha256 file: a lowercase sha-256 hex digest, optionally followed by the archive name
@@ -227,7 +227,7 @@ pub fn parse_checksum(text: &str, archive: &str) -> Result<String, String> {
     Ok(digest.to_owned())
 }
 
-// install.sh's check: exactly LICENSE, README.md and csync, an optional leading ./ ignored
+// install.sh's check: exactly LICENSE, README.md and proj, an optional leading ./ ignored
 pub fn check_listing(listing: &str) -> Result<(), String> {
     let mut names: Vec<&str> = listing
         .lines()
@@ -241,7 +241,7 @@ pub fn check_listing(listing: &str) -> Result<(), String> {
     }
 }
 
-// what tar left in the extraction directory: the same three names, csync a regular file
+// what tar left in the extraction directory: the same three names, proj a regular file
 pub fn check_extracted(dir: &Path) -> Result<(), String> {
     let mut names = Vec::new();
     for e in fs::read_dir(dir).map_err(|e| format!("cannot read the extracted files: {e}"))? {
@@ -252,9 +252,9 @@ pub fn check_extracted(dir: &Path) -> Result<(), String> {
     if names != ARCHIVE_ENTRIES {
         return Err(format!("unexpected extracted files: {}", names.join(" ")));
     }
-    match fs::symlink_metadata(dir.join("csync")) {
+    match fs::symlink_metadata(dir.join("proj")) {
         Ok(m) if m.file_type().is_file() => Ok(()),
-        _ => Err("archive csync is not a regular file".to_owned()),
+        _ => Err("archive proj is not a regular file".to_owned()),
     }
 }
 
@@ -262,7 +262,7 @@ pub fn version_output_matches(out: &str, version: &str) -> bool {
     out.split_whitespace().any(|t| t == version)
 }
 
-// a package manager's prefix: its files are replaced by that tool, not by csync
+// a package manager's prefix: its files are replaced by that tool, not by proj
 pub fn managed_by(path: &Path) -> Option<&'static str> {
     const PREFIXES: [(&str, &str); 8] = [
         ("/opt/homebrew/", "Homebrew"),
@@ -340,7 +340,7 @@ fn run_bounded(cmd: &mut Command, limit: Duration, cap: u64) -> io::Result<Run> 
 
 fn tool_error(tool: &str, e: io::Error) -> Coded {
     match e.kind() {
-        io::ErrorKind::NotFound => fail(EXIT_ENV, format!("{tool} is required for csync update")),
+        io::ErrorKind::NotFound => fail(EXIT_ENV, format!("{tool} is required for proj update")),
         io::ErrorKind::TimedOut => fail(EXIT_FAIL, format!("{tool} timed out")),
         _ => fail(EXIT_FAIL, format!("cannot run {tool}: {e}")),
     }
@@ -422,7 +422,7 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn create(parent: &Path) -> io::Result<Scratch> {
-        let p = parent.join(format!("csync-update-{}", random_hex()?));
+        let p = parent.join(format!("proj-update-{}", random_hex()?));
         DirBuilder::new().mode(0o700).create(&p)?;
         Ok(Scratch(p))
     }
@@ -454,9 +454,9 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
 
 fn stage(dir: &Path, src: &Path) -> io::Result<Staged> {
     if !fs::symlink_metadata(src)?.file_type().is_file() {
-        return Err(io::Error::other("archive csync is not a regular file"));
+        return Err(io::Error::other("archive proj is not a regular file"));
     }
-    let path = dir.join(format!(".csync-update-{}", random_hex()?));
+    let path = dir.join(format!(".proj-update-{}", random_hex()?));
     let mut out = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -481,7 +481,7 @@ fn dest_error(dir: &Path, what: &str, e: io::Error) -> Coded {
 
 fn write_hint() -> String {
     format!(
-        "rerun the install script (curl -fsSL {INSTALL_URL} | sh) or run csync update as a user that can write there"
+        "rerun the install script (curl -fsSL {INSTALL_URL} | sh) or run proj update as a user that can write there"
     )
 }
 
@@ -599,7 +599,7 @@ fn install(release: &Release, current: &str) -> Result<u8, Coded> {
         .map_err(|e| {
             fail(
                 EXIT_FAIL,
-                format!("cannot locate the running csync binary: {e}"),
+                format!("cannot locate the running proj binary: {e}"),
             )
         })?;
     let dir = exe
@@ -618,7 +618,7 @@ fn install(release: &Release, current: &str) -> Result<u8, Coded> {
     let archive_path = scratch.0.join(&archive);
     let sum_path = scratch.0.join(format!("{archive}.sha256"));
 
-    eprintln!("csync: downloading {archive} ({})", release.tag);
+    eprintln!("proj: downloading {archive} ({})", release.tag);
     fetch(&format!("{base}/{archive}"), &archive_path, ARCHIVE_TIMEOUT)
         .map_err(|e| fail(e.code, format!("{}; no release asset for {target}?", e.msg)))?;
     fetch(
@@ -662,11 +662,11 @@ fn install(release: &Release, current: &str) -> Result<u8, Coded> {
     ])?;
     check_extracted(&unpacked).map_err(|m| fail(EXIT_FAIL, m))?;
 
-    replace_binary(&exe, &unpacked.join("csync"), &|p| {
+    replace_binary(&exe, &unpacked.join("proj"), &|p| {
         verify_new_binary(p, &release.text)
     })?;
     println!(
-        "csync updated: {current} -> {}; restart any running host or join sessions to use it",
+        "proj updated: {current} -> {}; restart any running host or join sessions to use it",
         release.text
     );
     Ok(EXIT_OK)
@@ -696,23 +696,23 @@ pub fn run(opts: &Opts) -> Result<u8, Coded> {
         println!("current: {current_text}");
         println!("latest: {}", release.text);
         if order == Ordering::Greater {
-            println!("update available; run `csync update`");
+            println!("update available; run `proj update`");
             return Ok(EXIT_UPDATE_AVAILABLE);
         }
-        println!("csync {current_text} is up to date");
+        println!("proj {current_text} is up to date");
         return Ok(EXIT_OK);
     }
     if pinned.is_none() && order != Ordering::Greater {
-        println!("csync {current_text} is up to date");
+        println!("proj {current_text} is up to date");
         return Ok(EXIT_OK);
     }
     if pinned.is_some() {
         match order {
             Ordering::Less => eprintln!(
-                "csync: {} is older than {current_text}; installing it as a deliberate downgrade",
+                "proj: {} is older than {current_text}; installing it as a deliberate downgrade",
                 release.text
             ),
-            Ordering::Equal => eprintln!("csync: reinstalling {current_text}"),
+            Ordering::Equal => eprintln!("proj: reinstalling {current_text}"),
             Ordering::Greater => {}
         }
     }
@@ -806,19 +806,19 @@ mod tests {
     #[test]
     fn reads_the_tag_from_the_redirect_url() {
         let r =
-            release_from_url("https://github.com/Seggys116/csync/releases/tag/v0.2.0\n").unwrap();
+            release_from_url("https://github.com/Seggys116/proj/releases/tag/v0.2.0\n").unwrap();
         assert_eq!(r.tag, "v0.2.0");
         assert_eq!(r.version, v("0.2.0"));
         for u in [
             "",
-            "http://github.com/Seggys116/csync/releases/tag/v0.2.0",
-            "https://github.com.evil.example/Seggys116/csync/releases/tag/v0.2.0",
-            "https://github.com/Other/csync/releases/tag/v0.2.0",
-            "https://github.com/Seggys116/csync/releases/tag/",
-            "https://github.com/Seggys116/csync/releases/tag/v0.2.0/extra",
-            "https://github.com/Seggys116/csync/releases/tag/v0.2.0?x=1",
-            "https://github.com/Seggys116/csync/releases",
-            "https://github.com/Seggys116/csync/releases/tag/nightly",
+            "http://github.com/Seggys116/proj/releases/tag/v0.2.0",
+            "https://github.com.evil.example/Seggys116/proj/releases/tag/v0.2.0",
+            "https://github.com/Other/proj/releases/tag/v0.2.0",
+            "https://github.com/Seggys116/proj/releases/tag/",
+            "https://github.com/Seggys116/proj/releases/tag/v0.2.0/extra",
+            "https://github.com/Seggys116/proj/releases/tag/v0.2.0?x=1",
+            "https://github.com/Seggys116/proj/releases",
+            "https://github.com/Seggys116/proj/releases/tag/nightly",
         ] {
             assert!(release_from_url(u).is_none(), "{u:?}");
         }
@@ -842,12 +842,12 @@ mod tests {
         assert!(release_target("linux", "riscv64", false).is_err());
         assert_eq!(
             archive_name("aarch64-apple-darwin"),
-            "csync-aarch64-apple-darwin.tar.gz"
+            "proj-aarch64-apple-darwin.tar.gz"
         );
     }
 
     const HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-    const ARCHIVE: &str = "csync-x86_64-unknown-linux-musl.tar.gz";
+    const ARCHIVE: &str = "proj-x86_64-unknown-linux-musl.tar.gz";
 
     #[test]
     fn parses_checksum_files() {
@@ -872,7 +872,7 @@ mod tests {
             format!("{}  {ARCHIVE}\n", HASH.to_uppercase()),
             format!("{}g  {ARCHIVE}\n", &HASH[..63]),
             format!("{HASH}  {ARCHIVE} extra\n"),
-            format!("{HASH}  csync-aarch64-apple-darwin.tar.gz\n"),
+            format!("{HASH}  proj-aarch64-apple-darwin.tar.gz\n"),
             format!("{HASH}  dist/{ARCHIVE}\n"),
             format!("{HASH}  /tmp/{ARCHIVE}\n"),
             format!("{HASH}  ../{ARCHIVE}\n"),
@@ -891,25 +891,25 @@ mod tests {
     #[test]
     fn checks_the_archive_listing() {
         for ok in [
-            "csync\nLICENSE\nREADME.md\n",
-            "LICENSE\nREADME.md\ncsync\n",
-            "./csync\n./LICENSE\n./README.md\n",
+            "proj\nLICENSE\nREADME.md\n",
+            "LICENSE\nREADME.md\nproj\n",
+            "./proj\n./LICENSE\n./README.md\n",
         ] {
             assert_eq!(check_listing(ok), Ok(()), "{ok:?}");
         }
         for bad in [
             "",
-            "csync\nLICENSE\n",
-            "csync\nLICENSE\nREADME.md\nextra\n",
-            "csync\nLICENSE\nREADME.md\ncsync\n",
-            "csync\nLICENSE\nREADME.md\n.hidden\n",
-            "/csync\nLICENSE\nREADME.md\n",
-            "../csync\nLICENSE\nREADME.md\n",
-            "csync\nLICENSE\nREADME.md/..\n",
-            "csync/\nLICENSE\nREADME.md\n",
-            "csync/csync\nLICENSE\nREADME.md\n",
-            "./\ncsync\nLICENSE\nREADME.md\n",
-            "csync\nlicense\nREADME.md\n",
+            "proj\nLICENSE\n",
+            "proj\nLICENSE\nREADME.md\nextra\n",
+            "proj\nLICENSE\nREADME.md\nproj\n",
+            "proj\nLICENSE\nREADME.md\n.hidden\n",
+            "/proj\nLICENSE\nREADME.md\n",
+            "../proj\nLICENSE\nREADME.md\n",
+            "proj\nLICENSE\nREADME.md/..\n",
+            "proj/\nLICENSE\nREADME.md\n",
+            "proj/proj\nLICENSE\nREADME.md\n",
+            "./\nproj\nLICENSE\nREADME.md\n",
+            "proj\nlicense\nREADME.md\n",
             "/etc/passwd\nLICENSE\nREADME.md\n",
         ] {
             let err = check_listing(bad).unwrap_err();
@@ -922,35 +922,33 @@ mod tests {
 
     #[test]
     fn matches_the_version_output() {
-        assert!(version_output_matches("csync 0.2.0\n", "0.2.0"));
-        assert!(!version_output_matches("csync 0.2.0\n", "0.2"));
-        assert!(!version_output_matches("csync 0.2.01\n", "0.2.0"));
+        assert!(version_output_matches("proj 0.2.0\n", "0.2.0"));
+        assert!(!version_output_matches("proj 0.2.0\n", "0.2"));
+        assert!(!version_output_matches("proj 0.2.01\n", "0.2.0"));
         assert!(!version_output_matches("", "0.2.0"));
     }
 
     #[test]
     fn spots_package_managed_paths() {
         assert_eq!(
-            managed_by(Path::new("/opt/homebrew/bin/csync")),
+            managed_by(Path::new("/opt/homebrew/bin/proj")),
             Some("Homebrew")
         );
         assert_eq!(
-            managed_by(Path::new("/usr/bin/csync")),
+            managed_by(Path::new("/usr/bin/proj")),
             Some("the system package manager")
         );
         assert_eq!(
-            managed_by(Path::new("/nix/store/abc-csync/bin/csync")),
+            managed_by(Path::new("/nix/store/abc-proj/bin/proj")),
             Some("Nix")
         );
-        assert_eq!(managed_by(Path::new("/home/me/.local/bin/csync")), None);
-        assert_eq!(managed_by(Path::new("/usr/local/bin/csync")), None);
+        assert_eq!(managed_by(Path::new("/home/me/.local/bin/proj")), None);
+        assert_eq!(managed_by(Path::new("/usr/local/bin/proj")), None);
         assert!(in_package_store(Path::new(
-            "/opt/homebrew/Cellar/csync/0.1.0/bin/csync"
+            "/opt/homebrew/Cellar/proj/0.1.0/bin/proj"
         )));
-        assert!(in_package_store(Path::new(
-            "/nix/store/abc-csync/bin/csync"
-        )));
-        assert!(!in_package_store(Path::new("/opt/homebrew/bin/csync")));
+        assert!(in_package_store(Path::new("/nix/store/abc-proj/bin/proj")));
+        assert!(!in_package_store(Path::new("/opt/homebrew/bin/proj")));
     }
 
     #[test]
@@ -973,7 +971,7 @@ mod tests {
         assert!(echo.ok);
         assert_eq!(echo.stdout, b"hi\n");
         let missing = run_bounded(
-            &mut Command::new("csync-no-such-tool"),
+            &mut Command::new("proj-no-such-tool"),
             SMALL_TIMEOUT,
             ERR_CAP,
         );
@@ -1006,8 +1004,8 @@ mod tests {
         fs::write(dir.0.join("extra"), b"x").unwrap();
         assert!(check_extracted(&dir.0).is_err());
         fs::remove_file(dir.0.join("extra")).unwrap();
-        fs::remove_file(dir.0.join("csync")).unwrap();
-        std::os::unix::fs::symlink("/bin/sh", dir.0.join("csync")).unwrap();
+        fs::remove_file(dir.0.join("proj")).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", dir.0.join("proj")).unwrap();
         let err = check_extracted(&dir.0).unwrap_err();
         assert!(err.contains("regular file"), "{err}");
     }
@@ -1024,7 +1022,7 @@ mod tests {
     #[test]
     fn replaces_the_binary_atomically_with_mode_755() {
         let dir = Scratch::create(&env::temp_dir()).unwrap();
-        let target = dir.0.join("csync");
+        let target = dir.0.join("proj");
         let src = dir.0.join("new");
         fs::write(&target, b"old").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1047,13 +1045,13 @@ mod tests {
             fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o755
         );
-        assert_eq!(names(&dir.0), ["csync", "new"]);
+        assert_eq!(names(&dir.0), ["new", "proj"]);
     }
 
     #[test]
     fn a_failed_verification_keeps_the_old_binary_and_leaves_no_temp_file() {
         let dir = Scratch::create(&env::temp_dir()).unwrap();
-        let target = dir.0.join("csync");
+        let target = dir.0.join("proj");
         let src = dir.0.join("new");
         fs::write(&target, b"old").unwrap();
         fs::write(&src, b"new binary").unwrap();
@@ -1061,13 +1059,13 @@ mod tests {
         let err = replace_binary(&target, &src, &|_| Err("wrong version".to_owned())).unwrap_err();
         assert_eq!((err.code, err.msg.as_str()), (EXIT_FAIL, "wrong version"));
         assert_eq!(fs::read(&target).unwrap(), b"old");
-        assert_eq!(names(&dir.0), ["csync", "new"]);
+        assert_eq!(names(&dir.0), ["new", "proj"]);
     }
 
     #[test]
     fn a_missing_or_irregular_source_leaves_the_target_and_no_temp_file() {
         let dir = Scratch::create(&env::temp_dir()).unwrap();
-        let target = dir.0.join("csync");
+        let target = dir.0.join("proj");
         fs::write(&target, b"old").unwrap();
         let never = |_: &Path| -> Result<(), String> { panic!("verify must not run") };
 
@@ -1079,13 +1077,13 @@ mod tests {
         assert!(replace_binary(&target, &link, &never).is_err());
 
         assert_eq!(fs::read(&target).unwrap(), b"old");
-        assert_eq!(names(&dir.0), ["csync", "link"]);
+        assert_eq!(names(&dir.0), ["link", "proj"]);
     }
 
     #[test]
     fn an_unwritable_directory_is_an_environment_error() {
         let dir = Scratch::create(&env::temp_dir()).unwrap();
-        let target = dir.0.join("csync");
+        let target = dir.0.join("proj");
         let src = dir.0.join("new");
         fs::write(&target, b"old").unwrap();
         fs::write(&src, b"new").unwrap();
@@ -1101,6 +1099,6 @@ mod tests {
         assert_eq!(err.code, EXIT_ENV);
         assert!(err.msg.contains("install script"), "{}", err.msg);
         assert_eq!(fs::read(&target).unwrap(), b"old");
-        assert_eq!(names(&dir.0), ["csync", "new"]);
+        assert_eq!(names(&dir.0), ["new", "proj"]);
     }
 }

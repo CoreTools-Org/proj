@@ -88,7 +88,7 @@ impl HostPaths {
         &self.cache
     }
 
-    // the cache goes first: its directory lock refuses the whole wipe while a csync process still has it open
+    // the cache goes first: its directory lock refuses the whole wipe while a proj process still has it open
     pub fn wipe(&self) -> io::Result<Summary> {
         let mut sum = wipe_host_dir(&self.cache_root, &self.fpr, &self.cache)?;
         sum.merge(wipe_host_dir(&self.state_root, &self.fpr, &self.state)?);
@@ -317,7 +317,7 @@ impl Walker {
 }
 
 // removes `target` (which must be `<root>/<fpr>`) with everything under it. a symlink is deleted as a link and never
-// entered. an exclusive lock on the directory is taken first, so a cache another csync process holds is refused
+// entered. an exclusive lock on the directory is taken first, so a cache another proj process holds is refused
 pub fn wipe_host_dir(root: &Path, fpr: &str, target: &Path) -> io::Result<Summary> {
     check_target(root, fpr, target)?;
     let root_fd = match rustix::fs::open(
@@ -355,7 +355,7 @@ pub fn wipe_host_dir(root: &Path, fpr: &str, target: &Path) -> io::Result<Summar
         return Err(if e == Errno::WOULDBLOCK {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!("{} is in use by another csync process", target.display()),
+                format!("{} is in use by another proj process", target.display()),
             )
         } else {
             e.into()
@@ -384,7 +384,7 @@ mod tests {
         fn new() -> Self {
             static N: AtomicU32 = AtomicU32::new(0);
             let p = std::env::temp_dir().join(format!(
-                "csync-wipe-{}-{}",
+                "proj-wipe-{}-{}",
                 std::process::id(),
                 N.fetch_add(1, Ordering::Relaxed)
             ));

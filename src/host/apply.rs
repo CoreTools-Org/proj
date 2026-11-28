@@ -1237,7 +1237,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let root = std::env::temp_dir().join(format!(
-            "csync-respell-{}-{:016x}",
+            "proj-respell-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));
@@ -1335,7 +1335,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let root = std::env::temp_dir().join(format!(
-            "csync-respell-{}-{:016x}",
+            "proj-respell-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));
@@ -1394,7 +1394,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let root = std::env::temp_dir().join(format!(
-            "csync-moved-{}-{:016x}",
+            "proj-moved-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));
@@ -1487,7 +1487,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let root = std::env::temp_dir().join(format!(
-            "csync-hold-{}-{:016x}",
+            "proj-hold-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));
@@ -1608,7 +1608,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let root = std::env::temp_dir().join(format!(
-            "csync-unhide-{}-{:016x}",
+            "proj-unhide-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));
@@ -1705,7 +1705,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let root = std::env::temp_dir().join(format!(
-            "csync-midrule-{}-{:016x}",
+            "proj-midrule-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));
@@ -1790,7 +1790,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let root = std::env::temp_dir().join(format!(
-            "csync-apply-{}-{:016x}",
+            "proj-apply-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));

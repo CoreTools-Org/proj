@@ -382,7 +382,7 @@ impl Injector {
         #[cfg(target_os = "macos")]
         let job = move || w.run(boot);
         let join = thread::Builder::new()
-            .name("csync-inject".into())
+            .name("proj-inject".into())
             .spawn(job)?;
         Ok((
             Arc::new(Injector { tx, sh }),
@@ -499,7 +499,7 @@ impl Worker {
     fn run(self, #[cfg(target_os = "macos")] boot: Boot) {
         #[cfg(target_os = "linux")]
         let me = rustix::thread::gettid().as_raw_pid();
-        // requests carry the process id here, so this must stay the only csync thread that touches the mount
+        // requests carry the process id here, so this must stay the only proj thread that touches the mount
         #[cfg(target_os = "macos")]
         let me = i32::try_from(std::process::id()).unwrap_or(0);
         self.sh.tid.store(me, Ordering::Release);

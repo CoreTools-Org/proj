@@ -648,7 +648,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let p = std::env::temp_dir().join(format!(
-            "csync-serve-pend-{}-{:016x}",
+            "proj-serve-pend-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));
@@ -889,7 +889,7 @@ mod tests {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let p = std::env::temp_dir().join(format!(
-            "csync-serve-{}-{:016x}",
+            "proj-serve-{}-{:016x}",
             std::process::id(),
             u64::from_le_bytes(r)
         ));

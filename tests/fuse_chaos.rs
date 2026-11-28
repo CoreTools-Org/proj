@@ -1,5 +1,5 @@
 // fault injection against a live host and guest: crashes, stops, partitions, full disks, odd trees, signals, load
-// each scenario is its own test; CSYNC_LOAD_SECS sets the load run (default 20)
+// each scenario is its own test; PROJ_LOAD_SECS sets the load run (default 20)
 
 macro_rules! linux_test {
     ($($name:ident),* $(,)?) => {$(
@@ -1214,7 +1214,7 @@ mod chaos {
         });
         let before = proc_stat(host.pid()).unwrap();
         let gbefore = proc_stat(guest.pid()).unwrap();
-        let mut rng = Rng::new(seed_from_env("CSYNC_SOAK_SEED"));
+        let mut rng = Rng::new(seed_from_env("PROJ_SOAK_SEED"));
         let mut outcomes = Vec::new();
         for i in 0..50 {
             fs::write(
@@ -1297,7 +1297,7 @@ mod chaos {
         if bin().is_none() {
             return;
         }
-        let secs = env_u64("CSYNC_LOAD_SECS", 20);
+        let secs = env_u64("PROJ_LOAD_SECS", 20);
         let mut w = World::new("load", |p| {
             write_project(p);
             for i in 0..2000 {

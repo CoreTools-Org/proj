@@ -1,5 +1,5 @@
 [package]
-name = "csync-fuzz"
+name = "proj-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-csync = { path = ".." }
+proj = { path = ".." }
 
 # keeps this crate out of the main build
 [workspace]

@@ -756,7 +756,7 @@ impl DiffWorker {
         self.busy = true;
         let source = slot.source();
         let tx = self.tx.clone();
-        let spawned = thread::Builder::new().name("csync-diff".into()).spawn({
+        let spawned = thread::Builder::new().name("proj-diff".into()).spawn({
             let tx = tx.clone();
             move || {
                 let view = compute_diff(source.as_deref(), &entry);
@@ -837,7 +837,7 @@ pub fn run_interactive(
     paste_on()?;
     let (itx, irx) = bounded::<Event>(INPUT_QUEUE);
     thread::Builder::new()
-        .name("csync-input".into())
+        .name("proj-input".into())
         .spawn(move || {
             while let Ok(ev) = event::read() {
                 if itx.send(ev).is_err() {
@@ -1500,7 +1500,7 @@ pub fn run_headless(
     let mut sig_open = true;
     let (ltx, lrx) = bounded::<String>(16);
     thread::Builder::new()
-        .name("csync-stdin".into())
+        .name("proj-stdin".into())
         .spawn(move || {
             let stdin = io::stdin();
             let mut line = String::new();

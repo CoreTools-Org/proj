@@ -1,4 +1,4 @@
-// the macfuse mount: backend choice, finding a csync mount in the mount table, and removing a dead one
+// the macfuse mount: backend choice, finding a proj mount in the mount table, and removing a dead one
 use super::{
     fs::{Core, GuestFs, IO_MAX},
     fuse::{Backend, BackgroundSession, MountOpts, mount},
@@ -72,8 +72,8 @@ fn fuse_type(name: &str) -> bool {
     FS_NAMES.iter().any(|n| ty.contains(n))
 }
 
-fn is_csync(e: &Entry, at: &Path) -> bool {
-    e.on == at && e.from.starts_with("csync") && fuse_type(&e.fstype)
+fn is_proj(e: &Entry, at: &Path) -> bool {
+    e.on == at && e.from.starts_with("proj") && fuse_type(&e.fstype)
 }
 
 fn fstype_of(st: &rustix::fs::StatFs) -> String {
@@ -110,7 +110,7 @@ fn real(at: &Path) -> PathBuf {
 }
 
 // mount(8) lists without a per-filesystem call, so a mount whose daemon is gone cannot stall it
-fn csync_mounted_at(at: &Path) -> bool {
+fn proj_mounted_at(at: &Path) -> bool {
     let Ok(out) = Command::new("/sbin/mount").stdin(Stdio::null()).output() else {
         return false;
     };
@@ -118,7 +118,7 @@ fn csync_mounted_at(at: &Path) -> bool {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(parse_line)
-        .any(|e| is_csync(&e, &at))
+        .any(|e| is_proj(&e, &at))
 }
 
 fn run_bounded(program: &str, args: &[&OsStr]) -> bool {
@@ -145,18 +145,18 @@ fn run_bounded(program: &str, args: &[&OsStr]) -> bool {
     }
 }
 
-// true once nothing csync is mounted there any more
+// true once nothing proj is mounted there any more
 pub fn force_unmount(at: &Path) -> bool {
     let path = at.as_os_str();
     run_bounded(
         "diskutil",
         &[OsStr::new("unmount"), OsStr::new("force"), path],
     );
-    if !csync_mounted_at(at) {
+    if !proj_mounted_at(at) {
         return true;
     }
     run_bounded("umount", &[OsStr::new("-f"), path]);
-    !csync_mounted_at(at)
+    !proj_mounted_at(at)
 }
 
 fn dead(errno: i32) -> bool {
@@ -164,9 +164,9 @@ fn dead(errno: i32) -> bool {
 }
 
 // a killed daemon leaves a mount the kernel still lists; statfs reaches the daemon, so a dead answer there proves
-// nobody serves it. only a csync mount is ever touched, since ENXIO also means a vanished disk
+// nobody serves it. only a proj mount is ever touched, since ENXIO also means a vanished disk
 pub fn clear_stale(at: &Path) {
-    if !csync_mounted_at(at) {
+    if !proj_mounted_at(at) {
         return;
     }
     let gone = std::fs::metadata(at).is_err_and(|e| e.raw_os_error().is_some_and(dead))
@@ -183,17 +183,17 @@ mod tests {
     #[test]
     fn a_mount_line_splits_into_source_path_and_type() {
         let e = parse_line(
-            "csync@macfuse0 on /private/tmp/proj (macfuse, nodev, nosuid, mounted by me)",
+            "proj@macfuse0 on /private/tmp/proj (macfuse, nodev, nosuid, mounted by me)",
         )
         .unwrap();
-        assert_eq!(e.from, "csync@macfuse0");
+        assert_eq!(e.from, "proj@macfuse0");
         assert_eq!(e.on, Path::new("/private/tmp/proj"));
         assert_eq!(e.fstype, "macfuse");
     }
 
     #[test]
     fn a_path_with_spaces_and_parentheses_stays_whole() {
-        let e = parse_line("csync on /Volumes/my proj (x) (fskit, nobrowse)").unwrap();
+        let e = parse_line("proj on /Volumes/my proj (x) (fskit, nobrowse)").unwrap();
         assert_eq!(e.on, Path::new("/Volumes/my proj (x)"));
         assert_eq!(e.fstype, "fskit");
     }
@@ -205,27 +205,27 @@ mod tests {
     }
 
     #[test]
-    fn only_a_csync_fuse_mount_at_the_path_counts() {
+    fn only_a_proj_fuse_mount_at_the_path_counts() {
         let at = Path::new("/private/tmp/proj");
         let line = |s| parse_line(s).unwrap();
-        assert!(is_csync(
-            &line("csync@macfuse0 on /private/tmp/proj (macfuse, nodev)"),
+        assert!(is_proj(
+            &line("proj@macfuse0 on /private/tmp/proj (macfuse, nodev)"),
             at
         ));
-        assert!(is_csync(
-            &line("csync on /private/tmp/proj (FSKit, nodev)"),
+        assert!(is_proj(
+            &line("proj on /private/tmp/proj (FSKit, nodev)"),
             at
         ));
-        assert!(!is_csync(
+        assert!(!is_proj(
             &line("sshfs@macfuse1 on /private/tmp/proj (macfuse)"),
             at
         ));
-        assert!(!is_csync(
-            &line("csync@macfuse0 on /private/tmp/other (macfuse)"),
+        assert!(!is_proj(
+            &line("proj@macfuse0 on /private/tmp/other (macfuse)"),
             at
         ));
-        assert!(!is_csync(
-            &line("csync on /private/tmp/proj (apfs, local)"),
+        assert!(!is_proj(
+            &line("proj on /private/tmp/proj (apfs, local)"),
             at
         ));
     }
@@ -246,7 +246,7 @@ mod tests {
         assert_eq!(volume_dev(&tmp, Some(dev)), None);
         assert_eq!(volume_dev(&tmp, Some(dev ^ 1)), Some(dev));
         assert_eq!(
-            volume_dev(Path::new("/csync-no-such-mount-point"), None),
+            volume_dev(Path::new("/proj-no-such-mount-point"), None),
             None
         );
     }
@@ -262,14 +262,14 @@ mod tests {
         let tmp = std::env::temp_dir();
         let want = std::fs::canonicalize(&tmp)
             .unwrap()
-            .join("csync-no-such-mount");
-        assert_eq!(real(&tmp.join("csync-no-such-mount")), want);
+            .join("proj-no-such-mount");
+        assert_eq!(real(&tmp.join("proj-no-such-mount")), want);
         assert_eq!(real(Path::new("/")), Path::new("/"));
     }
 
     #[test]
     fn nothing_is_mounted_at_a_made_up_path() {
-        assert!(!csync_mounted_at(Path::new("/csync-no-such-mount-point")));
+        assert!(!proj_mounted_at(Path::new("/proj-no-such-mount-point")));
     }
 
     #[test]
@@ -289,6 +289,6 @@ mod tests {
     fn a_bounded_run_reports_success_failure_and_a_missing_program() {
         assert!(run_bounded("true", &[]));
         assert!(!run_bounded("false", &[]));
-        assert!(!run_bounded("csync-no-such-program", &[]));
+        assert!(!run_bounded("proj-no-such-program", &[]));
     }
 }

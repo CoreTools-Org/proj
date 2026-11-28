@@ -1,5 +1,5 @@
 // kernel passthrough only engages when the cache sits on a filesystem that can back it, so this mounts a tmpfs
-// for the whole world; needs CSYNC_BIN, root and a kernel that offers passthrough, and skips otherwise
+// for the whole world; needs PROJ_BIN, root and a kernel that offers passthrough, and skips otherwise
 
 #[test]
 fn edits_reach_a_file_another_process_holds_open() {
@@ -65,7 +65,7 @@ mod pass {
         let end = Instant::now() + Duration::from_secs(5);
         let mut on = false;
         while !on && Instant::now() < end {
-            on = csync(&w.bin, &g.home, &["status", "--json"]).contains("\"passthrough\":true");
+            on = proj(&w.bin, &g.home, &["status", "--json"]).contains("\"passthrough\":true");
             thread::sleep(Duration::from_millis(200));
         }
         if !on {

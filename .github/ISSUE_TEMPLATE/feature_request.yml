@@ -6,7 +6,7 @@ body:
     id: problem
     attributes:
       label: Problem
-      description: What are you trying to do that csync makes hard or slow?
+      description: What are you trying to do that proj makes hard or slow?
     validations:
       required: true
   - type: textarea

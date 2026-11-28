@@ -321,8 +321,8 @@ fn cap_sys_admin(k: Option<(u32, u32)>) -> Check {
         (false, _) => check(
             N,
             Level::Warn,
-            "absent: file data is served by csync, not kernel passthrough",
-            Some("run csync join as root for passthrough, or keep build output (CARGO_TARGET_DIR) outside the mount".into()),
+            "absent: file data is served by proj, not kernel passthrough",
+            Some("run proj join as root for passthrough, or keep build output (CARGO_TARGET_DIR) outside the mount".into()),
         ),
     }
 }
@@ -397,9 +397,9 @@ pub fn mount_point_problem(p: &Path) -> Option<(Level, String, Option<String>)> 
         Err(e) if is_dead_mount(&e) => Some((
             Level::Fail,
             if cfg!(target_os = "macos") {
-                "stale csync mount (its daemon is gone)".into()
+                "stale proj mount (its daemon is gone)".into()
             } else {
-                "stale csync mount (transport endpoint is not connected)".into()
+                "stale proj mount (transport endpoint is not connected)".into()
             },
             Some(unmount_hint(p)),
         )),
@@ -420,14 +420,14 @@ pub fn mount_point_problem(p: &Path) -> Option<(Level, String, Option<String>)> 
             Ok(_) => Some((
                 Level::Fail,
                 "is not empty".into(),
-                Some("choose an empty directory; csync never mounts over files".into()),
+                Some("choose an empty directory; proj never mounts over files".into()),
             )),
             Err(e) => Some((Level::Fail, format!("cannot list: {e}"), None)),
         },
     }
 }
 
-// the volume csync host would serve from this directory
+// the volume proj host would serve from this directory
 #[cfg(target_os = "macos")]
 fn project_volume(dir: &Path) -> Check {
     const N: &str = "project volume";
@@ -437,10 +437,10 @@ fn project_volume(dir: &Path) -> Check {
             N,
             Level::Warn,
             format!(
-                "{} is on a network volume ({ty}): its changes are not reported to csync",
+                "{} is on a network volume ({ty}): its changes are not reported to proj",
                 dir.display()
             ),
-            Some("keep the project on a local disk and run csync host there".into()),
+            Some("keep the project on a local disk and run proj host there".into()),
         ),
         Ok((ty, true, true)) => check(N, Level::Pass, format!("{ty}, case-sensitive"), None),
         Ok((ty, true, false)) => check(
@@ -489,8 +489,8 @@ pub fn unescape_mountinfo(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-// mount points of csync fuse mounts listed in a mountinfo table
-pub fn csync_mounts(mountinfo: &str) -> Vec<PathBuf> {
+// mount points of proj fuse mounts listed in a mountinfo table
+pub fn proj_mounts(mountinfo: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for line in mountinfo.lines() {
         let Some((pre, post)) = line.split_once(" - ") else {
@@ -503,21 +503,21 @@ pub fn csync_mounts(mountinfo: &str) -> Vec<PathBuf> {
         let (Some(fstype), Some(source)) = (post.next(), post.next()) else {
             continue;
         };
-        if fstype.starts_with("fuse") && (fstype.contains("csync") || source == "csync") {
+        if fstype.starts_with("fuse") && (fstype.contains("proj") || source == "proj") {
             out.push(PathBuf::from(unescape_mountinfo(mp)));
         }
     }
     out
 }
 
-// mount points of csync mounts in `mount` output, lines shaped `source on /path (type, options)`
-pub fn csync_mounts_bsd(listing: &str) -> Vec<PathBuf> {
+// mount points of proj mounts in `mount` output, lines shaped `source on /path (type, options)`
+pub fn proj_mounts_bsd(listing: &str) -> Vec<PathBuf> {
     listing
         .lines()
         .filter_map(|l| {
             let (source, rest) = l.split_once(" on ")?;
             let at = rest.rfind(" (")?;
-            let named = source == "csync" || source.starts_with("csync@");
+            let named = source == "proj" || source.starts_with("proj@");
             named.then(|| PathBuf::from(&rest[..at]))
         })
         .collect()
@@ -544,7 +544,7 @@ fn stale_mounts_report(mounts: Vec<PathBuf>) -> Check {
     }
     match mounts.len() {
         0 => check(N, Level::Pass, "none", None),
-        n => check(N, Level::Pass, format!("{n} healthy csync mount(s)"), None),
+        n => check(N, Level::Pass, format!("{n} healthy proj mount(s)"), None),
     }
 }
 
@@ -558,13 +558,13 @@ fn stale_mounts() -> Check {
             None,
         );
     };
-    stale_mounts_report(csync_mounts(&info))
+    stale_mounts_report(proj_mounts(&info))
 }
 
 #[cfg(target_os = "macos")]
 fn stale_mounts() -> Check {
     match run_timeout("/sbin/mount", &[], TOOL_TIMEOUT) {
-        Some((true, listing)) => stale_mounts_report(csync_mounts_bsd(&listing)),
+        Some((true, listing)) => stale_mounts_report(proj_mounts_bsd(&listing)),
         _ => check(
             "stale mounts",
             Level::Warn,
@@ -641,7 +641,7 @@ fn macos_guest(o: &Opts) -> Vec<Check> {
     out
 }
 
-// without --mount a missing macfuse is only informational: a mac that just runs csync host does not need it
+// without --mount a missing macfuse is only informational: a mac that just runs proj host does not need it
 #[cfg(target_os = "macos")]
 fn macfuse(installed: bool, wanted: bool) -> Check {
     const N: &str = "macFUSE";
@@ -650,7 +650,7 @@ fn macfuse(installed: bool, wanted: bool) -> Check {
         let (level, detail) = if wanted {
             (Level::Fail, "not installed")
         } else {
-            (Level::Info, "not installed (only csync join needs it)")
+            (Level::Info, "not installed (only proj join needs it)")
         };
         return check(N, level, detail, Some(GET.into()));
     }
@@ -682,7 +682,7 @@ fn macfuse(installed: bool, wanted: bool) -> Check {
 fn libfuse3() -> Check {
     const N: &str = "libfuse3";
     match crate::sys::macos::fuse3::probe() {
-        Ok(()) => check(N, Level::Pass, "loads and provides what csync needs", None),
+        Ok(()) => check(N, Level::Pass, "loads and provides what proj needs", None),
         Err(e) => check(N, Level::Fail, e.to_string(), None),
     }
 }
@@ -698,7 +698,7 @@ fn fskit_module() -> Check {
         Some(_) => check(
             N,
             Level::Warn,
-            "not enabled: csync falls back to the kernel extension",
+            "not enabled: proj falls back to the kernel extension",
             Some("enable it in System Settings > General > Login Items & Extensions > File System Extensions".into()),
         ),
     }
@@ -741,7 +741,7 @@ fn macos_version() -> Check {
             N,
             Level::Warn,
             format!(
-                "Darwin {}.{}: the FSKit backend needs macOS 15.4 or later, so csync uses the kernel extension",
+                "Darwin {}.{}: the FSKit backend needs macOS 15.4 or later, so proj uses the kernel extension",
                 v.0, v.1
             ),
             Some("upgrade to macOS 15.4 or later, or allow the macFUSE kernel extension".into()),
@@ -796,7 +796,7 @@ fn cache_space(cache: &Path) -> Check {
                     N,
                     Level::Warn,
                     detail,
-                    Some("free some space or pass --cache-size to csync join".into()),
+                    Some("free some space or pass --cache-size to proj join".into()),
                 )
             } else {
                 check(N, Level::Pass, detail, None)
@@ -863,7 +863,7 @@ fn inotify_watches() -> Check {
             N,
             Level::Warn,
             format!("{n}: a Linux host may run out of directory watches"),
-            Some("echo fs.inotify.max_user_watches=1048576 | sudo tee /etc/sysctl.d/90-csync.conf && sudo sysctl --system".into()),
+            Some("echo fs.inotify.max_user_watches=1048576 | sudo tee /etc/sysctl.d/90-proj.conf && sudo sysctl --system".into()),
         ),
         None => check(N, Level::Info, "cannot read /proc/sys/fs/inotify/max_user_watches", None),
     }
@@ -892,7 +892,7 @@ fn clock_skew(dirs: &Dirs) -> Check {
         .filter_map(|r| skew_from_report(&r))
         .max_by_key(|s| s.unsigned_abs());
     match worst {
-        None => check(N, Level::Info, "measured while connected; run csync doctor during a session to see it", None),
+        None => check(N, Level::Info, "measured while connected; run proj doctor during a session to see it", None),
         Some(ms) if ms.unsigned_abs() >= SKEW_WARN_MS => check(
             N,
             Level::Warn,
@@ -979,12 +979,12 @@ mod tests {
     }
 
     #[test]
-    fn finds_csync_mounts_and_unescapes_paths() {
-        let info = "36 35 0:31 / /home/u/my\\040proj rw,nosuid - fuse.csync csync rw,user_id=1000\n\
+    fn finds_proj_mounts_and_unescapes_paths() {
+        let info = "36 35 0:31 / /home/u/my\\040proj rw,nosuid - fuse.proj proj rw,user_id=1000\n\
                     37 35 0:32 / /mnt/other rw - fuse.sshfs host:/ rw\n\
-                    38 35 0:33 / /mnt/c rw - fuse csync rw\n";
+                    38 35 0:33 / /mnt/c rw - fuse proj rw\n";
         assert_eq!(
-            csync_mounts(info),
+            proj_mounts(info),
             vec![PathBuf::from("/home/u/my proj"), PathBuf::from("/mnt/c")]
         );
         assert_eq!(unescape_mountinfo("a\\134b\\9"), "a\\b\\9");
@@ -1026,13 +1026,13 @@ mod tests {
     }
 
     #[test]
-    fn finds_csync_mounts_in_bsd_mount_output() {
+    fn finds_proj_mounts_in_bsd_mount_output() {
         let out = "/dev/disk3s1 on / (apfs, sealed, local, journaled)\n\
-                   csync on /Users/u/my proj (macfuse, nodev, nosuid, mounted by u)\n\
-                   csync@macfuse0 on /Volumes/c (macfuse, nodev)\n\
+                   proj on /Users/u/my proj (macfuse, nodev, nosuid, mounted by u)\n\
+                   proj@macfuse0 on /Volumes/c (macfuse, nodev)\n\
                    sshfs on /Volumes/s (macfuse, nodev)\n";
         assert_eq!(
-            csync_mounts_bsd(out),
+            proj_mounts_bsd(out),
             vec![
                 PathBuf::from("/Users/u/my proj"),
                 PathBuf::from("/Volumes/c")
@@ -1052,7 +1052,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn mount_point_with_only_a_ds_store_is_usable_and_cleared() {
-        let dir = std::env::temp_dir().join(format!("csync-doctor-ds-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("proj-doctor-ds-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(FINDER_LITTER), b"x").unwrap();

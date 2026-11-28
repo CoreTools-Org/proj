@@ -1,5 +1,5 @@
 #![no_main]
-use csync::proto::{
+use proj::proto::{
     CHUNK_MAX, Msg,
     frame::{Decoder, Encoder, Frame, SEG_MAX},
 };
