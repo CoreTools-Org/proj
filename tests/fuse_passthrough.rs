@@ -65,7 +65,7 @@ mod pass {
         let end = Instant::now() + Duration::from_secs(5);
         let mut on = false;
         while !on && Instant::now() < end {
-            on = proj(&w.bin, &g.home, &["status", "--json"]).contains("\"passthrough\":true");
+            on = run_proj(&w.bin, &g.home, &["status", "--json"]).contains("\"passthrough\":true");
             thread::sleep(Duration::from_millis(200));
         }
         if !on {

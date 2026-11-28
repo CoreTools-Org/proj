@@ -206,7 +206,7 @@ mod linux {
         }
     }
 
-    fn proj(bin: &Path, home: &Path, args: &[&str]) -> String {
+    fn run_proj(bin: &Path, home: &Path, args: &[&str]) -> String {
         let out = Command::new(bin)
             .args(args)
             .env("PROJ_HOME", home)
@@ -443,16 +443,16 @@ mod linux {
         let _unmount = Unmount(mnt.clone());
         write_project(&proj);
 
-        let hk = proj(&bin, &host_home, &["key", "show"]);
-        let gk = proj(&bin, &guest_home, &["key", "show"]);
+        let hk = run_proj(&bin, &host_home, &["key", "show"]);
+        let gk = run_proj(&bin, &guest_home, &["key", "show"]);
         assert_eq!(hk.len(), 44, "host key {hk:?}");
         assert_ne!(hk, gk);
-        proj(
+        run_proj(
             &bin,
             &host_home,
             &["trust", "add", &gk, "--role", "guest", "--name", "it-guest"],
         );
-        proj(
+        run_proj(
             &bin,
             &guest_home,
             &["trust", "add", &hk, "--role", "host", "--name", "it-host"],
@@ -830,7 +830,7 @@ mod linux {
     }
 
     fn fingerprint(bin: &Path, home: &Path) -> String {
-        proj(bin, home, &["key", "show", "--fingerprint"])
+        run_proj(bin, home, &["key", "show", "--fingerprint"])
     }
 
     // (role, fpr, name) for each trusted peer; an empty store exits 6
@@ -1081,7 +1081,7 @@ mod linux {
         wait_mount(&mut fourth, m4);
         let g4f = fingerprint(&bin, g4);
         assert!(trusts(&bin, &host_home, &g4f));
-        proj(&bin, &host_home, &["forget", "it-guest4"]);
+        run_proj(&bin, &host_home, &["forget", "it-guest4"]);
         assert_eq!(
             fourth.exit_code(RECONNECT),
             Some(EXIT_AUTH),
@@ -1107,7 +1107,7 @@ mod linux {
         second.say("confirm yes");
         wait_mount(&mut second, m2);
         assert!(trusts(&bin, g2, &hf));
-        proj(&bin, g2, &["forget", &hf]);
+        run_proj(&bin, g2, &["forget", &hf]);
         assert_eq!(
             second.exit_code(SYNC),
             Some(EXIT_AUTH),
