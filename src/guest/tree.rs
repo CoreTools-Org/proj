@@ -252,6 +252,8 @@ pub struct GTree {
     stack: Vec<NodeId>,
     // overlay hard links: the names of a node beyond its own parent and name
     links: FxHashMap<NodeId, Vec<(NodeId, Name)>>,
+    // moves with every node change, so a listing taken while it holds still is current
+    stamp: u64,
 }
 
 impl Default for GTree {
@@ -306,7 +308,12 @@ impl GTree {
             deferred: Vec::new(),
             stack: Vec::new(),
             links: FxHashMap::default(),
+            stamp: 0,
         }
+    }
+
+    pub fn stamp(&self) -> u64 {
+        self.stamp
     }
 
     pub fn index_id(&self) -> IndexId {
@@ -352,6 +359,7 @@ impl GTree {
     }
 
     pub fn get_mut(&mut self, id: NodeId) -> Option<&mut GNode> {
+        self.stamp += 1;
         self.slots.get_mut(idx(id)?)?.node.as_mut()
     }
 
@@ -541,6 +549,7 @@ impl GTree {
     }
 
     fn alloc(&mut self, mut node: GNode) -> NodeId {
+        self.stamp += 1;
         let mark = self.epoch;
         if let Some(i) = self.free.pop()
             && let Some(s) = self.slots.get_mut(i)
@@ -566,6 +575,7 @@ impl GTree {
         if id == ROOT {
             return;
         }
+        self.stamp += 1;
         if let Some(i) = idx(id)
             && let Some(s) = self.slots.get_mut(i)
             && s.node.take().is_some()
@@ -1782,6 +1792,48 @@ mod tests {
         s.add_lookup(a);
         up(&mut s, "src/a.rs", file(4));
         assert_eq!(s.resolve(&rp("src/a.rs")), Some(a));
+    }
+
+    #[test]
+    fn the_stamp_moves_with_every_change_a_git_listing_shows() {
+        let mut t = GTree::new();
+        up(&mut t, ".git", git(dir()));
+        up(&mut t, ".git/HEAD", git(file(1)));
+        t.set_mounted(true);
+        let gd = t.resolve(&rp(".git")).unwrap();
+        let listed = |t: &GTree| {
+            let mut ls = Vec::new();
+            t.list_now(gd, &mut ls);
+            ls.into_iter()
+                .map(|(id, alias)| alias.or_else(|| t.get(id).map(|n| n.name.clone())))
+                .collect::<Vec<_>>()
+        };
+        let mut seen = (t.stamp(), listed(&t));
+        let _ = t.lookup(gd, "HEAD");
+        let _ = t.resolve(&rp(".git/HEAD"));
+        assert_eq!(t.stamp(), seen.0, "reads leave the stamp");
+        let mut fx = Vec::new();
+        let changes = [
+            Change::Upsert {
+                path: rp(".git/packed-refs"),
+                meta: git(file(2)),
+                ver: 0,
+            },
+            Change::Rename {
+                from: rp(".git/packed-refs"),
+                to: rp(".git/refs"),
+            },
+            Change::Remove {
+                path: rp(".git/HEAD"),
+            },
+        ];
+        for c in &changes {
+            t.apply(c, &mut fx);
+            let now = (t.stamp(), listed(&t));
+            assert_ne!(now.1, seen.1, "{c:?} changes the listing");
+            assert!(now.0 > seen.0, "{c:?} leaves the stamp");
+            seen = now;
+        }
     }
 
     #[test]

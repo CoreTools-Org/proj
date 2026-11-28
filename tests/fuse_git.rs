@@ -43,6 +43,14 @@ fn git_file_replaced_under_a_reader_opens_whole() {
 }
 
 #[test]
+fn git_listings_never_lag_the_lookups() {
+    #[cfg(target_os = "linux")]
+    git::listing_follows_lookups();
+    #[cfg(not(target_os = "linux"))]
+    eprintln!("skip: the FUSE git test runs on Linux only");
+}
+
+#[test]
 fn git_files_match_the_host_after_each_commit_and_gc() {
     #[cfg(target_os = "linux")]
     git::replay_matches_host();
@@ -1274,6 +1282,87 @@ mod git {
             });
             prev = next;
         }
+        assert!(problems.is_empty(), "{problems:#?}");
+        rig.guest.quit(Duration::from_secs(30));
+    }
+
+    fn listed(dir: &Path) -> BTreeSet<String> {
+        fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    // lists the directory the moment a lookup first agrees, before the injector has replayed the change
+    fn listed_once(what: &str, dir: &Path, found: impl Fn() -> bool) -> BTreeSet<String> {
+        let end = Instant::now() + SYNC;
+        while !found() {
+            assert!(Instant::now() < end, "timed out: {what}");
+            thread::sleep(Duration::from_millis(1));
+        }
+        listed(dir)
+    }
+
+    // git rescans a directory for what a lookup no longer finds, so a cached listing must not lag the lookups
+    pub fn listing_follows_lookups() {
+        if !ready() {
+            return;
+        }
+        let mut rig = rig("gitlist", churn_fixture);
+        let (m, proj) = (rig.m.clone(), rig.w.proj.clone());
+        let (hd, gd) = (proj.join(".git/refs/tags"), m.join(".git/refs/tags"));
+        fs::create_dir_all(&hd).unwrap();
+        fs::create_dir_all(proj.join("w")).unwrap();
+        eventually("the tags directory on the guest", SYNC, || gd.is_dir());
+        let mut problems = Vec::new();
+        let done = AtomicBool::new(false);
+        thread::scope(|s| {
+            // the notify thread and the injector stay busy with a worktree directory the host keeps changing
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        for name in listed(&m.join("w")) {
+                            let _ = fs::metadata(m.join("w").join(name));
+                        }
+                    }
+                });
+            }
+            let _stop = Stop(&done);
+            for i in 0..40 {
+                for k in 0..200 {
+                    let f = proj.join(format!("w/f{k}"));
+                    if i % 2 == 0 {
+                        fs::write(&f, format!("{i}\n")).unwrap();
+                    } else {
+                        let _ = fs::remove_file(&f);
+                    }
+                }
+                listed(&gd);
+                let (tmp, tag) = (format!(".tmp-t{i}"), format!("t{i}"));
+                fs::write(hd.join(&tmp), "x\n").unwrap();
+                fs::rename(hd.join(&tmp), hd.join(&tag)).unwrap();
+                let seen = listed_once("the new tag on the guest", &gd, || gd.join(&tag).exists());
+                if !seen.contains(&tag) {
+                    problems.push(format!(
+                        "round {i}: {tag} is found but not listed: {seen:?}"
+                    ));
+                }
+                if i > 0 {
+                    listed(&gd);
+                    let old = format!("t{}", i - 1);
+                    fs::remove_file(hd.join(&old)).unwrap();
+                    let seen = listed_once("the old tag gone on the guest", &gd, || {
+                        !gd.join(&old).exists()
+                    });
+                    if seen.contains(&old) {
+                        problems.push(format!("round {i}: {old} is gone but still listed"));
+                    }
+                }
+            }
+        });
         assert!(problems.is_empty(), "{problems:#?}");
         rig.guest.quit(Duration::from_secs(30));
     }

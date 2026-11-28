@@ -1616,6 +1616,61 @@ impl Snap {
     }
 }
 
+// a .git listing read without an opendir puts its snapshot's tag above the entry index in each offset, so a
+// listing the kernel caches is always one snapshot whole
+const TAG_SHIFT: u32 = 32;
+const TAGS: u32 = 1 << 30;
+const GIT_PASSES: usize = 4;
+
+// one read of a directory: entries from start on, each at offset base | index + 1
+struct Pass {
+    list: Listing,
+    base: u64,
+    start: usize,
+    tag: u32,
+}
+
+impl Pass {
+    fn plain(list: Listing, offset: u64) -> Self {
+        Pass {
+            list,
+            base: 0,
+            start: usize::try_from(offset).unwrap_or(usize::MAX),
+            tag: 0,
+        }
+    }
+}
+
+// a .git pass's tag, the tree stamp its snapshot was taken at if it is known whole, and the snapshot
+type GitPass = (u32, Option<u64>, Listing);
+
+// .git directories whose whole listing the kernel may serve itself, with the tree stamp it was taken at
+#[derive(Default)]
+struct Kept(Mutex<FxHashMap<NodeId, u64>>);
+
+impl Kept {
+    // before a lookup lets a path walk on to the directory
+    fn reach(&self, dir: NodeId, now: u64, inval: impl FnOnce()) {
+        let mut k = lock(&self.0);
+        if k.get(&dir).is_some_and(|&s| s != now) {
+            inval();
+            k.remove(&dir);
+        }
+    }
+
+    // before the empty read on which the kernel marks the listing it holds complete
+    fn complete(&self, dir: NodeId, taken: Option<u64>, now: u64, inval: impl FnOnce()) {
+        let mut k = lock(&self.0);
+        if taken != Some(now) || k.get(&dir).is_some_and(|&s| s != now) {
+            inval();
+            k.remove(&dir);
+        }
+        if taken == Some(now) {
+            k.insert(dir, now);
+        }
+    }
+}
+
 type Swap = Mutex<Option<Box<(Version, RelPath)>>>;
 
 enum Src {
@@ -1727,8 +1782,13 @@ pub struct GuestFs {
     io: Mutex<FxHashMap<NodeId, NodeIo>>,
     // listings of directories read without an opendir, keyed by inode until read to the end
     lists: Mutex<FxHashMap<NodeId, Listing>>,
+    // the same for .git directories, one per pass
+    git_passes: Mutex<FxHashMap<NodeId, Vec<GitPass>>>,
+    kept: Kept,
+    next_tag: AtomicU32,
     pass: bool,
     no_backing: [AtomicBool; 2],
+    no_opendir: bool,
     noflush: bool,
     hold: Mutex<Option<Hold>>,
     // git index blob to the guest view of it, or to itself when no view applies
@@ -1782,8 +1842,12 @@ impl GuestFs {
             next: AtomicU64::new(INJ_FH + 1),
             io: Mutex::new(FxHashMap::default()),
             lists: Mutex::new(FxHashMap::default()),
+            git_passes: Mutex::new(FxHashMap::default()),
+            kept: Kept::default(),
+            next_tag: AtomicU32::new(0),
             pass: false,
             no_backing: [AtomicBool::new(false), AtomicBool::new(false)],
+            no_opendir: false,
             noflush: false,
             hold: Mutex::new(None),
             views: Mutex::new(FxHashMap::default()),
@@ -1906,21 +1970,100 @@ impl GuestFs {
     }
 
     fn listing(&self, ino: NodeId) -> Result<Listing, Errno> {
+        self.listing_at(ino).map(|(l, _, _)| l)
+    }
+
+    // the listing, the tree stamp it was taken at, and whether it is a .git directory's
+    fn listing_at(&self, ino: NodeId) -> Result<(Listing, u64, bool), Errno> {
         self.core.load_local(ino);
         let mut list = Vec::new();
         let t = self.core.t();
-        match t.get(ino) {
-            Some(n) if n.is_dir() => {}
+        let git = match t.get(ino) {
+            Some(n) if n.is_dir() => n.domain == GDomain::GitRo,
             Some(_) => return Err(Errno::ENOTDIR),
             None => return Err(Errno::ENOENT),
-        }
+        };
         // as lookups do there: git rescans objects/pack for the pack a repack just replaced
-        if t.get(ino).is_some_and(|n| n.domain == GDomain::GitRo) {
+        if git {
             t.list_now(ino, &mut list);
         } else {
             t.list(ino, &mut list);
         }
-        Ok(Arc::new(list))
+        Ok((Arc::new(list), t.stamp(), git))
+    }
+
+    // without opendir the kernel caches every listing, so a .git one is read in tagged passes: see Kept
+    fn dir_pass(&self, ino: NodeId, fh: u64, offset: u64) -> Result<Pass, Errno> {
+        if fh != INJ_FH || !self.no_opendir {
+            return Ok(Pass::plain(self.dir_list(ino, fh, offset)?, offset));
+        }
+        let tag = u32::try_from(offset >> TAG_SHIFT).unwrap_or(u32::MAX);
+        let start = usize::try_from(offset & u64::from(u32::MAX)).unwrap_or(usize::MAX);
+        if tag != 0 {
+            let held = lock(&self.git_passes)
+                .get(&ino)
+                .and_then(|v| v.iter().find(|p| p.0 == tag))
+                .map(|p| p.2.clone());
+            if let Some(list) = held {
+                return Ok(Pass {
+                    list,
+                    base: u64::from(tag) << TAG_SHIFT,
+                    start,
+                    tag,
+                });
+            }
+            // the kernel may already hold the start of the lost snapshot, so this pass never counts as current
+            let (list, _, _) = self.listing_at(ino)?;
+            return Ok(self.git_pass(ino, list, None, start));
+        }
+        if offset != 0 {
+            return Ok(Pass::plain(self.dir_list(ino, fh, offset)?, offset));
+        }
+        let (list, stamp, git) = self.listing_at(ino)?;
+        if git {
+            return Ok(self.git_pass(ino, list, Some(stamp), 0));
+        }
+        lock(&self.lists).insert(ino, list.clone());
+        Ok(Pass::plain(list, 0))
+    }
+
+    fn git_pass(&self, dir: NodeId, list: Listing, stamp: Option<u64>, start: usize) -> Pass {
+        let tag = self.next_tag.fetch_add(1, Relaxed) % TAGS + 1;
+        let mut m = lock(&self.git_passes);
+        let v = m.entry(dir).or_default();
+        if v.len() >= GIT_PASSES {
+            v.remove(0);
+        }
+        v.push((tag, stamp, list.clone()));
+        Pass {
+            list,
+            base: u64::from(tag) << TAG_SHIFT,
+            start,
+            tag,
+        }
+    }
+
+    // the empty read that ends a tagged pass
+    fn git_end(&self, dir: NodeId, tag: u32, now: u64) {
+        let taken = {
+            let mut m = lock(&self.git_passes);
+            let v = m.get_mut(&dir);
+            let taken = v.and_then(|v| {
+                let i = v.iter().position(|p| p.0 == tag)?;
+                Some(v.remove(i).1)
+            });
+            if m.get(&dir).is_some_and(Vec::is_empty) {
+                m.remove(&dir);
+            }
+            taken.flatten()
+        };
+        self.kept
+            .complete(dir, taken, now, || self.drop_listing(dir));
+    }
+
+    // inode invalidations wait on page locks, and a directory's pages are never locked across a request
+    fn drop_listing(&self, dir: NodeId) {
+        self.core.inval.wait().inode(dir);
     }
 
     // a handle's pass starts at offset 0 with a fresh listing, since the kernel reuses a handle for a rewound read, and
@@ -1952,6 +2095,17 @@ impl GuestFs {
         let l = self.listing(ino)?;
         lock(&self.lists).insert(ino, l.clone());
         Ok(l)
+    }
+
+    // a tagged pass ends on the empty read after its last entry, the one the kernel completes its cache on
+    fn dir_read(&self, ino: NodeId, fh: u64, p: &Pass, end: bool, now: u64) {
+        if p.tag == 0 {
+            if end {
+                self.dir_done(ino, fh, &p.list);
+            }
+        } else if p.start >= p.list.len() + 2 {
+            self.git_end(ino, p.tag, now);
+        }
     }
 
     fn dir_done(&self, ino: NodeId, fh: u64, l: &Listing) {
@@ -4096,7 +4250,10 @@ impl Filesystem for GuestFs {
         // without writeback cache a read-only handle never holds dirty pages
         self.noflush = !wb;
         #[cfg(target_os = "linux")]
-        super::inject::SIZES_FROM_ATTRS.store(!wb, Relaxed);
+        {
+            super::inject::SIZES_FROM_ATTRS.store(!wb, Relaxed);
+            self.no_opendir = caps.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT);
+        }
         // sizes follow attribute replies only once the startup self-test has shown they do
         #[cfg(target_os = "macos")]
         super::inject::SIZES_FROM_ATTRS.store(false, Relaxed);
@@ -4151,11 +4308,18 @@ impl Filesystem for GuestFs {
                     #[cfg(target_os = "macos")]
                     coherence::PROBE.lookup(id);
                     if let Some(n) = t.get(id) {
-                        return reply.entry(
-                            &ttl_of(n),
-                            &self.core.entry_attr(&t, id, n),
+                        let (ttl, attr, g) = (
+                            ttl_of(n),
+                            self.core.entry_attr(&t, id, n),
                             Generation(n.r#gen),
                         );
+                        let git_dir = self.no_opendir && n.is_dir() && n.domain == GDomain::GitRo;
+                        let now = t.stamp();
+                        drop(t);
+                        if git_dir {
+                            self.kept.reach(id, now, || self.drop_listing(id));
+                        }
+                        return reply.entry(&ttl, &attr, g);
                     }
                 }
                 match t.get(parent.0) {
@@ -5006,6 +5170,10 @@ impl Filesystem for GuestFs {
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         self.core.ctr.op(Op::Opendir);
+        // the kernel then stops sending opendir and releasedir and caches listings by default
+        if self.no_opendir {
+            return reply.error(Errno::ENOSYS);
+        }
         let list = match self.listing(ino.0) {
             Ok(l) => l,
             Err(e) => return reply.error(e),
@@ -5038,13 +5206,15 @@ impl Filesystem for GuestFs {
         mut reply: ReplyDirectory,
     ) {
         self.core.ctr.op(Op::Readdir);
-        let list = match self.dir_list(ino.0, fh.0, offset) {
-            Ok(l) => l,
+        let pass = match self.dir_pass(ino.0, fh.0, offset) {
+            Ok(p) => p,
             Err(e) => return reply.error(e),
         };
-        let end;
+        let list = &pass.list;
+        let (end, now);
         {
             let t = self.core.t();
+            now = t.stamp();
             let Some(d) = t.get(ino.0) else {
                 return reply.error(Errno::ENOENT);
             };
@@ -5054,9 +5224,9 @@ impl Filesystem for GuestFs {
                 d.parent
             };
             let total = list.len() + 2;
-            let mut i = usize::try_from(offset).unwrap_or(usize::MAX);
+            let mut i = pass.start;
             while i < total {
-                let next = i as u64 + 1;
+                let next = pass.base | (i as u64 + 1);
                 let full = match i {
                     0 => reply.add(ino, next, FileType::Directory, "."),
                     1 => reply.add(INodeNo(up), next, FileType::Directory, ".."),
@@ -5080,9 +5250,7 @@ impl Filesystem for GuestFs {
             }
             end = i >= total;
         }
-        if end {
-            self.dir_done(ino.0, fh.0, &list);
-        }
+        self.dir_read(ino.0, fh.0, &pass, end, now);
         reply.ok();
     }
 
@@ -5095,13 +5263,15 @@ impl Filesystem for GuestFs {
         mut reply: ReplyDirectoryPlus,
     ) {
         self.core.ctr.op(Op::Readdir);
-        let list = match self.dir_list(ino.0, fh.0, offset) {
-            Ok(l) => l,
+        let pass = match self.dir_pass(ino.0, fh.0, offset) {
+            Ok(p) => p,
             Err(e) => return reply.error(e),
         };
-        let end;
+        let list = &pass.list;
+        let (end, now);
         {
             let t = self.core.t();
+            now = t.stamp();
             let Some(d) = t.get(ino.0) else {
                 return reply.error(Errno::ENOENT);
             };
@@ -5111,9 +5281,9 @@ impl Filesystem for GuestFs {
                 d.parent
             };
             let total = list.len() + 2;
-            let mut i = usize::try_from(offset).unwrap_or(usize::MAX);
+            let mut i = pass.start;
             while i < total {
-                let next = i as u64 + 1;
+                let next = pass.base | (i as u64 + 1);
                 let (full, added) = match i {
                     0 | 1 => {
                         let id = if i == 0 { ino.0 } else { up };
@@ -5161,9 +5331,7 @@ impl Filesystem for GuestFs {
             }
             end = i >= total;
         }
-        if end {
-            self.dir_done(ino.0, fh.0, &list);
-        }
+        self.dir_read(ino.0, fh.0, &pass, end, now);
         reply.ok();
     }
 
@@ -6199,6 +6367,107 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&rewound, &next));
         assert_eq!(gfs.dir_list(ROOT, fh, 0).unwrap().len(), 4);
+    }
+
+    fn git_entry(tree: &RwLock<GTree>, name: &str, dir: bool, ver: Seq) {
+        let meta = if dir {
+            dir_meta(0o755)
+        } else {
+            pending_meta(1)
+        };
+        let up = Change::Upsert {
+            path: rp(name),
+            meta: Meta {
+                git_ro: true,
+                ..meta
+            },
+            ver,
+        };
+        tree.write().unwrap().apply(&up, &mut Vec::new());
+    }
+
+    #[test]
+    fn a_git_listing_read_without_opendir_is_one_tagged_snapshot() {
+        let r = rig("git-pass");
+        r.core.tree.write().unwrap().set_version(INDEX, 1);
+        git_entry(&r.core.tree, ".git", true, 1);
+        git_entry(&r.core.tree, ".git/HEAD", false, 2);
+        host_file(&r.core.tree, "a.rs", 3);
+        let mut gfs = GuestFs::new(r.core.clone());
+        gfs.no_opendir = true;
+        let git = r.core.t().resolve(&rp(".git")).unwrap();
+        let first = gfs.dir_pass(git, INJ_FH, 0).unwrap();
+        assert_ne!(first.tag, 0, "a .git pass is tagged");
+        assert_eq!(first.base, u64::from(first.tag) << TAG_SHIFT);
+        assert_eq!(first.list.len(), 1);
+        git_entry(&r.core.tree, ".git/config", false, 4);
+        let next = gfs.dir_pass(git, INJ_FH, first.base | 3).unwrap();
+        assert_eq!((next.tag, next.start), (first.tag, 3));
+        assert!(
+            Arc::ptr_eq(&first.list, &next.list),
+            "later offsets continue the pass's snapshot"
+        );
+        let again = gfs.dir_pass(git, INJ_FH, 0).unwrap();
+        assert_ne!(again.tag, first.tag, "each pass has its own tag");
+        assert_eq!(again.list.len(), 2);
+        let taken = |tag: u32| {
+            lock(&gfs.git_passes)
+                .get(&git)
+                .and_then(|v| v.iter().find(|p| p.0 == tag).map(|p| p.1))
+        };
+        assert_eq!(taken(again.tag), Some(Some(r.core.t().stamp())));
+        for _ in 0..GIT_PASSES {
+            gfs.dir_pass(git, INJ_FH, 0).unwrap();
+        }
+        let lost = gfs.dir_pass(git, INJ_FH, first.base | 3).unwrap();
+        assert_ne!(
+            lost.tag, first.tag,
+            "a lost snapshot continues under a new tag"
+        );
+        assert_eq!(lost.start, 3);
+        assert_eq!(
+            taken(lost.tag),
+            Some(None),
+            "a pass that may continue a lost snapshot is never current"
+        );
+        let synced = gfs.dir_pass(ROOT, INJ_FH, 0).unwrap();
+        assert_eq!(
+            (synced.tag, synced.base),
+            (0, 0),
+            "other listings keep plain offsets"
+        );
+        gfs.no_opendir = false;
+        assert_eq!(gfs.dir_pass(git, INJ_FH, 0).unwrap().tag, 0);
+    }
+
+    #[test]
+    fn a_git_listing_the_kernel_completed_is_dropped_once_the_tree_moves() {
+        let k = Kept::default();
+        let drops = std::cell::Cell::new(0);
+        let inval = || drops.set(drops.get() + 1);
+        k.complete(7, Some(5), 5, inval);
+        k.reach(7, 5, inval);
+        assert_eq!(drops.get(), 0, "a current listing stays with the kernel");
+        k.reach(7, 6, inval);
+        assert_eq!(
+            drops.get(),
+            1,
+            "the tree moved: dropped before the walk goes on"
+        );
+        k.reach(7, 7, inval);
+        assert_eq!(drops.get(), 1, "dropped once");
+        k.complete(7, Some(7), 8, inval);
+        assert_eq!(drops.get(), 2, "a pass taken before the tree moved");
+        k.reach(7, 9, inval);
+        assert_eq!(drops.get(), 2, "nothing is kept from a stale pass");
+        k.complete(7, None, 9, inval);
+        assert_eq!(drops.get(), 3, "a pass that may continue a lost snapshot");
+        k.complete(7, Some(9), 9, inval);
+        k.complete(7, Some(10), 10, inval);
+        assert_eq!(drops.get(), 4, "an older listing the kernel may still hold");
+        k.reach(7, 10, inval);
+        k.reach(8, 11, inval);
+        assert_eq!(drops.get(), 4);
     }
 
     #[test]
