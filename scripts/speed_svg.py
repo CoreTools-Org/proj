@@ -3,40 +3,40 @@
 
 usage: speed_svg.py OUT.svg
 
-the numbers below are the medians (and fastest and slowest) of the three runs in the bench workflow run 46144603795
-on commit c8da170; update them from the step summary of a newer run and regenerate.
+the numbers below are the medians (and fastest and slowest) of the three runs in the bench workflow run 46168643849
+on commit 58d0d1d; update them from the step summary of a newer run and regenerate.
 """
 import sys
 
 FONT = "ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono',monospace"
 W, H = 960, 548
 groups = [
-    ("find -type f", [("native", 31, 31, 34), ("first run", 829, 321, 1033), ("repeat", 315, 72, 951)]),
-    ("git status", [("native", 37, 36, 46), ("first run", 405, 263, 476), ("repeat", 131, 62, 159)]),
-    ("rg over the tree", [("native", 77, 76, 80), ("first run", 738, 579, 829), ("repeat", 174, 161, 269)]),
+    ("find -type f", [("native", 55, 53, 61), ("first run", 1598, 1189, 1733), ("repeat", 754, 297, 1042)]),
+    ("git status", [("native", 70, 60, 70), ("first run", 196, 193, 373), ("repeat", 114, 60, 177)]),
+    ("rg over the tree", [("native", 116, 114, 131), ("first run", 881, 607, 1053), ("repeat", 225, 220, 386)]),
 ]
 COL = {"native": "#6e7681", "first run": "#a78bfa", "repeat": "#2dd4bf"}
 tiles = [
-    ("1.5 ms", "host edit to guest inotify, p90 5.7 ms"),
-    ("1.0 ms", "write and close a file on the guest"),
-    ("2.0 ms", "save through a temp file and rename"),
-    ("120 ms", "join to a usable mount"),
+    ("1.4 ms", "host edit to guest inotify, p90 3.2 ms"),
+    ("1.2 ms", "write and close a file on the guest"),
+    ("2.3 ms", "save through a temp file and rename"),
+    ("129 ms", "join to a usable mount"),
     ("0 CPU", "and 0 wakeups per second when idle"),
 ]
 chips = [
-    ("104 ms", "3,000 files changed on the host,", "guest converged"),
-    ("298 ms", "2,000 small files written on", "the guest, all on the host"),
-    ("734 ms", "first read of a 512 MiB file,", "698 MiB/s"),
-    ("7.9 s", "write a 512 MiB file to the", "host, 65 MiB/s"),
+    ("138 ms", "3,000 files changed on the host,", "guest converged"),
+    ("491 ms", "2,000 small files written on", "the guest, all on the host"),
+    ("531 ms", "first read of a 512 MiB file,", "964 MiB/s"),
+    ("10 s", "write a 512 MiB file to the", "host, 51 MiB/s"),
 ]
 o = []
 a = o.append
 desc = ("Medians of three runs on a GitHub-hosted runner with a real host and a real FUSE guest in one container, 15,959 files. "
-        "find over the tree: native 31 ms, first run 829 ms, repeat 315 ms. git status: native 37 ms, first run 405 ms, repeat 131 ms. "
-        "rg over the tree: native 77 ms, first run 738 ms, repeat 174 ms. Host edit to guest inotify event 1.5 ms median and 5.7 ms p90. "
-        "Write and close on the guest 1.0 ms, save through a temp file and rename 2.0 ms, join to a usable mount 120 ms, idle 0 CPU and 0 wakeups. "
-        "3,000 host files changed and seen by the guest in 104 ms, 2,000 small guest files all on the host in 298 ms, "
-        "first read of 512 MiB in 734 ms, writing 512 MiB to the host in 7.9 s.")
+        "find over the tree: native 55 ms, first run 1598 ms, repeat 754 ms. git status: native 70 ms, first run 196 ms, repeat 114 ms. "
+        "rg over the tree: native 116 ms, first run 881 ms, repeat 225 ms. Host edit to guest inotify event 1.4 ms median and 3.2 ms p90. "
+        "Write and close on the guest 1.2 ms, save through a temp file and rename 2.3 ms, join to a usable mount 129 ms, idle 0 CPU and 0 wakeups. "
+        "3,000 host files changed and seen by the guest in 138 ms, 2,000 small guest files all on the host in 491 ms, "
+        "first read of 512 MiB in 531 ms, writing 512 MiB to the host in 10 s.")
 a(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="t d" font-family="{FONT}">')
 a('<title id="t">csync speed</title>')
 a(f'<desc id="d">{desc}</desc>')
