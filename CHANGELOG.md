@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
+* `PROJ_BUILD_HOME` bakes a default `PROJ_HOME` into a build, so a development binary such as `proj-dev` keeps its own
+  identity, login, config and cache apart from an installed proj; `proj update` refuses to replace such a build.
 * proj Cloud. `proj login` signs in with a device code and registers the machine; `proj cloud push NAME` uploads a tree
   and `proj join --cloud NAME` mounts it, with file contents fetched on first read. `proj cloud create NAME --relay`
   and `proj host --cloud NAME` host a project from your own machine through a relay that only passes Noise

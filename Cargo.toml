@@ -1,6 +1,6 @@
 [package]
 name = "proj"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Two-way code sync between a macOS or Linux host and a Linux or macOS FUSE guest"
