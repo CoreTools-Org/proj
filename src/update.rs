@@ -550,6 +550,15 @@ fn dir_writable(dir: &Path) -> bool {
 }
 
 fn check_destination(exe: &Path, dir: &Path) -> Result<(), Coded> {
+    if let Some(home) = crate::config::BUILD_HOME {
+        return Err(fail(
+            EXIT_ENV,
+            format!(
+                "{} is a development build rooted at {home}; rebuild it from source instead",
+                exe.display()
+            ),
+        ));
+    }
     let writable = dir_writable(dir);
     let managed = managed_by(exe).filter(|_| !writable || in_package_store(exe));
     if let Some(tool) = managed {

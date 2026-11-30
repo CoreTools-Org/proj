@@ -638,7 +638,7 @@ impl Settings {
     }
 }
 
-// where the file lives: PROJ_HOME keeps separate identities apart, otherwise XDG_CONFIG_HOME, otherwise ~/.config
+// where the file lives: PROJ_HOME (or a build-time home) keeps separate identities apart, otherwise XDG_CONFIG_HOME, otherwise ~/.config
 pub fn path_from(
     proj_home: Option<&Path>,
     xdg: Option<&Path>,
@@ -656,7 +656,7 @@ pub fn path_from(
 pub fn config_path() -> io::Result<PathBuf> {
     let home = config::abs_env("HOME");
     path_from(
-        config::abs_env("PROJ_HOME").as_deref(),
+        config::proj_home().as_deref(),
         config::abs_env("XDG_CONFIG_HOME").as_deref(),
         home.as_deref(),
     )

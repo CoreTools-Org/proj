@@ -33,6 +33,36 @@ pub(crate) fn abs_env(key: &str) -> Option<PathBuf> {
     p.is_absolute().then_some(p)
 }
 
+// baked in at build time so a development binary never shares an installed proj's identity
+pub const BUILD_HOME: Option<&str> = option_env!("PROJ_BUILD_HOME");
+const _: () = assert!(
+    build_home_valid(BUILD_HOME),
+    "PROJ_BUILD_HOME must be an absolute path or start with ~/"
+);
+
+const fn build_home_valid(raw: Option<&str>) -> bool {
+    match raw {
+        None => true,
+        Some(s) => {
+            let b = s.as_bytes();
+            (b.len() > 1 && b[0] == b'/') || (b.len() > 2 && b[0] == b'~' && b[1] == b'/')
+        }
+    }
+}
+
+pub fn expand_build_home(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
+    match raw.strip_prefix("~/") {
+        Some(rest) => home.map(|h| h.join(rest)),
+        None => Some(PathBuf::from(raw)).filter(|p| p.is_absolute()),
+    }
+}
+
+// PROJ_HOME wins over the build-time home
+pub(crate) fn proj_home() -> Option<PathBuf> {
+    abs_env("PROJ_HOME")
+        .or_else(|| BUILD_HOME.and_then(|raw| expand_build_home(raw, abs_env("HOME").as_deref())))
+}
+
 pub(crate) fn home() -> io::Result<PathBuf> {
     abs_env("HOME").ok_or_else(|| {
         io::Error::new(
@@ -45,7 +75,7 @@ pub(crate) fn home() -> io::Result<PathBuf> {
 impl Dirs {
     // PROJ_HOME roots all three directories, which keeps several identities apart on one machine
     pub fn discover() -> io::Result<Self> {
-        if let Some(base) = abs_env("PROJ_HOME") {
+        if let Some(base) = proj_home() {
             return Ok(Self::under(&base));
         }
         Self::platform(&home()?)
@@ -371,6 +401,27 @@ pub struct GuestCfg {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_home_expands_tilde_and_rejects_relative_paths() {
+        let home = Path::new("/Users/me");
+        assert_eq!(
+            expand_build_home("~/.proj-dev", Some(home)),
+            Some(PathBuf::from("/Users/me/.proj-dev"))
+        );
+        assert_eq!(
+            expand_build_home("/srv/proj-dev", None),
+            Some(PathBuf::from("/srv/proj-dev"))
+        );
+        assert_eq!(expand_build_home("~/.proj-dev", None), None);
+        assert_eq!(expand_build_home("proj-dev", Some(home)), None);
+        assert!(build_home_valid(None));
+        assert!(build_home_valid(Some("~/x")));
+        assert!(build_home_valid(Some("/x")));
+        assert!(!build_home_valid(Some("~")));
+        assert!(!build_home_valid(Some("x")));
+        assert!(!build_home_valid(Some("")));
+    }
 
     #[test]
     fn sizes_parse_with_units_and_reject_garbage() {

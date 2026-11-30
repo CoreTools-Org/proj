@@ -460,6 +460,7 @@ On a macOS guest the overlay for ignored paths is `state/hosts/<fpr>/overlay.noi
 | Variable | Read by | Meaning |
 |---|---|---|
 | `PROJ_HOME` | all commands | Root for the config, state and cache directories; also moves the central config file to `$PROJ_HOME/config/config.toml` |
+| `PROJ_BUILD_HOME` | build time | Bakes a default `PROJ_HOME` into the binary (an absolute path or one starting with `~/`), so a development build keeps its own identity and config; a runtime `PROJ_HOME` still wins, and `proj update` refuses to replace such a build |
 | `PROJ_CLOUD_URL` | `login` | Cloud url, below `--url` and above the config file's `server` |
 | `VISUAL`, `EDITOR` | `config edit` | The editor |
 | `HOME` | all commands | Base for the default directories; must be absolute |
