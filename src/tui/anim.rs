@@ -6,6 +6,9 @@ pub const SPIN_IDLE: Duration = Duration::from_millis(500);
 pub const IDLE_AFTER: Duration = Duration::from_secs(30);
 pub const TRANSITION: Duration = Duration::from_millis(360);
 pub const TWEEN: Duration = Duration::from_millis(450);
+pub const SLIDE: Duration = Duration::from_millis(240);
+pub const FOCUS: Duration = Duration::from_millis(160);
+pub const GLIDE: Duration = Duration::from_millis(120);
 pub const PULSE: Duration = Duration::from_millis(1200);
 pub const NOTICE_FADE_MS: u64 = 1000;
 pub const SAMPLE: Duration = Duration::from_secs(1);
@@ -88,6 +91,71 @@ impl Tween {
 
     pub fn moving(&self, now: Instant) -> bool {
         self.from != self.to && now < self.start + self.dur
+    }
+}
+
+// a u16-friendly tween that can be retargeted mid-flight without a jump
+#[derive(Clone, Copy, Debug)]
+pub struct Glide {
+    from: f32,
+    to: f32,
+    start: Instant,
+    dur: Duration,
+}
+
+impl Glide {
+    pub fn new(v: f32, now: Instant) -> Self {
+        Self {
+            from: v,
+            to: v,
+            start: now,
+            dur: GLIDE,
+        }
+    }
+
+    pub fn target(&self) -> f32 {
+        self.to
+    }
+
+    pub fn set(&mut self, to: f32, now: Instant, dur: Duration) {
+        if (to - self.to).abs() > f32::EPSILON {
+            self.from = self.value(now);
+            self.to = to;
+            self.start = now;
+            self.dur = dur;
+        }
+    }
+
+    // moves to `to` the way the motion setting allows: eased at full, at once otherwise
+    pub fn set_for(
+        &mut self,
+        to: f32,
+        now: Instant,
+        dur: Duration,
+        motion: crate::settings::Motion,
+    ) {
+        if motion == crate::settings::Motion::Full {
+            self.set(to, now, dur);
+        } else {
+            self.jump(to, now);
+        }
+    }
+
+    // lands on the target at once
+    pub fn jump(&mut self, to: f32, now: Instant) {
+        *self = Self::new(to, now);
+    }
+
+    pub fn value(&self, now: Instant) -> f32 {
+        let p = progress(self.start, now, self.dur);
+        if p >= 1.0 {
+            return self.to;
+        }
+        self.from + (self.to - self.from) * ease_out(p)
+    }
+
+    pub fn moving(&self, now: Instant) -> bool {
+        (self.from - self.to).abs() > f32::EPSILON && now < self.start + self.dur
     }
 }
 
@@ -191,6 +259,23 @@ mod tests {
         }
         assert_eq!(tw.value(t0 + TWEEN * 2), 0.0);
         assert!(!tw.moving(t0 + TWEEN * 2));
+    }
+
+    #[test]
+    fn glide_retargets_without_a_jump_and_settles_exactly() {
+        let t0 = Instant::now();
+        let mut g = Glide::new(2.0, t0);
+        assert!(!g.moving(t0));
+        g.set(10.0, t0, GLIDE);
+        assert_eq!(g.value(t0), 2.0);
+        let mid = g.value(t0 + GLIDE / 2);
+        assert!(mid > 2.0 && mid < 10.0, "{mid}");
+        g.set(4.0, t0 + GLIDE / 2, GLIDE);
+        assert!((g.value(t0 + GLIDE / 2) - mid).abs() < 1e-5);
+        assert_eq!(g.value(t0 + GLIDE * 3), 4.0);
+        assert!(!g.moving(t0 + GLIDE * 3));
+        g.jump(7.0, t0);
+        assert_eq!(g.value(t0), 7.0);
     }
 
     #[test]

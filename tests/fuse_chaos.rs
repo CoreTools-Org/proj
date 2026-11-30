@@ -1,5 +1,4 @@
-// fault injection against a live host and guest: crashes, stops, partitions, full disks, odd trees, signals, load
-// each scenario is its own test; PROJ_LOAD_SECS sets the load run (default 20)
+// fault injection against a live host and guest; PROJ_LOAD_SECS sets the load run (default 20)
 
 macro_rules! linux_test {
     ($($name:ident),* $(,)?) => {$(
@@ -497,8 +496,7 @@ mod chaos {
         host.quit(SYNC);
     }
 
-    // a slow link lets the guest unlink a file the host has already replaced with a symlink; the refusal must
-    // not turn the inode the kernel holds into another file type, which the kernel answers with EIO
+    // the refusal of an unlink over a host symlink must not retype the inode the kernel holds, which answers EIO
     pub fn refused_unlink_of_a_file_the_host_made_a_symlink() {
         if bin().is_none() {
             return;
@@ -983,8 +981,7 @@ mod chaos {
             "branches: slowest guest command {:?}",
             worst.lock().unwrap()
         );
-        // the guest serves .git/index with its own stat data (guest/gitindex.rs), so the index is
-        // compared by its entries rather than its bytes
+        // the guest serves .git/index with its own stat data, so compare entries, not bytes
         let skip = |r: &str| {
             r.split('/').any(|c| c == "target") || r == ".git/index.lock" || r == ".git/index"
         };
@@ -1078,8 +1075,7 @@ mod chaos {
         host.quit(SYNC);
     }
 
-    // the guest renames directories while the host rewrites files in them: a host edit made under the old
-    // name just before the move must still reach the guest under the new one
+    // a host edit made under the old name just before a guest rename must reach the guest under the new one
     pub fn dir_moves_under_host_writes() {
         if bin().is_none() {
             return;

@@ -17,6 +17,7 @@ use std::{
 
 #[cfg(unix)]
 pub mod fs_unix;
+pub mod opener;
 #[cfg(unix)]
 pub mod signal;
 #[cfg(unix)]
@@ -150,6 +151,22 @@ pub trait Watcher: Send {
     }
 }
 
+// for a root only the engine writes to: no events exist, and rescans are asked for explicitly
+pub struct NullWatcher;
+
+impl Watcher for NullWatcher {
+    fn set_excludes(&mut self, _: &[RelPath]) -> io::Result<()> {
+        Ok(())
+    }
+    fn watch_dir(&mut self, _: &RelPath) -> io::Result<()> {
+        Ok(())
+    }
+    fn unwatch_dir(&mut self, _: &RelPath) {}
+    fn resume_token(&self) -> Option<ResumeToken> {
+        None
+    }
+}
+
 pub fn start_watcher(
     root: &Path,
     resume: Option<ResumeToken>,
@@ -211,7 +228,7 @@ pub fn volume_of(path: &Path) -> io::Result<(String, bool, bool)> {
     let local = st.f_flags & libc::MNT_LOCAL as u32 != 0;
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    // SAFETY: c is a valid nul-terminated path for the duration of the call.
+    // safety: c is a valid nul-terminated path for the duration of the call.
     let cs = unsafe { libc::pathconf(c.as_ptr(), libc::_PC_CASE_SENSITIVE) };
     Ok((String::from_utf8_lossy(&ty).into_owned(), local, cs == 1))
 }
@@ -230,7 +247,7 @@ pub fn keep_dataless() {
                 policy: libc::c_int,
             ) -> libc::c_int;
         }
-        // SAFETY: setiopolicy_np takes three plain ints and only changes this process's io policy.
+        // safety: setiopolicy_np takes three plain ints and only changes this process's io policy.
         unsafe {
             setiopolicy_np(
                 IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,
@@ -246,7 +263,7 @@ pub fn copy_xattrs(from: BorrowedFd<'_>, to: BorrowedFd<'_>) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        // SAFETY: both fds are open for the call and a null state is allowed by fcopyfile.
+        // safety: both fds are open for the call and a null state is allowed by fcopyfile.
         let r = unsafe {
             libc::fcopyfile(
                 from.as_raw_fd(),
@@ -317,6 +334,24 @@ pub fn read_dir_plus(dir: BorrowedFd<'_>, out: &mut Vec<DirEntryPlus>) -> io::Re
             io::ErrorKind::Unsupported,
             "read_dir_plus is not available on this platform",
         ))
+    }
+}
+
+pub(crate) fn read_dir_plus_current(
+    dir: BorrowedFd<'_>,
+    out: &mut Vec<DirEntryPlus>,
+) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::dir::read_dir_plus_current(dir, out)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::dir::read_dir_plus_current(dir, out)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        read_dir_plus(dir, out)
     }
 }
 

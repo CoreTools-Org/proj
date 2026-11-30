@@ -34,8 +34,7 @@ pub type FeedFn = Arc<dyn Fn(Entry) + Send + Sync>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Flushed {
     Clean,
-    // pipelined create: the host has not answered yet; a close that waits settles it, one that parks it leaves
-    // it to the settler
+    // pipelined create: a close that waits settles it, one that parks leaves it to the settler
     Sent(Version),
     Committed { meta: Meta, merged: bool },
 }
@@ -75,6 +74,7 @@ impl Landing {
             Ok(_) => Self::Failed(libc::EIO),
             Err(RpcError::Wire(WireErr::Ignored)) => Self::Ignored,
             Err(RpcError::Wire(WireErr::TooLarge)) => Self::Failed(libc::EFBIG),
+            Err(RpcError::Wire(WireErr::GitClaimed)) => Self::Failed(libc::EBUSY),
             Err(_) => Self::Failed(libc::EIO),
         }
     }
@@ -570,8 +570,7 @@ impl Writer {
         self.flush_locked(&mut st, sync)
     }
 
-    // the content must reach the host before a following op on the path, but need not be durable: the
-    // ordered stream carries a new file's commit ahead of it without a wait or an fsync
+    // content must reach the host before a following op on the path but need not be durable, so no fsync
     pub fn flush_ordered(&self, id: u32) -> Result<Flushed, Refusal> {
         let e = self.entry(id).ok_or(Refusal::err(libc::EBADF))?;
         let mut st = lock(&e);
@@ -583,8 +582,7 @@ impl Writer {
         self.release_with(id, None)
     }
 
-    // like release, but a new file's commit is left to the settler instead of waited for: the entry and its staging
-    // copy stay until the host answers. an edit of a file the host has still waits, so it can fail the close
+    // an edit of a file the host has still waits, so it can fail the close
     pub fn release_async(&self, id: u32, node: NodeId) -> Option<Result<Flushed, Refusal>> {
         self.release_with(id, Some(node))
     }
@@ -611,8 +609,7 @@ impl Writer {
         self.release_tail(id, &e, park)
     }
 
-    // a new file's commit is in the pipe and carries what the staging copy holds: the close need not wait for the
-    // host. fresh: the commit was pushed just now, so the copy cannot have changed since
+    // fresh: the commit was pushed just now, so the copy cannot have changed since
     fn park(&self, st: &mut Staged, node: NodeId, fresh: bool) -> bool {
         if st.base.is_some() || st.refused || st.unlinked {
             return false;
@@ -641,8 +638,7 @@ impl Writer {
         lock(&e).orphan
     }
 
-    // the host answered the commit of a parked close: runs what release runs once the reply is in, off the
-    // fuse workers. None when the entry was reopened meanwhile or there is nothing to report
+    // runs off the fuse workers; None when the entry was reopened meanwhile or there is nothing to report
     pub fn settle_parked(&self, id: u32) -> Option<Result<Flushed, Refusal>> {
         let e = self.entry(id)?;
         lock(&e).orphan.take()?;
@@ -761,8 +757,7 @@ impl Writer {
         })
     }
 
-    // an op nobody waits for: the shutdown drain counts it until the settler has seen its answer. it outlasts a
-    // link that is down for a while, because giving up rolls the entry back under an application that was told it exists
+    // outlasts a down link: giving up would roll back an entry the application was told exists
     fn queue_async(&self, op: Op, at: (NodeId, u64), mk: bool) -> Result<Ticket, i32> {
         *lock(&self.parked.n) += 1;
         self.pipe
@@ -814,9 +809,7 @@ impl Writer {
         self.pipe.drop_under(dir)
     }
 
-    // a chmod or utimes of a file this guest made that the host has not answered for. it is recorded for the commit
-    // not yet made, merged into a commit that has not gone out, or queued behind the one that has; nobody waits.
-    // a file the host has, or one whose content moved on since its commit was queued, is left to the caller
+    // a file the host has, or whose content moved on since its commit was queued, is left to the caller
     pub fn attr_new(
         &self,
         id: u32,
@@ -1543,8 +1536,7 @@ impl Writer {
         }
     }
 
-    // the rename carried the content of a new file whose mode and mtime were only recorded; they follow it. the
-    // rename is done and answered, so a host that refuses them leaves the file as it is
+    // the rename is already answered, so a host refusing the mode and mtime leaves the file as it is
     fn send_owed(&self, st: &Staged, to: &RelPath, ver: Version, stat: &StatKey) {
         let (perm, mtime_ns) = (st.want_perm, stamped(st, stat));
         if perm.is_none() && mtime_ns.is_none() {
@@ -2723,6 +2715,14 @@ mod tests {
             Landing::of(Err(RpcError::Timeout)),
             Landing::Failed(libc::EIO)
         );
+    }
+
+    #[test]
+    fn a_refused_git_claim_is_ebusy_whether_the_op_waited_or_landed_late() {
+        let w = RpcError::Wire(WireErr::GitClaimed);
+        assert_eq!(rpc_errno(&w), libc::EBUSY);
+        assert_eq!(wire_errno(WireErr::GitClaimed), libc::EBUSY);
+        assert_eq!(Landing::of(Err(w)), Landing::Failed(libc::EBUSY));
     }
 
     #[test]

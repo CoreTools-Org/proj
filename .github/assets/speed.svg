@@ -1,84 +1,85 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 548" width="960" height="548" role="img" aria-labelledby="t d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono',monospace">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 564" width="960" height="564" role="img" aria-labelledby="t d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono','DejaVu Sans Mono',monospace">
 <title id="t">proj speed</title>
 <desc id="d">Medians of three runs on a GitHub-hosted runner with a real host and a real FUSE guest in one container, 15,959 files. find over the tree: native 55 ms, first run 1598 ms, repeat 754 ms. git status: native 70 ms, first run 196 ms, repeat 114 ms. rg over the tree: native 116 ms, first run 881 ms, repeat 225 ms. Host edit to guest inotify event 1.4 ms median and 3.2 ms p90. Write and close on the guest 1.2 ms, save through a temp file and rename 2.3 ms, join to a usable mount 129 ms, idle 0 CPU and 0 wakeups. 3,000 host files changed and seen by the guest in 138 ms, 2,000 small guest files all on the host in 491 ms, first read of 512 MiB in 531 ms, writing 512 MiB to the host in 10 s.</desc>
-<rect width="960" height="548" rx="18" fill="#0d1117"/><rect x="1" y="1" width="958" height="546" rx="17" fill="none" stroke="#30363d" stroke-width="2"/>
-<text x="32" y="38" font-size="13" font-weight="700" fill="#c9d1d9">how fast it is</text>
-<text x="928" y="38" text-anchor="end" font-size="11" fill="#8b949e">milliseconds, lower is better</text>
-<rect x="32" y="56" width="600" height="336" fill="#161b22" stroke="#30363d" stroke-width="2" shape-rendering="crispEdges"/>
-<text x="52" y="82" font-size="13" font-weight="700" fill="#c9d1d9">reading a 15,959-file project through the mount</text>
-<text x="52" y="100" font-size="10" fill="#8b949e">each command has its own scale; bars are medians, whiskers the fastest to slowest run</text>
-<text x="52" y="126" font-size="12" font-weight="700" fill="#c9d1d9">find -type f</text>
-<text x="612" y="126" text-anchor="end" font-size="10" fill="#8b949e">scale 0-1733 ms</text>
-<text x="52" y="148" font-size="11" fill="#8b949e">native</text>
-<rect x="130" y="138" width="12.1" height="14" fill="#6e7681" shape-rendering="crispEdges"/>
-<text x="150.1" y="149" font-size="11" fill="#c9d1d9">55 ms</text>
-<text x="52" y="170" font-size="11" fill="#8b949e">first run</text>
-<rect x="130" y="160" width="350.4" height="14" fill="#a78bfa" shape-rendering="crispEdges"/>
-<path d="M390.7 167H510.0M390.7 163V171M510.0 163V171" stroke="#c9d1d9" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
-<text x="518.0" y="171" font-size="11" fill="#c9d1d9">1598 ms</text>
-<text x="52" y="192" font-size="11" fill="#8b949e">repeat</text>
-<rect x="130" y="182" width="165.3" height="14" fill="#2dd4bf" shape-rendering="crispEdges"/>
-<path d="M195.1 189H358.5M195.1 185V193M358.5 185V193" stroke="#c9d1d9" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
-<text x="366.5" y="193" font-size="11" fill="#c9d1d9">754 ms</text>
-<text x="52" y="214" font-size="12" font-weight="700" fill="#c9d1d9">git status</text>
-<text x="612" y="214" text-anchor="end" font-size="10" fill="#8b949e">scale 0-373 ms</text>
-<text x="52" y="236" font-size="11" fill="#8b949e">native</text>
-<rect x="130" y="226" width="71.3" height="14" fill="#6e7681" shape-rendering="crispEdges"/>
-<text x="209.3" y="237" font-size="11" fill="#c9d1d9">70 ms</text>
-<text x="52" y="258" font-size="11" fill="#8b949e">first run</text>
-<rect x="130" y="248" width="199.7" height="14" fill="#a78bfa" shape-rendering="crispEdges"/>
-<path d="M326.6 255H510.0M326.6 251V259M510.0 251V259" stroke="#c9d1d9" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
-<text x="518.0" y="259" font-size="11" fill="#c9d1d9">196 ms</text>
-<text x="52" y="280" font-size="11" fill="#8b949e">repeat</text>
-<rect x="130" y="270" width="116.1" height="14" fill="#2dd4bf" shape-rendering="crispEdges"/>
-<path d="M191.1 277H310.3M191.1 273V281M310.3 273V281" stroke="#c9d1d9" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
-<text x="318.3" y="281" font-size="11" fill="#c9d1d9">114 ms</text>
-<text x="52" y="302" font-size="12" font-weight="700" fill="#c9d1d9">rg over the tree</text>
-<text x="612" y="302" text-anchor="end" font-size="10" fill="#8b949e">scale 0-1053 ms</text>
-<text x="52" y="324" font-size="11" fill="#8b949e">native</text>
-<rect x="130" y="314" width="41.9" height="14" fill="#6e7681" shape-rendering="crispEdges"/>
-<text x="179.9" y="325" font-size="11" fill="#c9d1d9">116 ms</text>
-<text x="52" y="346" font-size="11" fill="#8b949e">first run</text>
-<rect x="130" y="336" width="317.9" height="14" fill="#a78bfa" shape-rendering="crispEdges"/>
-<path d="M349.1 343H510.0M349.1 339V347M510.0 339V347" stroke="#c9d1d9" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
-<text x="518.0" y="347" font-size="11" fill="#c9d1d9">881 ms</text>
-<text x="52" y="368" font-size="11" fill="#8b949e">repeat</text>
-<rect x="130" y="358" width="81.2" height="14" fill="#2dd4bf" shape-rendering="crispEdges"/>
-<path d="M209.4 365H269.3M209.4 361V369M269.3 361V369" stroke="#c9d1d9" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
-<text x="277.3" y="369" font-size="11" fill="#c9d1d9">225 ms</text>
-<rect x="652" y="56" width="276" height="336" fill="#161b22" stroke="#30363d" stroke-width="2" shape-rendering="crispEdges"/>
-<text x="672" y="82" font-size="13" font-weight="700" fill="#c9d1d9">latency</text>
-<text x="672" y="100" font-size="10" fill="#8b949e">medians</text>
-<text x="672" y="132" font-size="22" font-weight="700" fill="#2dd4bf">1.4 ms</text>
-<text x="672" y="149" font-size="10" fill="#8b949e">host edit to guest inotify, p90 3.2 ms</text>
-<text x="672" y="184" font-size="22" font-weight="700" fill="#2dd4bf">1.2 ms</text>
-<text x="672" y="201" font-size="10" fill="#8b949e">write and close a file on the guest</text>
-<text x="672" y="236" font-size="22" font-weight="700" fill="#2dd4bf">2.3 ms</text>
-<text x="672" y="253" font-size="10" fill="#8b949e">save through a temp file and rename</text>
-<text x="672" y="288" font-size="22" font-weight="700" fill="#2dd4bf">129 ms</text>
-<text x="672" y="305" font-size="10" fill="#8b949e">join to a usable mount</text>
-<text x="672" y="340" font-size="22" font-weight="700" fill="#2dd4bf">0 CPU</text>
-<text x="672" y="357" font-size="10" fill="#8b949e">and 0 wakeups per second when idle</text>
-<rect x="32" y="410" width="218" height="76" fill="#161b22" stroke="#30363d" stroke-width="2" shape-rendering="crispEdges"/>
-<rect x="32" y="410" width="4" height="76" fill="#a78bfa" shape-rendering="crispEdges"/>
-<text x="48" y="436" font-size="16" font-weight="700" fill="#c9d1d9">138 ms</text>
-<text x="48" y="456" font-size="10" fill="#8b949e">3,000 files changed on the host,</text>
-<text x="48" y="470" font-size="10" fill="#8b949e">guest converged</text>
-<rect x="258" y="410" width="218" height="76" fill="#161b22" stroke="#30363d" stroke-width="2" shape-rendering="crispEdges"/>
-<rect x="258" y="410" width="4" height="76" fill="#a78bfa" shape-rendering="crispEdges"/>
-<text x="274" y="436" font-size="16" font-weight="700" fill="#c9d1d9">491 ms</text>
-<text x="274" y="456" font-size="10" fill="#8b949e">2,000 small files written on</text>
-<text x="274" y="470" font-size="10" fill="#8b949e">the guest, all on the host</text>
-<rect x="484" y="410" width="218" height="76" fill="#161b22" stroke="#30363d" stroke-width="2" shape-rendering="crispEdges"/>
-<rect x="484" y="410" width="4" height="76" fill="#a78bfa" shape-rendering="crispEdges"/>
-<text x="500" y="436" font-size="16" font-weight="700" fill="#c9d1d9">531 ms</text>
-<text x="500" y="456" font-size="10" fill="#8b949e">first read of a 512 MiB file,</text>
-<text x="500" y="470" font-size="10" fill="#8b949e">964 MiB/s</text>
-<rect x="710" y="410" width="218" height="76" fill="#161b22" stroke="#30363d" stroke-width="2" shape-rendering="crispEdges"/>
-<rect x="710" y="410" width="4" height="76" fill="#a78bfa" shape-rendering="crispEdges"/>
-<text x="726" y="436" font-size="16" font-weight="700" fill="#c9d1d9">10 s</text>
-<text x="726" y="456" font-size="10" fill="#8b949e">write a 512 MiB file to the</text>
-<text x="726" y="470" font-size="10" fill="#8b949e">host, 51 MiB/s</text>
-<text x="32" y="508" font-size="10" fill="#8b949e">a GitHub-hosted ubuntu-24.04 runner, host and guest in one container over loopback; every join starts with an empty cache,</text>
-<text x="32" y="524" font-size="10" fill="#8b949e">so first run is what a new session sees and repeat is a repeat in the same session; native is the same command on the host directory</text>
+<rect width="960" height="564" rx="12" fill="#08090a"/><rect x="1" y="1" width="958" height="562" rx="11" fill="none" stroke="#2a2b2f" stroke-width="1"/>
+<text x="32" y="38" font-size="13" font-weight="700" fill="#f1f0ed">how fast it is</text>
+<text x="928" y="38" text-anchor="end" font-size="12" fill="#8a8a90">milliseconds, lower is better</text>
+<rect x="32" y="56" width="600" height="336" fill="#0e0f11" stroke="#2a2b2f" stroke-width="1" shape-rendering="crispEdges"/>
+<text x="52" y="82" font-size="13" font-weight="700" fill="#f1f0ed">reading a 15,959-file project through the mount</text>
+<text x="52" y="100" font-size="11" fill="#8a8a90">each command has its own scale; bars are medians, whiskers the fastest to slowest run</text>
+<text x="52" y="126" font-size="12" font-weight="700" fill="#f1f0ed">find -type f</text>
+<text x="612" y="126" text-anchor="end" font-size="11" fill="#8a8a90">scale 0-1733 ms</text>
+<text x="52" y="148" font-size="12" fill="#8a8a90">native</text>
+<rect x="130" y="138" width="12.1" height="14" fill="#8a8a90" shape-rendering="crispEdges"/>
+<text x="150.1" y="149" font-size="12" fill="#f1f0ed">55 ms</text>
+<text x="52" y="170" font-size="12" fill="#8a8a90">first run</text>
+<rect x="130" y="160" width="350.4" height="14" fill="#ff6b2c" shape-rendering="crispEdges"/>
+<path d="M390.7 167H510.0M390.7 163V171M510.0 163V171" stroke="#f1f0ed" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
+<text x="518.0" y="171" font-size="12" fill="#f1f0ed">1598 ms</text>
+<text x="52" y="192" font-size="12" fill="#8a8a90">repeat</text>
+<rect x="130" y="182" width="165.3" height="14" fill="#3ddc84" shape-rendering="crispEdges"/>
+<path d="M195.1 189H358.5M195.1 185V193M358.5 185V193" stroke="#f1f0ed" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
+<text x="366.5" y="193" font-size="12" fill="#f1f0ed">754 ms</text>
+<text x="52" y="214" font-size="12" font-weight="700" fill="#f1f0ed">git status</text>
+<text x="612" y="214" text-anchor="end" font-size="11" fill="#8a8a90">scale 0-373 ms</text>
+<text x="52" y="236" font-size="12" fill="#8a8a90">native</text>
+<rect x="130" y="226" width="71.3" height="14" fill="#8a8a90" shape-rendering="crispEdges"/>
+<text x="209.3" y="237" font-size="12" fill="#f1f0ed">70 ms</text>
+<text x="52" y="258" font-size="12" fill="#8a8a90">first run</text>
+<rect x="130" y="248" width="199.7" height="14" fill="#ff6b2c" shape-rendering="crispEdges"/>
+<path d="M326.6 255H510.0M326.6 251V259M510.0 251V259" stroke="#f1f0ed" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
+<text x="518.0" y="259" font-size="12" fill="#f1f0ed">196 ms</text>
+<text x="52" y="280" font-size="12" fill="#8a8a90">repeat</text>
+<rect x="130" y="270" width="116.1" height="14" fill="#3ddc84" shape-rendering="crispEdges"/>
+<path d="M191.1 277H310.3M191.1 273V281M310.3 273V281" stroke="#f1f0ed" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
+<text x="318.3" y="281" font-size="12" fill="#f1f0ed">114 ms</text>
+<text x="52" y="302" font-size="12" font-weight="700" fill="#f1f0ed">rg over the tree</text>
+<text x="612" y="302" text-anchor="end" font-size="11" fill="#8a8a90">scale 0-1053 ms</text>
+<text x="52" y="324" font-size="12" fill="#8a8a90">native</text>
+<rect x="130" y="314" width="41.9" height="14" fill="#8a8a90" shape-rendering="crispEdges"/>
+<text x="179.9" y="325" font-size="12" fill="#f1f0ed">116 ms</text>
+<text x="52" y="346" font-size="12" fill="#8a8a90">first run</text>
+<rect x="130" y="336" width="317.9" height="14" fill="#ff6b2c" shape-rendering="crispEdges"/>
+<path d="M349.1 343H510.0M349.1 339V347M510.0 339V347" stroke="#f1f0ed" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
+<text x="518.0" y="347" font-size="12" fill="#f1f0ed">881 ms</text>
+<text x="52" y="368" font-size="12" fill="#8a8a90">repeat</text>
+<rect x="130" y="358" width="81.2" height="14" fill="#3ddc84" shape-rendering="crispEdges"/>
+<path d="M209.4 365H269.3M209.4 361V369M269.3 361V369" stroke="#f1f0ed" stroke-width="1.2" fill="none" shape-rendering="crispEdges"/>
+<text x="277.3" y="369" font-size="12" fill="#f1f0ed">225 ms</text>
+<rect x="652" y="56" width="276" height="336" fill="#0e0f11" stroke="#2a2b2f" stroke-width="1" shape-rendering="crispEdges"/>
+<text x="672" y="82" font-size="13" font-weight="700" fill="#f1f0ed">latency</text>
+<text x="672" y="100" font-size="11" fill="#8a8a90">medians</text>
+<text x="672" y="132" font-size="22" font-weight="700" fill="#3ddc84">1.4 ms</text>
+<text x="672" y="149" font-size="10" fill="#8a8a90">host edit to guest inotify, p90 3.2 ms</text>
+<text x="672" y="184" font-size="22" font-weight="700" fill="#3ddc84">1.2 ms</text>
+<text x="672" y="201" font-size="10" fill="#8a8a90">write and close a file on the guest</text>
+<text x="672" y="236" font-size="22" font-weight="700" fill="#3ddc84">2.3 ms</text>
+<text x="672" y="253" font-size="10" fill="#8a8a90">save through a temp file and rename</text>
+<text x="672" y="288" font-size="22" font-weight="700" fill="#3ddc84">129 ms</text>
+<text x="672" y="305" font-size="10" fill="#8a8a90">join to a usable mount</text>
+<text x="672" y="340" font-size="22" font-weight="700" fill="#3ddc84">0 CPU</text>
+<text x="672" y="357" font-size="10" fill="#8a8a90">and 0 wakeups per second when idle</text>
+<rect x="32" y="410" width="218" height="76" fill="#0e0f11" stroke="#2a2b2f" stroke-width="1" shape-rendering="crispEdges"/>
+<rect x="32" y="410" width="4" height="76" fill="#ff6b2c" shape-rendering="crispEdges"/>
+<text x="48" y="436" font-size="16" font-weight="700" fill="#f1f0ed">138 ms</text>
+<text x="48" y="456" font-size="10" fill="#8a8a90">3,000 files changed on the host,</text>
+<text x="48" y="470" font-size="10" fill="#8a8a90">guest converged</text>
+<rect x="258" y="410" width="218" height="76" fill="#0e0f11" stroke="#2a2b2f" stroke-width="1" shape-rendering="crispEdges"/>
+<rect x="258" y="410" width="4" height="76" fill="#ff6b2c" shape-rendering="crispEdges"/>
+<text x="274" y="436" font-size="16" font-weight="700" fill="#f1f0ed">491 ms</text>
+<text x="274" y="456" font-size="10" fill="#8a8a90">2,000 small files written on</text>
+<text x="274" y="470" font-size="10" fill="#8a8a90">the guest, all on the host</text>
+<rect x="484" y="410" width="218" height="76" fill="#0e0f11" stroke="#2a2b2f" stroke-width="1" shape-rendering="crispEdges"/>
+<rect x="484" y="410" width="4" height="76" fill="#ff6b2c" shape-rendering="crispEdges"/>
+<text x="500" y="436" font-size="16" font-weight="700" fill="#f1f0ed">531 ms</text>
+<text x="500" y="456" font-size="10" fill="#8a8a90">first read of a 512 MiB file,</text>
+<text x="500" y="470" font-size="10" fill="#8a8a90">964 MiB/s</text>
+<rect x="710" y="410" width="218" height="76" fill="#0e0f11" stroke="#2a2b2f" stroke-width="1" shape-rendering="crispEdges"/>
+<rect x="710" y="410" width="4" height="76" fill="#ff6b2c" shape-rendering="crispEdges"/>
+<text x="726" y="436" font-size="16" font-weight="700" fill="#f1f0ed">10 s</text>
+<text x="726" y="456" font-size="10" fill="#8a8a90">write a 512 MiB file to the</text>
+<text x="726" y="470" font-size="10" fill="#8a8a90">host, 51 MiB/s</text>
+<text x="32" y="508" font-size="11" fill="#8a8a90">a GitHub-hosted ubuntu-24.04 runner, host and guest in one container over loopback; native is the same command</text>
+<text x="32" y="524" font-size="11" fill="#8a8a90">on the host directory. Every join starts with an empty cache, so first run is what a new session sees and repeat is a</text>
+<text x="32" y="540" font-size="11" fill="#8a8a90">repeat in the same session.</text>
 </svg>

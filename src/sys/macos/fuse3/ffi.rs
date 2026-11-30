@@ -349,12 +349,12 @@ fn symbol<T: Copy>(
     name: &'static str,
 ) -> Result<T, LoadError> {
     const { assert!(size_of::<T>() == size_of::<*mut c_void>()) };
-    // SAFETY: nul_terminated ends in a NUL byte and handle is a live dlopen handle that is never closed.
+    // safety: nul_terminated ends in a NUL byte and handle is a live dlopen handle that is never closed.
     let p = unsafe { libc::dlsym(handle, nul_terminated.as_ptr().cast::<c_char>()) };
     if p.is_null() {
         return Err(LoadError::Symbol(name));
     }
-    // SAFETY: T is a function pointer type of pointer size and p is the address of the C function with that signature.
+    // safety: T is a function pointer type of pointer size and p is the address of the C function with that signature.
     Ok(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) })
 }
 
@@ -427,7 +427,7 @@ impl Lib {
             return Err(LoadError::Untrusted);
         }
         let path = CString::new(LIB_PATH).map_err(|e| LoadError::Open(e.to_string()))?;
-        // SAFETY: path is a valid nul-terminated string and the flags are plain dlopen modes.
+        // safety: path is a valid nul-terminated string and the flags are plain dlopen modes.
         let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if handle.is_null() {
             return Err(LoadError::Open(dl_error()));
@@ -438,12 +438,12 @@ impl Lib {
 }
 
 fn dl_error() -> String {
-    // SAFETY: dlerror returns null or a nul-terminated message owned by the loader.
+    // safety: dlerror returns null or a nul-terminated message owned by the loader.
     let p = unsafe { libc::dlerror() };
     if p.is_null() {
         return "unknown dlopen failure".to_owned();
     }
-    // SAFETY: p is non-null and nul-terminated, and is read before any other dl call.
+    // safety: p is non-null and nul-terminated, and is read before any other dl call.
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 

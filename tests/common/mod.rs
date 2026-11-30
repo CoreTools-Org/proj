@@ -340,7 +340,7 @@ pub fn errno<T>(r: &io::Result<T>) -> Option<i32> {
 #[allow(unsafe_code)]
 pub fn close_checked(f: File) -> io::Result<()> {
     let fd = f.into_raw_fd();
-    // SAFETY: fd was just released from an owned File and is closed exactly once here.
+    // safety: fd was just released from an owned File and is closed exactly once here.
     if unsafe { libc::close(fd) } == 0 {
         Ok(())
     } else {

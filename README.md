@@ -1,37 +1,38 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/hero.svg" alt="proj: a macOS host and a Linux guest sharing one project tree over an encrypted link" width="880">
+<img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/hero.svg" alt="proj: a host and a guest joined by a direct LAN link and by relays through proj Cloud, all carrying one Noise session" width="880">
 
-**Two machines, one working tree, no pull requests.**
+**One working tree on every machine.**
 
-[![CI](https://github.com/Seggys116/proj/actions/workflows/ci.yml/badge.svg)](https://github.com/Seggys116/proj/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2dd4bf.svg)](https://github.com/Seggys116/proj/blob/main/LICENSE)
-[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-a78bfa.svg)](https://www.rust-lang.org)
-![Host](https://img.shields.io/badge/host-macOS%20%7C%20Linux-30363d.svg)
-![Guest](https://img.shields.io/badge/guest-Linux%20(FUSE)%20%7C%20macOS%20(experimental)-30363d.svg)
+[![CI](https://img.shields.io/github/actions/workflow/status/CoreTools-Org/proj/ci.yml?branch=main&style=flat-square&labelColor=08090a&label=CI)](https://github.com/CoreTools-Org/proj/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-ff6b2c?style=flat-square&labelColor=08090a)](https://github.com/CoreTools-Org/proj/blob/main/LICENSE)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-ff6b2c?style=flat-square&labelColor=08090a)](https://www.rust-lang.org)
+![Host](https://img.shields.io/badge/host-macOS%20%7C%20Linux-8a8a90?style=flat-square&labelColor=08090a)
+![Guest](https://img.shields.io/badge/guest-Linux%20(FUSE)%20%7C%20macOS%20(experimental)-8a8a90?style=flat-square&labelColor=08090a)
 
-[Install](#install) · [Use](#use) · [How it works](#how-it-works) · [Conflicts](#conflicts) · [Speed](#speed) · [Security](#security) · [Docs](#docs)
+[Install](#install) · [Use](#use) · [proj Cloud](#proj-cloud) · [Console](#the-console) · [Builds](#builds-and-build-cache) · [How it works](#how-it-works) · [Speed](#speed) · [Security](#security) · [Docs](#docs)
 
-<img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/divider.svg" alt="" width="880">
+<img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/divider.svg" alt="" width="880">
 
 </div>
 
 <br>
 
-proj lets two coding agents work on one project at the same time: one on a Mac, one on a Linux machine. The Mac
-holds the real files. The Linux machine mounts them as a normal directory, so `cargo build`, `rg`, `git status` and
+proj lets two coding agents, or you and an agent, work on one project at the same time from different machines. One
+machine holds the real files. The others mount them as a normal directory, so `cargo build`, `rg`, `git status` and
 editors work there without a copy that can drift. Edits from either side show up on the other side within
 milliseconds, including inotify events, so file watchers keep working.
 
-I built it to test one codebase on macOS and Linux while developing it, without a branch and a pull request for every
-change.
+The machine that holds the files can be a Mac or Linux box on your network, or proj Cloud, which can host the files
+for you or relay between your machines. The same engine, the same Noise-encrypted protocol and the same merge rules
+run in every case.
 
 <table>
 <tr>
-<td width="25%" valign="top"><b>One source of truth</b><br><sub>The host's disk is the project. The guest is a FUSE mount with a cache, not a second copy. The host tells the guest what changed.</sub></td>
+<td width="25%" valign="top"><b>One source of truth</b><br><sub>The host's disk is the project. A guest is a FUSE mount with a cache, not a second copy, and the host tells it what changed.</sub></td>
 <td width="25%" valign="top"><b>Gitignore is exact</b><br><sub>Ignored paths never leave the machine that made them. <code>target/</code> on the guest is a Linux build; <code>target/</code> on the Mac is a macOS build.</sub></td>
 <td width="25%" valign="top"><b>Merge or refuse</b><br><sub>Non-overlapping edits merge. Overlapping ones refuse the later edit. No <code>.orig</code>, <code>.bak</code> or conflict-marker files, ever.</sub></td>
-<td width="25%" valign="top"><b>Encrypted and paired</b><br><sub>Noise handshake, a short code you compare once, then pinned keys. A paired guest can touch only the synced project.</sub></td>
+<td width="25%" valign="top"><b>Encrypted and pinned</b><br><sub>Noise handshake, then pinned keys. On a LAN you compare a short code once. A guest can touch only the synced project.</sub></td>
 </tr>
 </table>
 
@@ -63,7 +64,7 @@ in a directory you cannot write, is left alone with a message.
 **From source**
 
 ```sh
-cargo install --git https://github.com/Seggys116/proj
+cargo install --git https://github.com/CoreTools-Org/proj
 ```
 
 A Linux guest needs `fuse3` (`fusermount3`). On Debian or Ubuntu: `sudo apt install fuse3`.
@@ -72,65 +73,163 @@ A macOS guest is experimental and has not been verified against a real macFUSE m
 later (https://macfuse.github.io) and one of two backends, tried in this order: the FSKit extension, which needs macOS
 15.4 or later and must be enabled in System Settings > General > Login Items & Extensions > File System Extensions, or
 the kernel extension, which must be allowed in System Settings > Privacy & Security (Reduced Security on Apple
-silicon). `proj join` loads macFUSE's `libfuse3` at run time and prints what is missing if it cannot.
+silicon). `mount.macos_backend` in the config file forces one of them. A Mac that only runs `proj host` needs none of
+this.
 
 Run `proj doctor` on each machine to check the setup; it prints a fix for anything missing.
 
 ## Use
 
-On the Mac, in the project:
+On the machine that has the project, for example a Mac:
 
 ```sh
 proj host
 ```
 
-On the Linux machine:
+On the machine that should mount it, for example a Linux box:
 
 ```sh
 proj join
 ```
 
-The guest lists the hosts it finds on the network (Bonjour). Pick one and press Enter. Both screens show the same
-short code. Check that they match, press `a` on the host and `y` on the guest, and the project is mounted.
+The guest lists the hosts it finds on the network (mDNS). Pick one and press Enter. Both screens show the same
+short code. Check that they match, press `a` on the host and `y` on the guest, and the project is mounted at
+`./<project>`.
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/pairing.svg" alt="Joining takes three steps: the host waits, the guest joins, both compare a code and the host accepts" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/pairing.svg" alt="Joining takes four steps: the host waits, the guest joins, both compare a code and the host accepts, and the keys are pinned" width="880"></p>
 
 The code is only asked for once. After that the two machines recognise each other by key, so `proj join` mounts
-straight away. Across a VPN or when mDNS is blocked, use `proj join --connect HOST:47474`. Without a terminal,
-`--no-tui` prints one status line per event and takes commands on stdin, which is what scripts and agents use.
+straight away. Across a VPN or when mDNS is blocked, use `proj join --connect HOST:47474` (and `proj host
+--no-mdns`). `proj trust add` and `proj key show` set up keys by hand, without a code, for CI.
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/tui-host-pairing.svg" alt="The host screen showing a pairing request with a large verification code and a countdown" width="760"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-pairing.svg" alt="The host screen with a pairing request: the guest name, a large verification code and a countdown" width="720"></p>
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/tui-guest-live.svg" alt="The guest screen showing a live session with link latency, cache and edit counters" width="760"></p>
+Once paired, both sides open on the Sync view: counters for files, bytes, fetches, commits, merges and refusals, the
+peers with their path and round trip, and a ledger of every change and who made it. Select a row and press Enter to
+see a diff of that change. A guest diffs the version before the change against the one after it; the host keeps no
+history, so it compares the working tree against git HEAD and labels it that way.
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/tui-guest-diff.svg" alt="The guest screen with the activity list and a diff of a host edit opened from it" width="760"></p>
+<table>
+<tr>
+<td width="50%"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-sync.svg" alt="The Sync view of a host with one live guest, counters and a ledger that includes a merged and a refused edit"></td>
+<td width="50%"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-guest.svg" alt="The Sync view of a Linux guest that has mounted the project"></td>
+</tr>
+</table>
 
-The screens above are captures of a macOS host and a Linux guest running against each other. The interface animates
-only while something is changing and stops all timers when the terminal loses focus, so an idle `proj` costs nothing.
+The screens are captures of a macOS host and a Linux guest running against each other, using a throwaway project. The
+interface animates only while something is changing and stops all timers when the terminal loses focus, so an idle
+`proj` costs nothing.
 
-Both screens list recent changes in an Activity panel. Select a row with the arrow keys or the mouse and press Enter,
-or click it again, to see a diff of that change. A guest diffs the version before the change against the one after it; the host, which
-keeps no history, compares the working tree against git HEAD and labels it that way.
+**Scripting.** Without a terminal, or with `--no-tui`, `host` and `join` print one record per line and take commands
+on stdin (`accept`, `confirm yes`, `join N`, `status`, `quit`), which is what scripts and agents use. `--json` makes
+`whoami`, `machines`, `projects`, `cache token`, `config list`, `links`, `doctor`, `status` and `bench` print JSON and
+nothing else. `proj skills install` teaches Claude Code and Codex how to drive all of it. Exit codes are listed in
+[docs/configuration.md](docs/configuration.md#exit-codes).
+
+## proj Cloud
+
+With a paid plan, proj Cloud works when the machines are not on one network, or when nobody's laptop should have to
+stay awake. Free LAN `proj host` and `proj join` work as before and never contact proj Cloud.
+
+```sh
+proj login                              # device code: prints a code and a link, registers this machine
+proj cloud push orbit                   # create a cloud project and upload the tree, honouring .gitignore
+proj join --cloud orbit ./orbit         # mount it from any machine
+```
+
+- **Cloud projects.** The files live on proj Cloud, which runs the host engine itself. A mount lists the tree at once
+  and fetches file contents the first time they are read. Compare-and-set, merge and ignore rules are the ones a LAN
+  host applies. `proj share orbit EMAIL --role editor` (or `viewer`, which is read-only) gives someone else access.
+- **Relay projects.** `proj cloud create orbit --relay`, then `proj host --cloud orbit` hosts the project from one of
+  your machines, and guests run `proj join --cloud orbit`. proj Cloud only relays: the Noise session is end to end
+  between the host and each guest. When the network allows, the pair upgrades to a direct QUIC path, authenticated with
+  a P-384 certificate whose hash was exchanged over the signalling channel, and falls back to the relay without
+  dropping the session.
+- **Git in shared projects.** A guest cannot write `.git` on a LAN host. On cloud projects, one editor session at a
+  time holds a git claim and may change `.git`; it frees itself after 30 seconds without a change by default, or
+  when you press `g`. A guard refuses hooks, config keys outside an allowlist, and gitlink files that point outside a `.git`
+  tree, because git would run them on every member's machine.
+- **Directory links.** `proj link`, `proj unlink` and `proj links` record which cloud project a directory belongs to;
+  `cloud push`, `host --cloud` and `join --cloud` record it themselves.
+
+`proj machines` lists and revokes the machines on your account, and `proj logout` revokes this one. For local
+development, `proj config set server http://localhost:3000` points `proj login` at a dev stack. Every command is in
+[docs/configuration.md](docs/configuration.md#cloud-commands).
+
+## The console
+
+Run `proj` in a project, or anywhere for the home screen, and a full-screen console opens with six views. `proj host`
+and `proj join` open the same console on the Sync view. Keys `1` to `6` switch views, `?` opens the keyboard sheet for
+the current view, and `q` quits.
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-home.svg" alt="The home screen with the proj mark, a sign-in prompt and the list of recent projects"><br><b>Home and Overview.</b> Home offers sign-in and your recent projects. Inside a project, Overview shows sync, git, builds and cloud state on one page.</td>
+<td width="50%" valign="top"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-git.svg" alt="The Git workbench with staged, unstaged and untracked files and the diff of the selected file"><br><b>Git.</b> A workbench: stage hunks or single lines, commit, pull, push, branches, stash, log, and GitHub pull requests, issues, workflow runs, releases and review threads through the <code>gh</code> CLI or a token.</td>
+</tr>
+<tr>
+<td width="50%" valign="top"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-builds.svg" alt="The Builds view with three make tasks, their run times and the log of the selected task"><br><b>Builds.</b> Tasks found in the project (Cargo, package.json scripts, make targets, Gradle, Go, Bazel), run with the build cache wired in, with history and a live log.</td>
+<td width="50%" valign="top"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-help.svg" alt="The Help view showing the Sync keyboard sheet with each key drawn as a keycap"><br><b>Help.</b> A keycap sheet for every view, generated from the code that handles the keys, and the settings of the config file. Account, Sync and the rest are one key away.</td>
+</tr>
+</table>
+
+Account lists your projects, machines, invites, build cache tokens and plan, and lets you share, host, mount, revoke
+and purge. `proj dash` opens the console on the dashboard; with `--no-tui` it prints one JSON document instead.
+
+## Builds and build cache
+
+`proj run CMD...` runs a command with proj Cloud's build cache wired in through environment variables. Nothing tracked
+is edited, and only tools whose marker files exist in the current directory are enabled:
+
+| Marker | Cache |
+|---|---|
+| `Cargo.toml` | sccache |
+| `CMakeLists.txt`, `meson.build`, `configure.ac`, or a `Makefile` with C-family sources | sccache or ccache, including plain make |
+| `go.mod` | Go `GOCACHEPROG` through `proj gocache` |
+| `build.gradle(.kts)`, `settings.gradle(.kts)` | Gradle HTTP build cache |
+| `pom.xml` | Maven build cache (needs the Maven build-cache extension) |
+| `WORKSPACE`, `MODULE.bazel`, `.bazelversion` | Bazel remote cache |
+| `turbo.json`, `nx.json` | Turborepo, Nx |
+
+Cache keys are kept free of machine paths, so a second checkout or machine hits what the first one built. Without the
+`cache` plan, or when signed out, the command runs plainly after one notice. A `.proj` file in the project root
+overrides detection per project, `proj shell` or `proj run -- zsh` starts a session shell where cargo, go, npm and the
+other build tools go through the cache on their own, and `eval "$(proj env)"` does the same for direnv.
+
+When frust is installed (`fcargo` on your `PATH`), `proj run` and the Builds view use `fcargo` and
+`fclippy` instead of cargo and clippy, with the same arguments and exit codes. `FRUST_BYPASS=1`, or
+`build.prefer_frust = false`, turns that off.
+
+## Config, skills and the RAM cache
+
+- `proj config` edits `~/.config/proj/config.toml`: the cloud `server`, cache sizes, the macOS mount backend, terminal
+  motion and theme, a daily update hint and build cache defaults. A flag beats the project's `.proj`, which beats the
+  file, which beats the built-in default; `proj config list` shows where each value comes from.
+- `proj skills install` writes a short guide for Claude Code (`~/.claude/skills/proj`) and Codex or other agents
+  (`~/.agents/skills/proj`) covering the line protocol, cloud, `proj run` and the exit codes.
+- `proj join --ram[=SIZE]` keeps a RAM tier in front of the guest's disk blob cache: identical files share one
+  copy, and it shrinks under memory pressure. `cache.ram` and `.proj` turn it on by default.
 
 ## How it works
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/flow.svg" alt="The host watches the disk and keeps an index; the guest mounts it over FUSE with an in-memory tree, a blob cache and a local overlay; metadata, reads and writes travel over one encrypted link" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/flow.svg" alt="The host watches the disk and keeps an index; the guest mounts it over FUSE with an in-memory tree, a blob cache and a local overlay; one Noise session travels over the LAN, a relay through proj Cloud, or a direct QUIC path" width="880"></p>
 
 The host runs one file-system watcher on the project root (FSEvents on macOS, inotify on Linux) and keeps an index of
-every synced file. The guest receives that index when it joins, so `stat`, `readdir` and `git status` are answered
-from memory without a network round trip. File contents are fetched on first read, checked against their hash and
-kept in an on-disk cache. When a file changes on the host, the host pushes an invalidation, and the guest drops the
-stale data and raises the matching inotify event. Paths that gitignore excludes live in a plain directory on the
-guest's own disk and never cross the link. Neither the cache nor that directory outlives the session: quitting the
-guest unmounts and then deletes both, so every join starts from a fresh snapshot of the host and a file the host
-deleted on purpose can never come back. Pairing is not affected.
+every synced file. It indexes by stat keys alone and hashes file contents lazily in the background. The guest receives
+that index when it joins, so `stat`, `readdir` and `git status` are answered from memory without a network round trip.
+File contents are fetched on first read, checked against their hash and kept in an on-disk cache. When a file changes
+on the host, the host pushes an invalidation, and the guest drops the stale data and raises the matching inotify
+event. Paths that gitignore excludes live in a plain directory on the guest's own disk and never cross the link.
+Neither the cache nor that directory outlives the session: quitting the guest unmounts and then deletes both, so every
+join starts from a fresh snapshot of the host and a file the host deleted on purpose can never come back. Pairing is
+not affected.
 
-`.git` is read-only on the guest: you can run `git log`, `git diff` and `git status` there, but only the host changes
-history. `git status` on the guest is fast with no extra git settings.
+`.git` is read-only on the guest of a LAN host: you can run `git log`, `git diff` and `git status` there, but only the
+host changes history. `git status` on the guest is fast with no extra git settings.
 
 ## Conflicts
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/merge.svg" alt="Both sides edit a file: non-overlapping hunks merge cleanly, overlapping hunks refuse the later edit with ECANCELED and leave no extra files" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/merge.svg" alt="Both sides edit a file: non-overlapping hunks merge cleanly, overlapping hunks refuse the later edit with ECANCELED and leave no extra files" width="880"></p>
 
 Every write is a compare-and-swap against the version the writer started from. If the file moved on, the guest
 fetches the new version, runs a three-way merge, and tries again. If the merge is clean, both edits land. If it is
@@ -139,24 +238,25 @@ nothing else is written anywhere. Editors that save through a temporary file and
 
 ## Speed
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/speed.svg" alt="Medians of three runs on a hosted runner: find, git status and rg through the mount compared with native, first run and repeat, then latency for edits, writes, saves and joining, and throughput for bulk changes and a 512 MiB file" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/speed.svg" alt="Medians of three runs on a hosted runner: find, git status and rg through the mount compared with native, first run and repeat, then latency for edits, writes, saves and joining, and throughput for bulk changes and a 512 MiB file" width="880"></p>
 
 Measured end to end by the `bench` workflow (`scripts/bench-e2e.sh`): a real host and a real FUSE guest in one container on a GitHub-hosted runner, over loopback, on a checkout of 15,959 files (the source of proj's own dependencies). Medians of three runs, with the fastest and slowest shown as whiskers. "Native" is the same command run directly on the host's directory. Every join starts with an empty cache, so "first run" is what a new session sees and "repeat" is a repeat inside the same session.
 
 The runner is a small shared machine and the host, the guest and the background hasher all run on its few cores, so the first-run numbers swing from run to run (the first `find` took between 1,189 and 1,733 ms). Real networks add their round-trip time to the first reads of uncached files. Writing a large file to the host is the slowest path here, at about 51 MiB/s against about 960 MiB/s for reading one.
 
-A 30,000-file write storm inside an ignored `target/` directory costs the host 0 ms of CPU on Linux. On macOS the host uses a single FSEvents stream on the project root with the usual build directories excluded; with a project open, `fseventsd` uses about the same CPU as it would without proj. `proj bench` runs the micro-benchmarks.
+A 30,000-file write storm inside an ignored `target/` directory costs the host 0 ms of CPU on Linux. On macOS the host uses a single FSEvents stream on the project root with the usual build directories excluded; with a project open, `fseventsd` uses about the same CPU as it would without proj. `proj bench` runs the micro-benchmarks. These numbers are for the LAN path over loopback; cloud and relay paths add the network between the machines.
 
 ## Security
 
-<p align="center"><img src="https://raw.githubusercontent.com/Seggys116/proj/main/.github/assets/security.svg" alt="Layers of protection: Noise pairing, pinned keys, confinement to the project root, gitignored files stay home, read-only .git, bounded parsing" width="880"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/security.svg" alt="Six layers of protection: Noise pairing, pinned keys, confinement to the project root, gitignored files stay home, a guarded .git, bounded parsing" width="880"></p>
 
-Connections use the Noise protocol (X25519, ChaCha20-Poly1305, BLAKE2s). First contact is a Noise XX handshake
-that you confirm by comparing a short code on both screens; later connections use the pinned keys. A paired guest can
+Connections use the Noise protocol (X25519, ChaCha20-Poly1305, BLAKE2s). First contact on a LAN is a Noise XX
+handshake that you confirm by comparing a short code on both screens; later connections use the pinned keys. Cloud
+projects pin the project's server key, and relay projects pin the host machine's registered key. A paired guest can
 read and write the synced project and nothing else: paths are opened relative to the project root without following
-symlinks, gitignored files are never served, `.git` is read-only, and every length in the protocol is bounded before
-anything is allocated. A guest cannot widen what is synced by editing a `.gitignore`. Details and the threat model are
-in [SECURITY.md](SECURITY.md). Report problems privately through GitHub security advisories.
+symlinks, gitignored files are never served, `.git` is read-only or claim-guarded, and every length in the protocol is
+bounded before anything is allocated. A guest cannot widen what is synced by editing a `.gitignore`. Details and the
+threat model are in [SECURITY.md](SECURITY.md). Report problems privately through GitHub security advisories.
 
 ## Limits
 
@@ -174,6 +274,8 @@ in [SECURITY.md](SECURITY.md). Report problems privately through GitHub security
 - Nothing is kept between guest sessions. Quitting deletes the blob cache and the ignored-path overlay (build
   outputs, `node_modules`, virtual environments), so the next join downloads the project again and rebuilds them. A
   guest that was killed or lost power is cleaned up the next time it joins that host.
+- Cloud projects, relay hosting and the build cache need an active paid plan; without one, sign-in, `whoami` and machine
+  management still work. Direct QUIC paths gather IPv4 candidates only.
 
 ## Docs
 
@@ -181,10 +283,4 @@ in [SECURITY.md](SECURITY.md). Report problems privately through GitHub security
 
 <br>
 
-<p align="center"><sub>MIT licensed &middot; &copy; 2026 Zak Noble-Clarke</sub></p>
-
-<div align="center">
-
-<a href="https://www.buymeacoffee.com/seggy116"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-violet.png" alt="Buy me a coffee" height="50" /></a>
-
-</div>
+<p align="center"><sub>MIT licensed &middot; &copy; 2026 Zak Noble-Clarke &middot; <a href="https://proj.sh">proj.sh</a> &middot; <a href="https://www.buymeacoffee.com/seggy116">Buy me a coffee</a></sub></p>

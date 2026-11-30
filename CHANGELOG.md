@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+* proj Cloud. `proj login` signs in with a device code and registers the machine; `proj cloud push NAME` uploads a tree
+  and `proj join --cloud NAME` mounts it, with file contents fetched on first read. `proj cloud create NAME --relay`
+  and `proj host --cloud NAME` host a project from your own machine through a relay that only passes Noise
+  ciphertext, and the pair upgrades to a direct QUIC path pinned to a P-384 certificate when the network allows.
+  `proj share`, `unshare`, `machines`, `projects`, `logout`, `whoami` and `cache token` manage access. Free LAN
+  `host` and `join` never contact proj Cloud.
+* Git claim and guard for cloud projects: one editor session at a time may write `.git`, and hooks, config keys off an
+  allowlist and gitlinks that point outside a `.git` tree are refused. Without the claim `.git` stays read-only to
+  guests.
+* A full-screen console replaces the host and guest screens. `proj` opens it in a project or on Home, and `proj host`,
+  `proj join` and `proj dash` open it too. It has Home or Overview, Sync (counters, peers with their path, a ledger and
+  diffs), Git (a workbench with GitHub pull requests, issues, runs, releases and review threads), Builds, Account and
+  a Help view with a keycap sheet per view. `--no-tui` and the line protocol are unchanged.
+* `proj run`, `proj shell` and `proj env` wire the build cache into sccache, ccache, Go (`proj gocache`), Gradle, Maven,
+  Bazel, Turborepo, Nx and plain make through environment variables, with per-project overrides in `.proj`. Session
+  shells (`proj run -- zsh`) route cargo, go, npm and other build tools through it without touching rc files. When
+  frust is installed, rust tools run through `fcargo` and its siblings.
+* `proj join --ram[=SIZE]` adds a RAM tier in front of the disk blob cache.
+* `proj config` edits the central file `~/.config/proj/config.toml`; `proj skills install` installs the proj skill for
+  Claude Code and Codex; `proj link`, `proj unlink` and `proj links` manage directory links; `--json` is supported by
+  `whoami`, `machines`, `projects`, `cache token`, `config list`, `links`, `doctor`, `status` and `bench`.
+* The repository is now github.com/CoreTools-Org/proj, and `install.sh` downloads releases from there.
 * csync is now proj (proj.sh). The binary and crate are `proj`, the environment variables start with `PROJ_`, the
   configuration, state and cache directories are named `proj`, the mDNS service is `_proj._tcp.local.`, the
   handshake and reserved temporary files (`.proj~...`) use the new name, and release archives are `proj-<target>.tar.gz`.

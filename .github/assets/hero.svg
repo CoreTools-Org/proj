@@ -1,76 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 300" width="960" height="300" role="img" aria-labelledby="t d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
-<title id="t">proj: one tree, two machines</title>
-<desc id="d">A Mac host, the source of truth, on the left and a Linux guest on the right, joined by an encrypted link. File changes travel both ways along the link. A pairing code chip reads 7KQ4 M2XD. The guest sees the project as a FUSE mount, so two coding agents can work on one tree at once.</desc>
-<defs>
-<linearGradient id="g" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#2dd4bf"/><stop offset="1" stop-color="#a78bfa"/></linearGradient>
-</defs>
-<style>.s{display:none}@media (prefers-reduced-motion: reduce){.m{display:none}.s{display:inline}.h{opacity:.14!important}.c{opacity:1!important}}</style>
-<rect width="960" height="300" rx="18" fill="#0d1117"/>
-<rect x="1" y="1" width="958" height="298" rx="17" fill="none" stroke="#30363d" stroke-width="2"/>
-<g shape-rendering="crispEdges">
-<rect x="40" y="36" width="4" height="4" fill="#8b949e" opacity="0.25"/>
-<rect x="312" y="52" width="4" height="4" fill="#8b949e" opacity="0.2"/>
-<rect x="640" y="40" width="4" height="4" fill="#8b949e" opacity="0.2"/>
-<rect x="916" y="252" width="4" height="4" fill="#8b949e" opacity="0.25"/>
-<rect x="352" y="252" width="4" height="4" fill="#8b949e" opacity="0.2"/>
-<rect x="600" y="268" width="4" height="4" fill="#8b949e" opacity="0.2"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 300" width="960" height="300" role="img" aria-labelledby="t d">
+<title id="t">proj: one working tree on every machine</title>
+<desc id="d">The proj logo and tagline on the left. On the right, a host and a guest joined by a direct LAN link, and both joined to proj Cloud by relay links. Every path carries the same Noise session.</desc>
+<style>
+.s{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.n{fill:#0e0f11;stroke:#2a2b2f}
+</style>
+<rect x=".5" y=".5" width="959" height="299" rx="12" fill="#08090a" stroke="#2a2b2f"/>
+<g transform="translate(41 37) scale(1.5)"><rect x="12" y="12" width="24" height="24" rx="6" fill="#f1f0ed"/><rect x="28" y="28" width="24" height="24" rx="6" fill="none" stroke="#f1f0ed" stroke-width="4"/></g>
+<text class="s" x="142" y="106" font-size="58" font-weight="700" fill="#f1f0ed">proj</text>
+<text class="s" x="56" y="166" font-size="24" font-weight="600" fill="#f1f0ed">One working tree on every machine.</text>
+<text class="s" x="56" y="198" font-size="15" fill="#b4b4b8">Mount a project from a Mac, a Linux machine or proj Cloud.</text>
+<text class="s" x="56" y="220" font-size="15" fill="#b4b4b8">Edits show up on the other side in milliseconds.</text>
+<text class="m" x="56" y="266" font-size="13" fill="#8a8a90">encrypted  /  gitignore exact  /  merge or refuse</text>
+<g fill="none" stroke-width="1.5">
+<path d="M587 184V140H688V96M853 184V140H752V96" stroke="#8a8a90" stroke-dasharray="5 4"/>
+<path d="M662 220H778" stroke="#3ddc84" stroke-width="2"/>
 </g>
-
-<text x="480" y="76" text-anchor="middle" font-size="44" font-weight="700" fill="url(#g)">proj</text>
-<text x="480" y="104" text-anchor="middle" font-size="15" fill="#c9d1d9">one tree, two machines</text>
-
-<g shape-rendering="crispEdges">
-<rect x="64" y="58" width="212" height="140" fill="#161b22" stroke="#30363d" stroke-width="4"/>
-<rect x="66" y="60" width="208" height="20" fill="#21262d"/>
-<rect x="76" y="66" width="8" height="8" fill="#ff7b72"/>
-<rect x="90" y="66" width="8" height="8" fill="#d29922"/>
-<rect x="104" y="66" width="8" height="8" fill="#3fb950"/>
-<rect x="150" y="198" width="40" height="14" fill="#30363d"/>
-<rect x="122" y="212" width="96" height="6" fill="#30363d"/>
-<rect class="h" x="78" y="146" width="184" height="18" fill="#2dd4bf" opacity="0.12"><animate attributeName="opacity" values="0.06;0.22;0.06" dur="3s" repeatCount="indefinite"/></rect>
-</g>
-<text x="190" y="74" text-anchor="middle" font-size="11" fill="#8b949e">~/proj</text>
-<text font-size="12" fill="#c9d1d9"><tspan x="82" y="102">src/</tspan><tspan x="98" y="120" fill="#8b949e">main.rs</tspan><tspan x="98" y="138" fill="#8b949e">net.rs</tspan><tspan x="98" y="159" fill="#2dd4bf">sync.rs</tspan><tspan x="82" y="184" fill="#8b949e">Cargo.toml</tspan></text>
-<text x="258" y="159" text-anchor="end" font-size="11" fill="#2dd4bf">edited</text>
-<text x="170" y="246" text-anchor="middle" font-size="14" font-weight="700" fill="#c9d1d9">host</text>
-<text x="170" y="266" text-anchor="middle" font-size="12" fill="#8b949e">macOS, source of truth</text>
-
-<g shape-rendering="crispEdges">
-<rect x="684" y="58" width="212" height="140" fill="#161b22" stroke="#30363d" stroke-width="4"/>
-<rect x="686" y="60" width="208" height="20" fill="#21262d"/>
-<rect x="696" y="66" width="8" height="8" fill="#30363d"/>
-<rect x="710" y="66" width="8" height="8" fill="#30363d"/>
-<rect x="724" y="66" width="8" height="8" fill="#30363d"/>
-<rect x="770" y="198" width="40" height="14" fill="#30363d"/>
-<rect x="742" y="212" width="96" height="6" fill="#30363d"/>
-<rect class="c" x="716" y="175" width="8" height="14" fill="#a78bfa"><animate attributeName="opacity" values="1;1;0.15;0.15" keyTimes="0;0.5;0.55;1" dur="1.6s" calcMode="discrete" repeatCount="indefinite"/></rect>
-</g>
-<text x="810" y="74" text-anchor="middle" font-size="11" fill="#8b949e">guest:~/proj (fuse)</text>
-<text font-size="12" fill="#c9d1d9"><tspan x="700" y="102">$ cargo test</tspan><tspan x="716" y="120" fill="#8b949e">Compiling proj</tspan><tspan x="716" y="138" fill="#3fb950">test result: ok</tspan><tspan x="700" y="159" fill="#c9d1d9">$ vim src/sync.rs</tspan><tspan x="700" y="186">$ </tspan></text>
-<text x="790" y="246" text-anchor="middle" font-size="14" font-weight="700" fill="#c9d1d9">guest</text>
-<text x="790" y="266" text-anchor="middle" font-size="12" fill="#8b949e">Linux, FUSE mount</text>
-
-<g shape-rendering="crispEdges">
-<rect x="280" y="143" width="400" height="2" fill="#30363d"/>
-<rect x="280" y="163" width="400" height="2" fill="#30363d"/>
-</g>
-<g class="m" shape-rendering="crispEdges">
-<rect x="284" y="140" width="8" height="8" fill="#2dd4bf"><animateTransform attributeName="transform" type="translate" values="0 0;380 0" dur="3.6s" begin="0s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.08;0.92;1" dur="3.6s" begin="0s" repeatCount="indefinite"/></rect>
-<rect x="284" y="140" width="8" height="8" fill="#2dd4bf"><animateTransform attributeName="transform" type="translate" values="0 0;380 0" dur="3.6s" begin="-1.2s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.08;0.92;1" dur="3.6s" begin="-1.2s" repeatCount="indefinite"/></rect>
-<rect x="284" y="140" width="8" height="8" fill="#2dd4bf"><animateTransform attributeName="transform" type="translate" values="0 0;380 0" dur="3.6s" begin="-2.4s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.08;0.92;1" dur="3.6s" begin="-2.4s" repeatCount="indefinite"/></rect>
-<rect x="664" y="160" width="8" height="8" fill="#a78bfa"><animateTransform attributeName="transform" type="translate" values="0 0;-380 0" dur="4.2s" begin="-0.6s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.08;0.92;1" dur="4.2s" begin="-0.6s" repeatCount="indefinite"/></rect>
-<rect x="664" y="160" width="8" height="8" fill="#a78bfa"><animateTransform attributeName="transform" type="translate" values="0 0;-380 0" dur="4.2s" begin="-2.7s" repeatCount="indefinite"/><animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.08;0.92;1" dur="4.2s" begin="-2.7s" repeatCount="indefinite"/></rect>
-</g>
-<g class="s" shape-rendering="crispEdges">
-<rect x="380" y="140" width="8" height="8" fill="#2dd4bf"/>
-<rect x="540" y="140" width="8" height="8" fill="#2dd4bf"/>
-<rect x="460" y="160" width="8" height="8" fill="#a78bfa"/>
-</g>
-<text x="480" y="132" text-anchor="middle" font-size="11" fill="#8b949e">noise-encrypted link</text>
-
-<g shape-rendering="crispEdges">
-<rect x="392" y="190" width="176" height="34" fill="#161b22" stroke="url(#g)" stroke-width="2"/>
-</g>
-<text x="480" y="212" text-anchor="middle" font-size="13"><tspan fill="#8b949e">code</tspan><tspan dx="8" fill="#c9d1d9" font-weight="700">7KQ4 M2XD</tspan></text>
-<text x="480" y="246" text-anchor="middle" font-size="11" fill="#8b949e">same code on both screens</text>
+<rect class="n" x="620" y="40" width="200" height="56" rx="8"/>
+<text class="s" x="720" y="64" text-anchor="middle" font-size="15" font-weight="700" fill="#f1f0ed">proj Cloud</text>
+<text class="s" x="720" y="83" text-anchor="middle" font-size="12" fill="#8a8a90">relay and hosted projects</text>
+<rect class="n" x="512" y="184" width="150" height="72" rx="8"/>
+<rect class="n" x="778" y="184" width="150" height="72" rx="8"/>
+<circle cx="530" cy="204" r="4" fill="#3ddc84"/><circle cx="796" cy="204" r="4" fill="#3ddc84"/>
+<text class="s" x="542" y="208" font-size="15" font-weight="700" fill="#f1f0ed">Host</text>
+<text class="s" x="808" y="208" font-size="15" font-weight="700" fill="#f1f0ed">Guest</text>
+<text class="s" x="530" y="228" font-size="12" fill="#b4b4b8">real files on disk</text>
+<text class="s" x="796" y="228" font-size="12" fill="#b4b4b8">FUSE mount</text>
+<text class="s" x="530" y="245" font-size="12" fill="#8a8a90">macOS or Linux</text>
+<text class="s" x="796" y="245" font-size="12" fill="#8a8a90">Linux or macOS</text>
+<text class="m" x="720" y="212" text-anchor="middle" font-size="12" fill="#3ddc84">LAN</text>
+<text class="m" x="720" y="238" text-anchor="middle" font-size="12" fill="#8a8a90">direct</text>
+<text class="m" x="640" y="132" text-anchor="middle" font-size="12" fill="#8a8a90">relay</text>
+<text class="m" x="800" y="132" text-anchor="middle" font-size="12" fill="#8a8a90">relay</text>
+<text class="s" x="720" y="282" text-anchor="middle" font-size="12" fill="#8a8a90">one Noise session, whichever path carries it</text>
 </svg>

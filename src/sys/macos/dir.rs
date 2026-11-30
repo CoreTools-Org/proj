@@ -34,6 +34,13 @@ fn rd_i64(b: &[u8], off: usize) -> i64 {
 
 pub fn read_dir_plus(dir: BorrowedFd<'_>, out: &mut Vec<DirEntryPlus>) -> io::Result<()> {
     rustix::fs::seek(dir, rustix::fs::SeekFrom::Start(0))?;
+    read_dir_plus_current(dir, out)
+}
+
+pub(crate) fn read_dir_plus_current(
+    dir: BorrowedFd<'_>,
+    out: &mut Vec<DirEntryPlus>,
+) -> io::Result<()> {
     let mut al = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -54,7 +61,7 @@ pub fn read_dir_plus(dir: BorrowedFd<'_>, out: &mut Vec<DirEntryPlus>) -> io::Re
     BUF.with_borrow_mut(|words| {
         let cap = words.len() * 8;
         loop {
-            // SAFETY: al is a valid attrlist, the buffer is cap writable bytes owned by this thread, dir is open.
+            // safety: al is a valid attrlist, the buffer is cap writable bytes owned by this thread, dir is open.
             let n = unsafe {
                 libc::getattrlistbulk(
                     dir.as_raw_fd(),
@@ -74,7 +81,7 @@ pub fn read_dir_plus(dir: BorrowedFd<'_>, out: &mut Vec<DirEntryPlus>) -> io::Re
             if n == 0 {
                 return Ok(());
             }
-            // SAFETY: the u64 buffer is initialised and viewing it as bytes is always valid.
+            // safety: the u64 buffer is initialised and viewing it as bytes is always valid.
             let bytes: &[u8] =
                 unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), cap) };
             let mut off = 0usize;
@@ -115,7 +122,7 @@ pub fn stored_name_at(dir: BorrowedFd<'_>, name: &str) -> io::Result<Vec<u8>> {
     };
     let mut buf = [0u64; 136];
     let cap = std::mem::size_of_val(&buf);
-    // SAFETY: al is a valid attrlist, buf is cap writable bytes, c is nul terminated and dir is open.
+    // safety: al is a valid attrlist, buf is cap writable bytes, c is nul terminated and dir is open.
     let r = unsafe {
         libc::getattrlistat(
             dir.as_raw_fd(),
@@ -129,7 +136,7 @@ pub fn stored_name_at(dir: BorrowedFd<'_>, name: &str) -> io::Result<Vec<u8>> {
     if r != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the u64 buffer is initialised and viewing it as bytes is always valid.
+    // safety: the u64 buffer is initialised and viewing it as bytes is always valid.
     let b: &[u8] = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), cap) };
     let len = (rd_u32(b, 0) as usize).min(cap);
     let off = 4i64 + i64::from(rd_u32(b, 4) as i32);
@@ -141,8 +148,7 @@ pub fn stored_name_at(dir: BorrowedFd<'_>, name: &str) -> io::Result<Vec<u8>> {
     Ok(raw.split(|&x| x == 0).next().unwrap_or_default().to_vec())
 }
 
-// fixed layout under fsopt_pack_inval_attrs: every requested attribute is present, in bit order,
-// except that the kernel packs attr_cmn_error directly after the returned-attributes set
+// under fsopt_pack_inval_attrs every attribute is present in bit order, but attr_cmn_error comes right after the returned set
 fn parse(e: &[u8]) -> Option<DirEntryPlus> {
     let returned_cmn = rd_u32(e, 4);
     if returned_cmn & libc::ATTR_CMN_NAME == 0 || rd_u32(e, 24) != 0 {
@@ -226,7 +232,7 @@ mod tests {
             fn getiopolicy_np(iotype: libc::c_int, scope: libc::c_int) -> libc::c_int;
         }
         crate::sys::keep_dataless();
-        // SAFETY: plain int arguments; the call only reads this process's policy.
+        // safety: plain int arguments; the call only reads this process's policy.
         assert_eq!(unsafe { getiopolicy_np(3, 0) }, 1);
     }
 

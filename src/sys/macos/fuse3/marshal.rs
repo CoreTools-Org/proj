@@ -122,7 +122,7 @@ pub(super) fn open_info(fh: FileHandle, flags: FopenFlags) -> FileInfo {
 }
 
 pub(super) fn zeroed_statfs() -> libc::statfs {
-    // SAFETY: statfs is plain integers and byte arrays, for which all zero bytes is a valid value.
+    // safety: statfs is plain integers and byte arrays, for which all zero bytes is a valid value.
     unsafe { std::mem::zeroed() }
 }
 

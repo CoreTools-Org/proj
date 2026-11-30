@@ -290,8 +290,7 @@ mod linux {
         r.err().and_then(|e| e.raw_os_error())
     }
 
-    // many guest atomic saves on shared names while the host rewrites them: nothing but ECANCELED may
-    // reach the guest, and once the host goes quiet saves land again instead of being refused against a stale view
+    // under host rewrites only ECANCELED may reach the guest; once the host is quiet saves land, not refused on a stale view
     fn contention(proj: &Path, mnt: &Path) {
         use std::sync::{
             Arc, Mutex,
@@ -611,8 +610,7 @@ mod linux {
         assert_no_strays(&proj);
         assert_no_strays(&mnt);
 
-        // an atomic save of a streamed body queued behind another upload: requests overtake bulk
-        // chunks on the link, yet the host must still see the temp before the rename that names it
+        // requests overtake bulk chunks on the link, yet the host must see the temp before the rename naming it
         for i in 0..4u8 {
             fs::write(mnt.join(format!("bulk{i}.bin")), vec![b'0' + i; 8 << 20]).unwrap();
             let body = vec![b'a' + i; 256 << 10];
@@ -638,8 +636,7 @@ mod linux {
             "an ignored directory reached the host"
         );
 
-        // .git is readable and read-only; its modes lack write bits, so default_permissions
-        // refuses a non-root writer with EACCES before proj's own EROFS check is reached
+        // .git modes lack write bits, so default_permissions gives a non-root writer EACCES before proj's EROFS check
         assert_eq!(
             read(&mnt.join(".git/HEAD")).as_deref(),
             Some("ref: refs/heads/main\n")
@@ -1143,12 +1140,12 @@ mod linux {
 
         impl Watch {
             pub fn new(dir: &Path) -> io::Result<Self> {
-                // SAFETY: inotify_init1 takes only flags and returns a new descriptor or -1.
+                // safety: inotify_init1 takes only flags and returns a new descriptor or -1.
                 let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
                 if fd < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // SAFETY: fd was just returned by inotify_init1 and nothing else owns it.
+                // safety: fd was just returned by inotify_init1 and nothing else owns it.
                 let owned = unsafe { OwnedFd::from_raw_fd(fd) };
                 let c = CString::new(dir.as_os_str().as_bytes())
                     .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -1158,7 +1155,7 @@ mod linux {
                     | libc::IN_MOVED_TO
                     | libc::IN_ATTRIB
                     | libc::IN_DELETE;
-                // SAFETY: c is a valid nul-terminated path and fd is an open inotify descriptor owned above.
+                // safety: c is a valid nul-terminated path and fd is an open inotify descriptor owned above.
                 let wd = unsafe { libc::inotify_add_watch(fd, c.as_ptr(), mask) };
                 if wd < 0 {
                     return Err(io::Error::last_os_error());

@@ -22,6 +22,7 @@ use super::write::{
     Attr, Flushed, Job, Landing, NoticeFn, OpenW, REFUSED, Refusal, RenameReq, Writer, dest_expect,
     node_expect,
 };
+use crate::host::gitguard::{self, Guard};
 use crate::ignore::rules::{Class, Rules};
 use crate::index::tree::StatKey;
 use crate::proto::{
@@ -29,6 +30,7 @@ use crate::proto::{
     Notice, NoticeKind, PathError, RelPath, Seq, TEXT_MAX, VerKey, Version,
 };
 use crate::sys;
+use crate::tui::GitUi;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
 use rustix::fs::{AtFlags, Mode, OFlags, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT};
@@ -67,6 +69,8 @@ const VIEW_MAX: u64 = 256 << 20;
 const EAGER_GIT_MAX: u64 = 64 << 10;
 const EAGER_TRIES: usize = 4;
 const VIEWS_MAX: usize = 64;
+// guard verdicts on .git files kept per version and path
+const VERDICTS_MAX: usize = 4096;
 #[cfg(target_os = "linux")]
 const WORKERS: usize = 8;
 #[cfg(target_os = "linux")]
@@ -120,8 +124,7 @@ fn hold_loop(core: &Core, rx: &Receiver<Held>) {
     }
 }
 
-// the thread behind closes, creates and attribute changes that did not wait for the host: runs until stopped, one
-// answer at a time
+// settles closes, creates and attribute changes that did not wait for the host, one answer at a time
 pub fn settle_loop(core: &Core, rx: &Receiver<Job>) {
     while let Ok(job) = rx.recv() {
         if !settle_job(core, job) {
@@ -204,6 +207,66 @@ impl Counters {
     }
 }
 
+// what this session knows of the host's git claim; a LAN host never announces it, so everything stays off
+#[derive(Default)]
+pub struct GitView {
+    // the host announced the claim and this session may edit
+    writable: AtomicBool,
+    state: Mutex<GitUi>,
+}
+
+impl GitView {
+    // the host's claim announcement: an editor may write .git and sees the claim; a viewer only reads it
+    pub fn announce(&self, editor: bool) {
+        self.writable.store(editor, SeqCst);
+        let mut s = lock(&self.state);
+        if editor && *s == GitUi::Off {
+            *s = GitUi::Free;
+        }
+    }
+
+    // a new link starts with no claim held and nobody known to hold it
+    pub fn relink(&self) {
+        let mut s = lock(&self.state);
+        if *s != GitUi::Off {
+            *s = GitUi::Free;
+        }
+    }
+
+    pub fn writable(&self) -> bool {
+        self.writable.load(SeqCst)
+    }
+
+    pub fn ui(&self) -> GitUi {
+        lock(&self.state).clone()
+    }
+
+    // the name of another session known to hold the claim
+    pub fn busy(&self) -> Option<String> {
+        match &*lock(&self.state) {
+            GitUi::Busy(who) => Some(who.clone()),
+            _ => None,
+        }
+    }
+
+    // takes the host's word on who holds the claim; true when what this session knows changed
+    pub fn apply(&self, n: &Notice) -> bool {
+        let next = match n.kind {
+            NoticeKind::GitHeld => GitUi::Held,
+            NoticeKind::GitReleased => GitUi::Free,
+            NoticeKind::GitClaimed if n.path.is_root() => GitUi::Busy("another session".to_owned()),
+            NoticeKind::GitClaimed => GitUi::Busy(n.path.as_str().to_owned()),
+            _ => return false,
+        };
+        let mut s = lock(&self.state);
+        if *s == GitUi::Off || *s == next {
+            return false;
+        }
+        *s = next;
+        true
+    }
+}
+
 // everything the fuse workers, the apply thread and the rules worker share
 pub struct Core {
     pub tree: Arc<RwLock<GTree>>,
@@ -211,6 +274,7 @@ pub struct Core {
     pub writer: Writer,
     pub prefetch: Prefetch,
     pub rules: RwLock<Rules>,
+    pub(crate) initial_rules: OnceLock<InitialRules>,
     pub inj: OnceLock<Arc<Injector>>,
     pub inval: OnceLock<Inval>,
     pub overlay: OwnedFd,
@@ -236,7 +300,10 @@ pub struct Core {
     // directory moves this guest sent and has not yet made in its tree; pushes after a reply wait for them
     pub dir_moves: Mutex<Vec<(RelPath, RelPath)>>,
     pub dir_moved: Condvar,
+    pub git: GitView,
 }
+
+pub(crate) type InitialRules = Box<dyn Fn(&Core) + Send + Sync>;
 
 // the turn on one node's staged copy, given back on drop
 pub struct StageTurn<'a> {
@@ -344,8 +411,7 @@ fn node_type(n: &GNode) -> FileType {
     }
 }
 
-// with writeback cache the kernel keeps its own i_size for a written file and ignores the server's,
-// so only the injected truncate (whose setattr reply the kernel always applies) restores the host length
+// writeback cache makes the kernel ignore the server's i_size; only the injected truncate restores the host length
 fn host_content_won(node: NodeId) -> Vec<Effect> {
     vec![
         Effect::InvalInode(node),
@@ -353,9 +419,7 @@ fn host_content_won(node: NodeId) -> Vec<Effect> {
     ]
 }
 
-// git replaces refs and packs by rename, and prune drops object directories, expecting each path to name
-// the newest entry at once; a cached dentry only does once the injector has caught up, so entries below
-// .git are looked up afresh
+// git expects renamed refs and packs to show at once, which a cached dentry only does after the injector catches up
 fn ttl_of(n: &GNode) -> Duration {
     match n.domain {
         GDomain::Local => LOCAL_TTL,
@@ -629,6 +693,12 @@ impl Core {
         self.rules.write().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn ready_rules(&self) {
+        if let Some(load) = self.initial_rules.get() {
+            load(self);
+        }
+    }
+
     // workers never wait on the apply thread; a full wake channel means a drain is already due
     fn drop_open(&self, id: NodeId) {
         let last = self.t().drop_open(id);
@@ -660,8 +730,7 @@ impl Core {
         (self.notice)(Notice { kind, path });
     }
 
-    // applies the outcome of a commit attempt to the node; refusals restore the host's metadata
-    // the host never echoes this guest's own rule edit back, so it narrows the guest's rules here, as on the host
+    // the host never echoes this guest's own rule edit back, so the guest's rules narrow here
     fn own_rule(&self, node: NodeId, v: Option<Version>) {
         let Some(v) = v.filter(|v| v.size <= TEXT_MAX as u64) else {
             return;
@@ -846,8 +915,7 @@ impl Core {
         }
     }
 
-    // the host's answer to an mk (mk) or setattr that was sent without waiting; on the settler thread, after the
-    // writer has queued it. a node whose slot moved on to another generation is not the one that was asked about
+    // a node whose slot moved to another generation is not the one that was asked about
     pub fn landed(&self, node: NodeId, born: u64, mk: bool, what: Landing) {
         // shutdown fails what is still queued; nothing further can reach the host and nobody is left to tell
         if !self.writer.closed() {
@@ -897,9 +965,7 @@ impl Core {
         }
     }
 
-    // the host refused an entry this guest made and told its caller about at once: the entry and everything below it
-    // go, with one notice for its root. what is still queued below it is dropped and what was already sent fails by
-    // itself on the host, its answer finding the node gone
+    // queued ops below the refused entry are dropped; sent ones fail on the host and find the node gone
     fn mk_refused(&self, node: NodeId, born: u64, errno: i32) {
         let (path, synced) = {
             let t = self.t();
@@ -924,8 +990,7 @@ impl Core {
         self.say(NoticeKind::Refused, path);
     }
 
-    // the host's rules ignore a path this guest believed synced: its entries move to the overlay instead of going
-    // away, which only happens when this guest's rules agree. otherwise it is a refusal like any other
+    // entries move to the overlay instead of going away only when this guest's rules agree; otherwise it is a refusal
     fn mk_ignored(&self, node: NodeId, born: u64) {
         let path = {
             let t = self.t();
@@ -948,8 +1013,7 @@ impl Core {
         }
     }
 
-    // what an attribute change sent without waiting shows at once: the tree's meta, and for an open file its
-    // staging copy's mtime, which is what getattr reports while it exists
+    // an open file's staging copy mtime is what getattr reports while it exists
     fn note_attr(
         &self,
         id: NodeId,
@@ -981,7 +1045,7 @@ impl Core {
     fn attr_with(&self, id: NodeId, n: &GNode, size: u64, mtime_ns: i64) -> FileAttr {
         let m = &n.meta;
         let mut perm = m.perm & 0o7777;
-        if n.domain == GDomain::GitRo {
+        if n.domain == GDomain::GitRo && !self.git.writable() {
             perm &= !0o222;
         }
         let mtime = systime(mtime_ns);
@@ -1016,8 +1080,7 @@ impl Core {
         self.attr_with(id, n, size, n.meta.mtime_ns)
     }
 
-    // entry replies must not undo a local size the host has not seen yet; an overlay file's tree meta
-    // is only a snapshot, so its size comes from the file itself
+    // entry replies must not undo a local size the host has not seen; an overlay file's size comes from the file itself
     fn entry_attr(&self, t: &GTree, id: NodeId, n: &GNode) -> FileAttr {
         if n.domain == GDomain::Local
             && let Some(st) = t
@@ -1221,8 +1284,41 @@ impl Core {
         }
     }
 
+    // how a change to an entry of this domain is made: while the claim is writable, .git entries change like synced ones
+    pub fn change_domain(&self, d: GDomain) -> GDomain {
+        if d == GDomain::GitRo && self.git.writable() {
+            GDomain::Synced
+        } else {
+            d
+        }
+    }
+
+    // a .git change from a session that already knows another one holds the claim fails here, not after a rollback
+    pub fn git_busy(&self, d: GDomain) -> Result<(), Errno> {
+        if d == GDomain::GitRo && self.git.writable() && self.git.busy().is_some() {
+            return Err(Errno::EBUSY);
+        }
+        Ok(())
+    }
+
     fn classify_new(&self, parent: GDomain, path: &RelPath, dir: bool) -> Result<GDomain, Errno> {
-        let class = self.rules().classify(path, dir);
+        let rules = self.rules();
+        let class = rules.classify(path, dir);
+        // with the claim writable the first .git, and anything made below it, is made as a synced entry
+        if class == Class::GitRo && parent != GDomain::Local && self.git.writable() {
+            self.git_busy(GDomain::GitRo)?;
+            return Ok(GDomain::Synced);
+        }
+        // a host that lets guests write .git shows it as synced, so a synced parent inside .git is writable
+        if class == Class::GitRo
+            && parent == GDomain::Synced
+            && path
+                .split_last()
+                .and_then(|(up, _)| RelPath::new(up).ok())
+                .is_some_and(|up| rules.classify(&up, true) == Class::GitRo)
+        {
+            return Ok(GDomain::Synced);
+        }
         domain_for_new(parent, class).map_err(refuse_errno)
     }
 
@@ -1405,8 +1501,7 @@ impl Core {
         self.say(NoticeKind::Discarded, path.clone());
     }
 
-    // this guest's own rule edit made synced entries ignored (python -m venv, meson and tool caches write a
-    // `*` .gitignore into a directory they just filled): the host keeps its copies, the guest keeps them in the overlay
+    // tools write a `*` .gitignore into a directory they just filled: the host keeps its copies, the guest overlays
     pub fn demote(&self, scope: &RelPath) {
         let Some(root) = self.t().resolve(scope) else {
             return;
@@ -1561,9 +1656,7 @@ impl Core {
     }
 }
 
-// the kernel refuses any open of an inode that has a backing file unless it passes through to that same
-// file, so only files whose backing cannot change while open get one: a synced blob is replaced under
-// its readers by every host edit and guest write, so those are served by proj instead
+// the kernel needs passthrough to the same backing file, so only files that cannot change while open get one
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BKey {
     Staged(u32),
@@ -1616,8 +1709,7 @@ impl Snap {
     }
 }
 
-// a .git listing read without an opendir puts its snapshot's tag above the entry index in each offset, so a
-// listing the kernel caches is always one snapshot whole
+// the snapshot tag sits above the entry index in each offset, so a cached listing is one whole snapshot
 const TAG_SHIFT: u32 = 32;
 const TAGS: u32 = 1 << 30;
 const GIT_PASSES: usize = 4;
@@ -1699,8 +1791,7 @@ struct Handle {
     src: Src,
 }
 
-// a directory moving between the synced tree and the overlay is copied entry by entry inside the rename;
-// past these bounds it gets EXDEV like a cross-device rename, and mv falls back to its own copy
+// past these bounds a directory rename between tree and overlay gets EXDEV and mv copies itself
 const MOVE_ENTRIES: usize = 4096;
 const MOVE_BYTES: u64 = 1 << 30;
 
@@ -1793,6 +1884,8 @@ pub struct GuestFs {
     hold: Mutex<Option<Hold>>,
     // git index blob to the guest view of it, or to itself when no view applies
     views: Mutex<FxHashMap<Hash32, Version>>,
+    // whether a guarded .git file's version passed the guard at that path
+    git_verdicts: Mutex<FxHashMap<(Hash32, RelPath), bool>>,
 }
 
 thread_local! {
@@ -1812,6 +1905,14 @@ fn read_into(len: usize, f: impl FnOnce(&mut [u8]) -> Result<usize, Errno>, repl
             Err(e) => reply.error(e),
         }
     });
+}
+
+// a blob read answered from the memory tier hands its shared bytes to the reply as they are
+fn serve_blob(b: &BlobRef, off: u64, len: usize, reply: ReplyData) {
+    match b.ram_slice(off, len) {
+        Some(s) => reply.data(s.bytes()),
+        None => read_into(len, |dst| b.read_at(dst, off).map_err(en), reply),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1851,6 +1952,7 @@ impl GuestFs {
             noflush: false,
             hold: Mutex::new(None),
             views: Mutex::new(FxHashMap::default()),
+            git_verdicts: Mutex::new(FxHashMap::default()),
         }
     }
 
@@ -2066,9 +2168,7 @@ impl GuestFs {
         self.core.inval.wait().inode(dir);
     }
 
-    // a handle's pass starts at offset 0 with a fresh listing, since the kernel reuses a handle for a rewound read, and
-    // later offsets continue that snapshot. fh 0 means the kernel skips opendir: offset 0 snapshots the directory,
-    // later offsets reuse it
+    // the kernel reuses a handle for a rewound read, so offset 0 relists; fh 0 means opendir was skipped
     fn dir_list(&self, ino: NodeId, fh: u64, offset: u64) -> Result<Listing, Errno> {
         if fh != INJ_FH {
             let h = self.handle(fh);
@@ -2219,9 +2319,7 @@ impl GuestFs {
         None
     }
 
-    // the host moved on before this version was fetched: the same bytes from where the file was moved
-    // to, or, for a direct handle starting a read, what replaced it; another version under a size the
-    // kernel already has, or after bytes of this one, would tear the read, so that fails instead
+    // another version under a size the kernel already has, or after bytes of this one, would tear the read, so it fails
     #[allow(clippy::too_many_arguments)]
     fn read_newer(
         &self,
@@ -2248,6 +2346,9 @@ impl GuestFs {
             let Some(v) = cur else {
                 return reply.data(&[]);
             };
+            if let Err(e) = self.git_guard(&path, v) {
+                return reply.error(e);
+            }
             let len = v.size.saturating_sub(offset).min(want as u64) as usize;
             if len == 0 {
                 return reply.data(&[]);
@@ -2262,7 +2363,7 @@ impl GuestFs {
                     if let Some(s) = swap.filter(|_| v != first) {
                         *lock(s) = Some(Box::new((v, path)));
                     }
-                    return read_into(len, |dst| b.read_at(dst, offset).map_err(en), reply);
+                    return serve_blob(&b, offset, len, reply);
                 }
                 Err(e @ (libc::ESTALE | libc::EIO)) if Instant::now() < deadline => {
                     (old, at, err) = (v, path, e);
@@ -2312,8 +2413,7 @@ impl GuestFs {
         None
     }
 
-    // page cache and i_size belong to the inode, so a cached handle opened on another version must
-    // serve the one they describe: newer tree content shows only once the kernel has dropped them
+    // page cache and i_size belong to the inode, so a cached handle must serve the version they describe
     fn moved_on(&self, h: &Handle) -> Option<(Option<Version>, RelPath)> {
         let opened = match (&h.io, &h.src) {
             (Io::Cached | Io::Fresh, Src::Blob { ver, .. }) => Some(*ver),
@@ -2346,6 +2446,9 @@ impl GuestFs {
         reply: ReplyData,
         swap: Option<&Swap>,
     ) {
+        if let Err(e) = self.git_guard(path, v) {
+            return reply.error(e);
+        }
         if offset >= v.size {
             return reply.data(&[]);
         }
@@ -2365,7 +2468,7 @@ impl GuestFs {
             }
         };
         match res {
-            Ok(b) => read_into(len, |dst| b.read_at(dst, offset).map_err(en), reply),
+            Ok(b) => serve_blob(&b, offset, len, reply),
             Err(e @ (libc::ESTALE | libc::EIO)) => {
                 self.read_newer(node, v, path, offset, want, e, reply, swap)
             }
@@ -2445,8 +2548,7 @@ impl GuestFs {
             OpenAccMode::O_WRONLY => OFlags::WRONLY,
             OpenAccMode::O_RDWR => OFlags::RDWR,
         };
-        // no O_APPEND: the kernel picks every append offset itself (writeback pages land mid-file, and
-        // pwrite on an O_APPEND fd ignores its offset)
+        // no O_APPEND: pwrite on an O_APPEND fd ignores its offset and the kernel picks append offsets itself
         if flags & libc::O_TRUNC != 0 {
             of |= OFlags::TRUNC;
         }
@@ -2508,8 +2610,7 @@ impl GuestFs {
         Ok(id)
     }
 
-    // what the host has not said yet is not waited for: the entry is in the tree and the mk is queued ahead of
-    // anything made inside it, so the reply goes out at once. a refusal rolls it back later (Core::mk_refused)
+    // the mk is queued ahead of anything made inside it, so the reply needs no wait; a refusal rolls back in `Core::mk_refused`
     fn insert_pending(
         &self,
         parent: NodeId,
@@ -2542,6 +2643,7 @@ impl GuestFs {
     }
 
     fn make_dir(&self, parent: NodeId, name: &Name, perm: u16) -> Result<NodeId, Errno> {
+        self.core.ready_rules();
         let (dom, path) = self.prep_new(parent, name, true)?;
         let meta = match dom {
             GDomain::Local => {
@@ -2571,6 +2673,7 @@ impl GuestFs {
     }
 
     fn make_link(&self, parent: NodeId, name: &Name, target: &str) -> Result<NodeId, Errno> {
+        self.core.ready_rules();
         let target = LinkTarget::new(target).map_err(|e| {
             if e == PathError::TooLong {
                 Errno::ENAMETOOLONG
@@ -2719,8 +2822,7 @@ impl GuestFs {
         self.insert_local(parent, name, special_meta(&k), kind)
     }
 
-    // a .git directory's worktree is its parent; a git directory elsewhere (a submodule's under
-    // .git/modules) names it with core.worktree
+    // a .git directory's worktree is its parent; one elsewhere (submodules) names it with core.worktree
     fn git_worktree(&self, gitdir: &str) -> Option<NodeId> {
         let base = match gitdir.rsplit_once('/') {
             Some((up, ".git")) => return self.core.t().resolve(&RelPath::new(up).ok()?),
@@ -2775,13 +2877,16 @@ impl GuestFs {
                     && n.special == Special::None
                     && n.vis != Vis::PendingDelete
                     && (1..=EAGER_GIT_MAX).contains(&n.meta.size);
+                if !small {
+                    return;
+                }
                 let held = n.meta.version().is_some_and(|v| {
                     self.core
                         .cache
                         .get(&v.hash)
                         .is_some_and(|b| b.is_complete())
                 });
-                if !small || held {
+                if held {
                     return;
                 }
                 let Some(path) = t.rel_path(id) else { return };
@@ -2790,6 +2895,7 @@ impl GuestFs {
             if Instant::now() >= deadline || self.core.cache.remote().current().is_none() {
                 return;
             }
+            self.core.prefetch.open_batch(parent, id, deadline);
             let got = match old {
                 Some(v) => Ok(v),
                 None => self.core.version_of(id, deadline).map_err(Errno::code),
@@ -2838,8 +2944,7 @@ impl GuestFs {
         }
     }
 
-    // a small .git file is fetched whole at open, since git reads it right after: one the host deleted
-    // meanwhile, such as a loose ref pack-refs pruned, then fails the open as natively, not the read
+    // fetched whole at open so a file the host deleted meanwhile (a pruned loose ref) fails the open, as natively
     fn git_small(
         &self,
         id: NodeId,
@@ -2890,6 +2995,54 @@ impl GuestFs {
         Ok((ver, None))
     }
 
+    // git runs what a host's gitlink, commondir, config or hook names, so each passes the host's .git write guard before serving
+    fn git_guard(&self, path: &RelPath, ver: Version) -> Result<(), Errno> {
+        let guard = gitguard::guard(path);
+        if guard == Guard::Free {
+            return Ok(());
+        }
+        let key = (ver.hash, path.clone());
+        if let Some(&ok) = lock(&self.git_verdicts).get(&key) {
+            return if ok { Ok(()) } else { Err(Errno::EIO) };
+        }
+        let ok = match guard {
+            Guard::Free => true,
+            Guard::Hooks => false,
+            _ if ver.size > gitguard::CONTENT_MAX as u64 => false,
+            Guard::Config | Guard::Redirect => {
+                let text = if ver.size == 0 {
+                    Vec::new()
+                } else {
+                    let b = match self.core.cache.get(&ver.hash).filter(BlobRef::is_complete) {
+                        Some(b) => b,
+                        None => self
+                            .core
+                            .cache
+                            .fetch_whole(&ver.hash, path, ver.size, Instant::now() + WAIT)
+                            .map_err(en)?,
+                    };
+                    b.read_all(gitguard::CONTENT_MAX as u64).map_err(en)?
+                };
+                match guard {
+                    Guard::Config => gitguard::config_safe(&text),
+                    _ => gitguard::redirect_safe(path, &text),
+                }
+            }
+        };
+        {
+            let mut v = lock(&self.git_verdicts);
+            if v.len() >= VERDICTS_MAX {
+                v.clear();
+            }
+            v.insert(key, ok);
+        }
+        if ok {
+            return Ok(());
+        }
+        self.core.say(NoticeKind::Refused, path.clone());
+        Err(Errno::EIO)
+    }
+
     // the index as git on the guest should see it; None serves the host's bytes unchanged
     fn git_view(&self, raw: Version, path: &RelPath) -> Option<BlobRef> {
         let (gitdir, name) = path.as_str().rsplit_once('/')?;
@@ -2914,44 +3067,56 @@ impl GuestFs {
         let bytes = b.read_all(VIEW_MAX).ok()?;
         drop(b);
         let (uid, gid) = (self.core.uid, self.core.gid);
+        let looked = std::cell::Cell::new(None);
+        let mut stale = Vec::new();
         let out = {
             let t = self.core.t();
             let mut last: (Vec<u8>, Option<NodeId>) = (Vec::new(), Some(work));
-            gitindex::rewrite(&bytes, |p| {
-                let (dir, file) = match p.iter().rposition(|&c| c == b'/') {
-                    Some(i) => (&p[..i], &p[i + 1..]),
-                    None => (&p[..0], p),
-                };
-                // index entries are sorted, so a run of files shares one directory lookup
-                if dir != last.0.as_slice() {
-                    let mut cur = Some(work);
-                    if !dir.is_empty() {
-                        for c in dir.split(|&c| c == b'/') {
-                            cur = cur.and_then(|d| t.child(d, std::str::from_utf8(c).ok()?));
+            gitindex::rewrite_noting(
+                &bytes,
+                |p| {
+                    looked.set(None);
+                    let (dir, file) = match p.iter().rposition(|&c| c == b'/') {
+                        Some(i) => (&p[..i], &p[i + 1..]),
+                        None => (&p[..0], p),
+                    };
+                    // index entries are sorted, so a run of files shares one directory lookup
+                    if dir != last.0.as_slice() {
+                        let mut cur = Some(work);
+                        if !dir.is_empty() {
+                            for c in dir.split(|&c| c == b'/') {
+                                cur = cur.and_then(|d| t.child(d, std::str::from_utf8(c).ok()?));
+                            }
                         }
+                        last = (dir.to_vec(), cur);
                     }
-                    last = (dir.to_vec(), cur);
-                }
-                let id = t.child(last.1?, std::str::from_utf8(file).ok()?)?;
-                let n = t.get(id)?;
-                if n.domain != GDomain::Synced || n.vis != Vis::Live || n.staging.is_some() {
-                    return None;
-                }
-                let size = match (&n.meta.kind, &n.meta.link) {
-                    (Kind::File, _) => n.meta.size,
-                    (Kind::Symlink, Some(l)) => l.as_str().len() as u64,
-                    _ => return None,
-                };
-                Some(Shown {
-                    ino: id,
-                    uid,
-                    gid,
-                    mtime_ns: n.meta.mtime_ns,
-                    ctime_ns: n.meta.ctime_ns,
-                    size,
-                })
-            })
+                    let id = t.child(last.1?, std::str::from_utf8(file).ok()?)?;
+                    let n = t.get(id)?;
+                    if n.domain != GDomain::Synced || n.vis != Vis::Live || n.staging.is_some() {
+                        return None;
+                    }
+                    looked.set(Some(id));
+                    let size = match (&n.meta.kind, &n.meta.link) {
+                        (Kind::File, _) => n.meta.size,
+                        (Kind::Symlink, Some(l)) => l.as_str().len() as u64,
+                        _ => return None,
+                    };
+                    Some(Shown {
+                        ino: id,
+                        uid,
+                        gid,
+                        mtime_ns: n.meta.mtime_ns,
+                        ctime_ns: n.meta.ctime_ns,
+                        size,
+                    })
+                },
+                |_| stale.extend(looked.get()),
+            )
         };
+        // git hashes untrusted-stat entries in index order, so the prefetcher may batch them
+        if !stale.is_empty() {
+            self.core.prefetch.hint(Hint::Scan(stale));
+        }
         let (view, shown) = match out {
             Some(out) => {
                 let h = *blake3::hash(&out).as_bytes();
@@ -2984,6 +3149,7 @@ impl GuestFs {
     }
 
     fn do_unlink(&self, parent: NodeId, name: &OsStr, dir: bool) -> Result<(), Errno> {
+        self.core.ready_rules();
         let name = name.to_str().ok_or(Errno::ENOENT)?;
         if dir {
             let found = self.core.t().lookup(parent, name).map(|(id, _)| id);
@@ -3018,7 +3184,8 @@ impl GuestFs {
             return Err(Errno::ENOTEMPTY);
         }
         let (pdir, nm) = path.split_last().ok_or(Errno::EBUSY)?;
-        match domain {
+        self.core.git_busy(domain)?;
+        match self.core.change_domain(domain) {
             GDomain::GitRo => return Err(Errno::EROFS),
             GDomain::Local => {
                 let d = self.core.overlay_dir(pdir, false).map_err(|e| eio(&e))?;
@@ -3060,6 +3227,7 @@ impl GuestFs {
         newname: &OsStr,
         flags: RenameFlags,
     ) -> Result<(), Errno> {
+        self.core.ready_rules();
         if flags.contains(RenameFlags::RENAME_WHITEOUT) {
             return Err(Errno::EINVAL);
         }
@@ -3121,9 +3289,14 @@ impl GuestFs {
                     (false, false) => {}
                 }
             }
-            if s.domain == GDomain::GitRo
-                || np.domain == GDomain::GitRo
-                || dst.is_some_and(|(_, d)| d.domain == GDomain::GitRo)
+            let ends = [Some(s.domain), Some(np.domain), dst.map(|(_, d)| d.domain)];
+            for d in ends.into_iter().flatten() {
+                self.core.git_busy(d)?;
+            }
+            if ends
+                .into_iter()
+                .flatten()
+                .any(|d| self.core.change_domain(d) == GDomain::GitRo)
             {
                 return Err(Errno::EROFS);
             }
@@ -3134,7 +3307,7 @@ impl GuestFs {
                 .join(&newname)
                 .map_err(|_| Errno::ENAMETOOLONG)?;
             let ddom = match dst {
-                Some((_, d)) => d.domain,
+                Some((_, d)) => self.core.change_domain(d.domain),
                 None => self.core.classify_new(np.domain, &to, s.is_dir())?,
             };
             // the host has no fifos or sockets
@@ -3150,7 +3323,7 @@ impl GuestFs {
             Plan {
                 sid,
                 skind: s.meta.kind,
-                sdom: s.domain,
+                sdom: self.core.change_domain(s.domain),
                 sexpect: node_expect(s, t.index_id()),
                 sperm: s.meta.perm,
                 staging: s.staging,
@@ -3444,8 +3617,7 @@ impl GuestFs {
         Ok(out)
     }
 
-    // close(2) returns before the kernel sends release, so a file written just before the rename may still
-    // count as open for a moment
+    // close(2) returns before the kernel sends release, so a just-written file may still count as open
     fn scan_settled(&self, root: NodeId, busy: fn(&Moved) -> bool) -> Result<Vec<Moved>, Errno> {
         for _ in 0..STALE_TRIES {
             let items = self.scan_moved(root)?;
@@ -3814,9 +3986,9 @@ impl GuestFs {
         Ok(())
     }
 
-    // overlay names share the backing inode and the tree node; the host index has no hard links, so a synced
-    // link is an independent copy with a link count of its own
+    // the host index has no hard links, so a synced link is an independent copy
     fn do_link(&self, id: NodeId, newparent: NodeId, newname: &OsStr) -> Result<NodeId, Errno> {
+        self.core.ready_rules();
         let name = name_of(newname)?;
         let (sdom, kind, src) = {
             let t = self.core.t();
@@ -3995,6 +4167,7 @@ impl GuestFs {
         mtime: Option<TimeOrNow>,
         fh: Option<FileHandle>,
     ) -> Result<(), Errno> {
+        self.core.ready_rules();
         // a truncate by path lands on the staged copy or after its commit, never in between
         let _turn = self.core.stage_turn(id);
         let (domain, kind, meta, mut staging, path, born, unacked) = {
@@ -4020,7 +4193,13 @@ impl GuestFs {
             }
         };
         let handle = fh.and_then(|f| self.handle(f.0));
-        match domain {
+        let how = if changes {
+            self.core.git_busy(domain)?;
+            self.core.change_domain(domain)
+        } else {
+            domain
+        };
+        match how {
             GDomain::GitRo if changes => Err(Errno::EROFS),
             GDomain::GitRo => Ok(()),
             GDomain::Local => {
@@ -4152,8 +4331,7 @@ impl GuestFs {
                         TimeOrNow::SpecificTime(s) => ns_of(s),
                         TimeOrNow::Now => now_ns(),
                     });
-                    // a directory or file this guest made and the host has not answered for takes the change
-                    // without anyone waiting: queued behind its own creation, or folded into its commit
+                    // queued behind its own creation or folded into its commit, so nobody waits
                     let early = match kind {
                         Kind::Dir if unacked => self
                             .core
@@ -4292,9 +4470,7 @@ impl Filesystem for GuestFs {
         for pass in 0..2 {
             {
                 let t = self.core.t();
-                // the injector's announcements lag the tree: a pending create is visible and a pending
-                // delete gone at once, so no host change is seen before one applied with it, as a git
-                // ref would be before the object it names
+                // announcements lag the tree, so no host change is seen before one applied with it (a git ref before its object)
                 let found = t
                     .lookup_as(parent.0, name, inj)
                     .map(|(id, _)| id)
@@ -4658,6 +4834,9 @@ impl Filesystem for GuestFs {
         }
         let id = ino.0;
         let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        if write {
+            self.core.ready_rules();
+        }
         let trunc = flags.0 & libc::O_TRUNC != 0;
         let switching = |id| self.core.inval.get().is_some_and(|k| k.switching(id));
         let (domain, meta, staging, path, parent, settled, seen) = {
@@ -4707,8 +4886,7 @@ impl Filesystem for GuestFs {
         };
         let path = match path {
             Some(p) => p,
-            // the name was replaced while the kernel opened it: the inode it found still reads its own
-            // content, as a local file would, and no path is needed when that content is held here
+            // the name was replaced while the kernel opened it: the found inode still reads its own content, as a local file would
             None if !write
                 && !trunc
                 && matches!(domain, GDomain::Synced | GDomain::GitRo)
@@ -4727,7 +4905,12 @@ impl Filesystem for GuestFs {
             }
         };
         if domain == GDomain::GitRo && (write || trunc) {
-            return reply.error(Errno::EROFS);
+            if let Err(e) = self.core.git_busy(domain) {
+                return reply.error(e);
+            }
+            if self.core.change_domain(domain) == GDomain::GitRo {
+                return reply.error(Errno::EROFS);
+            }
         }
         let (mut keep, mut direct) = (true, false);
         let src = if domain == GDomain::Local {
@@ -4739,6 +4922,18 @@ impl Filesystem for GuestFs {
                 Err(e) => return reply.error(eio(&e)),
             }
         } else if write || trunc || staging.is_some() {
+            // a write that keeps the file starts from the host's bytes, which the guard sees first
+            if !trunc && staging.is_none() && gitguard::guard(&path) != Guard::Free {
+                match self.base_of(id, &meta) {
+                    Ok(Some(v)) => {
+                        if let Err(e) = self.git_guard(&path, v) {
+                            return reply.error(e);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => return reply.error(e),
+                }
+            }
             match self.open_staged(
                 id,
                 OpenW {
@@ -4812,6 +5007,10 @@ impl Filesystem for GuestFs {
             };
             let (ver, early) = match domain {
                 GDomain::GitRo if !settled && ver.size <= EAGER_GIT_MAX => {
+                    // git reads a run of small files in one directory, such as refs, so they come in one batch
+                    self.core
+                        .prefetch
+                        .open_batch(parent, id, Instant::now() + WAIT);
                     match self.git_small(id, ver, &path) {
                         Ok(r) => r,
                         Err(e) => return reply.error(e),
@@ -4834,6 +5033,13 @@ impl Filesystem for GuestFs {
             } else {
                 (ver, path)
             };
+            if let Err(e) = self.git_guard(&path, ver) {
+                if settled {
+                    self.uncache(id);
+                    self.core.drop_open(id);
+                }
+                return reply.error(e);
+            }
             let view = match domain {
                 GDomain::GitRo => self.git_view(ver, &path),
                 _ => None,
@@ -4862,9 +5068,7 @@ impl Filesystem for GuestFs {
             if !cold && pin.is_none() {
                 self.core.cache.note_open(&ver.hash);
             }
-            // an edit to a file read before may be replaced again before it is fetched: a direct handle
-            // can still move to the replacement before its first byte, a page cache cannot; one read
-            // fetches a source file whole, a large file stays on the page cache
+            // a direct handle can still move to a replacement before its first byte, a page cache cannot
             direct = cold && seen && ver.size <= u64::from(IO_MAX);
             if direct && settled {
                 self.uncache(id);
@@ -4878,8 +5082,7 @@ impl Filesystem for GuestFs {
                     match (n.page, n.shown) {
                         (Some(_), Some(k)) if direct => behind = k != ver,
                         _ if direct => {}
-                        // the page cache still serves open readers another version: this handle reads
-                        // its own around it, so no reader ever mixes two
+                        // the page cache serves open readers another version, so this handle reads its own
                         (Some(_), Some(k)) if k != ver || switching(id) || n.size_pending => {
                             (direct, behind) = (true, k != ver);
                         }
@@ -5017,7 +5220,7 @@ impl Filesystem for GuestFs {
                         }
                     }
                 };
-                read_into(len, |dst| r.read_at(dst, offset).map_err(en), reply);
+                serve_blob(r, offset, len, reply);
             }
             Src::Staged { fd, .. } => read_into(
                 want,
@@ -5116,8 +5319,7 @@ impl Filesystem for GuestFs {
         };
         if let Src::Staged { id, .. } = &h.src {
             let _turn = self.core.stage_turn(h.node);
-            // an edit that failed on the last close is gone: drop pages that still show it. a new file's
-            // commit is left to the settler, which keeps the staging copy and the node until the host answers
+            // drop pages that still show a failed edit; a new file's commit is left to the settler
             if let Some(r) = self.core.writer.release_async(*id, h.node)
                 && self.core.finish(h.node, r).is_err()
             {
@@ -5419,6 +5621,7 @@ impl Filesystem for GuestFs {
             };
         }
         let perm = (mode & !umask & 0o7777) as u16;
+        self.core.ready_rules();
         let (id, src) = match self.new_file(parent.0, &name, perm) {
             Ok(x) => x,
             Err(e) => return reply.error(e),
@@ -5644,9 +5847,7 @@ impl Inval {
 }
 
 impl Core {
-    // the kernel's pages and size move to the current version together: replies naming the new size
-    // wait until the invalidation has dropped every old page, and cached reads serve the new version from here
-    // nothing else changed, so an inode whose cache already shows the current version is left alone
+    // replies naming the new size wait until the invalidation has dropped every old page
     pub fn reshow(&self, k: &Inval, id: NodeId) {
         let moved = self
             .t()
@@ -5784,8 +5985,7 @@ fn proj_mounted_at(at: &Path) -> bool {
     })
 }
 
-// a killed session leaves a dead mount whose attributes the kernel still answers from cache; statfs always
-// reaches the daemon, so ENOTCONN there proves nobody serves it and the lazy unmount is safe
+// statfs always reaches the daemon, so ENOTCONN proves nobody serves the mount and a lazy unmount is safe
 #[cfg(target_os = "linux")]
 pub fn clear_stale(at: &Path) {
     let stale = match std::fs::metadata(at) {
@@ -6227,6 +6427,7 @@ mod tests {
             writer,
             prefetch,
             rules: RwLock::new(Rules::new(&[])),
+            initial_rules: OnceLock::new(),
             inj: OnceLock::new(),
             inval: OnceLock::new(),
             overlay,
@@ -6246,6 +6447,7 @@ mod tests {
             own_scopes: Mutex::new(FxHashSet::default()),
             dir_moves: Mutex::new(Vec::new()),
             dir_moved: Condvar::new(),
+            git: GitView::default(),
         });
         Rig {
             core,
@@ -6302,6 +6504,76 @@ mod tests {
             ver,
         };
         tree.write().unwrap().apply(&up, &mut Vec::new());
+    }
+
+    #[test]
+    fn git_priming_leaves_a_working_tree_blobs_cache_entry_alone() {
+        let r = rig("prime-working-tree");
+        let data = b"content";
+        let hash = *blake3::hash(data).as_bytes();
+        r.core
+            .cache
+            .insert_bytes(&hash, data, Some(&path()))
+            .unwrap();
+        let meta = Meta {
+            hash: Some(hash),
+            ..pending_meta(data.len() as u64)
+        };
+        host_entry(&r.core.tree, meta, 5);
+        let hex = blake3::Hash::from_bytes(hash).to_hex();
+        let blob = r
+            .scratch
+            .0
+            .join("cache/blobs")
+            .join(&hex[..2])
+            .join(hex.as_str());
+        std::fs::rename(&blob, blob.with_extension("held")).unwrap();
+        GuestFs::new(r.core.clone()).git_prime(ROOT, path().as_str());
+        assert!(r.core.cache.contains(&hash));
+    }
+
+    #[test]
+    fn git_files_a_host_serves_are_held_to_the_commit_guard() {
+        let r = rig("git-guard");
+        r.core.tree.write().unwrap().set_version(INDEX, 1);
+        let gfs = GuestFs::new(r.core.clone());
+        let serve = |b: &[u8]| {
+            let v = Version {
+                hash: *blake3::hash(b).as_bytes(),
+                size: b.len() as u64,
+            };
+            lock(&r.fake.blobs).insert(v.hash, Some(b.to_vec()));
+            v
+        };
+        let evil = serve(b"[core]\n\tbare = false\n[filter \"x\"]\n\tclean = touch /tmp/pwn\n");
+        let good = serve(b"[core]\n\tbare = false\n");
+        assert_eq!(gfs.git_guard(&rp(".git/config"), evil), Err(Errno::EIO));
+        assert_eq!(refused(&r), [rp(".git/config")]);
+        // the verdict is kept: a reread is refused again without another notice
+        assert_eq!(gfs.git_guard(&rp(".git/config"), evil), Err(Errno::EIO));
+        assert_eq!(refused(&r).len(), 1);
+        assert_eq!(gfs.git_guard(&rp(".git/config"), good), Ok(()));
+        assert_eq!(
+            gfs.git_guard(&rp(".git/modules/m/config"), evil),
+            Err(Errno::EIO)
+        );
+
+        // a gitlink or commondir must lead into a .git tree from where it sits, and hooks are never served
+        let link = serve(b"gitdir: ../plain\n");
+        assert_eq!(gfs.git_guard(&rp("sub/.git"), link), Err(Errno::EIO));
+        let into = serve(b"gitdir: ../.git/modules/sub\n");
+        assert_eq!(gfs.git_guard(&rp("sub/.git"), into), Ok(()));
+        let up = serve(b"../..\n");
+        assert_eq!(gfs.git_guard(&rp(".git/worktrees/w/commondir"), up), Ok(()));
+        assert_eq!(gfs.git_guard(&rp(".git/b/commondir"), up), Err(Errno::EIO));
+        assert_eq!(
+            gfs.git_guard(&rp(".git/hooks/post-checkout"), good),
+            Err(Errno::EIO)
+        );
+
+        // the same bytes outside .git are ordinary content
+        assert_eq!(gfs.git_guard(&rp("docs/config"), evil), Ok(()));
+        assert_eq!(gfs.git_guard(&rp(".git/HEAD"), evil), Ok(()));
     }
 
     #[test]
@@ -6468,6 +6740,234 @@ mod tests {
         k.reach(7, 10, inval);
         k.reach(8, 11, inval);
         assert_eq!(drops.get(), 4);
+    }
+
+    #[test]
+    fn new_names_under_a_synced_git_are_allowed_and_under_a_read_only_git_are_not() {
+        let r = rig("git-claim-classify");
+        let c = &r.core;
+        let new = |parent, path: &str, dir| c.classify_new(parent, &rp(path), dir);
+        assert_eq!(new(GDomain::GitRo, ".git/x", false), Err(Errno::EROFS));
+        assert_eq!(new(GDomain::Synced, ".git/x", false), Ok(GDomain::Synced));
+        assert_eq!(
+            new(GDomain::Synced, ".git/objects/ab", true),
+            Ok(GDomain::Synced)
+        );
+        assert_eq!(
+            new(GDomain::Synced, "sub/.git/index.lock", false),
+            Ok(GDomain::Synced)
+        );
+        assert_eq!(new(GDomain::Synced, ".git", true), Err(Errno::EROFS));
+        assert_eq!(new(GDomain::Synced, "sub/.git", true), Err(Errno::EROFS));
+        assert_eq!(new(GDomain::Synced, "src/a.rs", false), Ok(GDomain::Synced));
+        assert_eq!(new(GDomain::Local, "src/a.rs", false), Ok(GDomain::Local));
+    }
+
+    #[test]
+    fn mkdir_inside_git_is_sent_to_the_host_only_when_the_host_stamped_git_writable() {
+        let r = rig("git-claim-mkdir");
+        r.core.tree.write().unwrap().set_version(INDEX, 1);
+        git_entry(&r.core.tree, ".git", true, 1);
+        let gfs = GuestFs::new(r.core.clone());
+        let git = r.core.t().resolve(&rp(".git")).unwrap();
+        assert_eq!(r.core.t().get(git).unwrap().domain, GDomain::GitRo);
+        assert_eq!(
+            gfs.make_dir(git, &nm("refs"), 0o755).err(),
+            Some(Errno::EROFS)
+        );
+        assert!(r.fake.sent().is_empty());
+
+        let writable = Change::Upsert {
+            path: rp(".git"),
+            meta: Meta {
+                git_ro: false,
+                ..dir_meta(0o755)
+            },
+            ver: 2,
+        };
+        r.core
+            .tree
+            .write()
+            .unwrap()
+            .apply(&writable, &mut Vec::new());
+        assert_eq!(r.core.t().get(git).map(|n| n.domain), Some(GDomain::Synced));
+        r.fake.plan("mk .git/refs", Ans::Hold);
+        gfs.make_dir(git, &nm("refs"), 0o755).unwrap();
+        wait_for("the mk", || r.fake.sent() == ["mk .git/refs"]);
+        r.fake.answer(host_done(0o755));
+        pump(&r.core);
+        assert!(r.core.writer.drain(Instant::now()));
+    }
+
+    fn claim_rig(tag: &str, editor: bool) -> Rig {
+        let r = rig(tag);
+        r.core.tree.write().unwrap().set_version(INDEX, 1);
+        r.core.tree.write().unwrap().set_git_claim(true);
+        r.core.git.announce(editor);
+        r
+    }
+
+    fn claim_entry(tree: &RwLock<GTree>, name: &str, dir: bool, ver: Seq) {
+        let meta = if dir {
+            dir_meta(0o755)
+        } else {
+            pending_meta(1)
+        };
+        let up = Change::Upsert {
+            path: rp(name),
+            meta,
+            ver,
+        };
+        tree.write().unwrap().apply(&up, &mut Vec::new());
+    }
+
+    fn held_by(who: &str) -> Notice {
+        Notice {
+            kind: NoticeKind::GitClaimed,
+            path: rp(who),
+        }
+    }
+
+    #[test]
+    fn a_claimed_git_keeps_zero_lifetime_and_its_git_domain_but_stays_writable() {
+        let r = claim_rig("claim-attrs", true);
+        claim_entry(&r.core.tree, ".git", true, 1);
+        claim_entry(&r.core.tree, ".git/HEAD", false, 2);
+        host_file(&r.core.tree, "a.rs", 3);
+        let t = r.core.t();
+        let (git, head, src) = (
+            t.resolve(&rp(".git")).unwrap(),
+            t.resolve(&rp(".git/HEAD")).unwrap(),
+            t.resolve(&rp("a.rs")).unwrap(),
+        );
+        for id in [git, head] {
+            let n = t.get(id).unwrap();
+            assert_eq!(n.domain, GDomain::GitRo);
+            assert_eq!(ttl_of(n), Duration::ZERO);
+            assert_ne!(r.core.attr(id, n).perm & 0o200, 0, "the owner may write");
+        }
+        assert_eq!(t.get(src).unwrap().domain, GDomain::Synced);
+        drop(t);
+
+        let viewer = claim_rig("claim-viewer-attrs", false);
+        claim_entry(&viewer.core.tree, ".git", true, 1);
+        let t = viewer.core.t();
+        let g = t.resolve(&rp(".git")).unwrap();
+        let n = t.get(g).unwrap();
+        assert_eq!(n.domain, GDomain::GitRo);
+        assert_eq!(
+            viewer.core.attr(g, n).perm & 0o222,
+            0,
+            "a viewer cannot write"
+        );
+    }
+
+    #[test]
+    fn the_first_git_in_a_claim_project_can_be_made_by_an_editor_and_not_by_a_lan_guest_or_a_viewer()
+     {
+        let r = claim_rig("claim-first-git", true);
+        let gfs = GuestFs::new(r.core.clone());
+        r.fake.plan("mk .git", Ans::Hold);
+        let git = gfs.make_dir(ROOT, &nm(".git"), 0o755).unwrap();
+        wait_for("the mk", || r.fake.sent() == ["mk .git"]);
+        assert_eq!(r.core.t().get(git).unwrap().domain, GDomain::GitRo);
+        r.fake.answer(host_done(0o755));
+        pump(&r.core);
+        assert!(r.core.writer.drain(Instant::now()));
+        r.fake.plan("mk .git/refs", Ans::Hold);
+        let refs = gfs.make_dir(git, &nm("refs"), 0o755).unwrap();
+        wait_for("the inner mk", || {
+            r.fake.sent().contains(&"mk .git/refs".to_owned())
+        });
+        assert_eq!(r.core.t().get(refs).unwrap().domain, GDomain::GitRo);
+        r.fake.answer(host_done(0o755));
+        pump(&r.core);
+        assert!(r.core.writer.drain(Instant::now()));
+
+        let lan = rig("lan-first-git");
+        let gfs = GuestFs::new(lan.core.clone());
+        assert_eq!(
+            gfs.make_dir(ROOT, &nm(".git"), 0o755).err(),
+            Some(Errno::EROFS)
+        );
+        assert!(lan.fake.sent().is_empty());
+
+        let viewer = claim_rig("claim-viewer-git", false);
+        let gfs = GuestFs::new(viewer.core.clone());
+        assert_eq!(
+            gfs.make_dir(ROOT, &nm(".git"), 0o755).err(),
+            Some(Errno::EROFS)
+        );
+        assert!(viewer.fake.sent().is_empty());
+    }
+
+    #[test]
+    fn a_session_that_knows_another_holds_the_claim_fails_git_changes_with_ebusy_until_it_is_freed()
+    {
+        let r = claim_rig("claim-busy", true);
+        claim_entry(&r.core.tree, ".git", true, 1);
+        let gfs = GuestFs::new(r.core.clone());
+        let git = r.core.t().resolve(&rp(".git")).unwrap();
+        assert!(r.core.git.apply(&held_by("bob")));
+        assert_eq!(r.core.git.busy().as_deref(), Some("bob"));
+        assert_eq!(
+            gfs.make_dir(git, &nm("refs"), 0o755).err(),
+            Some(Errno::EBUSY)
+        );
+        assert_eq!(r.core.git_busy(GDomain::GitRo), Err(Errno::EBUSY));
+        assert_eq!(r.core.git_busy(GDomain::Synced), Ok(()));
+        assert!(
+            !r.fake.sent().iter().any(|s| s.contains(".git/refs")),
+            "nothing was sent for the refused change"
+        );
+        let freed = Notice {
+            kind: NoticeKind::GitReleased,
+            path: RelPath::root(),
+        };
+        assert!(r.core.git.apply(&freed));
+        assert!(r.core.git.busy().is_none());
+        assert!(!r.core.git.apply(&freed), "a repeat changes nothing");
+        r.fake.plan("mk .git/refs", Ans::Hold);
+        gfs.make_dir(git, &nm("refs"), 0o755).unwrap();
+        wait_for("the mk", || {
+            r.fake.sent().contains(&"mk .git/refs".to_owned())
+        });
+        r.fake.answer(host_done(0o755));
+        pump(&r.core);
+        assert!(r.core.writer.drain(Instant::now()));
+    }
+
+    #[test]
+    fn the_claim_view_follows_the_hosts_notices_and_resets_on_a_new_link() {
+        let v = GitView::default();
+        assert_eq!(v.ui(), GitUi::Off);
+        assert!(
+            !v.apply(&held_by("bob")),
+            "without the claim there is nothing to track"
+        );
+        v.announce(true);
+        assert!(v.writable());
+        assert_eq!(v.ui(), GitUi::Free);
+        let held = Notice {
+            kind: NoticeKind::GitHeld,
+            path: RelPath::root(),
+        };
+        assert!(v.apply(&held));
+        assert_eq!(v.ui(), GitUi::Held);
+        assert!(v.busy().is_none());
+        assert!(v.apply(&held_by("bob")));
+        assert_eq!(v.ui(), GitUi::Busy("bob".to_owned()));
+        assert!(v.apply(&Notice {
+            kind: NoticeKind::GitClaimed,
+            path: RelPath::root(),
+        }));
+        assert_eq!(v.ui(), GitUi::Busy("another session".to_owned()));
+        v.relink();
+        assert_eq!(v.ui(), GitUi::Free);
+        let viewer = GitView::default();
+        viewer.announce(false);
+        assert!(!viewer.writable());
+        assert_eq!(viewer.ui(), GitUi::Off);
     }
 
     #[test]

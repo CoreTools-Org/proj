@@ -1,6 +1,6 @@
 # Configuration
 
-proj has no configuration file. Behaviour is set by command-line flags, a few environment variables and the trust files. This page lists all of them. See [how it works](how-it-works.md) for the design behind them.
+Behaviour is set by command-line flags, an optional [central config file](#central-config-file), a project's `.proj` file, a few environment variables and the trust files. This page lists all of them. See [how it works](how-it-works.md) for the design behind them.
 
 ## Install
 
@@ -30,6 +30,18 @@ proj [--no-tui] <command> [options]
 
 `--no-tui` is accepted by every command. `--help` and `--version` work as usual.
 
+### Output of one-shot commands
+
+Commands that run and exit (`login`, `whoami`, `machines`, `projects`, `cloud`, `share`, `cache token`, `config`, `skills`, `link`, `links`, `doctor`, `trust`, `key`, `status`, `update`, and error messages) print in one of three forms.
+
+- **Styled**, for a person: when stdout is a terminal and none of `--no-tui`, `--json`, a non-empty `NO_COLOR` or `TERM=dumb` applies. Results appear as framed cards, aligned tables, bars and a one-line status with a glyph (`✓` done, `▲` warning, `✗` failure, `●` note). The palette follows `ui.theme` (`auto` reads `COLORFGBG`) and the colour depth follows `COLORTERM` and `TERM`, as in the terminal interface. Columns are sized to their content and shortened with an ellipsis to the terminal width, dropping the least important columns on narrow terminals; text wraps between words only. A terminal whose locale (`LC_ALL`, `LC_CTYPE`, `LANG`) is not UTF-8 gets an ASCII set of the same marks.
+- **Plain**, for scripts and pipes: exactly the lines described in this document, unchanged. Errors are `proj: MESSAGE` on stderr.
+- **JSON**, with the global `--json` flag: the data and nothing else on stdout. Supported by `whoami`, `machines`, `projects`, `cache token` (the list), `config list`, `links`, `doctor`, `status` and `bench`; any other command exits with code 2. `whoami` prints an object (`name`, `email`, `server`, `plan`, `usage`); `machines`, `projects` and `cache token` print arrays of the objects the server returns, with `current` added for machines. `--json` may come before or after the command.
+
+While a command waits (signing in, creating or deleting a project, scanning and uploading a tree, looking up a release, running the checks of `doctor`), a spinner or a progress bar redraws one line of stderr in place, and only when stderr is a terminal. `cloud push` shows a bar with entries, bytes, rate and time left. Ctrl-C wipes the line, restores the cursor and exits with the usual code (130 for SIGINT). `ui.motion = "reduced"` slows the spinner; `ui.motion = "off"` prints one static `working...` style line instead of animating.
+
+`login` shows the device code in a card that keeps the URL and the code whole, and `cache token create` shows the token once in a highlighted box; neither is ever cut to fit the terminal. `update` without `--check` hands over to the installer, which prints its own progress lines.
+
 ### `proj host [PATH]`
 
 Serves the project at `PATH` (default: the current directory) to guests. Runs on macOS or Linux.
@@ -40,12 +52,13 @@ Serves the project at `PATH` (default: the current directory) to guests. Runs on
 | `--no-pair` | off | Refuse new pairings; only guests already in the trust file can connect |
 | `--no-mdns` | off | Do not advertise over mDNS; guests must use `join --connect` |
 | `--all-interfaces` | off | Advertise on VPN and point-to-point interfaces too |
+| `--cloud [NAME]` | off | Host as a proj Cloud relay project instead of on the LAN; see [cloud commands](#cloud-commands). Cannot be combined with the four flags above |
 
 The host checks that the listen address is free before it scans the project. The project name shown to guests is the root directory's name.
 
 ### `proj join [MOUNTPOINT]`
 
-Connects to a host and mounts its project with FUSE. Runs on Linux, and experimentally on macOS with macFUSE 5.5 or later; on other systems it exits with code 3. On macOS, `join` first loads macFUSE's `libfuse3` and, if that fails, exits with code 3 and the message from the loader, which says what to install. It then mounts with the FSKit backend and falls back to the kernel extension. The macOS guest has not been verified against a real macFUSE mount; see [the macOS guest](how-it-works.md#the-macos-guest-experimental).
+Connects to a host and mounts its project with FUSE. Runs on Linux, and experimentally on macOS with macFUSE 5.5 or later; on other systems it exits with code 3. On macOS, `join` first loads macFUSE's `libfuse3` and, if that fails, exits with code 3 and the message from the loader, which says what to install. It then mounts with the FSKit backend and falls back to the kernel extension (`mount.macos_backend` in the [config file](#central-config-file) can force one of them). The macOS guest has not been verified against a real macFUSE mount; see [the macOS guest](how-it-works.md#the-macos-guest-experimental).
 
 `MOUNTPOINT` must be an empty directory owned by you, or not exist yet (it is then created). On macOS a `.DS_Store` that is the only entry is removed first. Without `MOUNTPOINT`, proj mounts at `./<project>` in the current directory once a host is chosen. A stale proj mount left at that path is unmounted first.
 
@@ -58,6 +71,8 @@ Connects to a host and mounts its project with FUSE. Runs on Linux, and experime
 | `--cache-size SIZE` | smaller of 10 GiB and 20% of free space | Blob cache limit, for example `4G` or `512M`. See [cache size](#cache-size) |
 | `--name NAME` | this machine's short hostname | Name shown to the host and stored in its trust file. At most 64 characters, no control characters or `/` |
 | `--all-interfaces` | off | Discover hosts on VPN and point-to-point interfaces too |
+| `--ram[=SIZE]` | off | Keep a RAM read cache in front of the disk blob cache. Without a size, a quarter of available memory; `--ram=4G` sets it. Overrides `.proj` and the config file |
+| `--cloud PROJECT` | off | Join a proj Cloud project by id, name or `owner/name` instead of a LAN host; see [cloud commands](#cloud-commands). Cannot be combined with `--connect`, `--host`, `--repair` or `--all-interfaces` |
 
 Which host is used:
 
@@ -110,9 +125,9 @@ Shows every proj session running on this machine under the same user and `PROJ_H
 
 ### `proj update [--check] [--version VERSION]`
 
-Installs the latest release over the running binary, with the trust model of `install.sh`: HTTPS from `github.com/Seggys116/proj` releases only, the archive checked against its published `.sha256` file before anything is unpacked, and exactly `LICENSE`, `README.md` and `proj` in the archive. It uses the system `curl` and `tar`, picks the same release target as the install script, and refuses to run when neither is on `PATH`.
+Installs the latest release over the running binary, with the trust model of `install.sh`: HTTPS from `github.com/CoreTools-Org/proj` releases only, the archive checked against its published `.sha256` file before anything is unpacked, and exactly `LICENSE`, `README.md` and `proj` in the archive. It uses the system `curl` and `tar`, picks the same release target as the install script, and refuses to run when neither is on `PATH`.
 
-The latest release is the tag that `https://github.com/Seggys116/proj/releases/latest` redirects to, and the archive is then fetched from that tag. The new binary is written beside the running one, run once with `--version` to confirm it reports the expected version, and renamed into place, so a failed update never leaves a partial binary. Running `host` and `join` sessions are not touched; restart them to use the new version.
+The latest release is the tag that `https://github.com/CoreTools-Org/proj/releases/latest` redirects to, and the archive is then fetched from that tag. The new binary is written beside the running one, run once with `--version` to confirm it reports the expected version, and renamed into place, so a failed update never leaves a partial binary. Running `host` and `join` sessions are not touched; restart them to use the new version.
 
 | Flag | Meaning |
 |---|---|
@@ -121,9 +136,179 @@ The latest release is the tag that `https://github.com/Seggys116/proj/releases/l
 
 Without `--version`, `update` does nothing when the running version is already the latest or newer. It leaves a binary in a directory you cannot write, or one that a package manager owns (Homebrew, Nix, `/usr/bin`), alone and exits with 3, naming the install script or the package manager to use. It never runs `sudo`.
 
+### `proj config`
+
+Reads and changes the [central config file](#central-config-file).
+
+| Command | What it does |
+|---|---|
+| `proj config path` | Prints the file's path |
+| `proj config get KEY` | Prints the value in the file, or the built-in default when the key is unset |
+| `proj config set KEY VALUE` | Validates the value and stores it. Unknown keys and invalid values are errors and change nothing. A rewrite drops comments |
+| `proj config unset KEY` | Removes the key |
+| `proj config list [--json]` | Every key with its effective value and the layer it comes from: `env`, `.proj` (read from the current directory), `config` or `default`. Command-line flags are not visible here, they override all of these |
+| `proj config edit` | Opens the file in `$VISUAL` or `$EDITOR` (default `vi`), creating a commented template first, then validates it. An invalid file exits with 2 and is left as saved |
+
+### `proj skills`
+
+Installs the proj skill, a short guide that teaches AI coding agents what proj is and how to drive it (host and join, cloud, `proj run`, the `--no-tui` line protocol, exit codes, doctor, config, safety notes). The text is part of the binary.
+
+| Command | What it does |
+|---|---|
+| `proj skills install [--claude] [--codex] [--all] [--force]` | Writes `SKILL.md` and `references/line-protocol.md`. `--claude` targets `~/.claude/skills/proj`, `--codex` targets `~/.agents/skills/proj` (also read by Codex and other agents), `--all` both. With no flag, each agent whose directory (`~/.claude`, `~/.agents` or `~/.codex`) exists |
+| `proj skills uninstall [--claude] [--codex] [--all] [--force]` | Removes the installed files (both locations by default) |
+| `proj skills path` | Prints each location, where a link points, and whether the skill is installed, outdated or modified |
+
+If `~/.claude/skills/proj` is a symlink into `~/.agents/skills`, the skill is installed once into `~/.agents/skills/proj` and the link is kept. proj records the hash of what it installed in `.proj-install.json` beside the files. A file you edited is never overwritten (or removed) without `--force`; proj then lists it, and exits with 1. A file proj installed earlier, from an older release, is upgraded in place. `proj doctor` shows the status.
+
+### `proj link`, `proj unlink`, `proj links`
+
+proj records on this machine which cloud project a directory belongs to, in `state/links.json`. `proj cloud push`, `proj host --cloud` and `proj join --cloud` record the link themselves.
+
+| Command | What it does |
+|---|---|
+| `proj link PROJECT [PATH]` | Links `PATH` (default: current directory) to a project by id, name or `owner/name`. Needs `proj login` |
+| `proj unlink [PATH]` | Removes the link on exactly `PATH`. Exits with 6 when it has none, naming the ancestor link it inherits if any |
+| `proj links [--json]` | Lists every link, marking directories that no longer exist. Exits with 6 when there are none (text output only) |
+
+A directory belongs to the link on its nearest ancestor. The terminal interface reads this through `proj::links::linked_project(path)`.
+
 ### `proj bench`
 
 Hidden from `--help`. Runs local micro-benchmarks. Flags: `--path PATH` (tree to scan, default the current directory), `--quick`, `--json`.
+
+## Cloud commands
+
+These talk to proj cloud and need `proj login`. `proj login` picks the server from `--url`, then `PROJ_CLOUD_URL`, then the `server` key of the config file, then `https://proj.sh`; every later command uses the URL stored at login. A server that answers 404 on the sign-in route, or cannot be reached, is reported with the URL and which of those four it came from, for example `proj config set server http://localhost:3000` for local development. Every cloud feature needs an active paid plan; without one, sign-in, `whoami` and machine management work and everything else prints a subscribe message and exits with 4. Not signed in exits with 3 and says `run proj login`. Free LAN `proj host` and `proj join` are unchanged and never touch the cloud.
+
+| Command | What it does |
+|---|---|
+| `proj login [--url URL]` | Device sign-in: prints a code and a link (and opens it when it can), then registers this machine's key. Stores `cloud.json` (0600) in the config directory |
+| `proj logout` | Revokes this machine on the server and removes `cloud.json` |
+| `proj whoami` | Account, plan and usage |
+| `proj machines [revoke ID]` | Lists machines (current one starred) or revokes one by id, id prefix or name |
+| `proj projects` | Lists owned and shared projects |
+| `proj cloud create NAME [--relay]` | Creates a cloud project, or a relay project hosted from one of your machines |
+| `proj cloud delete NAME [-y]` | Deletes a project after you type its name |
+| `proj cloud push NAME [PATH]` | Creates (or reuses) a cloud project and uploads a tree, honouring `.gitignore` exactly like a host. It is an ordinary guest session over the cloud transport, so the server's compare-and-set, ignore and git rules apply, it needs no mount and no FUSE, and existing files with other content are reported, never overwritten. `.git` is attempted; if the project refuses it the rest is skipped and counted |
+| `proj host --cloud [NAME] [PATH]` | Hosts PATH (default `.`) as the relay project NAME (default: the directory name), creating it if missing. Put PATH after NAME, or before `--cloud`. Guests are the members the server lists; viewers are read-only; a plan going read-only re-attaches guests read-only. Pairing, mDNS and `--listen` do not apply |
+| `proj join --cloud PROJECT [MOUNTPOINT]` | Mounts a cloud or relay project by id, name or `owner/name`. Viewers get a read-only mount. Relay projects upgrade to a direct peer-to-peer path when the network allows and fall back to the relay without dropping the session |
+| `proj share PROJECT [EMAIL] [--role viewer\|editor]` | Lists members, or shares (default viewer). An address without an account gets an invitation valid for 7 days |
+| `proj unshare PROJECT EMAIL` | Removes access |
+| `proj cache token [create NAME \| revoke ID]` | Lists, creates (shown once) or revokes build cache tokens |
+| `proj dash` | Opens the [console](#terminal-interface) on the dashboard (Home), which lists projects, machines, invites and live sessions (carrier, round trip, git claim holder). With `--no-tui` (or without a terminal) it prints one JSON document |
+
+### Build cache
+
+`proj run CMD...`, `proj shell` and `proj env [--shell bash|zsh|fish]` wire the cache of plan `cache` into build tools through environment variables only; nothing tracked is edited. Only tools whose markers exist in the current directory are enabled:
+
+| Marker | Tool | Variables |
+|---|---|---|
+| `Cargo.toml` | sccache | `RUSTC_WRAPPER`, `SCCACHE_WEBDAV_ENDPOINT`, `SCCACHE_WEBDAV_TOKEN`, `SCCACHE_BASEDIRS`, `SCCACHE_SERVER_UDS` (see below) |
+| `CMakeLists.txt`, `meson.build`, `configure.ac`, or a `Makefile` with C-family sources | sccache if installed, else ccache | `CMAKE_*_COMPILER_LAUNCHER`, `CCACHE_REMOTE_STORAGE`, `CCACHE_MAXSIZE`, `CCACHE_BASEDIR`, `CCACHE_NOHASHDIR`; for plain make and autotools projects also `CC` and `CXX` with the launcher in front |
+| `go.mod` | `proj gocache` (GOCACHEPROG) | `GOCACHEPROG`: local dir in the state directory, pruned to 2 GiB, remote under `go/<namespace>/`; `GOFLAGS` gains `-trimpath` |
+| `build.gradle(.kts)`, `settings.gradle(.kts)` | Gradle HTTP build cache | init script in the state directory, passed as `-I` by `proj run gradle ...` (and aliased by `proj env`); uploads use `Expect: 100-continue` |
+| `pom.xml` | Maven build cache | `MAVEN_ARGS` pointing at a generated config; needs the Maven build-cache extension installed |
+| `WORKSPACE`, `WORKSPACE.bazel`, `MODULE.bazel`, `.bazelversion` | Bazel remote cache | generated bazelrc in the state directory, passed as `--bazelrc` by `proj run bazel ...`; it sets `--incompatible_strict_action_env` (pass `--noincompatible_strict_action_env` to undo) |
+| `turbo.json` | Turborepo | `TURBO_API`, `TURBO_TOKEN`, `TURBO_TEAM` |
+| `nx.json` | Nx | `NX_SELF_HOSTED_REMOTE_CACHE_SERVER`, `NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN` |
+
+A per-machine cache token is created on first use and stored in `cloud.json`. Without the `cache` plan, or when signed out, the command runs plainly after one notice line. Tools that are not installed are reported once and skipped; `proj doctor` has a `build cache` check. An optional `.proj` TOML file in the project root overrides detection:
+
+```toml
+[cache]
+enabled = true                      # false turns it off here
+tools = ["sccache", "go"]           # sccache, ccache, go, gradle, maven, bazel, turbo, nx
+namespace = "web"                   # keys live under <tool>/<namespace>/; default: directory name
+trimpath = false                    # go builds without -trimpath here, for example to debug with delve
+ram = true                          # guest RAM read cache for `proj join` run in this directory
+ram_max = "8G"                      # its size; `proj join --ram[=SIZE]` overrides both
+
+[build]
+prefer_frust = false                # do not use frust in this project
+```
+
+Cache keys are kept free of machine paths, so a second checkout or machine hits what the first one built:
+
+- sccache strips the project root and the cargo home (`CARGO_HOME`, else `~/.cargo`) from its keys through `SCCACHE_BASEDIRS`, added to any you set. Crates that read `CARGO_MANIFEST_DIR` or `CARGO_MANIFEST_PATH` with `env!` stay cached per checkout (`SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS`), so no binary carries another checkout's path. Each project gets its own sccache server on a socket in `XDG_RUNTIME_DIR`, `TMPDIR` or the state directory (only one private to you), since a server keeps the endpoint and base dirs it started with. Without frust, `SCCACHE_MULTILEVEL_CHAIN=disk,webdav` adds sccache's local disk cache in front of the remote (`SCCACHE_CACHE_SIZE=10G` unless `SCCACHE_DIR` or `SCCACHE_CACHE_SIZE` is set); with frust, its cache is the local tier. Uploads skip the directory checks (`SCCACHE_WEBDAV_DISABLE_CREATE_DIR`). sccache versions that predate these settings ignore them.
+- ccache rewrites paths under the project root and leaves the working directory out of its hash. Debug info keeps the directory of the build that filled the entry.
+- Go builds with `-trimpath`, appended to your `GOFLAGS` unless it is already there; `trimpath = false` in `.proj` turns that off.
+
+`proj gocache` answers lookups from its local dir at once and sends remote lookups and uploads through parallel workers over kept-alive connections, so a slow remote does not hold up the build. Each action is one remote object holding the output id and the LZ4-compressed output (stored raw when compression saves less than an eighth); entries written by older versions are still read. A remote output is checked against its sha256 output id before use. An output is uploaded only when building it took longer than downloading it would (about 25 MiB/s plus 5 ms), and the reply to `close` waits for the queued uploads.
+
+The server keeps each distinct body once per account, whatever the keys and namespaces that point at it; accounts never share content. Entries never downloaded within 7 days of being written, and entries not read for 14 days, are removed nightly. Over the plan quota, the least useful entries go first: an entry scores higher the more downloads it served, the more recently it was read and the longer the build it replaces (Turborepo reports this; it is returned as `x-artifact-duration` and `taskDurationMs`), and lower the more bytes it takes.
+
+`enabled` and `tools` fall back to `[build_cache]` in the central config, and `ram` and `ram_max` (together) to `[cache]` there. An invalid `.proj` is an error that names the file and the problem. For direnv: `eval "$(proj env)"` (bash, zsh) or `proj env --shell fish | source`.
+
+### frust
+
+When frust is installed (`fcargo` and `fclippy` on `PATH`, looked up once per process), rust commands go through it: `cargo build` becomes `fcargo build`, `cargo clippy -- -D warnings` becomes `fclippy -- -D warnings`, and `rustc`, `rustfmt`, `rustdoc` and `rustup` become `frustc`, `frustfmt`, `frustdoc` and `frustup`. Arguments and exit codes are unchanged. `cargo +toolchain clippy` becomes `fcargo +toolchain clippy`. A program given by path (`/usr/bin/cargo`) is never swapped.
+
+- `proj run` rewrites the command and, in the styled view only, prints one dim line `using frust`. With `--plain`, a pipe or a redirect the output is the tool's own, byte for byte.
+- The Builds view lists rust tasks under the group `frust` instead of `cargo`; their history keys stay the cargo ones, so history carries over when the preference changes.
+- `FRUST_BYPASS` set in the environment (to anything but empty or `0`) runs cargo as asked. `build.prefer_frust = false` in the central config, or `[build] prefer_frust = false` in `.proj`, turns it off for a machine or a project.
+- frust keeps its build output in a central directory, so the project has no `target/`; `frust where` prints it.
+- The cache layers stack: frust's local compile cache sits in front, and `RUSTC_WRAPPER=sccache` from the build cache setup still reaches cargo unchanged, so sccache remains the remote tier. The `sccache` hit counts on the summary card are unchanged; `frust stats` is not read.
+
+### Session shells
+
+`proj shell` and `proj run -- zsh` (also `bash` and `fish`) start an interactive shell with the build cache environment set for the whole session and with session-only hooks. Nothing is written to your rc files: zsh starts with a temporary `ZDOTDIR` whose files source your own `.zshenv`, `.zprofile` and `.zshrc` first (honouring your `ZDOTDIR`, else `HOME`); bash starts with `--rcfile` pointing at a generated file that sources `/etc/bash.bashrc` and `~/.bashrc` first; fish starts with `-C 'source <hooks>'`. The generated files live in `<state>/shell/<pid>-<n>/` and are removed when the shell exits. `sh` and `dash`, and any shell given `-c`, a script or other flags, get the environment only.
+
+Installed build tools (cargo, rustc, rustfmt, rustdoc, npm, pnpm, yarn, bun, go, make, gmake, gradle, gradlew, mvn, bazel, bazelisk, tsc, jest, vitest, pytest, ninja, and cmake with `--build`) become shell functions that call `proj run -- TOOL ...`, so `type cargo` shows the override. The function runs the real tool untouched when the shell is not interactive, stdin, stdout or stderr is not a terminal, `PROJ_WRAP=0` is set, or the subcommand is one that runs your own program or prompts (`cargo run`, `cargo publish`, `go run`, `bazel run`, `npm run dev`, `vitest` without `run`, ...). `command cargo` always runs the real tool; a leading backslash does not bypass a function in bash or zsh. Editors, REPLs and other interactive tools are never wrapped. The marker variables `PROJ_SHELL=1` and `PROJ_ROOT` are set, and `proj run` sets `PROJ_WRAP=0` for the command it starts, so a wrapped build never re-enters the functions. A `proj run -- zsh` inside a session starts a plain nested shell with its own copy of the hooks.
+
+## Central config file
+
+An optional TOML file of per-machine defaults. Location, on macOS and Linux: `$XDG_CONFIG_HOME/proj/config.toml`, default `~/.config/proj/config.toml` (this is not the macOS Application Support directory). When `PROJ_HOME` is set it is `$PROJ_HOME/config/config.toml`. `proj config path` prints it.
+
+Precedence everywhere: command-line flag, then the project's `.proj`, then this file, then the built-in default. For a boolean flag such as `--allow-other` the file can only turn the behaviour on; the flag cannot turn it off.
+
+```toml
+server = "http://localhost:3000"
+
+[cache]
+ram = true
+ram_max = "4G"
+size = "8G"
+
+[mount]
+macos_backend = "auto"
+allow_other = false
+
+[network]
+all_interfaces = false
+
+[ui]
+motion = "full"
+theme = "auto"
+
+[updates]
+check = true
+
+[build_cache]
+enabled = true
+tools = ["sccache", "go"]
+
+[build]
+prefer_frust = true
+```
+
+| Key | Values | Default | Used by |
+|---|---|---|---|
+| `server` | http(s) url | `https://proj.sh` | `proj login` (below `--url` and `PROJ_CLOUD_URL`) |
+| `cache.ram` | `true`, `false` | `false` | `join`: RAM read cache; `.proj` `[cache] ram` and `--ram` override |
+| `cache.ram_max` | size such as `4G` | a quarter of available memory | `join`: its size; `.proj` `ram_max` and `--ram=SIZE` override |
+| `cache.size` | size, at least 256 MiB | smaller of 10 GiB and 20% of free space | `join`: blob cache limit; `--cache-size` overrides |
+| `mount.macos_backend` | `auto`, `fskit`, `kext` | `auto` | macOS `join`: `auto` tries FSKit, then the kernel extension; the others try only that backend |
+| `mount.allow_other` | `true`, `false` | `false` | `join`: same as `--allow-other` |
+| `network.all_interfaces` | `true`, `false` | `false` | `host` and `join`: same as `--all-interfaces` |
+| `ui.motion` | `full`, `reduced`, `off` | `full` | terminal interface animation |
+| `ui.theme` | `auto`, `dark`, `light` | `auto` | terminal interface colours |
+| `updates.check` | `true`, `false` | `true` | `host` and `join` print a one-line hint when a newer release exists. The lookup runs in the background at most once a day, with the same GitHub source as `proj update --check`, and nothing is ever installed |
+| `build_cache.enabled` | `true`, `false` | `true` | `proj run`, `shell`, `env`; `.proj` `enabled` overrides |
+| `build_cache.tools` | list of `sccache`, `ccache`, `go`, `gradle`, `maven`, `bazel`, `turbo`, `nx` | detected from the project | same; `.proj` `tools` overrides. On the command line: `proj config set build_cache.tools go,nx` |
+| `build.prefer_frust` | `true`, `false` | `true` | `run` and the Builds view use frust instead of plain cargo when it is installed; `.proj` `[build] prefer_frust` overrides |
+
+An unknown key prints a warning once per run and is kept when proj rewrites the file. An invalid value stops the command with exit code 2 and a message naming the file and the key, for example `config.toml: key 'cache.ram_max': cache size must be at least 256 MiB`. A syntax error names the file and line. The file is written atomically with mode 0600 in a 0700 directory, and a symlinked file is written through, so dotfile managers keep working. Reading does not require any particular mode.
 
 ## Exit codes
 
@@ -131,42 +316,60 @@ Hidden from `--help`. Runs local micro-benchmarks. Flags: `--path PATH` (tree to
 |---|---|
 | 0 | Success |
 | 1 | Failure not covered below (for example the listen port is in use) |
-| 2 | Usage: bad arguments, project root not a directory, `--connect` without `MOUNTPOINT`, several trusted hosts without `--host` |
+| 2 | Usage: bad arguments, project root not a directory, `--connect` without `MOUNTPOINT`, several trusted hosts without `--host`, an invalid config file or value |
 | 3 | Environment: FUSE or mount point problems (on macOS, a missing or too old macFUSE), `join` on a system other than Linux or macOS, an unreadable or insecure identity or trust file, a failed `doctor` check |
 | 4 | Trust or pairing refused (host key mismatch, pairing declined or timed out, guest revoked), or another permission error |
 | 5 | `status` found no running session |
-| 6 | `forget` or `trust list` matched nothing |
+| 6 | `forget`, `trust list`, `unlink` or `links` matched nothing |
 | 10 | `update --check` found a newer release |
 | 130 | Interrupted by SIGINT, or stopped by a second signal before a clean shutdown finished |
 
 ## Terminal interface
 
-`host` and `join` show a full-screen interface when stdin and stdout are terminals.
+`proj` on a terminal opens a full-screen console: in a project directory it opens that project, anywhere else it opens Home. `proj host` and `proj join` open the console on the Sync view with that session running, and `proj dash` opens it on Home. Without a terminal, with `--no-tui` or with `TERM=dumb`, proj uses the [line protocol](#line-protocol) instead, and plain `proj` with no terminal is a usage error.
 
-| Key | Where | Action |
+| Key | View | What it shows |
 |---|---|---|
-| `q`, `Ctrl-C` | both | Quit cleanly. Pressed again during shutdown, exit at once |
-| `Up`, `k` / `Down`, `j` | both | Move the selection in the guest list (host) or host list (guest). Once a guest is mounted, and on a host while the Activity panel has focus, they move through the Activity list instead |
-| `a` | host | Accept the pending pairing request |
-| `r` | host | Reject the pending pairing request |
-| `x`, then `y` | host | Revoke the selected guest: remove its key and close its session. Any key other than `y` cancels |
-| `y` / `n` | guest | Confirm or decline the pairing code |
-| `Enter` | guest | Join the selected host from the discovery list |
-| `Tab` | host | Move focus between the guest list and the Activity panel |
-| `PgUp` / `PgDn` | Activity | Move the selection a page |
-| `Home` / `End` | Activity | Select the oldest row / go back to the newest and follow new rows |
-| `Enter` | Activity | Open a diff of the selected row |
-| `Esc` | Activity | Stop browsing: follow new rows again, and on the host return focus to the guest list |
-| `Up`, `k` / `Down`, `j`, `PgUp`, `PgDn`, `Space`, `Home`, `End` | diff | Scroll |
-| `Esc` | diff | Close the diff. `q` still quits |
+| `1` | Home, or Overview inside a project | Home: sign-in, a new local project, recent projects, activity, machines and invites. Overview: the sync, git, builds and cloud state of the project, plus the network and event cards |
+| `2` | Sync | The session state, counters for files, bytes, fetches, commits, merges and refusals, each peer with its path (`lan`, relay or direct) and round trip, and a ledger of every change and notice. Pairing, picking a host and diffs take over the body. A session run by another proj process on this machine shows as attached, read only |
+| `3` | Git | A workbench over the project's repository: status with hunk and line staging, log, branches, stash, commit, pull, push, fetch, and GitHub pull requests, issues, workflow runs, releases and review threads through a token (`GH_TOKEN` or `GITHUB_TOKEN`) or the `gh` CLI. Git itself runs as your own `git` |
+| `4` | Builds | The tasks found in the project (Cargo, package.json scripts, make targets, Gradle, Go, Bazel), run through the [build cache](#build-cache) with history, a live log, jump to the first error, and the cache card |
+| `5` | Account | Projects, machines, invites, build cache tokens and the plan of the signed-in account, with share, host, mount, revoke and purge |
+| `6` | Help | A keyboard sheet per view, drawn as keycaps from the code that handles the keys, and the settings of the [config file](#central-config-file) |
 
-The mouse works only where the Activity panel can be clicked: a click selects a row, a click on the selected row opens its diff, and the wheel scrolls the list or the diff. The terminal is asked for button presses and the wheel only, never motion, and only on those screens; the pairing, revoke, host-pick and setup screens and the quit screen leave it off so their text stays selectable. Hold shift while dragging to select text where the mouse is on. How the list is built and what a diff compares is in [how it works](how-it-works.md#activity-feed-and-diffs).
+Global keys:
 
-Pasted text and held-down key repeats never accept, reject, confirm, revoke or quit: only a fresh press of the key does. A pane that is not focused still redraws when something changes, at most once a second, and rings the terminal bell when a pairing request arrives. On a short guest screen the least important status rows are left out and a `+N more` marker counts them. Hints stay visible when the Activity panel is full.
+| Key | Action |
+|---|---|
+| `1` to `6`, `[` and `]` | Switch view, or step to the previous or next one |
+| `?` | Help, opened on the current view's keys |
+| `r` | Refresh the current view |
+| `q`, `Ctrl-C` | Quit cleanly; pressed again while a session is stopping, exit at once |
+| `Ctrl-L` | Redraw the screen |
+| `Esc`, `Backspace` | Close a card or clear a selection, then go back one level: view, project, Home |
+
+The Sync view adds these keys; the sheet in Help lists every key of every view.
+
+| Key | Action |
+|---|---|
+| `h`, `j` | With nothing syncing: host this folder on the network, or join a host on it. `c` hosts on proj Cloud and `m` mounts from proj Cloud |
+| `a` / `r` | Host: accept or reject the pending pairing request |
+| `x` | Host: revoke the guest of the selected event or peer filter (asks first) |
+| `y` / `n` | Guest: the pairing codes match or differ |
+| `Enter` | Open the diff of the selected change, filter to the selected peer, or join the selected host |
+| `/`, `l`, `p`, `f` | Filter the ledger by text, level or peer; follow the newest event or pause |
+| `j`, `k`, `PgUp`, `PgDn`, `Home`, `End` | Move in the ledger |
+| `i` | Session details: addresses, claim, queues and caches |
+| `g` | Guest: release the git claim |
+| `s` | Stop the session this console started and stay in the console |
+
+The mouse selects, focuses and scrolls where the view says so: a click focuses a pane or selects an item, a double click opens it, the wheel scrolls the pane under the pointer, and the breadcrumb climbs. The terminal is asked for button presses and the wheel only, never motion, and only on views that use it; the pairing and host-pick screens leave it off so their text stays selectable. Hold shift while dragging to select text where the mouse is on. How the ledger is built and what a diff compares is in [how it works](how-it-works.md#activity-feed-and-diffs).
+
+Pasted text and held-down key repeats never accept, reject, confirm, revoke or quit: only a fresh press of the key does. A pane that is not focused still redraws when something changes, at most once a second, and rings the terminal bell when a pairing request arrives. With the terminal unfocused no animation or timer runs, so an idle console costs nothing. `ui.motion` and `ui.theme` in the config file change the animation and the colours.
 
 SIGINT, SIGTERM and SIGHUP ask for a clean shutdown; a second signal exits at once.
 
-Colours follow the terminal: a non-empty `NO_COLOR` turns them off, `COLORTERM=truecolor` or `24bit` enables 24-bit colour, and a `TERM` containing `256`, `direct`, `kitty`, `alacritty`, `foot`, `wezterm` or `ghostty` enables 256 colours. Any other terminal gets the 16 ANSI colours, with fixed roles for the accents (cyan, yellow, red, green) and reverse video for the selected row. With `TERM=dumb`, or when the terminal cannot be set up, proj falls back to the line protocol below.
+Colours follow the terminal: a non-empty `NO_COLOR` turns them off, `COLORTERM=truecolor` or `24bit` enables 24-bit colour, and a `TERM` containing `256`, `direct`, `kitty`, `alacritty`, `foot`, `wezterm` or `ghostty` enables 256 colours. Any other terminal gets the 16 ANSI colours, with fixed roles for the accents and reverse video for the selected row.
 
 ## Line protocol
 
@@ -185,7 +388,7 @@ Records printed as the state changes:
 | `peer` | `id`, `name`, `fpr`, `state`, and per state: `sas` (pairing), `done` and `total` (syncing), `since_ms` (disconnected). `peer id=N state=gone` when a peer leaves |
 | `pairing` | `peer`, `name`, `sas`, `expires_ms`, `reply` (`accept\|reject` on a host, `confirm yes\|no` on a guest). `pairing state=closed` when the request ends |
 | `found` | A host seen during discovery: `index`, `label`, `addr`, `fpr`, `paired` |
-| `notice` | `ts` (Unix ms), `kind`, `path` |
+| `notice` | `ts` (Unix ms), `kind`, `path` (`holder` for a git claim notice) |
 | `stats` | `files`, `cached_bytes`, `cache_cap`, `fetches`, `commits`, `merged`, `refused`, `tx`, `rx`, `inject_backlog`, `skew_ms` |
 | `hint` | `text` |
 | `signal` | `number`, `action` (`quit` or `exit`) |
@@ -238,6 +441,10 @@ Every directory proj creates has mode 0700, and private files have mode 0600. pr
 | `cache/<fpr>/blobs/<xx>/<hash>` | guest | Cached file contents, named by BLAKE3 hash, sharded by its first byte; for one session |
 | `cache/<fpr>/tmp/` | guest | Blobs being filled |
 | `cache/<fpr>/lru.bin` | guest | Cache recency, used to pick eviction order inside the session |
+| `~/.config/proj/config.toml` | both | The [central config file](#central-config-file), see there for the location rules |
+| `state/links.json` | both | Directory to cloud project links, see `proj link` |
+| `state/update-check` | both | Time and tag of the last `updates.check` lookup |
+| `<skill dir>/.proj-install.json` | both | Hashes of the skill files proj installed, in `~/.claude/skills/proj` or `~/.agents/skills/proj` |
 | `state/run/host-<id>.sock`, `state/run/guest-<id>.sock` | both | Control sockets used by `status` and `forget`, mode 0600, one per running session. `<id>` derives from the project root or mount point |
 
 If the control socket path would exceed the Unix socket path limit, proj uses `proj-<uid>` under the system temporary directory instead of `state/run`.
@@ -252,13 +459,19 @@ On a macOS guest the overlay for ignored paths is `state/hosts/<fpr>/overlay.noi
 
 | Variable | Read by | Meaning |
 |---|---|---|
-| `PROJ_HOME` | all commands | Root for the config, state and cache directories |
+| `PROJ_HOME` | all commands | Root for the config, state and cache directories; also moves the central config file to `$PROJ_HOME/config/config.toml` |
+| `PROJ_CLOUD_URL` | `login` | Cloud url, below `--url` and above the config file's `server` |
+| `VISUAL`, `EDITOR` | `config edit` | The editor |
 | `HOME` | all commands | Base for the default directories; must be absolute |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` | all commands, not macOS | Override the default directory locations |
 | `XDG_CONFIG_HOME` | host | Also locates git's default global excludes file, `$XDG_CONFIG_HOME/git/ignore` |
 | `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL` | host | Which git config files proj reads for `core.excludesFile` when the `git` command cannot be run |
 | `NO_COLOR`, `COLORTERM`, `TERM` | `host`, `join` | Colour depth of the terminal interface; `TERM=dumb` selects the line protocol |
 | `PATH` | `doctor` | Where to look for `fusermount3` on Linux (also `/usr/bin`, `/bin`, `/usr/local/bin`) |
+| `PATH` | `run`, `shell` | Where to look for `fcargo` and `fclippy` (frust), and which build tools get shell functions |
+| `FRUST_BYPASS` | `run`, Builds view | Any value other than empty or `0` keeps cargo and the other rust tools untouched |
+| `PROJ_WRAP` | session shells | `0` makes the build tool functions run the real tool; set inside the shell or per command |
+| `PROJ_SHELL`, `PROJ_ROOT` | set by `run` and `shell` | `1` and the project directory, in every session shell |
 
 When proj runs `git` on the host, it removes `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and the other repository-selecting variables from its environment and sets `GIT_OPTIONAL_LOCKS=0`, `GIT_TERMINAL_PROMPT=0` and `LC_ALL=C`.
 
@@ -312,6 +525,10 @@ Checks run in this order. Linux-only checks are skipped on macOS and macOS-only 
 | `clock skew` | all | A running session measured less than 1 s between host and guest |
 | `git` | all | `git --version` runs; without git on a host, tracked files under ignored paths are not synced |
 | `trust files` | all | The config directory and trust files are private to you |
+| `config file` | all | The central config file parses (fail when it does not, warning for unknown keys, information when it does not exist) |
+| `server` | all | Information: the cloud url in effect and whether it comes from env, config or the default (fail when the url is invalid) |
+| `macOS backend` | macOS | Information: `auto`, or the one backend `mount.macos_backend` forces |
+| `agent skill` | all | Information: whether the proj skill is installed for Claude Code and Codex (warning when outdated, with the fix `proj skills install`) |
 
 Each result is `pass`, `info`, `warn` or `fail`, followed by a suggested fix where there is one.
 

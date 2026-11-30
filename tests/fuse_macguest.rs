@@ -1,5 +1,4 @@
-// the macos guest end to end on one mac: `proj host` on a temp project and `proj join` mounting it through macfuse
-// (fskit backend). needs PROJ_BIN (the macos build) and an installed, enabled macfuse; prints `skip:` and runs nothing otherwise
+// needs PROJ_BIN (the macos build) and an enabled macfuse; prints `skip:` and runs nothing otherwise
 
 #[test]
 fn fuse_macguest() {
@@ -544,8 +543,7 @@ mod mac {
             Vec::new()
         };
 
-        // host changes show on the mount inside the attribute lifetime plus slack; each shape is timed on its own
-        // and all are asserted at the end of the test
+        // host changes show within the attribute lifetime plus slack; all shapes are asserted at the end
         let mw = Watch::start(&mnt);
         mw.drain();
         let listed = |name: &str| entries(&mnt).iter().any(|n| n == name);

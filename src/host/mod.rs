@@ -1,16 +1,21 @@
 pub mod apply;
 pub mod commit;
+mod content;
+pub mod engine;
+pub(crate) mod gitguard;
 pub mod hasher;
+pub mod local;
 pub(crate) mod peek;
 pub mod serve;
 
-use crate::crypto::trust::{Identity, PeerKey, Trust, TrustEntry, ensure_private_dir, now_unix};
+use self::engine::{Admission, Admit, Ask, Attach, Engine, EngineCfg, Tap};
+use crate::crypto::trust::{Identity, PeerKey, Trust, TrustEntry, now_unix};
 use crate::ignore::{
     repo,
     rules::{Class, Rules},
 };
 use crate::index::{
-    persist, scan,
+    scan,
     tree::{Domain, StatKey, Tree},
 };
 use crate::net::conn::{
@@ -18,16 +23,20 @@ use crate::net::conn::{
 };
 use crate::net::discover;
 use crate::proto::{
-    BATCH_MAX, Body, Bye, Change, DeltaOp, ExcludeSrc, FRAME_MAX, FsTraits, Hash32, Hello,
-    INLINE_MAX, IndexId, Kind, LinkTarget, Meta, Msg, Name, Notice, NoticeKind, Op, PROTO, Push,
-    RelPath, Reply, ReqId, Seq, SnapEntry, UNACKED_PUSH_MAX, Welcome, WireErr,
+    BATCH_MAX, Body, Bye, Change, DeltaOp, ExcludeSrc, FILE_MAX, FRAME_MAX, FsTraits, Hash32,
+    Hello, INLINE_MAX, IndexId, Kind, LinkTarget, Meta, Msg, Name, Notice, NoticeKind, Op, PROTO,
+    Push, RelPath, Reply, ReqId, Seq, SnapEntry, UNACKED_PUSH_MAX, Welcome, WireErr,
     hs::{HsHello, PAIR_TIMEOUT_S, PairStep, Role},
     path::TMP_PREFIX,
 };
 use crate::sys::{self, WatchEvent, wflag};
+#[cfg(test)]
+use crate::tui::PeerView;
 use crate::tui::feed::{By, Entry, What};
-use crate::tui::{ConnState, PairPrompt, PeerView, UiBus, UiCmd, UiSnapshot};
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, at, bounded, never, select};
+use crate::tui::{ConnState, PairPrompt, UiBus, UiCmd, UiSnapshot};
+#[cfg(test)]
+use crossbeam_channel::bounded;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, at, never, select};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use rustix::fs::{AtFlags, Mode, OFlags};
@@ -49,6 +58,8 @@ use std::{
 
 pub const DEFAULT_PORT: u16 = 47_474;
 pub const INDEX_FILE: &str = "index.rkyv";
+// held exclusively by the engine serving a state dir for its whole life
+pub const LOCK_FILE: &str = "engine.lock";
 
 const GUESTS_MAX: usize = 16;
 const EVENT_QUEUE: usize = 4_096;
@@ -66,14 +77,37 @@ const PING_EVERY: Duration = Duration::from_secs(30);
 // the guest answers every ping, so this long without a single frame means the peer is gone
 const PEER_SILENT: Duration = PING_EVERY.saturating_mul(3);
 const UPLOAD_IDLE: Duration = Duration::from_secs(60);
+// an upload must end within this plus its length at the slowest accepted rate, however often chunks arrive
+const UPLOAD_GRACE: Duration = Duration::from_secs(120);
+const UPLOAD_MIN_RATE: u64 = 64 << 10;
+// mutations parked behind the one at the front of a session's queue, by count and by the bytes they carry
+const HELD_MAX: usize = 1_024;
+const HELD_BYTES: u64 = 64 << 20;
 const UPLOAD_REAP: Duration = Duration::from_secs(5);
 const UI_EVERY: Duration = Duration::from_millis(200);
+// the git claim passes on once its holder has changed nothing under .git for this long
+pub(crate) const CLAIM_IDLE: Duration = Duration::from_secs(30);
+// a refused guest hears who holds the claim at most this often, however many ops it retries
+const CLAIM_NOTE_EVERY: Duration = Duration::from_secs(1);
+// how often a claim host looks for a holder that has gone idle, so guests hear the claim freed in good time
+const CLAIM_SWEEP: Duration = Duration::from_secs(2);
 pub(crate) const RULE_MAX: u64 = 8 << 20;
 // frame headroom: the encoder refuses anything above FRAME_MAX, so batches aim well below it
 pub(crate) const PUSH_BYTES: usize = FRAME_MAX / 2;
 const MDNS_HINT: &str = "mdns advertising failed: guests must join by address";
 const PAIR_LIMIT_HINT: &str =
     "pairing is rate limited: too many recent pairing attempts, new requests are refused for now";
+
+// where guests come from: this machine's own listener, or a carrier that hands over sessions it already admitted
+pub enum Front {
+    // listens on HostCfg.listen and pairs by SAS, as a plain `proj host` does
+    Lan,
+    Cloud {
+        incoming: Receiver<Result<Incoming, NetError>>,
+        admit: Arc<dyn Admit>,
+        revoke: Receiver<PeerKey>,
+    },
+}
 
 pub struct HostCfg {
     pub root: PathBuf,
@@ -85,6 +119,7 @@ pub struct HostCfg {
     pub advertise: bool,
     pub all_ifaces: bool,
     pub ctl: Option<Receiver<HostCtl>>,
+    pub front: Front,
 }
 
 impl HostCfg {
@@ -100,6 +135,7 @@ impl HostCfg {
             advertise: true,
             all_ifaces: false,
             ctl: None,
+            front: Front::Lan,
         }
     }
 }
@@ -441,8 +477,7 @@ fn feed_row(c: &Change, by: &By, ts_ms: u64, seq: Seq) -> Entry {
     }
 }
 
-// a directory upsert is mostly its mtime moving because a child came or went, and cannot be told from a new
-// directory here, so it gets no row; the files inside it do
+// a directory upsert is mostly its mtime moving and looks like a new directory, so it gets no row
 fn shown_in_feed(c: &&Change) -> bool {
     !matches!(c, Change::Upsert { meta, .. } if meta.kind == Kind::Dir)
 }
@@ -571,11 +606,15 @@ pub(crate) struct Guest {
     pub(crate) key: PeerKey,
     pub(crate) name: Name,
     pub(crate) link: Link,
+    // a viewer: every mutation it asks for is refused
+    pub(crate) read_only: bool,
     feed: Mutex<Feed>,
     // in-flight fetch ids, true once cancelled
     fetches: Mutex<FxHashMap<ReqId, bool>>,
     pub(crate) tx: AtomicU64,
     pub(crate) rx: AtomicU64,
+    // when this guest was last told who holds the git claim
+    claim_note: Mutex<Option<Instant>>,
 }
 
 impl Guest {
@@ -586,6 +625,7 @@ impl Guest {
             key,
             name,
             link,
+            read_only: false,
             feed: Mutex::new(Feed {
                 sent: 0,
                 lagging: false,
@@ -595,6 +635,7 @@ impl Guest {
             fetches: Mutex::new(FxHashMap::default()),
             tx: AtomicU64::new(0),
             rx: AtomicU64::new(0),
+            claim_note: Mutex::new(None),
         }
     }
 
@@ -649,6 +690,100 @@ pub(crate) struct Hub {
     guests: Mutex<Vec<Arc<Guest>>>,
 }
 
+struct Holder {
+    id: u64,
+    name: Name,
+    last: Instant,
+}
+
+// the one session that may change .git while the claim is on; it ends on release, disconnect or idleness
+pub(crate) struct GitClaim {
+    holder: Mutex<Option<Holder>>,
+    idle_ms: AtomicU64,
+    // a holder went idle and nobody has told the guests yet
+    lapsed: AtomicBool,
+}
+
+impl GitClaim {
+    fn new() -> Self {
+        Self {
+            holder: Mutex::new(None),
+            idle_ms: AtomicU64::new(CLAIM_IDLE.as_millis() as u64),
+            lapsed: AtomicBool::new(false),
+        }
+    }
+
+    // true once per lapse
+    pub(crate) fn take_lapsed(&self) -> bool {
+        self.lapsed.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn set_idle(&self, d: Duration) {
+        let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        self.idle_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn expire(&self, held: &mut Option<Holder>, now: Instant) {
+        let idle = Duration::from_millis(self.idle_ms.load(Ordering::Relaxed));
+        if held
+            .as_ref()
+            .is_some_and(|h| now.saturating_duration_since(h.last) >= idle)
+        {
+            *held = None;
+            self.lapsed.store(true, Ordering::Release);
+        }
+    }
+
+    // Ok(true) when this call took a free claim, Ok(false) when `g` already held it, Err(holder) otherwise
+    pub(crate) fn acquire(&self, g: &Guest, now: Instant) -> Result<bool, Name> {
+        let mut held = lock(&self.holder);
+        self.expire(&mut held, now);
+        match held.as_mut() {
+            Some(h) if h.id == g.id => {
+                h.last = now;
+                Ok(false)
+            }
+            Some(h) => Err(h.name.clone()),
+            None => {
+                *held = Some(Holder {
+                    id: g.id,
+                    name: g.name.clone(),
+                    last: now,
+                });
+                Ok(true)
+            }
+        }
+    }
+
+    pub(crate) fn release(&self, id: u64) -> bool {
+        let mut held = lock(&self.holder);
+        if held.as_ref().is_some_and(|h| h.id == id) {
+            *held = None;
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn holder(&self, now: Instant) -> Option<(u64, Name)> {
+        let mut held = lock(&self.holder);
+        self.expire(&mut held, now);
+        held.as_ref().map(|h| (h.id, h.name.clone()))
+    }
+}
+
+// whether a guest operation changes anything inside a .git directory
+fn touches_git(rules: &Rules, op: &Op) -> bool {
+    let git = |p: &RelPath| rules.classify(p, false) == Class::GitRo;
+    match op {
+        Op::Commit { path, .. }
+        | Op::Mk { path, .. }
+        | Op::Remove { path, .. }
+        | Op::SetAttr { path, .. } => git(path),
+        Op::Rename { from, to, .. } => git(from) || git(to),
+        Op::Fetch { .. } | Op::FetchMany { .. } | Op::Resolve { .. } | Op::Hashes { .. } => false,
+    }
+}
+
 // held while a request is being served, so background hashing steps aside
 pub(crate) struct FgGuard<'a>(&'a AtomicUsize);
 
@@ -678,6 +813,17 @@ pub(crate) struct Core {
     pub(crate) hashing: hasher::Hub,
     ui: Option<Arc<UiBus>>,
     kick: Option<Sender<()>>,
+    // sees every published batch under the tree lock, in seq order
+    tap: Option<Arc<dyn Tap>>,
+    // asked before a commit creates or grows a file; None admits everything
+    pub(crate) admit_write: Option<engine::AdmitWrite>,
+    pub(crate) content: Option<content::Content>,
+    // every guest's mutations are refused while set
+    pub(crate) read_only: AtomicBool,
+    // only consulted when the rules have the git claim on
+    pub(crate) git_claim: GitClaim,
+    // when the last guest session ended
+    pub(crate) last_guest: Mutex<Instant>,
     tmp_seed: u64,
     tmp_n: AtomicU64,
     root_id: (u64, u64),
@@ -722,6 +868,12 @@ impl Core {
             hashing: hasher::Hub::default(),
             ui: None,
             kick: None,
+            tap: None,
+            admit_write: None,
+            content: None,
+            read_only: AtomicBool::new(false),
+            git_claim: GitClaim::new(),
+            last_guest: Mutex::new(Instant::now()),
             tmp_seed,
             tmp_n: AtomicU64::new(0),
         })
@@ -766,8 +918,7 @@ impl Core {
         self.hashing.hint(dir);
     }
 
-    // buffered hashes go to every live guest on the bulk queue; a guest whose queue is full misses them and
-    // can ask for them with Op::Hashes
+    // a guest whose bulk queue is full misses them and can ask with Op::Hashes
     pub(crate) fn flush_hashes(&self, force: bool) {
         let Some(items) = self.hashing.take(force) else {
             return;
@@ -862,6 +1013,45 @@ impl Core {
         }
     }
 
+    // shows the host's own interface who holds the git claim; it is not part of the line protocol
+    pub(crate) fn publish_claim(&self) {
+        let by = if self.rules_r().git_claim() {
+            self.git_claim
+                .holder(Instant::now())
+                .map(|(_, n)| n.as_str().to_owned())
+        } else {
+            None
+        };
+        self.ui(|s| s.claim_by = by);
+    }
+
+    // tells every live session the git claim is free, so refused ones stop waiting and a lapsed holder learns it
+    pub(crate) fn git_freed(&self) {
+        self.publish_claim();
+        self.kick();
+        let n = Notice {
+            kind: NoticeKind::GitReleased,
+            path: RelPath::root(),
+        };
+        for g in lock(&self.hub.guests).iter() {
+            *lock(&g.claim_note) = None;
+            if lock(&g.feed).live {
+                let _ = g.link.send(Msg::Push(Push::Notice(n.clone())));
+            }
+        }
+    }
+
+    // announces a holder that has gone idle; only a host with the claim on ever has one
+    pub(crate) fn git_sweep(&self) {
+        if !self.rules_r().git_claim() {
+            return;
+        }
+        let _ = self.git_claim.holder(Instant::now());
+        if self.git_claim.take_lapsed() {
+            self.git_freed();
+        }
+    }
+
     // the feed keeps only the newest rows, so a huge batch costs O(FEED_MAX) under the tree lock
     fn feed_changes(
         &self,
@@ -902,6 +1092,9 @@ impl Core {
         let seq = tree.seq();
         let guests = lock(&self.hub.guests);
         self.feed_changes(&changes, origin, &guests, seq);
+        if let Some(t) = &self.tap {
+            t.batch(seq, &changes, origin);
+        }
         if guests.is_empty() {
             return;
         }
@@ -984,9 +1177,9 @@ impl Core {
     }
 
     fn attach(&self, g: &Arc<Guest>, have: Option<(IndexId, Seq)>) -> Result<(), Closed> {
-        let (mut repos, srcs) = {
+        let (mut repos, srcs, claim) = {
             let r = self.rules_r();
-            (r.repos(), r.exclude_srcs())
+            (r.repos(), r.exclude_srcs(), r.git_claim())
         };
         repos.truncate(BATCH_MAX);
         let mut budget = PUSH_BYTES;
@@ -1014,6 +1207,13 @@ impl Core {
             excludes,
             host_ns: now_ns(),
         }))?;
+        // a LAN host never sends it, so the guest keeps .git read-only
+        if claim {
+            g.link.send(Msg::Push(Push::Notice(Notice {
+                kind: NoticeKind::GitMode,
+                path: RelPath::root(),
+            })))?;
+        }
         let seq = tree.seq();
         let replay = have
             .filter(|(i, _)| *i == tree.index_id())
@@ -1144,20 +1344,23 @@ fn prime_rules(root_fd: BorrowedFd<'_>, root: &Path, rules: &mut Rules) {
 fn rules_from_tree(root_fd: BorrowedFd<'_>, root: &Path, tree: &Tree, rules: &mut Rules) {
     let mut repos: Vec<RelPath> = Vec::new();
     let mut files: Vec<RelPath> = Vec::new();
-    apply::each_entry(tree, &mut |p, e| {
-        if let Some((dir, name)) = p.split_last() {
-            if name == ".git" {
-                if let Ok(d) = RelPath::new(dir) {
-                    repos.push(d);
+    tree.walk_matching_paths(
+        |name, e| {
+            name.as_str() == ".git"
+                || (name.as_str() == ".gitignore"
+                    && e.meta.kind == Kind::File
+                    && e.domain == Domain::Synced)
+        },
+        |path, _| {
+            if let Some((dir, ".git")) = path.split_last() {
+                if let Ok(repo) = RelPath::new(dir) {
+                    repos.push(repo);
                 }
-            } else if name == ".gitignore"
-                && e.meta.kind == Kind::File
-                && e.domain == Domain::Synced
-            {
-                files.push(p.clone());
+            } else {
+                files.push(path);
             }
-        }
-    });
+        },
+    );
     if !repos.iter().any(RelPath::is_root) {
         repo::register_plain_root(rules, root);
     }
@@ -1177,13 +1380,13 @@ fn sweep_temps(core: &Core, started: SystemTime) {
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
     let mut dirs = vec![RelPath::root()];
+    let in_git = core.rules_r().git_claim();
     {
         let tree = core.tree();
-        apply::each_entry(&tree, &mut |p, e| {
-            if e.meta.kind == Kind::Dir && e.domain == Domain::Synced {
-                dirs.push(p.clone());
-            }
-        });
+        tree.walk_matching_paths(
+            |_, e| e.meta.kind == Kind::Dir && (e.domain == Domain::Synced || in_git),
+            |path, _| dirs.push(path),
+        );
     }
     dirs.par_iter().for_each(|d| {
         let Ok(fd) = sys::open_beneath(core.root.as_fd(), d, OFlags::RDONLY | OFlags::DIRECTORY)
@@ -1215,8 +1418,6 @@ fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> io::Result<JoinHandl
 }
 
 pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
-    let started = SystemTime::now();
-    sys::keep_dataless();
     let root_path = std::fs::canonicalize(&cfg.root)?;
     let project = match cfg.project.take() {
         Some(p) => p,
@@ -1229,10 +1430,14 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
                 Ok,
             )?,
     };
-    let id = Arc::new(Identity::load_or_create(&cfg.config_dir)?);
-    let trust = Arc::new(Trust::load(&cfg.config_dir)?);
-    ensure_private_dir(&cfg.state_dir)?;
-    let index_path = cfg.state_dir.join(INDEX_FILE);
+    let lan = match &cfg.front {
+        Front::Lan => {
+            let id = Arc::new(Identity::load_or_create(&cfg.config_dir)?);
+            let trust = Arc::new(Trust::load(&cfg.config_dir)?);
+            Some((id, trust))
+        }
+        Front::Cloud { .. } => None,
+    };
     ui.update(|s| {
         s.role = Role::Host;
         s.project = Some(project.clone());
@@ -1240,142 +1445,67 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
         s.pairing = None;
     });
 
-    let root_fd = rustix::fs::open(
-        &root_path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let loaded = persist::load_index(&index_path);
-    let mut rules = Rules::new(&[]);
-    match &loaded {
-        Some((t, _)) => rules_from_tree(root_fd.as_fd(), &root_path, t, &mut rules),
-        None => prime_rules(root_fd.as_fd(), &root_path, &mut rules),
-    }
-    drop(root_fd);
-    let rules = Arc::new(RwLock::new(rules));
-
-    let (ev_tx, ev_rx) = bounded::<Vec<WatchEvent>>(EVENT_QUEUE);
-    let filter: sys::DirFilter = {
-        let r = rules.clone();
-        Arc::new(move |d: &RelPath| {
-            // the fsevents callback must never wait on a rescan holding the rules: fseventsd drops
-            // a stalled client's events, which costs a full rescan; unfiltered events are classified later
-            #[cfg(target_os = "macos")]
-            let rules = match r.try_read() {
-                Ok(g) => g,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                Err(std::sync::TryLockError::WouldBlock) => return true,
-            };
-            #[cfg(not(target_os = "macos"))]
-            let rules = read(&r);
-            matches!(rules.classify(d, true), Class::Synced | Class::GitRo)
-        })
-    };
-    let resume = loaded.as_ref().and_then(|(_, r)| *r);
-    // the watcher starts before the scan so nothing that changes during the walk is missed
-    let echoes = Arc::new(sys::Echoes::default());
-    let watcher = sys::start_watcher_echoes(
-        &root_path,
-        resume,
-        ev_tx.clone(),
-        Some(filter),
-        echoes.clone(),
-    )?;
-    let replay = cfg!(target_os = "macos")
-        && resume.is_some_and(|t| {
-            t.event_id != 0 && watcher.resume_token().is_some_and(|w| w.volume == t.volume)
-        });
-    // after an unclean exit guests may hold seqs past the saved index, so its seq space is retired
-    let clean = loaded
-        .as_ref()
-        .is_some_and(|(t, _)| persist::take_clean(&index_path, t));
-    let stale = loaded.is_some() && !clean;
-    let tree = {
-        let mut r = write(&rules);
-        let mut t = match loaded {
-            Some((t, _)) if replay => t,
-            Some((t, _)) => scan::rescan(&root_path, &mut r, t)?,
-            None => scan::scan(&root_path, &mut r)?,
-        };
-        if stale {
-            t.renew_index(scan::new_index_id()?);
-        }
-        t
-    };
-
-    let (kick_tx, kick_rx) = bounded::<()>(1);
-    let mut core = Core::new(root_path, project.clone(), tree, rules, ev_tx)?;
-    core.ui = Some(ui.clone());
-    core.kick = Some(kick_tx);
-    core.echoes = echoes;
-    let core = Arc::new(core);
-    ui.feed().set_source(Arc::new(peek::HostPeek::new(&core)));
+    let engine = Engine::start(EngineCfg {
+        root: root_path,
+        state_dir: cfg.state_dir.clone(),
+        project: project.clone(),
+        watch: true,
+        tap: None,
+        ui: Some(ui.clone()),
+        git_claim: false,
+        admit_write: None,
+        untrusted_tree: false,
+    })?;
+    let core = engine.core().clone();
     let busy = core.stats_to_ui();
+    let kick_rx = engine.wake();
 
-    let (stop_tx, stop_rx) = bounded::<()>(1);
-    let applier = apply::Applier::new(core.clone(), watcher, ev_rx, stop_rx, index_path);
-    let apply_h = spawn("proj-apply", move || applier.run())?;
-    let (job_tx, job_rx) = bounded::<commit::Job>(COMMIT_QUEUE);
-    let commit_h = {
-        let c = core.clone();
-        spawn("proj-commit", move || commit::run(&c, &job_rx))?
-    };
-    let (fetch_tx, fetch_rx) = bounded::<serve::FetchJob>(FETCH_QUEUE);
-    let mut fetch_hs = Vec::with_capacity(FETCH_THREADS);
-    for _ in 0..FETCH_THREADS {
-        let (c, rx) = (core.clone(), fetch_rx.clone());
-        fetch_hs.push(spawn("proj-fetch", move || serve::run(&c, &rx))?);
-    }
-    drop(fetch_rx);
-    let (light_tx, light_rx) = bounded::<serve::FetchJob>(FETCH_QUEUE);
-    let mut light_hs = Vec::with_capacity(LIGHT_THREADS);
-    for _ in 0..LIGHT_THREADS {
-        let (c, rx) = (core.clone(), light_rx.clone());
-        light_hs.push(spawn("proj-light", move || serve::run(&c, &rx))?);
-    }
-    drop(light_rx);
-    {
-        let c = core.clone();
-        spawn("proj-sweep", move || sweep_temps(&c, started))?;
-    }
-    let hasher = hasher::start(core.clone(), HASH_THREADS);
-
-    let listener = Listener::bind(cfg.listen, id.clone(), trust.clone(), cfg.allow_pairing)?;
-    listener.set_hello(HsHello {
-        proto: PROTO,
-        role: Role::Host,
-        name: project.clone(),
-    });
-    let advert = if cfg.advertise {
-        match discover::advertise(
-            &project,
-            listener.local_addr().port(),
-            &id.public,
-            cfg.all_ifaces,
-        ) {
-            Ok(a) => Some(a),
-            Err(_) => {
-                ui.update(|s| {
-                    if !s.hints.contains(&MDNS_HINT) {
-                        s.hints.push(MDNS_HINT);
+    let mut listener = None;
+    let mut advert = None;
+    let (trust, admit, inc_rx, mut revoke_rx): (_, Arc<dyn Admit>, _, _) = match cfg.front {
+        Front::Lan => {
+            let (id, trust) = lan.ok_or_else(|| io::Error::other("host identity"))?;
+            let l = Listener::bind(cfg.listen, id.clone(), trust.clone(), cfg.allow_pairing)?;
+            l.set_hello(HsHello {
+                proto: PROTO,
+                role: Role::Host,
+                name: project.clone(),
+            });
+            if cfg.advertise {
+                advert = match discover::advertise(
+                    &project,
+                    l.local_addr().port(),
+                    &id.public,
+                    cfg.all_ifaces,
+                ) {
+                    Ok(a) => Some(a),
+                    Err(_) => {
+                        ui.update(|s| {
+                            if !s.hints.contains(&MDNS_HINT) {
+                                s.hints.push(MDNS_HINT);
+                            }
+                        });
+                        None
                     }
-                });
-                None
+                };
             }
+            let rx = l.incoming().clone();
+            listener = Some(l);
+            (Some(trust.clone()), trust as Arc<dyn Admit>, rx, never())
         }
-    } else {
-        None
+        Front::Cloud {
+            incoming,
+            admit,
+            revoke,
+        } => (None, admit, incoming, revoke),
     };
 
     let mut host = Host {
+        engine: &engine,
         core: core.clone(),
         trust,
-        jobs: job_tx,
-        fetch: fetch_tx,
-        light: light_tx,
-        next_id: 1,
+        admit,
         pending: None,
-        sessions: Vec::new(),
     };
     let mut ctl_rx: Receiver<HostCtl> = cfg.ctl.take().unwrap_or_else(never);
     let mut ui_due: Option<Instant> = busy.then(|| Instant::now() + UI_EVERY);
@@ -1387,7 +1517,7 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
         let pair_tick = host.pending.as_ref().map_or_else(never, |p| at(p.deadline));
         let ui_tick = ui_due.map_or_else(never, at);
         select! {
-            recv(listener.incoming()) -> r => match r {
+            recv(inc_rx) -> r => match r {
                 Ok(Ok(inc)) => host.incoming(inc),
                 Ok(Err(NetError::PairingLimited)) => core.ui(|s| s.hint(PAIR_LIMIT_HINT)),
                 Ok(Err(_)) => {}
@@ -1402,6 +1532,12 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
             recv(ctl_rx) -> m => match m {
                 Ok(c) => host.ctl(c),
                 Err(_) => ctl_rx = never(),
+            },
+            recv(revoke_rx) -> k => match k {
+                Ok(k) => {
+                    engine.drop_key(&k);
+                }
+                Err(_) => revoke_rx = never(),
             },
             recv(kick_rx) -> _ => {
                 if core.is_lost() {
@@ -1420,41 +1556,10 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
     drop(advert);
     drop(listener);
     host.pairing_end(true);
-    let live: Vec<Arc<Guest>> = lock(&core.hub.guests).clone();
-    for g in &live {
-        g.link.close(CloseReason::Local);
-    }
-    drop(live);
-    let Host {
-        jobs,
-        fetch,
-        light,
-        sessions,
-        ..
-    } = host;
-    for h in sessions {
-        let _ = h.join();
-    }
-    drop(jobs);
-    let _ = commit_h.join();
-    drop(fetch);
-    drop(light);
-    for h in fetch_hs.into_iter().chain(light_hs) {
-        let _ = h.join();
-    }
-    hasher.stop();
-    let _ = stop_tx.send(());
-    let _ = apply_h.join();
-    core.ui(|s| {
-        s.peers.clear();
-        s.pairing = None;
-    });
-    if core.is_lost() {
-        return Err(io::Error::other(
-            "the project root was moved, removed or replaced; start proj again on the new tree",
-        ));
-    }
-    Ok(())
+    drop(host);
+    let res = engine.stop();
+    core.ui(|s| s.pairing = None);
+    res
 }
 
 struct Pairing {
@@ -1466,36 +1571,36 @@ struct Pairing {
     early: Option<Hello>,
 }
 
-struct Host {
+// the front door of a lan host: pairing, trust and the revoke commands, handing sessions to the engine
+struct Host<'a> {
+    engine: &'a Engine,
     core: Arc<Core>,
-    trust: Arc<Trust>,
-    jobs: Sender<commit::Job>,
-    fetch: Sender<serve::FetchJob>,
-    light: Sender<serve::FetchJob>,
-    next_id: u64,
+    // None when a carrier admits peers for this host
+    trust: Option<Arc<Trust>>,
+    admit: Arc<dyn Admit>,
     pending: Option<Pairing>,
-    sessions: Vec<JoinHandle<()>>,
 }
 
-impl Host {
-    fn next_id(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
-    }
-
-    fn full(&self) -> bool {
-        self.sessions.iter().filter(|h| !h.is_finished()).count() >= GUESTS_MAX
-    }
-
+impl Host<'_> {
     fn incoming(&mut self, inc: Incoming) {
         match inc {
             Incoming::Known(sess, entry) => {
-                if entry.role != Role::Guest || self.trust.get(&sess.link.peer()).is_none() {
+                let admitted = self
+                    .admit
+                    .admitted(&sess.link.peer())
+                    .filter(|_| entry.role == Role::Guest);
+                let Some(a) = admitted else {
                     sess.link.close(CloseReason::Revoked);
                     return;
-                }
-                self.start_session(sess, None);
+                };
+                let who = Attach {
+                    name: sess.hello.name.clone(),
+                    read_only: a.read_only,
+                };
+                let _ = self.engine.attach(sess, who);
+            }
+            Incoming::Admitted(sess, who) => {
+                let _ = self.engine.attach(sess, who);
             }
             Incoming::Pairing(sess) => {
                 self.core.ui(|s| s.hints.retain(|h| *h != PAIR_LIMIT_HINT));
@@ -1504,12 +1609,12 @@ impl Host {
                         .close(CloseReason::Protocol("pairing without sas"));
                     return;
                 };
-                if self.pending.is_some() || self.full() {
+                if self.trust.is_none() || self.pending.is_some() || self.engine.full() {
                     let _ = sess.link.send(Msg::Pair(PairStep::Rejected));
                     sess.link.close(CloseReason::Local);
                     return;
                 }
-                let id = self.next_id();
+                let id = self.engine.next_id();
                 let prompt = PairPrompt {
                     peer: id,
                     name: sess.hello.name.clone(),
@@ -1577,12 +1682,17 @@ impl Host {
             name: p.sess.hello.name.clone(),
             added_unix: now_unix(),
         };
-        if self.trust.add(entry).is_err() {
+        let saved = self.trust.as_ref().is_some_and(|t| t.add(entry).is_ok());
+        if !saved {
             let _ = p.sess.link.send(Msg::Pair(PairStep::Rejected));
             p.sess.link.close(CloseReason::Local);
             return;
         }
-        self.start_session(p.sess, p.early);
+        let who = Attach {
+            name: p.sess.hello.name.clone(),
+            read_only: false,
+        };
+        let _ = self.engine.attach_with(p.sess, who, p.early);
     }
 
     fn command(&mut self, c: UiCmd) {
@@ -1607,20 +1717,29 @@ impl Host {
                     .iter()
                     .find(|g| g.id == id)
                     .map(|g| g.key);
-                if let Some(k) = key
-                    && let Ok(gone) = self.trust.forget(&k.to_b64())
-                {
-                    self.drop_keys(&gone);
+                let Some(k) = key else { return };
+                match &self.trust {
+                    Some(t) => {
+                        if let Ok(gone) = t.forget(&k.to_b64()) {
+                            self.drop_keys(&gone);
+                        }
+                    }
+                    None => {
+                        self.engine.drop_key(&k);
+                    }
                 }
             }
-            UiCmd::Join(_) | UiCmd::Confirm(_) | UiCmd::Quit => {}
+            UiCmd::Join(_) | UiCmd::Confirm(_) | UiCmd::ReleaseGit | UiCmd::Quit => {}
         }
     }
 
     fn ctl(&mut self, c: HostCtl) {
         match c {
             HostCtl::Forget { selector, reply } => {
-                let r = self.trust.forget(&selector);
+                let r = match &self.trust {
+                    Some(t) => t.forget(&selector),
+                    None => Ok(Vec::new()),
+                };
                 if let Ok(gone) = &r {
                     self.drop_keys(gone);
                 }
@@ -1630,52 +1749,8 @@ impl Host {
     }
 
     fn drop_keys(&self, gone: &[TrustEntry]) {
-        for g in lock(&self.core.hub.guests).iter() {
-            if gone.iter().any(|e| e.key == g.key) {
-                g.link.close(CloseReason::Revoked);
-            }
-        }
-    }
-
-    fn start_session(&mut self, sess: Session, early: Option<Hello>) {
-        self.sessions.retain(|h| !h.is_finished());
-        let Session {
-            link, inbox, hello, ..
-        } = sess;
-        if self.sessions.len() >= GUESTS_MAX {
-            let _ = link.send(Msg::Bye(Bye::Limit));
-            link.close(CloseReason::Local);
-            return;
-        }
-        let id = self.next_id();
-        let g = Arc::new(Guest::new(id, link, hello.name));
-        let view = PeerView {
-            id,
-            name: g.name.clone(),
-            fpr: g.key.fpr(),
-            state: ConnState::Handshaking,
-            rtt_us: 0,
-        };
-        self.core.ui(|s| s.peers.push(view));
-        let ctx = SessionCtx {
-            core: self.core.clone(),
-            g: g.clone(),
-            inbox,
-            jobs: self.jobs.clone(),
-            fetch: self.fetch.clone(),
-            light: self.light.clone(),
-            uploads: FxHashMap::default(),
-            order: VecDeque::new(),
-            held: FxHashMap::default(),
-            live: false,
-            last_ping: Instant::now(),
-        };
-        match spawn("proj-guest", move || ctx.run(early)) {
-            Ok(h) => self.sessions.push(h),
-            Err(_) => {
-                g.link.close(CloseReason::Local);
-                self.core.ui(|s| s.peers.retain(|p| p.id != id));
-            }
+        for e in gone {
+            self.engine.drop_key(&e.key);
         }
     }
 }
@@ -1687,11 +1762,14 @@ enum UpKind {
 
 struct Upload {
     op: Op,
+    adm: Option<Admission>,
     kind: UpKind,
     sink: commit::Sink,
     want: u64,
     got: u64,
     at: Instant,
+    started: Instant,
+    span: Duration,
 }
 
 impl Upload {
@@ -1705,6 +1783,9 @@ impl Upload {
             .checked_add(data.len() as u64)
             .filter(|&e| e <= self.want)
             .ok_or(WireErr::TooLarge)?;
+        if let Some(a) = &mut self.adm {
+            a.reach(end)?;
+        }
         self.sink.put(data).map_err(|e| wire(&e))?;
         self.got = end;
         self.at = Instant::now();
@@ -1717,6 +1798,49 @@ impl Upload {
         }
         Ok(false)
     }
+
+    // past the grace period bytes must keep up with the slowest accepted rate, so a trickle cannot stretch a large length into hours
+    fn behind(&self, now: Instant) -> bool {
+        let took = now.saturating_duration_since(self.started);
+        if took >= self.span {
+            return true;
+        }
+        let Some(late) = took.checked_sub(UPLOAD_GRACE) else {
+            return false;
+        };
+        let owed = late.as_millis().saturating_mul(u128::from(UPLOAD_MIN_RATE)) / 1000;
+        u128::from(self.got) < owed.min(u128::from(self.want))
+    }
+}
+
+// a delta whose ops do not add up to its new size, or stage more literal bytes than that, is refused up front; copy ranges are checked at commit
+fn delta_fits(op: &Op) -> Result<(), WireErr> {
+    let (ver, body) = match op {
+        Op::Commit { new, body, .. } => (new, body),
+        Op::Rename {
+            body: Some((v, b)), ..
+        } => (v, b),
+        _ => return Ok(()),
+    };
+    let Body::Delta { ops, data_len } = body else {
+        return Ok(());
+    };
+    match crate::delta::check(ops, FILE_MAX, *data_len, ver.size) {
+        Ok(n) if n == ver.size => Ok(()),
+        _ => Err(WireErr::Invalid),
+    }
+}
+
+// bytes a parked mutation keeps in memory or in a staged file until the committer takes it
+fn carried(p: &commit::Payload) -> u64 {
+    match p {
+        commit::Payload::None => 0,
+        commit::Payload::Bytes(b) => b.len() as u64,
+        commit::Payload::File(s) => sys::stat_key(s.fd.as_fd()).map_or(0, |k| k.size),
+        commit::Payload::Delta { ops, data_len, .. } => {
+            data_len.saturating_add((ops.len() * std::mem::size_of::<DeltaOp>()) as u64)
+        }
+    }
 }
 
 struct SessionCtx {
@@ -1727,11 +1851,14 @@ struct SessionCtx {
     fetch: Sender<serve::FetchJob>,
     light: Sender<serve::FetchJob>,
     uploads: FxHashMap<ReqId, Upload>,
-    // mutations not yet handed to the committer, in the order the guest sent them
-    order: VecDeque<ReqId>,
-    held: FxHashMap<ReqId, (Op, commit::Payload)>,
+    // mutations not yet handed to the committer, in the order the guest sent them, with the bytes each carries
+    order: VecDeque<(ReqId, u64)>,
+    held: FxHashMap<ReqId, (Op, commit::Payload, Option<Admission>)>,
+    // sum of the bytes in `order`
+    queued: u64,
     live: bool,
     last_ping: Instant,
+    last_reap: Instant,
 }
 
 impl SessionCtx {
@@ -1741,7 +1868,12 @@ impl SessionCtx {
         }
         self.uploads.clear();
         let id = self.g.id;
+        let freed = self.core.git_claim.release(id);
         lock(&self.core.hub.guests).retain(|x| x.id != id);
+        if freed {
+            self.core.git_freed();
+        }
+        *lock(&self.core.last_guest) = Instant::now();
         self.g.link.close(CloseReason::Local);
         self.core.ui(|s| {
             s.peers.retain(|p| p.id != id);
@@ -1804,11 +1936,14 @@ impl SessionCtx {
     fn serve(&mut self) {
         let mut last_rx = Instant::now();
         loop {
-            let wait = if self.uploads.is_empty() {
+            let mut wait = if self.uploads.is_empty() {
                 PING_EVERY
             } else {
                 UPLOAD_REAP
             };
+            if self.core.rules_r().git_claim() {
+                wait = wait.min(CLAIM_SWEEP);
+            }
             match self.inbox.recv_timeout(wait) {
                 Ok(In::Closed(_)) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {
@@ -1837,14 +1972,20 @@ impl SessionCtx {
             if self.last_ping.elapsed() >= PING_EVERY {
                 self.ping();
             }
+            if !self.uploads.is_empty() && self.last_reap.elapsed() >= UPLOAD_REAP {
+                self.reap();
+            }
+            self.core.git_sweep();
         }
     }
 
     fn reap(&mut self) {
+        let now = Instant::now();
+        self.last_reap = now;
         let stale: Vec<ReqId> = self
             .uploads
             .iter()
-            .filter(|(_, u)| u.at.elapsed() >= UPLOAD_IDLE)
+            .filter(|(_, u)| now.saturating_duration_since(u.at) >= UPLOAD_IDLE || u.behind(now))
             .map(|(id, _)| *id)
             .collect();
         for id in stale {
@@ -1895,7 +2036,13 @@ impl SessionCtx {
                     }
                     self.core.notice(n, false);
                 }
-                NoticeKind::Resynced | NoticeKind::IgnoreChanged => {}
+                NoticeKind::GitRelease => self.release_git(),
+                NoticeKind::Resynced
+                | NoticeKind::IgnoreChanged
+                | NoticeKind::GitClaimed
+                | NoticeKind::GitMode
+                | NoticeKind::GitHeld
+                | NoticeKind::GitReleased => {}
             },
             Msg::Bye(_) | Msg::Ping { .. } | Msg::Rekey | Msg::Hello(_) | Msg::Pair(_) => {}
             Msg::Welcome(_) | Msg::Push(_) | Msg::Resp { .. } => {
@@ -1915,6 +2062,23 @@ impl SessionCtx {
         ) {
             return self.queue_fetch(id, op);
         }
+        // no upload is begun, so chunks that follow for this id are dropped as unknown
+        if self.g.read_only || self.core.read_only.load(Ordering::Acquire) {
+            return self.g.reply(id, Err(WireErr::ReadOnly));
+        }
+        if let Err(e) = delta_fits(&op) {
+            return self.g.reply(id, Err(e));
+        }
+        let adm = match self.admit_write(&op) {
+            Ok(a) => a,
+            Err(e) => return self.g.reply(id, Err(e)),
+        };
+        if let Err(e) = content::Content::ready_rules(&self.core) {
+            return self.g.reply(id, Err(e));
+        }
+        if let Err(holder) = self.git_gate(&op) {
+            return self.refuse_git(id, &holder);
+        }
         let plan = match &mut op {
             Op::Fetch { .. } | Op::FetchMany { .. } => None,
             Op::Commit {
@@ -1930,21 +2094,21 @@ impl SessionCtx {
             | Op::Hashes { .. } => None,
         };
         let Some((target, ver, body)) = plan else {
-            return self.ready(id, op, commit::Payload::None);
+            return self.ready(id, op, commit::Payload::None, adm);
         };
         match body {
-            Body::Empty => self.ready(id, op, commit::Payload::Bytes(Vec::new())),
+            Body::Empty => self.ready(id, op, commit::Payload::Bytes(Vec::new()), adm),
             Body::Inline(b) => {
                 self.core
                     .stats
                     .rx
                     .fetch_add(b.0.len() as u64, Ordering::Relaxed);
-                self.ready(id, op, commit::Payload::Bytes(b.0));
+                self.ready(id, op, commit::Payload::Bytes(b.0), adm);
             }
             Body::Stream { len } if len != ver.size => self.g.reply(id, Err(WireErr::Invalid)),
-            Body::Stream { len: 0 } => self.ready(id, op, commit::Payload::Bytes(Vec::new())),
+            Body::Stream { len: 0 } => self.ready(id, op, commit::Payload::Bytes(Vec::new()), adm),
             Body::Stream { len } => {
-                self.begin_upload(id, op, &target, len, UpKind::Stream { hash: ver.hash })
+                self.begin_upload(id, op, adm, &target, len, UpKind::Stream { hash: ver.hash })
             }
             Body::Delta { ops, data_len: 0 } => self.ready(
                 id,
@@ -1954,10 +2118,127 @@ impl SessionCtx {
                     data_len: 0,
                     lits: None,
                 },
+                adm,
             ),
             Body::Delta { ops, data_len } => {
-                self.begin_upload(id, op, &target, data_len, UpKind::Delta { ops })
+                self.begin_upload(id, op, adm, &target, data_len, UpKind::Delta { ops })
             }
+        }
+    }
+
+    // runs before any upload begins, so a refused write stages nothing
+    fn admit_write(&self, op: &Op) -> Result<Option<Admission>, WireErr> {
+        let Some(admit) = &self.core.admit_write else {
+            return Ok(None);
+        };
+        let (path, ask) = match op {
+            Op::Commit {
+                path, new, body, ..
+            } => (path, self.ask(path, new.size, body, true)),
+            Op::Rename {
+                to,
+                body: Some((v, b)),
+                ..
+            } => (to, self.ask(to, v.size, b, false)),
+            Op::Mk { path, .. } => (
+                path,
+                Ask {
+                    entry: self.indexed(path).is_none(),
+                    ..Ask::default()
+                },
+            ),
+            _ => return Ok(None),
+        };
+        if ask == Ask::default() {
+            return Ok(None);
+        }
+        admit(path, ask).map(|g| Some(Admission::new(g, ask)))
+    }
+
+    // what a write leaving `path` at `size` asks for: size on create or grow, disk on grow or stage, an entry on `creates`
+    fn ask(&self, path: &RelPath, size: u64, body: &Body, creates: bool) -> Ask {
+        let old = self.indexed(path).map(|(s, _)| s);
+        let grows = old.is_none_or(|o| size > o);
+        let staged = match body {
+            Body::Stream { len } => *len,
+            Body::Delta { data_len, .. } => *data_len,
+            Body::Empty | Body::Inline(_) => 0,
+        };
+        Ask {
+            size: if grows { size } else { 0 },
+            disk: if grows || staged > 0 {
+                size.max(staged)
+            } else {
+                0
+            },
+            entry: creates && old.is_none(),
+        }
+    }
+
+    // an op under .git needs this session to hold the claim, which a free claim gives to the first asker
+    fn git_gate(&self, op: &Op) -> Result<(), Name> {
+        let needs = {
+            let rules = self.core.rules_r();
+            rules.git_claim() && touches_git(&rules, op)
+        };
+        if !needs {
+            return Ok(());
+        }
+        let took = self.core.git_claim.acquire(&self.g, Instant::now());
+        if self.core.git_claim.take_lapsed() {
+            self.core.git_freed();
+        }
+        if took? {
+            self.core.publish_claim();
+            self.core.kick();
+            let n = Notice {
+                kind: NoticeKind::GitHeld,
+                path: RelPath::root(),
+            };
+            let _ = self.g.link.send(Msg::Push(Push::Notice(n)));
+        }
+        Ok(())
+    }
+
+    // a host without the claim ignores the request; a session that does not hold the claim is told who does, or that it is free
+    fn release_git(&self) {
+        if !self.core.rules_r().git_claim() {
+            return;
+        }
+        if self.core.git_claim.release(self.g.id) {
+            self.core.git_freed();
+            return;
+        }
+        let n = match self.core.git_claim.holder(Instant::now()) {
+            Some((_, name)) => Notice {
+                kind: NoticeKind::GitClaimed,
+                path: RelPath::new(name.as_str()).unwrap_or_else(|_| RelPath::root()),
+            },
+            None => Notice {
+                kind: NoticeKind::GitReleased,
+                path: RelPath::root(),
+            },
+        };
+        let _ = self.g.link.send(Msg::Push(Push::Notice(n)));
+    }
+
+    fn refuse_git(&self, id: ReqId, holder: &Name) {
+        self.g.reply(id, Err(WireErr::GitClaimed));
+        let due = {
+            let mut last = lock(&self.g.claim_note);
+            let due = last.is_none_or(|t| t.elapsed() >= CLAIM_NOTE_EVERY);
+            if due {
+                *last = Some(Instant::now());
+            }
+            due
+        };
+        if due {
+            let path = RelPath::new(holder.as_str()).unwrap_or_else(|_| RelPath::root());
+            let kind = NoticeKind::GitClaimed;
+            let _ = self
+                .g
+                .link
+                .send(Msg::Push(Push::Notice(Notice { kind, path })));
         }
     }
 
@@ -1972,9 +2253,11 @@ impl SessionCtx {
     // work that never streams a large file and never hashes one: it must not queue behind a long stream
     fn is_light(&self, op: &Op) -> bool {
         // a pending large file is hashed whole first, which is bulk work
-        let cheap = |path: &RelPath| match self.indexed(path) {
-            Some((size, hashed)) => hashed || size <= INLINE_MAX as u64,
-            None => true,
+        let cheap = |path: &RelPath| {
+            self.core.tree().get(path).is_none_or(|e| {
+                (e.meta.hash.is_some() && !e.is_unmaterialised())
+                    || e.stat.size <= INLINE_MAX as u64
+            })
         };
         match op {
             Op::Hashes { .. } | Op::FetchMany { .. } => true,
@@ -2015,7 +2298,7 @@ impl SessionCtx {
         }
     }
 
-    fn submit(&self, id: ReqId, op: Op, payload: commit::Payload) {
+    fn submit(&self, id: ReqId, op: Op, payload: commit::Payload, adm: Option<Admission>) {
         if self
             .jobs
             .send(commit::Job {
@@ -2023,6 +2306,7 @@ impl SessionCtx {
                 id,
                 op,
                 payload,
+                adm,
             })
             .is_err()
         {
@@ -2031,59 +2315,103 @@ impl SessionCtx {
     }
 
     // mutations run in the order the guest sent them, so one still uploading holds back the rest
-    fn ready(&mut self, id: ReqId, op: Op, payload: commit::Payload) {
+    fn ready(&mut self, id: ReqId, op: Op, payload: commit::Payload, adm: Option<Admission>) {
         if self.order.is_empty() {
-            return self.submit(id, op, payload);
+            return self.submit(id, op, payload, adm);
         }
-        self.order.push_back(id);
-        self.held.insert(id, (op, payload));
+        let bytes = carried(&payload);
+        if !self.park_room(bytes) {
+            return self.g.reply(id, Err(WireErr::Busy));
+        }
+        self.enqueue(id, bytes);
+        self.held.insert(id, (op, payload, adm));
     }
 
-    fn uploaded(&mut self, id: ReqId, op: Op, payload: commit::Payload) {
-        self.held.insert(id, (op, payload));
+    // the front of the queue carries no more than the largest file
+    fn park_room(&self, bytes: u64) -> bool {
+        let Some(&(_, front)) = self.order.front() else {
+            return bytes <= FILE_MAX;
+        };
+        self.order.len() <= HELD_MAX
+            && self
+                .queued
+                .saturating_sub(front)
+                .checked_add(bytes)
+                .is_some_and(|n| n <= HELD_BYTES)
+    }
+
+    fn enqueue(&mut self, id: ReqId, bytes: u64) {
+        self.order.push_back((id, bytes));
+        self.queued = self.queued.saturating_add(bytes);
+    }
+
+    fn dequeue(&mut self, i: usize) {
+        if let Some((_, bytes)) = self.order.remove(i) {
+            self.queued = self.queued.saturating_sub(bytes);
+        }
+    }
+
+    fn uploaded(&mut self, id: ReqId, op: Op, payload: commit::Payload, adm: Option<Admission>) {
+        self.held.insert(id, (op, payload, adm));
         self.release_held();
     }
 
     fn fail(&mut self, id: ReqId, e: WireErr) {
         self.g.reply(id, Err(e));
-        if let Some(i) = self.order.iter().position(|&x| x == id) {
-            self.order.remove(i);
+        if let Some(i) = self.order.iter().position(|&(x, _)| x == id) {
+            self.dequeue(i);
         }
         self.release_held();
     }
 
     fn release_held(&mut self) {
-        while let Some(&id) = self.order.front() {
-            let Some((op, payload)) = self.held.remove(&id) else {
+        while let Some(&(id, _)) = self.order.front() {
+            let Some((op, payload, adm)) = self.held.remove(&id) else {
                 return;
             };
-            self.order.pop_front();
-            self.submit(id, op, payload);
+            self.dequeue(0);
+            self.submit(id, op, payload, adm);
         }
     }
 
-    fn begin_upload(&mut self, id: ReqId, op: Op, target: &RelPath, len: u64, kind: UpKind) {
+    fn begin_upload(
+        &mut self,
+        id: ReqId,
+        op: Op,
+        adm: Option<Admission>,
+        target: &RelPath,
+        len: u64,
+        kind: UpKind,
+    ) {
         if self.uploads.contains_key(&id) {
             return self.g.reply(id, Err(WireErr::Invalid));
         }
-        if self.uploads.len() >= UPLOADS_MAX {
+        if self.uploads.len() >= UPLOADS_MAX || !self.park_room(len) {
             return self.g.reply(id, Err(WireErr::Busy));
         }
-        let staged = commit::writable(&self.core.rules_r(), target, false)
-            .and_then(|()| commit::upload_dir(&self.core, target))
-            .and_then(|dir| commit::Staged::create(&self.core, dir, 0o600).map_err(|e| wire(&e)));
+        let staged = {
+            let _mutation = content::Content::hold_mutation(&self.core);
+            commit::writable(&self.core.rules_r(), target, false)
+                .and_then(|()| commit::upload_dir(&self.core, target))
+                .and_then(|dir| {
+                    commit::Staged::create(&self.core, dir, 0o600).map_err(|e| wire(&e))
+                })
+        };
         match staged {
             Ok(staged) => {
                 let hash = matches!(kind, UpKind::Stream { .. });
                 let up = Upload {
                     op,
+                    adm,
                     kind,
                     sink: commit::Sink::new(staged, hash, len),
                     want: len,
                     got: 0,
                     at: Instant::now(),
+                    started: Instant::now(),
+                    span: UPLOAD_GRACE.saturating_add(Duration::from_secs(len / UPLOAD_MIN_RATE)),
                 };
-                self.order.push_back(id);
+                self.enqueue(id, len);
                 self.uploads.insert(id, up);
             }
             Err(e) => self.g.reply(id, Err(e)),
@@ -2113,6 +2441,7 @@ impl SessionCtx {
     fn finish_upload(&mut self, id: ReqId, u: Upload) {
         let Upload {
             op,
+            adm,
             kind,
             sink,
             want,
@@ -2127,7 +2456,7 @@ impl SessionCtx {
                 if got != Some(hash) {
                     return self.fail(id, WireErr::Invalid);
                 }
-                self.uploaded(id, op, commit::Payload::File(staged));
+                self.uploaded(id, op, commit::Payload::File(staged), adm);
             }
             UpKind::Delta { ops } => self.uploaded(
                 id,
@@ -2137,6 +2466,7 @@ impl SessionCtx {
                     data_len: want,
                     lits: Some(staged),
                 },
+                adm,
             ),
         }
     }
@@ -2161,6 +2491,13 @@ mod tests {
     }
 
     fn session_with(prep: impl FnOnce(&Path)) -> (Tmp, SessionCtx, Receiver<commit::Job>, Session) {
+        session_cfg(false, prep)
+    }
+
+    fn session_cfg(
+        claim: bool,
+        prep: impl FnOnce(&Path),
+    ) -> (Tmp, SessionCtx, Receiver<commit::Job>, Session) {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let p = std::env::temp_dir().join(format!(
@@ -2172,6 +2509,7 @@ mod tests {
         let root = std::fs::canonicalize(&p).unwrap();
         prep(&root);
         let mut rules = Rules::new(&[]);
+        rules.set_git_claim(claim);
         let tree = scan::scan(&root, &mut rules).unwrap();
         let (ev, _) = bounded(64);
         let core = Core::new(
@@ -2201,8 +2539,10 @@ mod tests {
             uploads: FxHashMap::default(),
             order: VecDeque::new(),
             held: FxHashMap::default(),
+            queued: 0,
             live: true,
             last_ping: Instant::now(),
+            last_reap: Instant::now(),
         };
         (Tmp(root), ctx, jrx, guest_end)
     }
@@ -2357,6 +2697,483 @@ mod tests {
             },
         });
         assert_eq!(ids(&jobs), vec![5]);
+    }
+
+    fn inline(path: &str, base: Expect, body: &[u8]) -> Op {
+        Op::Commit {
+            path: RelPath::new(path).unwrap(),
+            base,
+            new: Version {
+                hash: *blake3::hash(body).as_bytes(),
+                size: body.len() as u64,
+            },
+            perm: Some(0o644),
+            body: Body::Inline(crate::proto::Bytes(body.to_vec())),
+            sync: false,
+            mtime_ns: None,
+        }
+    }
+
+    fn mv(from: &str, to: &str) -> Op {
+        Op::Rename {
+            from: RelPath::new(from).unwrap(),
+            to: RelPath::new(to).unwrap(),
+            from_expect: Expect::Any,
+            to_expect: Expect::Absent,
+            body: None,
+        }
+    }
+
+    fn remove_op(path: &str) -> Op {
+        Op::Remove {
+            path: RelPath::new(path).unwrap(),
+            expect: Expect::Any,
+        }
+    }
+
+    // admitted writes draw on a budget and never give it back, as landed bytes stay counted
+    fn budget(s: &mut SessionCtx, bytes: u64) -> Arc<AtomicU64> {
+        let left = Arc::new(AtomicU64::new(bytes));
+        let l = left.clone();
+        Arc::get_mut(&mut s.core).unwrap().admit_write = Some(Arc::new(
+            move |_: &RelPath, ask: Ask| -> Result<Box<dyn engine::Grant>, WireErr> {
+                l.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    n.checked_sub(ask.size)
+                })
+                .map(|_| Box::new(()) as Box<dyn engine::Grant>)
+                .map_err(|_| WireErr::TooLarge)
+            },
+        ));
+        left
+    }
+
+    fn replies(peer: &Session) -> Vec<(ReqId, Result<Reply, WireErr>)> {
+        drain(peer)
+            .into_iter()
+            .filter_map(|m| match m {
+                Msg::Resp { id, res } => Some((id, res)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn renames_pipelined_with_same_size_commits_behind_an_upload_cannot_pass_the_quota() {
+        let x = vec![3u8; 1_000];
+        let slow = vec![4u8; 100_000];
+        let (t, mut s, jobs, _peer) = session_with(|root| {
+            std::fs::write(root.join("x"), vec![3u8; 1_000]).unwrap();
+            std::fs::write(root.join("slow"), vec![9u8; 100_000]).unwrap();
+        });
+        // room for one more copy of x
+        let left = budget(&mut s, 1_500);
+        let mut up = streamed("slow", &slow);
+        if let Op::Commit { base, .. } = &mut up {
+            *base = Expect::Any;
+        }
+        s.on_msg(Msg::Req { id: 1, op: up });
+        for i in 0..3u32 {
+            let to = format!("y{i}");
+            s.on_msg(Msg::Req {
+                id: 2 + 2 * i,
+                op: mv("x", &to),
+            });
+            s.on_msg(Msg::Req {
+                id: 3 + 2 * i,
+                op: inline("x", Expect::Any, &x),
+            });
+        }
+        assert_eq!(s.held.len(), 6);
+        assert_eq!(
+            left.load(Ordering::Acquire),
+            1_500,
+            "x never grows as the index stood on arrival"
+        );
+        s.on_chunk(1, 0, true, &slow);
+        let mut got = Vec::new();
+        for mut j in jobs.try_iter().collect::<Vec<_>>() {
+            let r = commit::exec_admitted(&s.core, j.op, j.payload, None, &mut j.adm);
+            got.push((j.id, r));
+        }
+        let ok = |r: &Result<Reply, WireErr>| matches!(r, Ok(Reply::Done { .. }));
+        assert_eq!(got.len(), 7, "{got:?}");
+        assert!(
+            ok(&got[0].1) && ok(&got[1].1) && ok(&got[2].1) && ok(&got[3].1),
+            "{got:?}"
+        );
+        assert_eq!(got[4], (5, Err(WireErr::TooLarge)));
+        assert!(got[5].1.is_err(), "{got:?}");
+        assert_eq!(got[6], (7, Err(WireErr::TooLarge)));
+        assert_eq!(left.load(Ordering::Acquire), 500);
+        assert_eq!(std::fs::read(t.0.join("y0")).unwrap(), x);
+        assert_eq!(std::fs::read(t.0.join("y1")).unwrap(), x);
+        assert!(!t.0.join("x").exists() && !t.0.join("y2").exists());
+    }
+
+    #[test]
+    fn mutations_parked_behind_an_upload_are_capped_by_count_and_bytes() {
+        let (_t, mut s, jobs, peer) = session();
+        let body = vec![1u8; 100_000];
+        s.on_msg(Msg::Req {
+            id: 1,
+            op: streamed(".up.tmp", &body),
+        });
+        for id in 2..2 + HELD_MAX as ReqId {
+            s.on_msg(Msg::Req {
+                id,
+                op: remove_op(&format!("r{id}")),
+            });
+        }
+        let over = 2 + HELD_MAX as ReqId;
+        s.on_msg(Msg::Req {
+            id: over,
+            op: remove_op("one-too-many"),
+        });
+        assert_eq!(s.held.len(), HELD_MAX);
+        let r = replies(&peer);
+        assert_eq!(r, vec![(over, Err(WireErr::Busy))]);
+
+        s.on_msg(Msg::Cancel { id: 1 });
+        assert_eq!(ids(&jobs).len(), HELD_MAX);
+        assert!(s.order.is_empty() && s.queued == 0);
+        let _ = replies(&peer);
+
+        // the front may be any size, what waits behind it may not pass the byte cap
+        let big = HELD_BYTES + 1;
+        let stream = |path: &str, len: u64| Op::Commit {
+            path: RelPath::new(path).unwrap(),
+            base: Expect::Absent,
+            new: Version {
+                hash: [0; 32],
+                size: len,
+            },
+            perm: Some(0o644),
+            body: Body::Stream { len },
+            sync: false,
+            mtime_ns: None,
+        };
+        s.on_msg(Msg::Req {
+            id: 10,
+            op: stream("front", big),
+        });
+        for id in 11..15 {
+            s.on_msg(Msg::Req {
+                id,
+                op: stream(&format!("b{id}"), HELD_BYTES / 4),
+            });
+        }
+        assert_eq!(s.queued - big, HELD_BYTES);
+        s.on_msg(Msg::Req {
+            id: 15,
+            op: inline("i-over", Expect::Absent, b"z"),
+        });
+        s.on_msg(Msg::Req {
+            id: 16,
+            op: stream("s-over", 1),
+        });
+        assert_eq!(s.uploads.len(), 5);
+        assert_eq!(s.queued - big, HELD_BYTES);
+        let r = replies(&peer);
+        assert_eq!(r, vec![(15, Err(WireErr::Busy)), (16, Err(WireErr::Busy))]);
+    }
+
+    #[test]
+    fn an_upload_that_keeps_dribbling_is_reaped_at_its_deadline() {
+        let (_t, mut s, jobs, peer) = session();
+        let body = vec![2u8; 100_000];
+        s.on_msg(Msg::Req {
+            id: 1,
+            op: streamed(".slow.tmp", &body),
+        });
+        s.on_msg(Msg::Req {
+            id: 2,
+            op: remove_op("after"),
+        });
+        s.on_chunk(1, 0, false, &body[..10]);
+        s.reap();
+        assert_eq!(s.uploads.len(), 1, "a fresh upload is kept");
+        let u = s.uploads.get_mut(&1).unwrap();
+        assert!(u.span >= UPLOAD_GRACE);
+        u.span = Duration::ZERO;
+        s.on_chunk(1, 10, false, &body[10..20]);
+        s.reap();
+        assert!(s.uploads.is_empty());
+        assert_eq!(replies(&peer), vec![(1, Err(WireErr::Io))]);
+        assert_eq!(ids(&jobs), vec![2]);
+    }
+
+    fn declared(path: &str, len: u64) -> Op {
+        Op::Commit {
+            path: RelPath::new(path).unwrap(),
+            base: Expect::Absent,
+            new: Version {
+                hash: [0; 32],
+                size: len,
+            },
+            perm: Some(0o644),
+            body: Body::Stream { len },
+            sync: false,
+            mtime_ns: None,
+        }
+    }
+
+    // pretends the upload began `ago` before now
+    fn began(s: &mut SessionCtx, id: ReqId, ago: Duration) {
+        s.uploads.get_mut(&id).unwrap().started = Instant::now().checked_sub(ago).unwrap();
+    }
+
+    #[test]
+    fn a_large_declared_upload_that_falls_behind_the_minimum_rate_after_grace_is_reaped() {
+        let (_t, mut s, jobs, peer) = session();
+        s.on_msg(Msg::Req {
+            id: 1,
+            op: declared(".huge.tmp", 10 << 30),
+        });
+        s.on_chunk(1, 0, false, &[1u8; 16]);
+        began(&mut s, 1, UPLOAD_GRACE - Duration::from_secs(1));
+        s.reap();
+        assert_eq!(
+            s.uploads.len(),
+            1,
+            "nothing is asked of an upload inside the grace period"
+        );
+
+        // ten seconds past the grace period it owes ten seconds at the minimum rate, however recent its last chunk
+        began(&mut s, 1, UPLOAD_GRACE + Duration::from_secs(10));
+        s.on_chunk(1, 16, false, &[1u8; 16]);
+        s.reap();
+        assert!(s.uploads.is_empty());
+        assert_eq!(replies(&peer), vec![(1, Err(WireErr::Io))]);
+        assert!(ids(&jobs).is_empty());
+    }
+
+    #[test]
+    fn an_upload_keeping_up_with_the_minimum_rate_outlives_the_grace_period() {
+        let (_t, mut s, _jobs, peer) = session();
+        s.on_msg(Msg::Req {
+            id: 1,
+            op: declared(".huge.tmp", 10 << 30),
+        });
+        let owed = (10 * UPLOAD_MIN_RATE) as usize;
+        s.on_chunk(1, 0, false, &vec![1u8; owed + 4096]);
+        began(&mut s, 1, UPLOAD_GRACE + Duration::from_secs(10));
+        s.reap();
+        assert_eq!(s.uploads.len(), 1, "it is ahead of the minimum rate");
+        began(&mut s, 1, UPLOAD_GRACE + Duration::from_secs(12));
+        s.reap();
+        assert!(
+            s.uploads.is_empty(),
+            "two seconds later the same bytes are behind"
+        );
+        assert_eq!(replies(&peer), vec![(1, Err(WireErr::Io))]);
+    }
+
+    type Asked = Arc<Mutex<Vec<(String, Ask)>>>;
+
+    // the grant records every size it is told is about to be on disk
+    struct Reached(Arc<Mutex<Vec<u64>>>);
+
+    impl engine::Grant for Reached {
+        fn reach(&mut self, bytes: u64) -> Result<(), WireErr> {
+            lock(&self.0).push(bytes);
+            Ok(())
+        }
+    }
+
+    // admits everything, recording what each write asked for and what its grant was told
+    fn asks(s: &mut SessionCtx) -> (Asked, Arc<Mutex<Vec<u64>>>) {
+        let seen: Asked = Arc::default();
+        let reached: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let (log, r) = (seen.clone(), reached.clone());
+        Arc::get_mut(&mut s.core).unwrap().admit_write = Some(Arc::new(
+            move |p: &RelPath, ask: Ask| -> Result<Box<dyn engine::Grant>, WireErr> {
+                lock(&log).push((p.as_str().to_owned(), ask));
+                Ok(Box::new(Reached(r.clone())))
+            },
+        ));
+        (seen, reached)
+    }
+
+    fn delta_to(path: &str, ops: Vec<DeltaOp>, data_len: u64, size: u64) -> Op {
+        Op::Commit {
+            path: RelPath::new(path).unwrap(),
+            base: Expect::Any,
+            new: Version {
+                hash: [0; 32],
+                size,
+            },
+            perm: None,
+            body: Body::Delta { ops, data_len },
+            sync: false,
+            mtime_ns: None,
+        }
+    }
+
+    #[test]
+    fn a_delta_carrying_more_literal_bytes_than_its_new_size_is_refused_before_anything_is_staged()
+    {
+        let (_t, mut s, jobs, peer) =
+            session_with(|root| std::fs::write(root.join("one"), b"a").unwrap());
+        let (asked, _) = asks(&mut s);
+        s.on_msg(Msg::Req {
+            id: 1,
+            op: delta_to("one", vec![DeltaOp::Data { len: 1 }], 1 << 36, 1),
+        });
+        let many = vec![DeltaOp::Data { len: u32::MAX }; 16];
+        s.on_msg(Msg::Req {
+            id: 2,
+            op: delta_to("one", many, 16 * u64::from(u32::MAX), 1),
+        });
+        assert!(s.uploads.is_empty() && s.order.is_empty() && s.queued == 0);
+        assert_eq!(
+            replies(&peer),
+            vec![(1, Err(WireErr::Invalid)), (2, Err(WireErr::Invalid))]
+        );
+        assert!(lock(&asked).is_empty(), "a refused delta is never admitted");
+
+        // literal bytes inside the new size still stream
+        let ops = vec![DeltaOp::Copy { off: 0, len: 1 }, DeltaOp::Data { len: 2 }];
+        s.on_msg(Msg::Req {
+            id: 3,
+            op: delta_to("one", ops, 2, 3),
+        });
+        assert_eq!(s.uploads.len(), 1);
+        assert!(replies(&peer).is_empty() && ids(&jobs).is_empty());
+    }
+
+    #[test]
+    fn a_staged_upload_is_admitted_and_reaches_its_bytes_even_when_it_does_not_grow_its_target() {
+        let body = vec![6u8; 100_000];
+        let (_t, mut s, jobs, _peer) =
+            session_with(|root| std::fs::write(root.join("same"), vec![1u8; 100_000]).unwrap());
+        let (asked, reached) = asks(&mut s);
+        let mut op = streamed("same", &body);
+        if let Op::Commit { base, .. } = &mut op {
+            *base = Expect::Any;
+        }
+        s.on_msg(Msg::Req { id: 1, op });
+        s.on_chunk(1, 0, false, &body[..40_000]);
+        s.on_chunk(1, 40_000, true, &body[40_000..]);
+        let staged = Ask {
+            size: 0,
+            disk: 100_000,
+            entry: false,
+        };
+        assert_eq!(*lock(&asked), vec![("same".to_owned(), staged)]);
+        assert_eq!(*lock(&reached), vec![40_000, 100_000]);
+        let job = jobs.try_recv().unwrap();
+        assert!(
+            job.adm.is_some(),
+            "the admission rides with the write to the committer"
+        );
+
+        // an inline write of the same size stages nothing and is not asked about
+        s.on_msg(Msg::Req {
+            id: 2,
+            op: inline("same", Expect::Any, &body[..10]),
+        });
+        assert_eq!(lock(&asked).len(), 1);
+    }
+
+    #[test]
+    fn every_new_entry_is_asked_for_and_an_existing_one_is_not() {
+        let (_t, mut s, jobs, _peer) =
+            session_with(|root| std::fs::create_dir(root.join("d")).unwrap());
+        let (asked, _) = asks(&mut s);
+        let mk = |path: &str, what: crate::proto::Mk| Op::Mk {
+            path: RelPath::new(path).unwrap(),
+            what,
+        };
+        s.on_msg(Msg::Req {
+            id: 1,
+            op: mk("d", crate::proto::Mk::Dir { perm: 0o755 }),
+        });
+        s.on_msg(Msg::Req {
+            id: 2,
+            op: mk("e", crate::proto::Mk::Dir { perm: 0o755 }),
+        });
+        let target = crate::proto::LinkTarget::new("e").unwrap();
+        s.on_msg(Msg::Req {
+            id: 3,
+            op: mk("l", crate::proto::Mk::Symlink { target }),
+        });
+        s.on_msg(Msg::Req {
+            id: 4,
+            op: inline("empty", Expect::Absent, b""),
+        });
+        let entry = Ask {
+            entry: true,
+            ..Ask::default()
+        };
+        assert_eq!(
+            *lock(&asked),
+            vec![
+                ("e".to_owned(), entry),
+                ("l".to_owned(), entry),
+                ("empty".to_owned(), entry)
+            ]
+        );
+        for mut j in jobs.try_iter().collect::<Vec<_>>() {
+            let r = commit::exec_admitted(&s.core, j.op, j.payload, None, &mut j.adm);
+            assert!(matches!(r, Ok(Reply::Done { .. })), "job {}: {r:?}", j.id);
+        }
+        assert_eq!(
+            lock(&asked).len(),
+            3,
+            "an admission taken on arrival is enough for the committer"
+        );
+
+        // made by the committer without one taken on arrival, the entry is still asked for
+        let r = commit::exec_admitted(
+            &s.core,
+            mk("f", crate::proto::Mk::Dir { perm: 0o755 }),
+            commit::Payload::None,
+            None,
+            &mut None,
+        );
+        assert!(matches!(r, Ok(Reply::Done { .. })), "{r:?}");
+        assert_eq!(lock(&asked).last(), Some(&("f".to_owned(), entry)));
+    }
+
+    #[test]
+    fn an_admission_for_a_non_growing_upload_does_not_cover_a_create_found_at_commit() {
+        let body = vec![6u8; 100_000];
+        let (t, mut s, jobs, _peer) =
+            session_with(|root| std::fs::write(root.join("gone"), vec![1u8; 100_000]).unwrap());
+        let (asked, _) = asks(&mut s);
+        let mut op = streamed("gone", &body);
+        if let Op::Commit { base, .. } = &mut op {
+            *base = Expect::Any;
+        }
+        s.on_msg(Msg::Req { id: 1, op });
+        s.on_chunk(1, 0, true, &body);
+        std::fs::remove_file(t.0.join("gone")).unwrap();
+        let mut j = jobs.try_recv().unwrap();
+        let r = commit::exec_admitted(&s.core, j.op, j.payload, None, &mut j.adm);
+        assert!(matches!(r, Ok(Reply::Done { .. })), "{r:?}");
+        let grown = Ask {
+            size: 100_000,
+            disk: 100_000,
+            entry: true,
+        };
+        assert_eq!(lock(&asked).last(), Some(&("gone".to_owned(), grown)));
+        assert_eq!(j.adm.map(|a| a.ask), Some(grown));
+    }
+
+    #[test]
+    fn the_front_upload_is_bounded_by_the_largest_file() {
+        let (_t, mut s, _jobs, peer) = session();
+        s.on_msg(Msg::Req {
+            id: 1,
+            op: declared(".over.tmp", FILE_MAX + 1),
+        });
+        assert!(s.uploads.is_empty() && s.order.is_empty());
+        assert_eq!(replies(&peer), vec![(1, Err(WireErr::Busy))]);
+        s.on_msg(Msg::Req {
+            id: 2,
+            op: declared(".max.tmp", FILE_MAX),
+        });
+        assert_eq!(s.uploads.len(), 1);
     }
 
     #[test]
@@ -3047,5 +3864,166 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].what, What::Notice(NoticeKind::Refused));
         assert_eq!(rows[0].path.as_str(), "x");
+    }
+
+    fn heard(peer: &Session) -> Vec<Msg> {
+        let mut out = Vec::new();
+        while let Ok(i) = peer.inbox.recv_timeout(Duration::from_millis(300)) {
+            if let In::Msg(m) = i {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    fn notice_kinds(msgs: &[Msg]) -> Vec<(NoticeKind, String)> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                Msg::Push(Push::Notice(n)) => Some((n.kind, n.path.as_str().to_owned())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn mk_git() -> Msg {
+        Msg::Req {
+            id: 1,
+            op: Op::Mk {
+                path: RelPath::new(".git").unwrap(),
+                what: crate::proto::Mk::Dir { perm: 0o755 },
+            },
+        }
+    }
+
+    fn release_msg() -> Msg {
+        Msg::Push(Push::Notice(Notice {
+            kind: NoticeKind::GitRelease,
+            path: RelPath::root(),
+        }))
+    }
+
+    fn other_guest(s: &SessionCtx) -> Guest {
+        Guest::new(2, s.g.link.clone(), Name::new("bob").unwrap())
+    }
+
+    #[test]
+    fn a_claim_host_announces_its_mode_right_after_the_welcome_and_a_lan_host_never_does() {
+        let (_t, s, _jobs, peer) = session_cfg(true, |_| {});
+        s.core.attach(&s.g, None).unwrap();
+        let msgs = heard(&peer);
+        assert!(matches!(msgs.first(), Some(Msg::Welcome(_))));
+        assert!(matches!(
+            msgs.get(1),
+            Some(Msg::Push(Push::Notice(n))) if n.kind == NoticeKind::GitMode
+        ));
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, Msg::Push(Push::Snapshot { .. })))
+        );
+
+        let (_t, s, _jobs, peer) = session_cfg(false, |_| {});
+        s.core.attach(&s.g, None).unwrap();
+        let msgs = heard(&peer);
+        assert!(matches!(msgs.first(), Some(Msg::Welcome(_))));
+        assert!(notice_kinds(&msgs).is_empty());
+    }
+
+    #[test]
+    fn the_first_git_change_tells_its_session_it_holds_the_claim_and_a_release_frees_it() {
+        let (_t, mut s, _jobs, peer) = session_cfg(true, |_| {});
+        s.core.attach(&s.g, None).unwrap();
+        s.on_msg(mk_git());
+        assert_eq!(
+            s.core.git_claim.holder(Instant::now()).map(|h| h.0),
+            Some(1)
+        );
+        s.on_msg(release_msg());
+        assert!(s.core.git_claim.holder(Instant::now()).is_none());
+        let kinds: Vec<NoticeKind> = notice_kinds(&heard(&peer))
+            .into_iter()
+            .map(|k| k.0)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                NoticeKind::GitMode,
+                NoticeKind::GitHeld,
+                NoticeKind::GitReleased
+            ]
+        );
+    }
+
+    #[test]
+    fn a_release_from_a_session_without_the_claim_changes_nothing_and_names_the_holder() {
+        let (_t, mut s, _jobs, peer) = session_cfg(true, |_| {});
+        let bob = other_guest(&s);
+        s.core.git_claim.acquire(&bob, Instant::now()).unwrap();
+        assert!(s.on_msg(release_msg()));
+        assert_eq!(
+            s.core.git_claim.holder(Instant::now()).map(|h| h.0),
+            Some(2)
+        );
+        assert_eq!(
+            notice_kinds(&heard(&peer)),
+            [(NoticeKind::GitClaimed, "bob".to_owned())]
+        );
+        s.core.git_claim.release(2);
+        assert!(s.on_msg(release_msg()));
+        assert_eq!(
+            notice_kinds(&heard(&peer)),
+            [(NoticeKind::GitReleased, String::new())]
+        );
+    }
+
+    #[test]
+    fn a_lan_host_rejects_a_release_request_without_touching_state_or_the_link() {
+        let (_t, mut s, _jobs, peer) = session_cfg(false, |_| {});
+        s.core.git_claim.acquire(&s.g, Instant::now()).unwrap();
+        assert!(s.on_msg(release_msg()));
+        assert_eq!(
+            s.core.git_claim.holder(Instant::now()).map(|h| h.0),
+            Some(1)
+        );
+        assert!(heard(&peer).is_empty());
+    }
+
+    #[test]
+    fn an_idle_holder_and_every_attached_session_hear_the_claim_freed_by_the_sweep() {
+        let (_t, mut s, _jobs, peer) = session_cfg(true, |_| {});
+        s.core.attach(&s.g, None).unwrap();
+        s.core.git_claim.set_idle(Duration::from_millis(50));
+        s.on_msg(mk_git());
+        std::thread::sleep(Duration::from_millis(120));
+        s.core.git_sweep();
+        s.core.git_sweep();
+        let kinds: Vec<NoticeKind> = notice_kinds(&heard(&peer))
+            .into_iter()
+            .map(|k| k.0)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                NoticeKind::GitMode,
+                NoticeKind::GitHeld,
+                NoticeKind::GitReleased
+            ],
+            "one announcement per lapse"
+        );
+        assert!(s.core.git_claim.holder(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn a_holder_that_disconnects_frees_the_claim_for_the_sessions_still_attached() {
+        let (_t, s, _jobs, peer) = session_cfg(true, |_| {});
+        s.core.attach(&s.g, None).unwrap();
+        let bob = other_guest(&s);
+        s.core.git_claim.acquire(&bob, Instant::now()).unwrap();
+        assert!(s.core.git_claim.release(2));
+        s.core.git_freed();
+        let kinds: Vec<NoticeKind> = notice_kinds(&heard(&peer))
+            .into_iter()
+            .map(|k| k.0)
+            .collect();
+        assert_eq!(kinds, [NoticeKind::GitMode, NoticeKind::GitReleased]);
     }
 }

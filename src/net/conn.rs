@@ -1,5 +1,6 @@
 use crate::crypto::noise::{self, Established, Gate, HsError, Opener, Reject, Sealer};
 use crate::crypto::trust::{Identity, PeerKey, Trust, TrustEntry};
+use crate::host::engine::Attach;
 use crate::net::rpc::Rpc;
 use crate::proto::{
     BATCH_MAX, Body, Bye, CHUNK_MAX, Change, FILE_MAX, FRAME_MAX, INFLIGHT_MAX, Meta, Msg, Name,
@@ -13,6 +14,10 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -235,8 +240,7 @@ impl Link {
             return Err(Closed);
         }
         let inner = &*self.inner;
-        // the writer only dequeues while holding tx, so an empty control queue under tx means nothing is ahead;
-        // pushes stay queued since they are sent under the host's tree lock
+        // the writer dequeues only while holding tx, so an empty control queue under tx means nothing is ahead
         if matches!(&o, Out::Msg(Prio::Ctl, m) if !matches!(m, Msg::Push(_)))
             && inner.sig.ctl.is_empty()
             && let Some(g) = try_lock(&inner.tx)
@@ -316,15 +320,151 @@ pub enum Dial {
 pub enum Incoming {
     Known(Session, TrustEntry),
     Pairing(Session),
+    // a session whose peer was already vouched for by whoever carried it in
+    Admitted(Session, Attach),
 }
 
-fn tune(s: &TcpStream) -> io::Result<()> {
-    s.set_nodelay(true)?;
-    SockRef::from(s).set_tcp_keepalive(
-        &TcpKeepalive::new()
-            .with_time(KEEPALIVE)
-            .with_interval(KEEPALIVE_INTERVAL),
-    )
+// how a guest reaches its host; the guest redials through it after every lost session
+pub trait Dialer: Send + Sync {
+    fn dial(&self, id: &Identity, how: Dial, me: &HsHello) -> Result<Session, NetError>;
+    fn label(&self) -> String;
+
+    fn fetch_on_demand(&self) -> bool {
+        false
+    }
+}
+
+pub struct TcpDialer(pub SocketAddr);
+
+impl Dialer for TcpDialer {
+    fn dial(&self, id: &Identity, how: Dial, me: &HsHello) -> Result<Session, NetError> {
+        dial(self.0, id, how, me)
+    }
+
+    fn label(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+// macos refuses socket options on a unix socket whose peer closed (EINVAL); the pending io completes at once, so no timeout is needed
+fn closed_ok(r: io::Result<()>, d: Option<Duration>) -> io::Result<()> {
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput && d.is_some_and(|d| !d.is_zero()) => {
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+// the byte stream under a session: a tcp connection, or one end of a socketpair that a carrier pumps
+enum Sock {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl From<TcpStream> for Sock {
+    fn from(s: TcpStream) -> Self {
+        Self::Tcp(s)
+    }
+}
+
+impl From<UnixStream> for Sock {
+    fn from(s: UnixStream) -> Self {
+        Self::Unix(s)
+    }
+}
+
+impl Sock {
+    fn try_clone(&self) -> io::Result<Sock> {
+        match self {
+            Self::Tcp(s) => s.try_clone().map(Sock::Tcp),
+            Self::Unix(s) => s.try_clone().map(Sock::Unix),
+        }
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+
+    fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(d),
+            Self::Unix(s) => closed_ok(s.set_read_timeout(d), d),
+        }
+    }
+
+    fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(d),
+            Self::Unix(s) => closed_ok(s.set_write_timeout(d), d),
+        }
+    }
+}
+
+impl AsFd for Sock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(s) => s.as_fd(),
+            Self::Unix(s) => s.as_fd(),
+        }
+    }
+}
+
+impl Read for &Sock {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Sock::Tcp(s) => (&*s).read(b),
+            Sock::Unix(s) => (&*s).read(b),
+        }
+    }
+}
+
+impl Write for &Sock {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        match self {
+            Sock::Tcp(s) => (&*s).write(b),
+            Sock::Unix(s) => (&*s).write(b),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Sock::Tcp(s) => (&*s).flush(),
+            Sock::Unix(s) => (&*s).flush(),
+        }
+    }
+}
+
+impl Write for Sock {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        (&*self).write(b)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self).flush()
+    }
+}
+
+fn tune(s: &Sock) -> io::Result<()> {
+    match s {
+        Sock::Tcp(t) => {
+            t.set_nodelay(true)?;
+            SockRef::from(t).set_tcp_keepalive(
+                &TcpKeepalive::new()
+                    .with_time(KEEPALIVE)
+                    .with_interval(KEEPALIVE_INTERVAL),
+            )
+        }
+        Sock::Unix(u) => {
+            let r = SockRef::from(u);
+            let _ = r.set_send_buffer_size(SOCK_BUF);
+            let _ = r.set_recv_buffer_size(SOCK_BUF);
+            Ok(())
+        }
+    }
 }
 
 fn new_socket(addr: &SocketAddr) -> io::Result<Socket> {
@@ -339,7 +479,8 @@ fn new_socket(addr: &SocketAddr) -> io::Result<Socket> {
     Ok(s)
 }
 
-fn start(stream: TcpStream, est: Established, hello: HsHello) -> io::Result<Session> {
+fn start(stream: impl Into<Sock>, est: Established, hello: HsHello) -> io::Result<Session> {
+    let stream: Sock = stream.into();
     tune(&stream)?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -430,7 +571,7 @@ fn seal_with(
 
 // the sending half; whoever holds it frames, seals and writes, so frames leave in the order they were taken
 struct Tx {
-    sock: TcpStream,
+    sock: Sock,
     sealer: Sealer,
     enc: Encoder,
     out: Vec<u8>,
@@ -442,7 +583,7 @@ struct Tx {
 }
 
 impl Tx {
-    fn new(sock: TcpStream, sealer: Sealer) -> Self {
+    fn new(sock: Sock, sealer: Sealer) -> Self {
         Self {
             sock,
             sealer,
@@ -616,7 +757,7 @@ impl Writer {
 }
 
 struct Reader {
-    sock: TcpStream,
+    sock: Sock,
     opener: Opener,
     inbox: Sender<In>,
     sig: Signal,
@@ -905,13 +1046,13 @@ fn hs_err(e: HsError) -> NetError {
 
 // bounds the whole handshake, not each read, so a byte-at-a-time peer cannot hold a slot
 struct Timed<'a> {
-    s: &'a TcpStream,
+    s: &'a Sock,
     until: Instant,
     first: Option<Instant>,
 }
 
 impl<'a> Timed<'a> {
-    fn new(s: &'a TcpStream, whole: Duration, first: Option<Duration>) -> Self {
+    fn new(s: &'a Sock, whole: Duration, first: Option<Duration>) -> Self {
         let now = Instant::now();
         Self {
             s,
@@ -962,6 +1103,20 @@ pub fn dial(addr: SocketAddr, id: &Identity, how: Dial, me: &HsHello) -> Result<
         .map_err(NetError::Io)?;
     let s: TcpStream = sock.into();
     s.set_nodelay(true).map_err(NetError::Io)?;
+    dial_sock(Sock::Tcp(s), id, how, me)
+}
+
+// dials over one end of a socketpair; the other end is pumped to the host by a carrier
+pub fn dial_stream(
+    s: UnixStream,
+    id: &Identity,
+    how: Dial,
+    me: &HsHello,
+) -> Result<Session, NetError> {
+    dial_sock(Sock::Unix(s), id, how, me)
+}
+
+fn dial_sock(s: Sock, id: &Identity, how: Dial, me: &HsHello) -> Result<Session, NetError> {
     let pin = match how {
         Dial::Pair => None,
         Dial::Resume(k) => Some(k),
@@ -972,6 +1127,21 @@ pub fn dial(addr: SocketAddr, id: &Identity, how: Dial, me: &HsHello) -> Result<
         return Err(NetError::Handshake("peer is not a proj host"));
     }
     start(s, est, hello).map_err(NetError::Io)
+}
+
+// the host side of a socketpair: the gate decides who may connect, and the mode used is returned with the session
+pub fn accept_stream(
+    s: UnixStream,
+    id: &Identity,
+    me: &HsHello,
+    gate: &mut dyn Gate,
+) -> Result<(Session, HsMode), NetError> {
+    let s = Sock::Unix(s);
+    let mut io = Timed::new(&s, HS_TIMEOUT, None);
+    let (est, hello) = noise::respond(&mut io, id, me, gate).map_err(hs_err)?;
+    let mode = est.mode;
+    let sess = start(s, est, hello).map_err(NetError::Io)?;
+    Ok((sess, mode))
 }
 
 struct Bucket {
@@ -1196,6 +1366,7 @@ fn reject(s: &TcpStream, r: Reject) {
 
 fn handshake_in(s: TcpStream, ip: IpAddr, ctx: &Ctx) -> Result<Incoming, NetError> {
     s.set_nodelay(true).map_err(NetError::Io)?;
+    let s = Sock::Tcp(s);
     let me = lock(&ctx.hello).clone();
     let mut gate = ListenGate {
         ctx,
@@ -1912,5 +2083,134 @@ pub(crate) mod tests {
             hs_err(HsError::PinMismatch),
             NetError::KeyMismatch
         ));
+    }
+
+    struct NoPair;
+    impl Gate for NoPair {
+        fn mode(&mut self, m: HsMode) -> Result<(), Reject> {
+            match m {
+                HsMode::Pair => Err(Reject::PairingDisabled),
+                HsMode::Resume => Ok(()),
+            }
+        }
+        fn peer(&mut self, _: HsMode, _: &PeerKey, _: &HsHello) -> Result<(), Reject> {
+            Ok(())
+        }
+    }
+
+    type Accepted = thread::JoinHandle<Result<(Session, HsMode), NetError>>;
+
+    fn serve_stream<G: Gate + Send + 'static>(
+        host: Identity,
+        b: UnixStream,
+        mut gate: G,
+    ) -> Accepted {
+        thread::spawn(move || accept_stream(b, &host, &hello(Role::Host), &mut gate))
+    }
+
+    #[test]
+    fn a_session_runs_over_a_socketpair_in_both_directions() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let host = Identity::generate().unwrap();
+        let guest = Identity::generate().unwrap();
+        let pin = host.public;
+        let t = serve_stream(host, b, AllowAll);
+        let g = dial_stream(a, &guest, Dial::Resume(pin), &hello(Role::Guest)).unwrap();
+        let (h, mode) = t.join().unwrap().unwrap();
+        assert_eq!(mode, HsMode::Resume);
+        assert_eq!(h.link.peer(), guest.public);
+        assert_eq!(g.link.peer(), pin);
+        assert!(g.sas.is_none() && h.sas.is_none());
+
+        g.link.send(Msg::Ping { t_ns: 7 }).unwrap();
+        assert!(matches!(recv(&g), In::Msg(Msg::Pong { t_ns: 7, .. })));
+
+        let data = noise_bytes(CHUNK_MAX);
+        for i in 0..40u64 {
+            g.link
+                .send_out(Out::Chunk {
+                    id: 5,
+                    off: i,
+                    last: i == 39,
+                    data: data.clone(),
+                })
+                .unwrap();
+        }
+        for i in 0..40u64 {
+            match recv(&h) {
+                In::Chunk {
+                    id: 5,
+                    off,
+                    last,
+                    data: got,
+                } => {
+                    assert_eq!((off, last), (i, i == 39));
+                    assert_eq!(got, data);
+                }
+                _ => panic!("expected chunk {i}"),
+            }
+        }
+
+        h.link.close(CloseReason::Local);
+        loop {
+            match recv(&g) {
+                In::Msg(Msg::Bye(Bye::Shutdown)) => {}
+                In::Closed(CloseReason::Eof) => break,
+                In::Closed(r) => panic!("unexpected close {r:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrong_pin_over_a_socketpair_is_refused_as_a_plaintext_key_mismatch() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let host = Identity::generate().unwrap();
+        let guest = Identity::generate().unwrap();
+        let wrong = Identity::generate().unwrap().public;
+        let t = serve_stream(host, b, AllowAll);
+        let r = dial_stream(a, &guest, Dial::Resume(wrong), &hello(Role::Guest));
+        assert!(matches!(r, Err(NetError::Rejected(Reject::KeyMismatch))));
+        assert!(t.join().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_gate_that_refuses_pairing_refuses_it_over_a_socketpair() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let host = Identity::generate().unwrap();
+        let guest = Identity::generate().unwrap();
+        let t = serve_stream(host, b, NoPair);
+        // the reject frame can race the close, so only the accepting side is exact
+        assert!(dial_stream(a, &guest, Dial::Pair, &hello(Role::Guest)).is_err());
+        assert!(matches!(
+            t.join().unwrap(),
+            Err(NetError::Rejected(Reject::PairingDisabled))
+        ));
+    }
+
+    #[test]
+    fn a_dialer_that_reaches_a_non_host_is_refused() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let (x, y) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let pin = x.public;
+        let t = thread::spawn(move || {
+            accept_stream(b, &x, &hello(Role::Guest), &mut AllowAll).map(|(s, _)| s)
+        });
+        let r = dial_stream(a, &y, Dial::Resume(pin), &hello(Role::Guest));
+        assert!(matches!(r, Err(NetError::Handshake(_))));
+        drop(t.join().unwrap());
+    }
+
+    #[test]
+    fn the_tcp_dialer_labels_its_address_and_dials_it() {
+        let (l, d) = test_listener(false, HS_TIMING);
+        let addr = l.local_addr();
+        let dialer = TcpDialer(addr);
+        assert_eq!(dialer.label(), addr.to_string());
+        let guest = Identity::generate().unwrap();
+        // pairing is disabled, so the dial reaches the host and is refused by it
+        let r = Dialer::dial(&dialer, &guest, Dial::Pair, &hello(Role::Guest));
+        assert!(r.is_err());
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

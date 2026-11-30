@@ -1,5 +1,4 @@
-// what editors and file watchers on the guest see when the host changes the tree: the inotify events
-// a native directory would raise, also for bursts larger than the injector queue
+// inotify events a native directory would raise on the guest, also for bursts larger than the injector queue
 
 #[test]
 fn fuse_editors() {
@@ -409,8 +408,7 @@ mod ed {
         );
     }
 
-    // an atomic save on the host (temp file renamed over the original) unlinks the original inode, so a
-    // watch on that file ends with IN_DELETE_SELF as natively
+    // an atomic host save unlinks the original inode, so a watch ends with IN_DELETE_SELF as natively
     fn rename_over_unlinks_target(m: &Path, proj: &Path) {
         fs::create_dir_all(proj.join("ro")).unwrap();
         fs::write(proj.join("ro/t.txt"), "old\n").unwrap();
@@ -434,8 +432,7 @@ mod ed {
         assert_eq!(read(&m.join("ro/t.txt")).as_deref(), Some("new\n"));
     }
 
-    // a host editor saving by rename never makes the name vanish for a guest reader, and every
-    // read sees one whole version
+    // the name never vanishes for a guest reader and every read sees one whole version
     fn atomic_save_keeps_the_name(m: &Path, proj: &Path) {
         fs::create_dir_all(proj.join("as")).unwrap();
         let body = |i: usize| format!("version {i}\n").repeat(40);

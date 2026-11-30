@@ -6,14 +6,16 @@
    "cmd": [
     "${CAP_BIN}",
     "host",
-    "/tmp/orbit",
+    "${CAP_WORK}/orbit",
     "--listen",
     "0.0.0.0:47890",
     "--no-mdns"
    ],
    "env": {
-    "PROJ_HOME": "${CAP_HOME}"
-   }
+    "HOME": "${CAP_WORK}/home",
+    "PROJ_HOME": "${CAP_WORK}/phome"
+   },
+   "cwd": "${CAP_WORK}/orbit"
   },
   "guest": {
    "cmd": [
@@ -35,6 +37,26 @@
     "--name",
     "dev-box"
    ]
+  },
+  "con": {
+   "cmd": [
+    "${CAP_BIN}"
+   ],
+   "env": {
+    "HOME": "${CAP_WORK}/home",
+    "PROJ_HOME": "${CAP_WORK}/phome"
+   },
+   "cwd": "${CAP_WORK}/orbit"
+  },
+  "dash": {
+   "cmd": [
+    "${CAP_BIN}"
+   ],
+   "env": {
+    "HOME": "${CAP_WORK}/home",
+    "PROJ_HOME": "${CAP_WORK}/phome"
+   },
+   "cwd": "${CAP_WORK}/home"
   }
  },
  "steps": [
@@ -42,7 +64,7 @@
    "run": [
     "sh",
     "-c",
-    "set -e\nP=/tmp/orbit\nrm -rf $P\nmkdir -p $P/src/engine $P/src/net $P/tests $P/docs $P/target/debug\ncd $P\nprintf '[package]\\nname = \"orbit\"\\nversion = \"0.4.2\"\\nedition = \"2021\"\\n\\n[dependencies]\\nserde = \"1\"\\ntokio = { version = \"1\", features = [\"full\"] }\\n' > Cargo.toml\nprintf '/target\\n*.log\\n' > .gitignore\nprintf '# orbit\\n\\nA small job scheduler.\\n' > README.md\nprintf 'a\\nb\\nc\\nd\\ne\\nf\\ng\\nh\\n' > notes.txt\nprintf 'one\\n' > todo.txt\nfor m in main lib config; do printf '// %s\\npub fn run() {}\\n' $m > src/$m.rs; done\nfor m in queue worker timer retry; do for i in 1 2 3; do printf '// engine %s %s\\npub fn step() -> u32 { %s }\\n' $m $i $i > src/engine/${m}_$i.rs; done; done\nfor m in client server codec; do for i in 1 2; do printf '// net %s %s\\npub fn open() {}\\n' $m $i > src/net/${m}_$i.rs; done; done\nfor i in 1 2 3 4 5 6; do printf '#[test]\\nfn case_%s() { assert_eq!(1, 1); }\\n' $i > tests/case_$i.rs; done\nfor i in 1 2 3; do printf '# guide %s\\n' $i > docs/guide_$i.md; done\nhead -c 200000 /dev/urandom | base64 > target/debug/orbit.o\ngit init -q -b main .\ngit add -A\ngit -c user.name=dev -c user.email=dev@example.com commit -q -m \"initial orbit scheduler\"\ngit ls-files | wc -l\n\n"
+    "set -e\nW=\"${CAP_WORK}\"\nP=\"$W/orbit\"\nrm -rf \"$W\"\nmkdir -p \"$P/src/engine\" \"$P/src/net\" \"$P/tests\" \"$P/docs\" \"$W/home\" \"$W/phome\"\ncd \"$P\"\nprintf '.PHONY: build test lint\\n\\nbuild:\\n\\tmkdir -p dist\\n\\tcat src/lib.rs src/engine/*.rs src/net/*.rs > dist/orbit.rs\\n\\tsleep 1\\n\\twc -l dist/orbit.rs\\n\\ntest:\\n\\tsh tests/check.sh\\n\\nlint:\\n\\tgit diff --check\\n\\tsleep 1\\n\\techo no whitespace errors\\n' > Makefile\nprintf '/dist\\n*.log\\n' > .gitignore\nprintf '# orbit\\n\\nA small job scheduler.\\n' > README.md\nprintf 'a\\nb\\nc\\nd\\ne\\nf\\ng\\nh\\n' > notes.txt\nprintf 'one\\n' > todo.txt\nprintf 'pub mod engine;\\npub mod net;\\n' > src/lib.rs\nprintf 'pub mod queue;\\npub mod retry;\\npub mod timer;\\npub mod worker;\\n' > src/engine/mod.rs\nfor m in queue timer worker; do printf '// %s\\npub fn step() -> u32 { 1 }\\n' $m > src/engine/$m.rs; done\nprintf '// retry\\npub fn backoff(n: u32) -> u32 { 100 << n.min(6) }\\n' > src/engine/retry.rs\nprintf 'pub mod client;\\npub mod codec;\\n' > src/net/mod.rs\nfor m in client codec; do printf '// %s\\npub fn open() {}\\n' $m > src/net/$m.rs; done\nprintf 'set -e\\nfor f in src/lib.rs src/engine/*.rs src/net/*.rs; do\\n  test -s \"$f\"\\n  echo \"ok $f\"\\ndone\\nsleep 1\\necho \"all sources present\"\\n' > tests/check.sh\nfor i in 1 2 3; do printf '# guide %s\\n' $i > docs/guide_$i.md; done\ngit init -q -b main .\ngit add -A\ngit -c user.name=dev -c user.email=dev@example.com commit -q -m \"initial orbit scheduler\"\nprintf '\\npub fn drain() {}\\n' >> src/engine/queue.rs\ngit -c user.name=dev -c user.email=dev@example.com commit -q -am \"queue: add drain\"\ngit switch -q -c feat/retry\n"
    ],
    "timeout": 60
   },
@@ -55,14 +77,8 @@
     "-c",
     "umount /root/orbit 2>/dev/null; rm -rf /gh /root/orbit; mkdir -p /root/orbit"
    ],
+   "bg": false,
    "timeout": 60
-  },
-  {
-   "run": [
-    "sh",
-    "-c",
-    "rm -rf ${CAP_HOME}"
-   ]
   },
   {
    "start": "host"
@@ -83,21 +99,21 @@
    "wait_text": {
     "pane": "host",
     "re": "Pairing request",
-    "timeout": 30
+    "timeout": 60
    }
   },
   {
    "wait_text": {
     "pane": "guest",
     "re": "codes match",
-    "timeout": 30
+    "timeout": 60
    }
   },
   {
    "mark": "code"
   },
   {
-   "sleep": 3.4
+   "sleep": 3.5
   },
   {
    "keys": {
@@ -106,10 +122,7 @@
    }
   },
   {
-   "mark": "accepted"
-  },
-  {
-   "sleep": 1.0
+   "sleep": 1
   },
   {
    "keys": {
@@ -119,23 +132,26 @@
   },
   {
    "wait_text": {
-    "pane": "guest",
-    "re": "link\\s+. live",
+    "pane": "host",
+    "re": "dev-box\\s+.*live",
     "timeout": 60
    }
   },
   {
    "wait_text": {
-    "pane": "host",
-    "re": "dev-box\\s+. live",
+    "pane": "guest",
+    "re": "Everything is in sync|live",
     "timeout": 60
    }
+  },
+  {
+   "sleep": 2.5
   },
   {
    "mark": "live"
   },
   {
-   "sleep": 3
+   "sleep": 1
   },
   {
    "mark": "e0"
@@ -144,7 +160,7 @@
    "run": [
     "sh",
     "-c",
-    "cd /tmp/orbit && printf 'pub fn step() -> u32 { 4 }\\n' > src/engine/queue_4.rs; printf '\\npub mod engine;\\n' >> src/lib.rs"
+    "cd ${CAP_WORK}/orbit && printf '\\n// capped at 60 s\\npub fn cap() -> u32 { 60 }\\n' >> src/engine/retry.rs; printf 'pub fn limit() -> u32 { 8 }\\n' > src/engine/limiter.rs"
    ],
    "bg": false,
    "timeout": 60
@@ -174,7 +190,7 @@
     "proj-cap-guest",
     "sh",
     "-c",
-    "cd /root/orbit && printf '// retry with backoff\\n' >> src/engine/retry_1.rs; printf '# guide 4\\n' > docs/guide_4.md"
+    "cd /root/orbit && printf '// codec v2\\n' >> src/net/codec.rs; printf '# guide 4\\n' > docs/guide_4.md"
    ],
    "bg": false,
    "timeout": 60
@@ -186,7 +202,7 @@
    "run": [
     "sh",
     "-c",
-    "cd /tmp/orbit && printf '# orbit 0.5\\n' > README.md; rm src/net/codec_2.rs"
+    "cd ${CAP_WORK}/orbit && printf '# orbit 0.5\\n' > README.md; rm docs/guide_3.md"
    ],
    "bg": false,
    "timeout": 60
@@ -201,7 +217,7 @@
     "proj-cap-guest",
     "sh",
     "-c",
-    "cd /root/orbit && mv docs/guide_3.md docs/setup.md; printf 'retries = 5\\n' > settings.toml"
+    "cd /root/orbit && mv docs/guide_2.md docs/setup.md; printf 'retries = 5\\n' > settings.toml"
    ],
    "bg": false,
    "timeout": 60
@@ -228,7 +244,7 @@
    "run": [
     "sh",
     "-c",
-    "cd /tmp/orbit && printf 'a\\nb\\nc\\nd\\ne\\nf\\ng\\nH\\n' > notes.txt"
+    "cd ${CAP_WORK}/orbit && printf 'a\\nb\\nc\\nd\\ne\\nf\\ng\\nH\\n' > notes.txt"
    ],
    "bg": false,
    "timeout": 60
@@ -255,7 +271,7 @@
    "run": [
     "sh",
     "-c",
-    "cd /tmp/orbit && printf 'host\\n' > todo.txt"
+    "cd ${CAP_WORK}/orbit && printf 'host\\n' > todo.txt"
    ],
    "bg": false,
    "timeout": 60
@@ -267,19 +283,7 @@
    "run": [
     "sh",
     "-c",
-    "cd /tmp/orbit && printf '/target\\n*.log\\n.env\\n' > .gitignore; printf 'TOKEN=x\\n' > .env"
-   ],
-   "bg": false,
-   "timeout": 60
-  },
-  {
-   "sleep": 1.5
-  },
-  {
-   "run": [
-    "sh",
-    "-c",
-    "cd /tmp/orbit && printf '0.5.0\\n' > VERSION"
+    "cd ${CAP_WORK}/orbit && printf '0.5.0\\n' > VERSION"
    ],
    "bg": false,
    "timeout": 60
@@ -291,138 +295,290 @@
    "mark": "e1"
   },
   {
-   "sleep": 3
-  },
-  {
-   "sleep": 1
+   "sleep": 2
   },
   {
    "run": [
     "sh",
     "-c",
-    "cd /tmp/orbit && printf '# orbit\\n\\nA small job scheduler.\\nIt keeps retries and timers.\\n' > README.md"
+    "cd ${CAP_WORK}/orbit && git add src/net/client.rs docs/setup.md 2>/dev/null; printf '// client v2\\n' >> src/net/client.rs; git -c user.name=dev -c user.email=dev@example.com add src/net/client.rs"
    ],
    "bg": false,
    "timeout": 60
   },
   {
-   "sleep": 2.5
+   "sleep": 1.5
   },
   {
-   "mark": "d0"
+   "start": "con"
+  },
+  {
+   "sleep": 4
+  },
+  {
+   "mark": "ov"
+  },
+  {
+   "print": "con"
   },
   {
    "keys": {
-    "pane": "guest",
-    "data": "\u001b[A"
+    "pane": "con",
+    "data": "3"
    }
   },
   {
-   "sleep": 1
+   "sleep": 2.5
+  },
+  {
+   "mark": "g0x"
+  },
+  {
+   "print": "con"
   },
   {
    "keys": {
-    "pane": "guest",
+    "pane": "con",
+    "data": "j"
+   }
+  },
+  {
+   "sleep": 1.2
+  },
+  {
+   "mark": "g1"
+  },
+  {
+   "print": "con"
+  },
+  {
+   "keys": {
+    "pane": "con",
+    "data": "4"
+   }
+  },
+  {
+   "sleep": 2
+  },
+  {
+   "mark": "b0"
+  },
+  {
+   "print": "con"
+  },
+  {
+   "keys": {
+    "pane": "con",
     "data": "\r"
    }
   },
   {
-   "sleep": 2.5
+   "sleep": 4
+  },
+  {
+   "mark": "b1"
+  },
+  {
+   "print": "con"
   },
   {
    "keys": {
-    "pane": "guest",
-    "data": "\u001b"
+    "pane": "con",
+    "data": "j"
    }
   },
   {
-   "sleep": 1.5
+   "sleep": 0.6
+  },
+  {
+   "keys": {
+    "pane": "con",
+    "data": "\r"
+   }
+  },
+  {
+   "sleep": 4
+  },
+  {
+   "keys": {
+    "pane": "con",
+    "data": "j"
+   }
+  },
+  {
+   "sleep": 0.6
+  },
+  {
+   "keys": {
+    "pane": "con",
+    "data": "\r"
+   }
+  },
+  {
+   "sleep": 4
+  },
+  {
+   "keys": {
+    "pane": "con",
+    "data": "k"
+   }
+  },
+  {
+   "sleep": 1.0
+  },
+  {
+   "mark": "b2"
+  },
+  {
+   "print": "con"
+  },
+  {
+   "keys": {
+    "pane": "con",
+    "data": "2"
+   }
+  },
+  {
+   "sleep": 2
+  },
+  {
+   "mark": "s2"
+  },
+  {
+   "print": "con"
+  },
+  {
+   "keys": {
+    "pane": "con",
+    "data": "?"
+   }
+  },
+  {
+   "sleep": 2
+  },
+  {
+   "mark": "h1"
+  },
+  {
+   "print": "con"
+  },
+  {
+   "keys": {
+    "pane": "con",
+    "data": "f"
+   }
+  },
+  {
+   "sleep": 0.4
+  },
+  {
+   "mark": "h2"
+  },
+  {
+   "print": "con"
+  },
+  {
+   "start": "dash"
+  },
+  {
+   "sleep": 3.5
   },
   {
    "mark": "d1"
   },
   {
-   "print": "host"
+   "print": "dash"
   },
   {
-   "print": "guest"
+   "stop": "dash"
   },
   {
    "stop": "guest"
   },
   {
    "stop": "host"
+  },
+  {
+   "stop": "con"
   }
  ],
  "outputs": [
   {
-   "file": "${CAP_OUT}/tui-host-waiting.svg",
-   "pane": "host",
-   "to": "waited",
-   "title": "proj host",
-   "pause": 1.5,
-   "label": "proj host screen while it waits for a guest to connect"
-  },
-  {
-   "file": "${CAP_OUT}/tui-host-pairing.svg",
-   "pane": "host",
-   "from": "g0",
-   "from_offset": -0.8,
-   "to": "live",
-   "to_offset": 2,
-   "title": "proj host",
-   "pause": 3,
-   "label": "proj host screen: a pairing request arrives with a large verification code, the host accepts and the guest goes live",
-   "still": "accepted",
-   "still_offset": -0.4
-  },
-  {
-   "file": "${CAP_OUT}/tui-host-live.svg",
-   "pane": "host",
-   "from": "e0",
-   "from_offset": -1.0,
-   "to": "e1",
-   "to_offset": 2,
-   "title": "proj host",
-   "pause": 3,
-   "label": "proj host screen with a live guest, counters and an activity list showing a clean merge and a refused edit"
-  },
-  {
-   "file": "${CAP_OUT}/tui-guest-dither.svg",
-   "pane": "guest",
-   "from": "g0",
-   "to": "live",
-   "to_offset": 2,
-   "title": "proj join",
-   "pause": 3,
-   "fps": 12,
-   "label": "proj join screen dissolving between connect, code confirmation and live, with the same code the host shows",
-   "still": "accepted",
-   "still_offset": -0.4
-  },
-  {
-   "file": "${CAP_OUT}/tui-guest-live.svg",
-   "pane": "guest",
-   "from": "e0",
-   "from_offset": -1.0,
-   "to": "e1",
-   "to_offset": 2,
-   "title": "proj join",
-   "pause": 3,
-   "label": "proj join screen with a live session: link latency, cache, edit counters and the activity list"
-  },
-  {
-   "file": "${CAP_OUT}/tui-guest-diff.svg",
-   "pane": "guest",
-   "from": "d0",
-   "from_offset": -0.5,
+   "file": "${CAP_OUT}/tui-home.svg",
+   "pane": "dash",
+   "from": "d1",
+   "from_offset": 0,
    "to": "d1",
-   "to_offset": 0.5,
+   "to_offset": 0,
+   "static": true,
+   "title": "proj",
+   "label": "proj home screen: sign in to proj cloud, start a local project, and the list of recent projects"
+  },
+  {
+   "file": "${CAP_OUT}/tui-pairing.svg",
+   "pane": "host",
+   "from": "code",
+   "from_offset": 0.8,
+   "to": "code",
+   "to_offset": 0.8,
+   "static": true,
+   "title": "proj host",
+   "label": "proj host showing a pairing request with the guest name, the verification code and a countdown"
+  },
+  {
+   "file": "${CAP_OUT}/tui-sync.svg",
+   "pane": "host",
+   "from": "e1",
+   "from_offset": 1.5,
+   "to": "e1",
+   "to_offset": 1.5,
+   "static": true,
+   "title": "proj host",
+   "label": "the Sync view of a host with one live guest: counters, the peer with its path and round trip, and the event ledger with merged and refused edits"
+  },
+  {
+   "file": "${CAP_OUT}/tui-guest.svg",
+   "pane": "guest",
+   "from": "e1",
+   "from_offset": 1.5,
+   "to": "e1",
+   "to_offset": 1.5,
+   "static": true,
    "title": "proj join",
-   "pause": 3,
-   "label": "proj join screen with the activity list and a diff of a host edit opened from it",
-   "still": "d0",
-   "still_offset": 4.0
+   "label": "the Sync view of a Linux guest that mounted the project: counters, the host peer and the event ledger"
+  },
+  {
+   "file": "${CAP_OUT}/tui-git.svg",
+   "pane": "con",
+   "from": "g1",
+   "from_offset": -0.15,
+   "to": "g1",
+   "to_offset": -0.15,
+   "static": true,
+   "title": "proj",
+   "label": "the Git workbench: staged, unstaged and untracked files on the left, the diff of the selected file on the right"
+  },
+  {
+   "file": "${CAP_OUT}/tui-builds.svg",
+   "pane": "con",
+   "from": "b2",
+   "from_offset": 0,
+   "to": "b2",
+   "to_offset": 0,
+   "static": true,
+   "title": "proj",
+   "label": "the Builds view: make tasks with their last run time and the log of the selected task"
+  },
+  {
+   "file": "${CAP_OUT}/tui-help.svg",
+   "pane": "con",
+   "from": "h2",
+   "from_offset": 0,
+   "to": "h2",
+   "to_offset": 0,
+   "static": true,
+   "title": "proj",
+   "label": "the Help view showing the Sync keyboard sheet, with each key drawn as a keycap"
   }
  ]
 }

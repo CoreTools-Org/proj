@@ -1,11 +1,12 @@
+use super::ramcache::{RamCache, RamSlice, RamStats, read_shared};
 use crate::delta;
 use crate::index::persist;
 use crate::net::conn::Out;
 use crate::net::rpc::{ChunkSink, Rpc, RpcError};
 use crate::proto::{
-    BATCH_MAX, BlobItem, Body, Bytes, ChunkSig, DELTA_MIN, DeltaOp, FILE_MAX, Hash32, IndexId,
-    Kind, Op, RANGE_FILE_MIN, RANGE_UNIT, RelPath, Reply, ReqId, Seq, VerKey, Version, Want,
-    WireErr,
+    BATCH_MAX, BlobItem, Body, Bytes, CHUNK_MAX, ChunkSig, DELTA_MIN, DeltaOp, FILE_MAX, Hash32,
+    IndexId, Kind, Op, RANGE_FILE_MIN, RANGE_UNIT, RelPath, Reply, ReqId, Seq, VerKey, Version,
+    Want, WireErr,
 };
 use crate::sys;
 use rustc_hash::FxHashMap;
@@ -26,11 +27,14 @@ const CAP_MAX: u64 = 10 << 30;
 const CAP_MIN: u64 = 64 << 20;
 const RECENT_PIN: Duration = Duration::from_secs(15 * 60);
 pub const WAIT: Duration = Duration::from_secs(5);
+// a host restart can take the container's whole stop timeout, then a reconnect and reopen
+const REDIAL_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const DELTA_CAP: u64 = 32 << 20;
 const IO_BUF: usize = 256 << 10;
 const PAR_BUF: usize = 4 << 20;
 const PAR_HASH_MIN: u64 = 1 << 20;
 const AHEAD: u64 = 4;
+const RANGE_WRITE_BATCH: usize = 8 * CHUNK_MAX;
 const HINTS_MAX: usize = 1 << 16;
 const EVICT_SCAN: usize = 1 << 14;
 const UNIT: u64 = RANGE_UNIT as u64;
@@ -135,6 +139,10 @@ impl RemoteSlot {
         lock(&self.cur).link.clone()
     }
 
+    pub fn generation(&self) -> u64 {
+        lock(&self.cur).generation
+    }
+
     // the session is ending: the current link stays usable, waits for another one fail at once
     pub fn close(&self) {
         lock(&self.cur).closed = true;
@@ -188,7 +196,23 @@ pub fn wire_errno(e: WireErr) -> i32 {
         WireErr::Io => libc::EIO,
         WireErr::Denied => libc::EACCES,
         WireErr::Gone => libc::ESTALE,
+        WireErr::GitClaimed => libc::EBUSY,
     }
+}
+
+// a request whose link dropped under it: asked again on the next link, never shown to a reader
+const DROPPED: i32 = libc::ENOTCONN;
+
+fn fill_errno(e: &RpcError) -> i32 {
+    match e {
+        RpcError::Closed => DROPPED,
+        e => rpc_errno(e),
+    }
+}
+
+// a request that lost its link gets a fresh wait for the next one, so a host restart is not a read error
+fn redial(deadline: Instant) -> Instant {
+    deadline.max(Instant::now() + REDIAL_WAIT)
 }
 
 pub fn rpc_errno(e: &RpcError) -> i32 {
@@ -541,6 +565,8 @@ struct Fill {
     st: Mutex<FillState>,
     cv: Condvar,
     batch: bool,
+    // generation of the link the last request for it went out on
+    link: AtomicU64,
 }
 
 impl Fill {
@@ -647,36 +673,26 @@ struct Shared {
     gate: Gate,
     names: AtomicU64,
     pid: u32,
+    // the memory tier in front of blobs/, set once when the session enables it
+    ram: OnceLock<Arc<RamCache>>,
 }
 
-// writes streamed bytes at its own running offset, so absolute and range-relative chunk offsets both land right
 struct FillSink {
     fill: Arc<Fill>,
     p: Arc<Progress>,
-    base: u64,
-    limit: u64,
     got: u64,
     marks: bool,
     hasher: Option<Box<blake3::Hasher>>,
 }
 
 impl FillSink {
-    fn new(
-        fill: Arc<Fill>,
-        p: Arc<Progress>,
-        base: u64,
-        limit: u64,
-        marks: bool,
-        hash: bool,
-    ) -> Self {
+    fn new(fill: Arc<Fill>, p: Arc<Progress>, marks: bool) -> Self {
         Self {
             fill,
             p,
-            base,
-            limit,
             got: 0,
             marks,
-            hasher: hash.then(|| Box::new(blake3::Hasher::new())),
+            hasher: Some(Box::new(blake3::Hasher::new())),
         }
     }
 }
@@ -686,10 +702,10 @@ impl ChunkSink for FillSink {
         let end = self
             .got
             .checked_add(data.len() as u64)
-            .filter(|&e| e <= self.limit)
+            .filter(|&e| e <= self.fill.size)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
         let fd = self.fill.fd().map_err(io::Error::from_raw_os_error)?;
-        pwrite_all(fd, data, self.base + self.got)?;
+        pwrite_all(fd, data, self.got)?;
         if let Some(h) = self.hasher.as_mut() {
             h.update(data);
         }
@@ -700,12 +716,47 @@ impl ChunkSink for FillSink {
         }
         if self.marks {
             let mut st = lock(&self.fill.st);
-            st.mark = self.base + end;
+            st.mark = end;
             let wake = st.waiting > 0;
             drop(st);
             if wake {
                 self.fill.cv.notify_all();
             }
+        }
+        Ok(())
+    }
+}
+
+// range offsets on the wire may be relative or absolute
+struct RangeSink {
+    fill: Arc<Fill>,
+    landed: Arc<AtomicU64>,
+    base: u64,
+    limit: u64,
+    written: u64,
+    pending: Vec<u8>,
+}
+
+impl ChunkSink for RangeSink {
+    fn chunk(&mut self, _off: u64, data: &[u8], last: bool) -> io::Result<()> {
+        let size = self.pending.len() + data.len();
+        let end = self.written + size as u64;
+        if end > self.limit {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if size > self.pending.capacity() {
+            let capacity = (RANGE_WRITE_BATCH + CHUNK_MAX - 1).min(self.limit as usize);
+            self.pending
+                .try_reserve_exact(capacity.max(size) - self.pending.len())
+                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        }
+        self.pending.extend_from_slice(data);
+        if last || size >= RANGE_WRITE_BATCH {
+            let fd = self.fill.fd().map_err(io::Error::from_raw_os_error)?;
+            pwrite_all(fd, &self.pending, self.base + self.written)?;
+            self.written = end;
+            self.pending.clear();
+            self.landed.store(end, Ordering::Release);
         }
         Ok(())
     }
@@ -827,12 +878,20 @@ impl Shared {
         lock(&self.inner).unpin(h);
     }
 
+    // memory entries go whenever their disk entry does; the epoch read under the lock lets a load that began first be refused
+    fn ram_drop(&self, hs: &[Hash32]) {
+        if let Some(r) = self.ram.get() {
+            r.invalidate(hs);
+        }
+    }
+
     fn get(self: &Arc<Self>, h: &Hash32) -> Option<BlobRef> {
-        let (size, fd, checked) = {
+        let (size, fd, checked, epoch) = {
             let mut guard = lock(&self.inner);
             let g = &mut *guard;
             let slot = g.slots.get(h)?;
-            let found = (slot.size, slot.fd.upgrade(), slot.checked);
+            let epoch = self.ram.get().map_or(0, |r| r.epoch());
+            let found = (slot.size, slot.fd.upgrade(), slot.checked, epoch);
             g.touch(h);
             g.pin(h);
             found
@@ -851,6 +910,8 @@ impl Shared {
                     let mut g = lock(&self.inner);
                     g.unpin(h);
                     g.remove(h);
+                    drop(g);
+                    self.ram_drop(&[*h]);
                     return None;
                 }
             },
@@ -863,6 +924,7 @@ impl Shared {
                 if g.slots.get(h).is_some_and(|s| !s.checked) {
                     g.remove(h);
                     drop(g);
+                    self.ram_drop(&[*h]);
                     let name = hex(h);
                     if let Ok(dir) = self.shard(h) {
                         let _ = rustix::fs::unlinkat(dir, hex_str(&name), AtFlags::empty());
@@ -880,6 +942,7 @@ impl Shared {
             size,
             fd,
             complete: true,
+            epoch,
         })
     }
 
@@ -914,15 +977,19 @@ impl Shared {
         self.publish_tmp(t, path)
     }
 
-    // one request on the live link, repeated once on a fresh link if the first one dropped; Gone is ESTALE, anything else EIO
+    // one request on the live link, repeated on each fresh link while one dropped under it; Gone is ESTALE, anything else EIO
     fn call(&self, op: Op, deadline: Instant) -> Result<Reply, i32> {
+        let mut deadline = deadline;
         let (mut gen_seen, mut remote) = self.remote.get(deadline)?;
-        let mut retried = false;
+        let mut redialed = false;
         loop {
             match remote.call(op.clone(), deadline) {
                 Ok(reply) => return Ok(reply),
-                Err(RpcError::Closed) if !retried => {
-                    retried = true;
+                Err(RpcError::Closed) => {
+                    if !redialed {
+                        deadline = redial(deadline);
+                        redialed = true;
+                    }
                     (gen_seen, remote) = self.remote.newer(gen_seen, deadline)?;
                 }
                 Err(RpcError::Wire(WireErr::Gone)) => return Err(libc::ESTALE),
@@ -1136,6 +1203,7 @@ impl Shared {
             st: Mutex::new(st),
             cv: Condvar::new(),
             batch: false,
+            link: AtomicU64::new(0),
         });
         let mut g = lock(&self.inner);
         if g.slots.contains_key(h) {
@@ -1158,6 +1226,8 @@ impl Shared {
         whole: bool,
         deadline: Instant,
     ) -> Result<BlobRef, i32> {
+        let mut deadline = deadline;
+        let mut redialed = false;
         loop {
             if let Some(r) = self.get(h) {
                 return Ok(r);
@@ -1185,6 +1255,7 @@ impl Shared {
                         size: fill.size,
                         fd,
                         complete: false,
+                        epoch: 0,
                     }),
                     None => {
                         self.unpin(h);
@@ -1193,9 +1264,29 @@ impl Shared {
                 },
                 Err(e) => {
                     self.unpin(h);
-                    // a failed prefetch batch is not this reader's failure: fetch on its own
-                    if fill.batch && Instant::now() < deadline {
-                        continue;
+                    // a failed or slow prefetch batch is not this reader's failure: fresh wait, own fetch
+                    if fill.batch {
+                        if !redialed {
+                            deadline = redial(deadline);
+                            redialed = true;
+                        }
+                        if Instant::now() < deadline {
+                            continue;
+                        }
+                    }
+                    if e == DROPPED {
+                        if !redialed {
+                            deadline = redial(deadline);
+                            redialed = true;
+                        }
+                        if self
+                            .remote
+                            .newer(fill.link.load(Ordering::Acquire), deadline)
+                            .is_ok()
+                        {
+                            continue;
+                        }
+                        return Err(libc::EIO);
                     }
                     Err(e)
                 }
@@ -1223,6 +1314,7 @@ impl Shared {
                 st: Mutex::new(FillState::default()),
                 cv: Condvar::new(),
                 batch: true,
+                link: AtomicU64::new(0),
             });
             g.fills.insert(*h, fill.clone());
             out.push(fill);
@@ -1325,24 +1417,19 @@ impl Shared {
         have: Option<(Vec<ChunkSig>, &BlobRef)>,
         deadline: Instant,
     ) -> Result<(), i32> {
-        let long = deadline.max(fill_deadline(fill.size));
+        let mut deadline = deadline;
+        let mut long = deadline.max(fill_deadline(fill.size));
         let (mut sigs, old) = match have {
             Some((s, o)) => (Some(s), Some(o)),
             None => (None, None),
         };
         let marks = old.is_none();
         let (mut gen_seen, mut remote) = self.remote.get(deadline)?;
-        let mut retried = false;
+        let mut redialed = false;
         loop {
+            fill.link.store(gen_seen, Ordering::Release);
             let p = Arc::new(Progress::default());
-            let sink = Box::new(FillSink::new(
-                fill.clone(),
-                p.clone(),
-                0,
-                fill.size,
-                marks,
-                true,
-            ));
+            let sink = Box::new(FillSink::new(fill.clone(), p.clone(), marks));
             let op = Op::Fetch {
                 path: fill.path.clone(),
                 want: Some(Want::Hash(fill.h)),
@@ -1351,8 +1438,12 @@ impl Shared {
             };
             match remote.call_stream(op, sink, long) {
                 Ok(reply) => return self.land(fill, &p, reply, old),
-                Err(RpcError::Closed) if !retried => {
-                    retried = true;
+                Err(RpcError::Closed) => {
+                    if !redialed {
+                        deadline = redial(deadline);
+                        long = long.max(deadline);
+                        redialed = true;
+                    }
                     (gen_seen, remote) = self.remote.newer(gen_seen, deadline)?;
                 }
                 Err(e) => return Err(rpc_errno(&e)),
@@ -1361,22 +1452,17 @@ impl Shared {
     }
 
     fn fetch_stream(self: &Arc<Self>, fill: &Arc<Fill>, deadline: Instant) {
+        let mut deadline = deadline;
         let mut cur = match self.remote.get(deadline) {
             Ok(r) => r,
             Err(e) => return self.complete(fill, Err(e)),
         };
-        let mut retried = false;
+        let mut redialed = false;
         loop {
             let (gen_seen, remote) = cur;
+            fill.link.store(gen_seen, Ordering::Release);
             let p = Arc::new(Progress::default());
-            let sink = Box::new(FillSink::new(
-                fill.clone(),
-                p.clone(),
-                0,
-                fill.size,
-                true,
-                true,
-            ));
+            let sink = Box::new(FillSink::new(fill.clone(), p.clone(), true));
             let op = Op::Fetch {
                 path: fill.path.clone(),
                 want: Some(Want::Hash(fill.h)),
@@ -1386,7 +1472,7 @@ impl Shared {
             let (s, f) = (self.clone(), fill.clone());
             let done: Done = Box::new(move |r: Result<Reply, RpcError>| {
                 let r = r
-                    .map_err(|e| rpc_errno(&e))
+                    .map_err(|e| fill_errno(&e))
                     .and_then(|reply| s.land(&f, &p, reply, None));
                 s.complete(&f, r);
             });
@@ -1396,8 +1482,11 @@ impl Shared {
                     let r = self.fetch_blocking(fill, None, deadline);
                     return self.complete(fill, r);
                 }
-                Err(RpcError::Closed) if !retried => {
-                    retried = true;
+                Err(RpcError::Closed) => {
+                    if !redialed {
+                        deadline = redial(deadline);
+                        redialed = true;
+                    }
                     match self.remote.newer(gen_seen, deadline) {
                         Ok(n) => cur = n,
                         Err(e) => return self.complete(fill, Err(e)),
@@ -1607,38 +1696,35 @@ impl Shared {
             have: None,
             range: Some((uoff, ulen as u32)),
         };
+        let stream = || {
+            let landed = Arc::new(AtomicU64::new(0));
+            let sink = Box::new(RangeSink {
+                fill: fill.clone(),
+                landed: landed.clone(),
+                base: uoff,
+                limit: ulen,
+                written: 0,
+                pending: Vec::new(),
+            });
+            (landed, sink)
+        };
         let issued = (|| -> Result<Option<Result<(), i32>>, i32> {
-            let (_, remote) = self.remote.get(deadline)?;
-            let p = Arc::new(Progress::default());
-            let sink = Box::new(FillSink::new(
-                fill.clone(),
-                p.clone(),
-                uoff,
-                ulen,
-                false,
-                false,
-            ));
+            let (gen_seen, remote) = self.remote.get(deadline)?;
+            fill.link.store(gen_seen, Ordering::Release);
+            let (landed, sink) = stream();
             let (s, f) = (self.clone(), fill.clone());
             let done: Done = Box::new(move |r: Result<Reply, RpcError>| {
-                let r = s.unit_result(&f, uoff, ulen, &p, r);
+                let r = s.unit_result(&f, uoff, ulen, &landed, r);
                 s.unit_landed(&f, u, r);
             });
             match remote.submit_stream(op(), sink, done) {
                 Ok(_) => Ok(None),
                 Err(RpcError::Busy) => {
-                    let p = Arc::new(Progress::default());
-                    let sink = Box::new(FillSink::new(
-                        fill.clone(),
-                        p.clone(),
-                        uoff,
-                        ulen,
-                        false,
-                        false,
-                    ));
+                    let (landed, sink) = stream();
                     let r = remote.call_stream(op(), sink, deadline.max(fill_deadline(ulen)));
-                    Ok(Some(self.unit_result(fill, uoff, ulen, &p, r)))
+                    Ok(Some(self.unit_result(fill, uoff, ulen, &landed, r)))
                 }
-                Err(e) => Err(rpc_errno(&e)),
+                Err(e) => Err(fill_errno(&e)),
             }
         })();
         match issued {
@@ -1653,14 +1739,14 @@ impl Shared {
         fill: &Fill,
         uoff: u64,
         ulen: u64,
-        p: &Progress,
+        landed: &AtomicU64,
         r: Result<Reply, RpcError>,
     ) -> Result<(), i32> {
-        match r.map_err(|e| rpc_errno(&e))? {
+        match r.map_err(|e| fill_errno(&e))? {
             Reply::Blob {
                 body: Body::Stream { len },
                 ..
-            } if len == ulen && p.got() == ulen => Ok(()),
+            } if len == ulen && landed.load(Ordering::Acquire) == ulen => Ok(()),
             Reply::Blob {
                 body: Body::Inline(b),
                 ..
@@ -1681,6 +1767,9 @@ impl Shared {
                         set_bit(&mut rg.have, u, true);
                         rg.have_n += 1;
                     }
+                    if rg.err == Some(DROPPED) {
+                        rg.err = None;
+                    }
                 }
                 Err(e) => rg.err = Some(e),
             }
@@ -1696,6 +1785,7 @@ impl Shared {
     fn evict(&self) -> u64 {
         let mut doomed: Vec<String> = Vec::new();
         let mut dropped: Vec<Arc<Fill>> = Vec::new();
+        let mut gone: Vec<Hash32> = Vec::new();
         let freed = {
             let mut guard = lock(&self.inner);
             let g = &mut *guard;
@@ -1738,6 +1828,7 @@ impl Shared {
                 }
                 if let Some(s) = g.remove(h) {
                     freed += s.size;
+                    gone.push(*h);
                 }
             }
             // partial range fills hold disk too; idle ones go once slots alone cannot get under the cap
@@ -1759,6 +1850,9 @@ impl Shared {
             freed
         };
         drop(dropped);
+        if !gone.is_empty() {
+            self.ram_drop(&gone);
+        }
         for name in &doomed {
             let _ = rustix::fs::unlinkat(&*self.tmp, name.as_str(), AtFlags::empty());
         }
@@ -1899,6 +1993,8 @@ pub struct BlobRef {
     size: u64,
     fd: Arc<OwnedFd>,
     complete: bool,
+    // the memory tier's epoch when the blob was found in the index
+    epoch: u64,
 }
 
 impl BlobRef {
@@ -1935,6 +2031,18 @@ impl BlobRef {
         }
         read_len(self.fd(), self.size, cap)
     }
+
+    // the bytes of off..off+len from the memory tier, loading the blob into it on a first read; None means read the disk tier
+    pub fn ram_slice(&self, off: u64, len: usize) -> Option<RamSlice> {
+        if !self.complete {
+            return None;
+        }
+        let ram = self.s.ram.get()?;
+        let data = ram.fetch(&self.h, self.size, self.epoch, || {
+            read_shared(self.fd(), self.size).ok()
+        })?;
+        Some(RamSlice::new(data, off, len))
+    }
 }
 
 impl Clone for BlobRef {
@@ -1946,6 +2054,7 @@ impl Clone for BlobRef {
             size: self.size,
             fd: self.fd.clone(),
             complete: self.complete,
+            epoch: self.epoch,
         }
     }
 }
@@ -2053,8 +2162,25 @@ impl BlobCache {
             gate: Gate::default(),
             names: AtomicU64::new(0),
             pid: std::process::id(),
+            ram: OnceLock::new(),
         };
         Ok(Self { s: Arc::new(s) })
+    }
+
+    // turns the memory tier on with this cap; a second call returns the tier already running
+    pub fn enable_ram(&self, cap: u64) -> Arc<RamCache> {
+        self.s.ram.get_or_init(|| RamCache::new(cap)).clone()
+    }
+
+    pub fn ram_stats(&self) -> Option<RamStats> {
+        self.s.ram.get().map(|r| r.stats())
+    }
+
+    // frees every memory entry; the disk tier is untouched
+    pub fn drop_ram(&self) {
+        if let Some(r) = self.s.ram.get() {
+            r.clear();
+        }
     }
 
     pub fn get(&self, h: &Hash32) -> Option<BlobRef> {
@@ -2706,6 +2832,58 @@ mod tests {
     }
 
     #[test]
+    fn streamed_range_batches_do_not_make_a_partial_unit_readable() {
+        let d = tmpdir("range-batch");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        let path = RelPath::new("big.bin").unwrap();
+        let h = hash_of(path.as_str().as_bytes());
+        let base = RANGE_FILE_MIN;
+        let data: Vec<_> = (0..RANGE_WRITE_BATCH + 17)
+            .map(|i| (i % 251 + 1) as u8)
+            .collect();
+        let ulen = data.len() as u64;
+        c.note(&h, &path, base + ulen);
+        let Join::Lead(fill) = c.s.join(&h).unwrap() else {
+            panic!("expected new range fill");
+        };
+
+        c.s.request_unit(&fill, base / UNIT, dl());
+        let (mut sink, done) = lock(&fake.parked).pop().unwrap();
+        sink.chunk(0, &data[..CHUNK_MAX], false).unwrap();
+        let fd = fill.fd().unwrap();
+        let mut first = [0; 1];
+        assert_eq!(pread_full(fd, &mut first, base).unwrap(), 1);
+        assert_eq!(first, [0]);
+
+        for (i, chunk) in data[..RANGE_WRITE_BATCH]
+            .chunks(CHUNK_MAX)
+            .enumerate()
+            .skip(1)
+        {
+            sink.chunk((i * CHUNK_MAX) as u64, chunk, false).unwrap();
+        }
+        assert_eq!(pread_full(fd, &mut first, base).unwrap(), 1);
+        assert_eq!(first, [data[0]]);
+        assert_eq!(lock(&fill.st).ranges.as_ref().unwrap().have_n, 0);
+        sink.chunk(RANGE_WRITE_BATCH as u64, &data[RANGE_WRITE_BATCH..], true)
+            .unwrap();
+        assert_eq!(lock(&fill.st).ranges.as_ref().unwrap().have_n, 0);
+        drop(sink);
+        done(Ok(Reply::Blob {
+            meta: file_meta(base + ulen),
+            body: Body::Stream { len: ulen },
+        }));
+        assert_eq!(
+            c.s.wait_fill(&fill, base, ulen as u32, false, dl()),
+            Ok(false)
+        );
+        let mut result = vec![0; data.len()];
+        assert_eq!(pread_full(fd, &mut result, base).unwrap(), data.len());
+        assert_eq!(result, data);
+    }
+
+    #[test]
     fn batch_lands_only_verified_blobs_and_failures_fall_back() {
         let d = tmpdir("batch");
         let fake = Arc::new(Fake::default());
@@ -3156,5 +3334,268 @@ mod tests {
         assert!(failed);
         assert!(took < Duration::from_secs(2), "waited {took:?}");
         assert_eq!(fake.rounds.load(Ordering::SeqCst), 0);
+    }
+
+    fn put_blob(c: &BlobCache, path: &str, data: &[u8]) -> Hash32 {
+        let h = hash_of(data);
+        c.insert_bytes(&h, data, Some(&RelPath::new(path).unwrap()))
+            .unwrap();
+        h
+    }
+
+    #[test]
+    fn ram_tier_loads_once_shares_identical_files_and_never_mixes_versions() {
+        let d = tmpdir("ram-share");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        let data = b"0123456789abcdef".to_vec();
+        let h = put_blob(&c, "a.txt", &data);
+        assert!(
+            c.get(&h).unwrap().ram_slice(0, 4).is_none(),
+            "off by default"
+        );
+        assert!(c.ram_stats().is_none());
+
+        c.enable_ram(64 << 20);
+        assert_eq!(
+            c.get(&h).unwrap().ram_slice(2, 5).unwrap().bytes(),
+            &data[2..7]
+        );
+        assert_eq!(
+            c.get(&h).unwrap().ram_slice(10, 100).unwrap().bytes(),
+            &data[10..]
+        );
+        // the same bytes under another path are the same blob: one copy, no second load
+        assert_eq!(put_blob(&c, "dir/copy.txt", &data), h);
+        assert_eq!(
+            c.get(&h).unwrap().ram_slice(0, 16).unwrap().bytes(),
+            &data[..]
+        );
+        let st = c.ram_stats().unwrap();
+        assert_eq!((st.hits, st.misses), (2, 1));
+        assert_eq!(st.bytes, 16 + 64);
+
+        // a new version of the path is another hash, so its reads never see the old bytes
+        let newer = b"ZZZZ456789abcdef".to_vec();
+        let h2 = put_blob(&c, "a.txt", &newer);
+        assert_ne!(h, h2);
+        assert_eq!(
+            c.get(&h2).unwrap().ram_slice(0, 16).unwrap().bytes(),
+            &newer[..]
+        );
+        assert_eq!(
+            c.get(&h).unwrap().ram_slice(0, 16).unwrap().bytes(),
+            &data[..]
+        );
+        assert_eq!(c.ram_stats().unwrap().bytes, 2 * (16 + 64));
+    }
+
+    #[test]
+    fn disk_eviction_drops_the_memory_entries_too() {
+        let d = tmpdir("ram-evict");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 3000, &fake);
+        c.enable_ram(64 << 20);
+        let hs: Vec<Hash32> = (0..5u8)
+            .map(|i| put_blob(&c, "f", &vec![i; 1000]))
+            .collect();
+        for (i, h) in hs.iter().enumerate() {
+            let b = c.get(h).unwrap();
+            assert_eq!(
+                b.ram_slice(0, 1000).unwrap().bytes(),
+                &vec![i as u8; 1000][..]
+            );
+        }
+        assert_eq!(c.ram_stats().unwrap().bytes, 5 * 1064);
+        assert!(c.evict() > 0);
+        assert!(c.get(&hs[0]).is_none() && c.get(&hs[1]).is_none() && c.get(&hs[2]).is_none());
+        assert_eq!(
+            c.ram_stats().unwrap().bytes,
+            2 * 1064,
+            "only the survivors stay in memory"
+        );
+        let ram = c.enable_ram(64 << 20);
+        assert!(!ram.contains(&hs[0]) && !ram.contains(&hs[1]) && !ram.contains(&hs[2]));
+        assert!(ram.contains(&hs[3]) && ram.contains(&hs[4]));
+        // an evicted blob that returns is read from disk again, not from a stale copy
+        put_blob(&c, "f", &vec![0u8; 1000]);
+        let misses = ram.stats().misses;
+        assert_eq!(
+            c.get(&hs[0]).unwrap().ram_slice(0, 1000).unwrap().bytes(),
+            &[0u8; 1000][..]
+        );
+        assert_eq!(ram.stats().misses, misses + 1);
+    }
+
+    #[test]
+    fn a_vanished_disk_blob_leaves_no_memory_copy() {
+        let d = tmpdir("ram-gone");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        let ram = c.enable_ram(64 << 20);
+        let h = put_blob(&c, "a", b"payload bytes");
+        assert!(c.get(&h).unwrap().ram_slice(0, 13).is_some());
+        assert!(ram.contains(&h));
+        std::fs::remove_file(blob_path(&d.0, &h)).unwrap();
+        assert!(c.get(&h).is_none());
+        assert!(
+            !ram.contains(&h),
+            "the disk entry is gone, so the memory entry is"
+        );
+    }
+
+    #[test]
+    fn dropping_the_ram_tier_frees_it_and_reads_reload_from_disk() {
+        let d = tmpdir("ram-wipe");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        c.enable_ram(64 << 20);
+        let h = put_blob(&c, "a", b"some file");
+        assert!(c.get(&h).unwrap().ram_slice(0, 9).is_some());
+        assert_eq!(c.ram_stats().unwrap().bytes, 9 + 64);
+        c.drop_ram();
+        assert_eq!(c.ram_stats().unwrap().bytes, 0);
+        assert_eq!(
+            c.get(&h).unwrap().ram_slice(0, 9).unwrap().bytes(),
+            b"some file"
+        );
+        assert_eq!(c.ram_stats().unwrap().misses, 2);
+    }
+
+    #[test]
+    fn concurrent_ram_readers_see_the_right_bytes() {
+        let d = tmpdir("ram-conc");
+        let fake = Arc::new(Fake::default());
+        let c = Arc::new(open(&d, 1 << 30, &fake));
+        c.enable_ram(64 << 20);
+        let hs: Vec<Hash32> = (0..16u8)
+            .map(|i| put_blob(&c, "f", &vec![i; 4096]))
+            .collect();
+        let hs = Arc::new(hs);
+        let ts: Vec<_> = (0..8)
+            .map(|t| {
+                let (c, hs) = (c.clone(), hs.clone());
+                std::thread::spawn(move || {
+                    for r in 0..100usize {
+                        let i = (r + t) % 16;
+                        let b = c.get(&hs[i]).unwrap();
+                        // a reader that loses the race to load a blob reads the disk tier
+                        let mut disk = [0u8; 200];
+                        let got = match b.ram_slice(100, 200) {
+                            Some(s) => s.bytes().to_vec(),
+                            None => {
+                                assert_eq!(b.read_at(&mut disk, 100).unwrap(), 200);
+                                disk.to_vec()
+                            }
+                        };
+                        assert!(got.len() == 200 && got.iter().all(|x| *x == i as u8));
+                    }
+                })
+            })
+            .collect();
+        for t in ts {
+            t.join().unwrap();
+        }
+        let st = c.ram_stats().unwrap();
+        assert_eq!(st.hits + st.misses, 800);
+        assert_eq!(st.bytes, 16 * (4096 + 64));
+    }
+
+    // a host restart drops the link under a cold read: the read is asked again on the next link, never an error
+    #[test]
+    fn a_fetch_whose_link_drops_is_asked_again_on_the_next_link() {
+        let d = tmpdir("redial");
+        let first = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &first);
+        let data = b"content the manifest names".to_vec();
+        let h = hash_of(&data);
+        let p = RelPath::new("dir/file.rs").unwrap();
+        let next = Arc::new(Fake::default());
+        *lock(&next.inline) = Some(data.clone());
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| c.fetch_whole(&h, &p, data.len() as u64, dl()));
+            wait_for(|| !lock(&first.parked).is_empty());
+            c.remote().set(None);
+            let (_, done) = lock(&first.parked).pop().unwrap();
+            done(Err(RpcError::Closed));
+            std::thread::sleep(Duration::from_millis(300));
+            c.remote().set(Some(next.clone() as Arc<dyn Remote>));
+            let b = reader
+                .join()
+                .unwrap()
+                .expect("the read survives the dropped link");
+            assert_eq!(b.read_all(1 << 20).unwrap(), data);
+        });
+        assert_eq!(next.calls.load(Ordering::SeqCst), 1);
+        assert!(c.contains(&h));
+    }
+
+    // the reconnect wait ends with the session: with no next link the read fails as an io error, never as other content
+    #[test]
+    fn a_fetch_whose_link_never_returns_fails_as_an_io_error() {
+        let d = tmpdir("nodial");
+        let first = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &first);
+        let data = b"never arrives".to_vec();
+        let h = hash_of(&data);
+        let p = RelPath::new("file").unwrap();
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                c.fetch_whole(
+                    &h,
+                    &p,
+                    data.len() as u64,
+                    Instant::now() + Duration::from_secs(2),
+                )
+            });
+            wait_for(|| !lock(&first.parked).is_empty());
+            c.remote().set(None);
+            let (_, done) = lock(&first.parked).pop().unwrap();
+            done(Err(RpcError::Closed));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                !reader.is_finished(),
+                "a dropped link is waited out, not failed at once"
+            );
+            c.remote().close();
+            assert_eq!(reader.join().unwrap().err(), Some(libc::EIO));
+        });
+        assert!(!c.contains(&h));
+    }
+
+    // a reader waiting behind a prefetch batch that a restart drops reads from the next link, past its own wait
+    #[test]
+    fn a_reader_behind_a_batch_lost_with_its_link_reads_from_the_next_one() {
+        let d = tmpdir("batchdrop");
+        let first = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &first);
+        let data = b"a file a scan batch was carrying".to_vec();
+        let h = hash_of(&data);
+        let p = RelPath::new("pkg/file.rs").unwrap();
+        let next = Arc::new(Fake::default());
+        *lock(&next.inline) = Some(data.clone());
+        let batch = c.begin_batch(&[(p.clone(), h, data.len() as u64)]);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                c.fetch_whole(
+                    &h,
+                    &p,
+                    data.len() as u64,
+                    Instant::now() + Duration::from_millis(200),
+                )
+            });
+            wait_for(|| c.waiting(&h) > 0);
+            std::thread::sleep(Duration::from_millis(400));
+            c.remote().set(None);
+            drop(batch);
+            std::thread::sleep(Duration::from_millis(300));
+            c.remote().set(Some(next.clone() as Arc<dyn Remote>));
+            let b = reader
+                .join()
+                .unwrap()
+                .expect("the read survives the lost batch");
+            assert_eq!(b.read_all(1 << 20).unwrap(), data);
+        });
+        assert_eq!(next.calls.load(Ordering::SeqCst), 1);
     }
 }

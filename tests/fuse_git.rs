@@ -1,6 +1,4 @@
-// git on the guest against a live host: the index view that keeps status clean without config, ignore
-// edits made on the guest, host git runs that a guest reader must see in order, git read commands over
-// packs and loose objects, a read-only .git that refuses every write, and git under host commits
+// git on the guest against a live host: index view, guest ignore edits, host git runs seen in order, packs, read-only .git
 
 #[test]
 fn fuse_git() {
@@ -170,8 +168,7 @@ mod git {
         (field("ino:"), field("uid:"))
     }
 
-    // the host index records the host's inodes; git on the guest must read the mount's, or it rehashes
-    // every file on every status
+    // git on the guest must read the mount's inodes, not the host index's, or it rehashes every file per status
     fn index_view(m: &Path, proj: &Path) {
         let md = fs::metadata(m.join("src/f3.rs")).unwrap();
         let (ino, uid) = ls_debug(m, "src/f3.rs");
@@ -401,8 +398,7 @@ mod git {
 
     const BIG: usize = 200_000;
 
-    // two branches, a lightweight and an annotated tag, a file above the eager-fetch size, a binary file,
-    // a nested directory, packs from a gc and loose objects from the commit after it
+    // two branches, both tag kinds, a file above the eager-fetch size, a binary, packs from a gc and loose objects after it
     fn read_fixture(p: &Path) {
         fs::create_dir_all(p.join("src/nested/deep")).unwrap();
         fs::create_dir_all(p.join("data")).unwrap();
@@ -1194,7 +1190,7 @@ mod git {
         if len == 0 {
             return Vec::new();
         }
-        // SAFETY: a fresh read-only private mapping of len bytes of an open regular file; unmapped below.
+        // safety: a fresh read-only private mapping of len bytes of an open regular file; unmapped below.
         let m = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -1211,9 +1207,9 @@ mod git {
             "mmap: {}",
             std::io::Error::last_os_error()
         );
-        // SAFETY: m points to len readable mapped bytes until munmap.
+        // safety: m points to len readable mapped bytes until munmap.
         let v = unsafe { std::slice::from_raw_parts(m.cast::<u8>(), len).to_vec() };
-        // SAFETY: m and len are the mapping made above.
+        // safety: m and len are the mapping made above.
         assert_eq!(unsafe { libc::munmap(m, len) }, 0);
         v
     }
@@ -1226,8 +1222,7 @@ mod git {
         v
     }
 
-    // git renames a new index, pack or commit-graph over the old one while another git process still has the
-    // old one open; the next open must see the new file whole, by size, read and mmap, and the reader its own
+    // git renames a new index, pack or commit-graph over one another process has open; the next open must see the new file whole
     pub fn replaced_under_a_reader() {
         if !ready() {
             return;
@@ -1431,8 +1426,7 @@ mod git {
         out
     }
 
-    // the churn's host steps one at a time, with a guest reader holding each replaced file across the step: after
-    // every step each .git file on the guest must match the host's, while the readers are open and after they close
+    // after every host step each guest .git file must match the host's, while readers hold replaced files and after they close
     pub fn replay_matches_host() {
         if !ready() {
             return;

@@ -21,6 +21,13 @@ fn plain_name(raw: &[u8]) -> Option<Name> {
 
 pub fn read_dir_plus(dir: BorrowedFd<'_>, out: &mut Vec<DirEntryPlus>) -> io::Result<()> {
     rustix::fs::seek(dir, SeekFrom::Start(0))?;
+    read_dir_plus_current(dir, out)
+}
+
+pub(crate) fn read_dir_plus_current(
+    dir: BorrowedFd<'_>,
+    out: &mut Vec<DirEntryPlus>,
+) -> io::Result<()> {
     let mut buf = [MaybeUninit::<u8>::uninit(); DENTS_BUF];
     let mut it = RawDir::new(dir, &mut buf);
     while let Some(ent) = it.next() {
@@ -51,6 +58,10 @@ pub fn read_dir_plus(dir: BorrowedFd<'_>, out: &mut Vec<DirEntryPlus>) -> io::Re
 // subdirectory names only; d_type answers without a stat on every common filesystem
 pub fn subdirs(dir: BorrowedFd<'_>, out: &mut Vec<Name>) -> io::Result<()> {
     rustix::fs::seek(dir, SeekFrom::Start(0))?;
+    subdirs_current(dir, out)
+}
+
+pub(crate) fn subdirs_current(dir: BorrowedFd<'_>, out: &mut Vec<Name>) -> io::Result<()> {
     let mut buf = [MaybeUninit::<u8>::uninit(); DENTS_BUF];
     let mut it = RawDir::new(dir, &mut buf);
     while let Some(ent) = it.next() {

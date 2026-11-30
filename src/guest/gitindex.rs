@@ -1,5 +1,4 @@
-// the guest's view of a git index: an entry whose recorded stat still matches the host file gets the
-// inode, owner and times the mount reports for it, so git on the guest finds it clean without rehashing
+// entries whose recorded stat matches the host file get the mount's inode, owner and times, so git sees them clean
 
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
@@ -81,22 +80,22 @@ fn same_time(b: &[u8], at: usize, ns: i64) -> bool {
     be32(b, at) == Some(s) && matches!(be32(b, at + 4), Some(x) if x == 0 || x == n)
 }
 
-struct Entry {
-    at: usize,
-    path: Vec<u8>,
-}
+// the same bounds the host applies to the paths of an index it reads
+const PATH_MAX: usize = 4096;
+const ENTRIES_MAX: usize = 2 << 20;
+const PATHS_MAX: usize = 256 << 20;
 
-// every entry's offset and path, or None unless entries and extensions end exactly at the trailer
-fn entries(raw: &[u8], oid: usize, end: usize) -> Option<Vec<Entry>> {
+// holds one path at a time, so a crafted v4 index cannot multiply memory
+fn walk(raw: &[u8], oid: usize, end: usize, mut f: impl FnMut(usize, &[u8])) -> Option<()> {
     let ver = be32(raw, 4)?;
     let count = be32(raw, 8)? as usize;
     // the smallest v4 entry is 40 stat bytes, the oid, flags, a varint and a nul
-    if count > end / (STAT + oid + 4) {
+    if count > end / (STAT + oid + 4) || count > ENTRIES_MAX {
         return None;
     }
-    let mut out = Vec::with_capacity(count);
     let mut at = HDR;
-    let mut prev: Vec<u8> = Vec::new();
+    let mut prev: Vec<u8> = Vec::with_capacity(PATH_MAX);
+    let mut total = 0usize;
     for _ in 0..count {
         let flags = be16(raw, at + STAT + oid)?;
         let mut p = at + STAT + oid + 2;
@@ -106,16 +105,22 @@ fn entries(raw: &[u8], oid: usize, end: usize) -> Option<Vec<Entry>> {
             }
             p += 2;
         }
-        let path = if ver == 4 {
+        if ver == 4 {
             let strip = varint(raw, &mut p)?;
             let tail = raw.get(p..end)?;
             let nul = tail.iter().position(|&c| c == 0)?;
             let keep = prev.len().checked_sub(strip)?;
-            let mut path = Vec::with_capacity(keep + nul);
-            path.extend_from_slice(prev.get(..keep)?);
-            path.extend_from_slice(tail.get(..nul)?);
+            if keep + nul > PATH_MAX {
+                return None;
+            }
+            prev.truncate(keep);
+            prev.extend_from_slice(tail.get(..nul)?);
             p += nul + 1;
-            path
+            total = total.checked_add(prev.len())?;
+            if total > PATHS_MAX || p > end {
+                return None;
+            }
+            f(at, &prev);
         } else {
             let n = usize::from(flags & NAME_MASK);
             let n = if n < usize::from(NAME_MASK) {
@@ -126,27 +131,27 @@ fn entries(raw: &[u8], oid: usize, end: usize) -> Option<Vec<Entry>> {
             } else {
                 raw.get(p..end)?.iter().position(|&c| c == 0)?
             };
-            let path = raw.get(p..p + n)?.to_vec();
+            if n > PATH_MAX {
+                return None;
+            }
+            let path = raw.get(p..p + n)?;
             p = at + ((p - at + n + 8) & !7);
-            path
-        };
-        if p > end {
-            return None;
+            total = total.checked_add(n)?;
+            if total > PATHS_MAX || p > end {
+                return None;
+            }
+            f(at, path);
         }
-        if ver == 4 {
-            prev.clone_from(&path);
-        }
-        out.push(Entry { at, path });
         at = p;
     }
     while at < end {
         let len = be32(raw, at + 4)? as usize;
         at = at.checked_add(8)?.checked_add(len)?;
     }
-    (at == end).then_some(out)
+    (at == end).then_some(())
 }
 
-fn sum(raw: &[u8]) -> Option<(Sum, Vec<Entry>)> {
+fn sum(raw: &[u8]) -> Option<Sum> {
     if raw.len() < HDR + 20 || raw.get(..4)? != b"DIRC" || !(2..=4).contains(&be32(raw, 4)?) {
         return None;
     }
@@ -165,36 +170,47 @@ fn sum(raw: &[u8]) -> Option<(Sum, Vec<Entry>)> {
             Sum::Sha256 => Sha256::digest(&raw[..end]).as_slice() == &raw[end..],
             Sum::Skip(_) => raw[end..].iter().all(|&b| b == 0),
         };
-        if !ok {
-            continue;
-        }
-        if let Some(e) = entries(raw, k.len(), end) {
-            return Some((k, e));
+        if ok && walk(raw, k.len(), end, |_, _| {}).is_some() {
+            return Some(k);
         }
     }
     None
 }
 
 // None when the index is not one this understands or no entry changes
-pub fn rewrite(raw: &[u8], mut look: impl FnMut(&[u8]) -> Option<Shown>) -> Option<Vec<u8>> {
-    let (kind, list) = sum(raw)?;
+pub fn rewrite(raw: &[u8], look: impl FnMut(&[u8]) -> Option<Shown>) -> Option<Vec<u8>> {
+    rewrite_noting(raw, look, |_| {})
+}
+
+// `stale` hears each regular file git will read whole to hash, in index order
+pub fn rewrite_noting(
+    raw: &[u8],
+    mut look: impl FnMut(&[u8]) -> Option<Shown>,
+    mut stale: impl FnMut(&[u8]),
+) -> Option<Vec<u8>> {
+    let kind = sum(raw)?;
     let mut out: Option<Vec<u8>> = None;
-    for e in &list {
-        let at = e.at;
-        let mode = be32(raw, at + 24)?;
-        let flags = be16(raw, at + STAT + kind.len())?;
+    let end = raw.len() - kind.len();
+    walk(raw, kind.len(), end, |at, path| {
+        let (Some(mode), Some(flags)) = (be32(raw, at + 24), be16(raw, at + STAT + kind.len()))
+        else {
+            return;
+        };
         let regular = matches!(mode & S_IFMT, S_IFREG | S_IFLNK);
         if !regular || flags & 0x3000 != 0 {
-            continue;
+            return;
         }
-        let Some(s) = look(&e.path) else {
-            continue;
+        let Some(s) = look(path) else {
+            return;
         };
-        if be32(raw, at + 36)? != s.size as u32
+        if be32(raw, at + 36) != Some(s.size as u32)
             || !same_time(raw, at, s.ctime_ns)
             || !same_time(raw, at + 8, s.mtime_ns)
         {
-            continue;
+            if mode & S_IFMT == S_IFREG {
+                stale(path);
+            }
+            return;
         }
         let (_, cn) = split_ns(s.ctime_ns);
         let (_, mn) = split_ns(s.mtime_ns);
@@ -206,15 +222,14 @@ pub fn rewrite(raw: &[u8], mut look: impl FnMut(&[u8]) -> Option<Shown>) -> Opti
             (at + 32, s.gid),
         ];
         if want.iter().all(|&(o, v)| be32(raw, o) == Some(v)) {
-            continue;
+            return;
         }
         let buf = out.get_or_insert_with(|| raw.to_vec());
         for (o, v) in want {
             put32(buf, o, v);
         }
-    }
+    })?;
     let mut buf = out?;
-    let end = buf.len() - kind.len();
     match kind {
         Sum::Sha1 => {
             let h = Sha1::digest(&buf[..end]);
@@ -339,8 +354,10 @@ mod tests {
     const NS: i64 = 1_000_000_000;
 
     fn field(b: &[u8], entry: usize, word: usize) -> u32 {
-        let (_, list) = sum(b).unwrap();
-        be32(b, list[entry].at + word * 4).unwrap()
+        let kind = sum(b).unwrap();
+        let mut ats = Vec::new();
+        walk(b, kind.len(), b.len() - kind.len(), |at, _| ats.push(at)).unwrap();
+        be32(b, ats[entry] + word * 4).unwrap()
     }
 
     fn sample<'a>() -> Vec<E<'a>> {
@@ -414,7 +431,7 @@ mod tests {
             let raw = build(ver, oid, &sample(), &ext, kind);
             let out = rewrite(&raw, look).unwrap_or_else(|| panic!("v{ver} {kind:?}"));
             assert_eq!(out.len(), raw.len());
-            let (k2, _) = sum(&out).expect("rewritten index keeps a valid trailer");
+            let k2 = sum(&out).expect("rewritten index keeps a valid trailer");
             assert_eq!(k2, kind);
             // ino, uid, gid of the clean entry
             assert_eq!(field(&out, 0, 5), 501);
@@ -473,7 +490,7 @@ mod tests {
 
     #[test]
     fn long_names_and_truncated_extensions() {
-        let long = "d/".repeat(2100) + "f";
+        let long = "d/".repeat(2047) + "ff";
         let ents = [E {
             path: &long,
             mode: 0o100_644,
@@ -484,7 +501,7 @@ mod tests {
         let out = rewrite(&raw, |p| {
             (p == long.as_bytes()).then(|| shown(100 * NS + 5, 90 * NS + 6, 9, 3))
         })
-        .expect("a name over 4095 bytes is nul terminated");
+        .expect("a name of 4096 bytes is nul terminated");
         assert_eq!(field(&out, 0, 5), 9);
         let mut ext = b"TREE".to_vec();
         ext.extend_from_slice(&100u32.to_be_bytes());
@@ -493,6 +510,75 @@ mod tests {
             rewrite(&raw, look).is_none(),
             "extension longer than the file"
         );
+    }
+
+    // a v4 entry: stat and oid zeroed, no flags, strip varint, suffix
+    fn v4_entry(strip: u8, suffix: &[u8]) -> Vec<u8> {
+        let mut e = vec![0u8; STAT + 20 + 2];
+        e[24..28].copy_from_slice(&0o100_644u32.to_be_bytes());
+        e.push(strip);
+        e.extend_from_slice(suffix);
+        e.push(0);
+        e
+    }
+
+    fn v4_index(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = b"DIRC".to_vec();
+        b.extend_from_slice(&4u32.to_be_bytes());
+        b.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        for e in entries {
+            b.extend_from_slice(e);
+        }
+        let h = Sha1::digest(&b);
+        b.extend_from_slice(&h);
+        b
+    }
+
+    #[test]
+    fn crafted_v4_prefix_chain_is_refused_not_expanded() {
+        let mut ents = vec![v4_entry(0, &vec![b'a'; 1 << 20])];
+        ents.extend((0..2000).map(|_| v4_entry(0, b"b")));
+        let big = v4_index(&ents);
+        let mut seen = 0usize;
+        assert!(
+            rewrite_noting(
+                &big,
+                |_| {
+                    seen += 1;
+                    None
+                },
+                |_| {}
+            )
+            .is_none()
+        );
+        assert_eq!(seen, 0, "refused before any entry is reported");
+        let mut ents = vec![v4_entry(0, &vec![b'a'; PATH_MAX])];
+        ents.extend((0..50).map(|_| v4_entry(0, b"")));
+        let mut count = 0;
+        let raw = v4_index(&ents);
+        let kind = sum(&raw).expect("paths of exactly the cap are accepted");
+        walk(&raw, kind.len(), raw.len() - kind.len(), |_, p| {
+            assert_eq!(p.len(), PATH_MAX);
+            count += 1;
+        })
+        .unwrap();
+        assert_eq!(count, 51);
+        let over = v4_index(&[v4_entry(0, &vec![b'a'; PATH_MAX + 1])]);
+        assert!(sum(&over).is_none());
+        let mut over_v2 = build(
+            2,
+            20,
+            &[E {
+                path: &"x".repeat(PATH_MAX + 1),
+                mode: 0o100_644,
+                stage: 0,
+                stat: stat((1, 0), (1, 0), 1, 1),
+            }],
+            &[],
+            Sum::Sha1,
+        );
+        assert!(sum(&over_v2).is_none());
+        over_v2.clear();
     }
 
     #[test]

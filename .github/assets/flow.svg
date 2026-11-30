@@ -1,82 +1,54 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img" aria-labelledby="t d" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 424" width="960" height="424" role="img" aria-labelledby="t d">
 <title id="t">How proj works</title>
-<desc id="d">Architecture. The macOS host runs an FSEvents watcher that feeds an index, and a committer that also serves file bytes. The Linux guest runs a FUSE mount backed by an in-memory tree, a blob cache and a local overlay for gitignored paths. They talk over a Noise-encrypted link with three data paths: metadata needs zero round trips, reads hit the cache then fetch, and writes are compare-and-swap commits that merge or are refused.</desc>
-<defs>
-<linearGradient id="g" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#2dd4bf"/><stop offset="1" stop-color="#a78bfa"/></linearGradient>
-</defs>
-<style>@media (prefers-reduced-motion: reduce){.d{stroke-dashoffset:0!important}.m{display:none}}</style>
-<rect width="960" height="360" rx="18" fill="#0d1117"/>
-<rect x="1" y="1" width="958" height="358" rx="17" fill="none" stroke="#30363d" stroke-width="2"/>
+<desc id="d">The host holds the real files and runs a watcher, an index and a committer. The guest mounts the project over FUSE with an in-memory tree, a blob cache with an optional RAM tier, an overlay for ignored paths and an injector for inotify events. Host and guest talk over one Noise session that can ride a direct LAN connection, a relay through proj Cloud, or a direct QUIC path that upgrades the relay. proj Cloud relays the ciphertext for relay projects and runs the host engine itself for cloud projects.</desc>
+<style>
+.s{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
+.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+.p{fill:#0e0f11;stroke:#2a2b2f}
+.i{fill:#08090a;stroke:#2a2b2f}
+.h{font-size:14px;font-weight:700;fill:#f1f0ed}
+.c{font-size:12px;fill:#8a8a90}
+</style>
+<defs><marker id="a" viewBox="0 0 8 8" refX="6" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M1 1L6 4L1 7" fill="none" stroke="#8a8a90" stroke-width="1.4"/></marker></defs>
+<rect x=".5" y=".5" width="959" height="423" rx="12" fill="#08090a" stroke="#2a2b2f"/>
 
-<g shape-rendering="crispEdges" fill="#0d1117" stroke-width="4">
-<rect x="24" y="48" width="300" height="288" stroke="#2dd4bf"/>
-<rect x="636" y="48" width="300" height="288" stroke="#a78bfa"/>
-</g>
-<text x="44" y="76" font-size="14" font-weight="700" fill="#c9d1d9">host</text>
-<text x="304" y="76" text-anchor="end" font-size="12" fill="#8b949e">macOS</text>
-<text x="656" y="76" font-size="14" font-weight="700" fill="#c9d1d9">guest</text>
-<text x="916" y="76" text-anchor="end" font-size="12" fill="#8b949e">Linux</text>
-
-<g shape-rendering="crispEdges" fill="#161b22" stroke="#30363d" stroke-width="2">
-<rect x="44" y="92" width="260" height="44"/>
-<rect x="44" y="152" width="260" height="44"/>
-<rect x="44" y="212" width="260" height="44"/>
-<rect x="656" y="92" width="260" height="44"/>
-<rect x="656" y="152" width="260" height="44"/>
-<rect x="656" y="212" width="260" height="44"/>
-<rect x="656" y="272" width="260" height="44" stroke-dasharray="6 4"/>
-</g>
-<g shape-rendering="crispEdges" fill="#30363d">
-<rect x="172" y="137" width="4" height="10"/><path d="M168 146h12l-6 6z"/>
-<rect x="172" y="197" width="4" height="10"/><path d="M168 206h12l-6 6z"/>
-<rect x="784" y="137" width="4" height="10"/><path d="M780 146h12l-6 6z"/>
-<rect x="784" y="197" width="4" height="10"/><path d="M780 206h12l-6 6z"/>
+<rect class="p" x="24" y="24" width="290" height="280" rx="10"/>
+<text class="s h" x="40" y="52" font-size="16">Host</text>
+<text class="s c" x="40" y="70">macOS or Linux, one project per process</text>
+<g>
+<rect class="i" x="40" y="88" width="258" height="42" rx="6"/><text class="s h" x="52" y="106" font-size="13">Project files</text><text class="s c" x="52" y="122">the disk is the source of truth</text>
+<rect class="i" x="40" y="140" width="258" height="42" rx="6"/><text class="s h" x="52" y="158" font-size="13">Watcher</text><text class="s c" x="52" y="174">FSEvents or inotify, one per root</text>
+<rect class="i" x="40" y="192" width="258" height="42" rx="6"/><text class="s h" x="52" y="210" font-size="13">Index</text><text class="s c" x="52" y="226">stat keys now, BLAKE3 hashes lazily</text>
+<rect class="i" x="40" y="244" width="258" height="42" rx="6"/><text class="s h" x="52" y="262" font-size="13">Committer</text><text class="s c" x="52" y="278">compare-and-set, ignore, git guard</text>
 </g>
 
-<g font-size="13" font-weight="700" fill="#c9d1d9">
-<text x="58" y="111">FSEvents watcher</text>
-<text x="58" y="171">index</text>
-<text x="58" y="231">committer / serve</text>
-<text x="670" y="111">FUSE mount</text>
-<text x="670" y="171">in-memory tree</text>
-<text x="670" y="231">blob cache</text>
-<text x="670" y="291">local overlay</text>
-</g>
-<g font-size="11" fill="#8b949e">
-<text x="58" y="127">sees every change on disk</text>
-<text x="58" y="187">path -&gt; hash, version</text>
-<text x="58" y="247">CAS commits, blob bytes</text>
-<text x="670" y="127">the agent's working tree</text>
-<text x="670" y="187">stat, readdir answered here</text>
-<text x="670" y="247">content-addressed bytes</text>
-<text x="670" y="307">gitignored paths stay here</text>
-</g>
-<text x="58" y="292" font-size="12" font-weight="700" fill="#2dd4bf">source of truth</text>
-<text x="58" y="310" font-size="11" fill="#8b949e">the real files on the Mac</text>
-
-<rect x="356" y="92" width="248" height="224" fill="#0d1117" stroke="url(#g)" stroke-width="2" stroke-dasharray="4 4" shape-rendering="crispEdges"/>
-<text x="480" y="114" text-anchor="middle" font-size="12" font-weight="700" fill="#c9d1d9">Noise-encrypted link</text>
-
-<g font-size="12" font-weight="700" text-anchor="middle">
-<text x="480" y="142" fill="#2dd4bf">metadata</text>
-<text x="480" y="206" fill="#a78bfa">reads</text>
-<text x="480" y="270" fill="#3fb950">writes</text>
-</g>
-<g font-size="11" fill="#8b949e" text-anchor="middle">
-<text x="480" y="170">zero round trips</text>
-<text x="480" y="234">cache, then fetch</text>
-<text x="480" y="298">CAS commit, merge or refuse</text>
+<rect class="p" x="646" y="24" width="290" height="280" rx="10"/>
+<text class="s h" x="662" y="52" font-size="16">Guest</text>
+<text class="s c" x="662" y="70">Linux over FUSE, macOS experimental</text>
+<g>
+<rect class="i" x="662" y="88" width="258" height="42" rx="6"/><text class="s h" x="674" y="106" font-size="13">FUSE mount</text><text class="s c" x="674" y="122">tree in memory, git status is local</text>
+<rect class="i" x="662" y="140" width="258" height="42" rx="6"/><text class="s h" x="674" y="158" font-size="13">Blob cache</text><text class="s c" x="674" y="174">disk by hash, optional RAM tier</text>
+<rect class="i" x="662" y="192" width="258" height="42" rx="6"/><text class="s h" x="674" y="210" font-size="13">Overlay</text><text class="s c" x="674" y="226">ignored paths never leave this disk</text>
+<rect class="i" x="662" y="244" width="258" height="42" rx="6"/><text class="s h" x="674" y="262" font-size="13">Injector</text><text class="s c" x="674" y="278">host edits raise inotify events</text>
 </g>
 
-<g fill="none" stroke-width="3">
-<path class="d" d="M326 152H626" stroke="#2dd4bf" stroke-dasharray="8 6"><animate attributeName="stroke-dashoffset" values="14;0" dur="0.7s" repeatCount="indefinite"/></path>
-<path class="d" d="M338 216H622" stroke="#a78bfa" stroke-dasharray="8 6"><animate attributeName="stroke-dashoffset" values="0;14" dur="0.9s" repeatCount="indefinite"/></path>
-<path class="d" d="M336 280H634" stroke="#3fb950" stroke-dasharray="8 6"><animate attributeName="stroke-dashoffset" values="0;14" dur="0.9s" repeatCount="indefinite"/></path>
+<text class="s c" x="480" y="52" text-anchor="middle">one Noise session, three possible paths</text>
+<g fill="none" stroke="#8a8a90" stroke-width="1.5">
+<path d="M314 114H646" marker-start="url(#a)" marker-end="url(#a)"/>
+<path d="M314 178H646" marker-start="url(#a)" marker-end="url(#a)"/>
+<path d="M314 242H646" marker-start="url(#a)" marker-end="url(#a)"/>
+<path d="M480 268V324" stroke-dasharray="5 4"/>
 </g>
-<g shape-rendering="crispEdges">
-<path d="M624 145l10 7l-10 7z" fill="#2dd4bf"/>
-<path d="M336 209l-10 7l10 7z" fill="#a78bfa"/>
-<path d="M624 209l10 7l-10 7z" fill="#a78bfa"/>
-<path d="M336 273l-10 7l10 7z" fill="#3fb950"/>
-</g>
+<rect class="i" x="338" y="88" width="284" height="52" rx="6"/><rect x="338" y="88" width="4" height="52" rx="2" fill="#3ddc84"/>
+<text class="s h" x="356" y="109" font-size="13">LAN</text><text class="s c" x="356" y="127">TCP :47474, mDNS, SAS pairing</text>
+<rect class="i" x="338" y="152" width="284" height="52" rx="6"/><rect x="338" y="152" width="4" height="52" rx="2" fill="#ff6b2c"/>
+<text class="s h" x="356" y="173" font-size="13">Relay</text><text class="s c" x="356" y="191">WebSocket through proj Cloud</text>
+<rect class="i" x="338" y="216" width="284" height="52" rx="6"/><rect x="338" y="216" width="4" height="52" rx="2" fill="#ff6b2c"/>
+<text class="s h" x="356" y="237" font-size="13">Direct</text><text class="s c" x="356" y="255">QUIC, upgrades the relay when it can</text>
+
+<text class="s c" x="492" y="300">relay and signalling</text>
+<rect class="p" x="24" y="324" width="912" height="76" rx="10"/>
+<text class="s h" x="40" y="350">proj Cloud</text>
+<text class="s c" x="40" y="370">Relay projects: passes Noise ciphertext between your own host and its guests.</text>
+<text class="s c" x="40" y="388">Cloud projects: runs the host engine itself, with the files on object storage.</text>
 </svg>

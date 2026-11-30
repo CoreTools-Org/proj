@@ -1,5 +1,4 @@
-// every guest mutation goes through one queue and one sender thread, so the host sees them in ticket order.
-// a busy answer is retried before anything newer is sent; in-flight uploads stay below the host's upload cap.
+// one queue and sender thread keep ticket order; a busy answer is retried before anything newer is sent
 use super::cache::{Done, Remote, RemoteSlot, lock, pread_full};
 use super::tree::NodeId;
 use crate::delta;
@@ -130,8 +129,7 @@ impl State {
         flights.chain(queued).chain(retry).chain(linger).min()
     }
 
-    // when the op at the front stops waiting for company: only a first send of a new file's async commit that
-    // nothing is queued behind waits at all
+    // only a first send of a new file's async commit with nothing queued behind it waits at all
     fn linger_end(&self) -> Option<Instant> {
         let front = self.queue.front()?;
         (self.queue.len() == 1
@@ -823,9 +821,7 @@ impl Pipe {
         self.sh.cancel(t);
     }
 
-    // folds a mode or mtime change into the newest op for `path` at `ver` that has not been sent: a commit of that
-    // version, or a setattr that expects it. false when none is left to fold into. an op that went out once and came
-    // back (a replay, a busy retry) may already have landed without the change, so it is never amended
+    // an op that went out once and came back may already have landed without the change, so it is never amended
     pub fn amend(
         &self,
         path: &RelPath,
@@ -866,8 +862,7 @@ impl Pipe {
         false
     }
 
-    // removes the ops not yet sent that name a path below `dir` (the entry that held them was refused) and answers
-    // each with NotFound; ops already on the wire fail on their own. returns the tickets removed
+    // ops already on the wire fail on their own
     pub fn drop_under(&self, dir: &RelPath) -> Vec<Ticket> {
         let mut fires = Vec::new();
         let mut gone = Vec::new();

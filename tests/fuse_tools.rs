@@ -1,6 +1,3 @@
-// failures real build tools and package managers hit on the mount: each test is the smallest form of what the
-// tool does, and failed before its fix
-
 #[test]
 fn fuse_tools() {
     #[cfg(target_os = "linux")]
@@ -49,8 +46,7 @@ mod tools {
             !w.proj.join("venv/late.txt").exists(),
             "ignored file reached the host"
         );
-        // rm -rf of the whole environment also clears the empty dirs, link and rule the host kept from before
-        // the rule; a regular file the host kept would stop it, so that one goes on the host
+        // rm -rf also clears the dirs, link and rule the host kept; a regular file the host kept would stop it
         fs::remove_file(w.proj.join("venv/bin/activate")).unwrap();
         fs::remove_dir_all(m.join("venv")).unwrap_or_else(|e| panic!("rm -rf venv: {e}"));
         eventually("venv gone on the host", SYNC, || {
@@ -59,8 +55,7 @@ mod tools {
         guest.quit(Duration::from_secs(30));
     }
 
-    // python -m venv (and meson, pytest, ruff, mypy caches) fills a directory, then writes a `*` .gitignore
-    // into it: the guest keeps what it wrote as ignored entries instead of losing them
+    // a tool fills a directory then writes a `*` .gitignore into it: the guest keeps what it wrote as ignored entries
     fn self_ignoring_dir(m: &Path, proj: &Path) {
         let v = m.join("venv");
         fs::create_dir_all(v.join("bin")).unwrap();
@@ -75,7 +70,6 @@ mod tools {
         eventually("host has the rule", SYNC, || {
             proj.join("venv/.gitignore").exists()
         });
-        // the host's rescan of the newly ignored entries reaches the guest
         thread::sleep(Duration::from_secs(2));
         assert_eq!(
             fs::read(v.join("bin/activate")).ok().as_deref(),
@@ -107,8 +101,7 @@ mod tools {
         assert_eq!(names, ["activate", "python3"]);
     }
 
-    // cargo vendor fills a staging directory and renames each crate into place at once; a subdirectory made
-    // just before the rename went missing on the guest while the host kept it
+    // a subdirectory made just before a rename must not go missing on the guest while the host keeps it
     fn vendor_staging_renames(m: &Path, proj: &Path) {
         let body = vec![b'v'; 3000];
         for c in 0..30 {

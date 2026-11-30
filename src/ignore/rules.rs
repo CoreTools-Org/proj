@@ -24,43 +24,32 @@ fn ignorable(c: char) -> bool {
     )
 }
 
-// the ascii character c becomes under case folding or a canonical singleton, if any
-fn fold_ascii(c: char) -> Option<char> {
-    if c.is_ascii() {
-        return Some(c.to_ascii_lowercase());
-    }
-    match c {
-        '\u{1fef}' => return Some('`'),
-        '\u{37e}' => return Some(';'),
-        _ => {}
-    }
-    let mut up = c.to_uppercase();
-    let u = up.next()?;
-    if up.next().is_some() {
-        return None;
-    }
-    let mut lo = u.to_lowercase();
-    let l = lo.next()?;
-    (lo.next().is_none() && l.is_ascii()).then_some(l)
+// one character under case folding, with the canonical singletons that decompose to ascii
+fn fold_char(c: char) -> impl Iterator<Item = char> {
+    let c = match c {
+        '\u{1fef}' => '`',
+        '\u{37e}' => ';',
+        c => c,
+    };
+    c.to_uppercase().flat_map(char::to_lowercase)
+}
+
+// the one definition of name folding for every fixed-name check, here and in the git guard
+pub(crate) fn fold_name(name: &str) -> impl Iterator<Item = char> + '_ {
+    name.chars().filter(|&c| !ignorable(c)).flat_map(fold_char)
 }
 
 // compares a name against a lowercase ascii fixed name the way a folding volume resolves it, without allocating
 fn folded_match(name: &str, want: &str, prefix: bool) -> bool {
-    let w = want.as_bytes();
-    let mut i = 0;
-    for c in name.chars() {
-        if prefix && i == w.len() {
-            return true;
+    let mut w = want.chars();
+    for c in fold_name(name) {
+        match w.next() {
+            Some(x) if x == c => {}
+            Some(_) => return false,
+            None => return prefix,
         }
-        if ignorable(c) {
-            continue;
-        }
-        if i == w.len() || fold_ascii(c) != Some(char::from(w[i])) {
-            return false;
-        }
-        i += 1;
     }
-    i == w.len()
+    w.next().is_none()
 }
 
 // every fixed name starts with '.', so any other ascii first byte cannot fold to one
@@ -70,8 +59,7 @@ fn may_fold_to_fixed(c: &str) -> bool {
         .is_some_and(|&b| b == b'.' || !b.is_ascii())
 }
 
-// files macos itself scatters around (finder, spotlight, time machine, icloud, appledouble on foreign volumes);
-// always ignored unless git tracks them, so they never sync, never reach the guest and never conflict
+// macos litter (finder, spotlight, time machine, icloud, appledouble), always ignored unless git tracks it
 pub const OS_JUNK: [&str; 13] = [
     ".DS_Store",
     ".AppleDouble",
@@ -179,6 +167,8 @@ impl Repo {
 struct Cur {
     repo: u32,
     ign: bool,
+    // tracked-file exceptions apply
+    exc: bool,
 }
 
 type Ent<'r> = Option<(&'r DirRules, usize)>;
@@ -211,6 +201,10 @@ pub struct Rules {
     fold_names: bool,
     fold_known: bool,
     floors: usize,
+    // .git stays its own class, but guests may write it (through the host's claim), so entries are not stamped read-only
+    git_claim: bool,
+    // the tree came from someone else (a cloud upload): its git config is not honoured and git is never run in it
+    untrusted_tree: bool,
 }
 
 fn join(a: &str, b: &str) -> String {
@@ -239,12 +233,35 @@ impl Rules {
             fold_names: false,
             fold_known: false,
             floors: 0,
+            git_claim: false,
+            untrusted_tree: false,
         };
         r.repo_by_root.insert("".into(), 0);
         for src in global {
             r.set_extra(&src.repo, Some(&src.text.0));
         }
         r
+    }
+
+    pub fn set_git_claim(&mut self, on: bool) {
+        self.git_claim = on;
+    }
+
+    pub fn git_claim(&self) -> bool {
+        self.git_claim
+    }
+
+    pub fn set_untrusted_tree(&mut self, on: bool) {
+        self.untrusted_tree = on;
+    }
+
+    pub fn untrusted_tree(&self) -> bool {
+        self.untrusted_tree
+    }
+
+    // whether entries of this class are shown to guests as read-only
+    pub fn stamps_read_only(&self, class: Class) -> bool {
+        class == Class::GitRo && !self.git_claim
     }
 
     // gitdir is the directory whose info/exclude applies (the common dir for linked worktrees)
@@ -376,8 +393,7 @@ impl Rules {
         self.rule_scope(file)
     }
 
-    // like set_rule_file, but None when nothing was re-parsed because the content is unchanged
-    // content read on the host: a guest-written version only narrows, anything else is a host edit and is trusted
+    // a guest-written version only narrows; anything else is a host edit and is trusted
     pub fn update_rule_file(&mut self, file: &RelPath, text: Option<&[u8]>) -> Option<RelPath> {
         let ic = self.ignore_case;
         if let Some(dir) = self.gitignore_dir(file) {
@@ -572,6 +588,15 @@ impl Rules {
     }
 
     pub fn classify(&self, p: &RelPath, is_dir: bool) -> Class {
+        self.classify_with(p, is_dir, true)
+    }
+
+    // whether the ignore rules alone, without tracked-file exceptions, would leave this path out
+    pub fn ignored_without_exceptions(&self, p: &RelPath, is_dir: bool) -> bool {
+        self.classify_with(p, is_dir, false) == Class::Ignored
+    }
+
+    fn classify_with(&self, p: &RelPath, is_dir: bool, exc: bool) -> Class {
         let s = p.as_str();
         if s.is_empty() {
             return Class::Synced;
@@ -585,6 +610,7 @@ impl Rules {
         let mut cur = Cur {
             repo: 0,
             ign: false,
+            exc,
         };
         let mut start = 0;
         loop {
@@ -602,6 +628,7 @@ impl Rules {
                 cur = Cur {
                     repo: r,
                     ign: false,
+                    exc,
                 };
                 n = 0;
             }
@@ -624,6 +651,7 @@ impl Rules {
             cur: Cur {
                 repo: 0,
                 ign: false,
+                exc: true,
             },
             fixed: None,
         };
@@ -649,6 +677,7 @@ impl Rules {
                 ctx.cur = Cur {
                     repo: r,
                     ign: false,
+                    exc: true,
                 };
                 ctx.stack.clear();
             }
@@ -701,7 +730,8 @@ impl Rules {
         }
         let prefix = &path[..e];
         let excepted = || {
-            !self.exc_files.is_empty()
+            cur.exc
+                && !self.exc_files.is_empty()
                 && (self.exc_files.contains_key(prefix)
                     || (is_dir && self.exc_dirs.contains_key(prefix)))
         };
@@ -900,6 +930,27 @@ mod tests {
         r.set_rule_file(&rp(".git/modules/lib/info/exclude"), Some(b"*.gen\n"));
         r.add_repo(&rp("ignored_sub"), &rp(".git/modules/ignored_sub"));
         r
+    }
+
+    #[test]
+    fn the_git_claim_keeps_the_class_and_only_lifts_the_read_only_stamp() {
+        let mut r = sample();
+        assert!(!r.git_claim());
+        assert!(r.stamps_read_only(Class::GitRo));
+        assert!(!r.stamps_read_only(Class::Synced));
+        r.set_git_claim(true);
+        assert!(r.git_claim());
+        assert!(!r.stamps_read_only(Class::GitRo));
+        check(
+            &r,
+            &[
+                (".git", true, Class::GitRo),
+                (".git/index", false, Class::GitRo),
+                ("vendor/lib/.git", false, Class::GitRo),
+                ("build", true, Class::Ignored),
+                ("src/a.rs", false, Class::Synced),
+            ],
+        );
     }
 
     #[test]

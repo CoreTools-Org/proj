@@ -1,5 +1,4 @@
-// nested repositories inside a synced project: a submodule, a plain nested repo and a repo two levels down.
-// each is its own ignore root, its .git is read-only on the guest, and edits flow both ways inside it
+// each nested repo is its own ignore root with a read-only .git on the guest
 
 #[test]
 fn fuse_nested() {

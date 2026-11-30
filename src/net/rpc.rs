@@ -53,8 +53,7 @@ struct Pending {
     queued: bool,
 }
 
-// the guest moves a directory in its own tree only on the reply, so the reply keeps its place in the push
-// stream: pushes before it name the old path, pushes after it the new one
+// the guest moves a directory only on the reply, so the reply keeps its place: earlier pushes name the old path, later ones the new
 fn ordered(op: &Op) -> Option<Box<(RelPath, RelPath)>> {
     match op {
         Op::Rename {

@@ -2,7 +2,7 @@
 # installs the latest proj release; PROJ_VERSION pins a release, PROJ_INSTALL_DIR overrides ~/.local/bin
 set -eu
 
-REPO="Seggys116/proj"
+REPO="CoreTools-Org/proj"
 DEST="${PROJ_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${PROJ_VERSION:-latest}"
 

@@ -14,12 +14,18 @@ the environment. the spec lists:
                {"keys": {"pane", "data"}}, {"run": [argv], "bg": false, "timeout": s}, {"mark": name},
                {"stop": pane}, {"print": pane}
   outputs      [{"file", "pane", "from", "from_offset", "to", "to_offset", "title", "pause", "fps",
-               "still", "still_offset"}]; from, to and still name marks, offsets are seconds
+               "still", "still_offset", "static"}]; from, to and still name marks, offsets are seconds
 
 every pane is sampled into a timeline of screen states. an output is a window of one timeline drawn as one
 svg: rows are split into pieces that are defined once and shown or hidden by css keyframes, glyphs that only
 change colour get a colour animation, box, block, braille and circle glyphs are vector shapes. under
-prefers-reduced-motion the svg shows the frame at "still" (default: the last frame).
+prefers-reduced-motion the svg shows the frame at "still" (default: the last frame). an output with "static": true
+is one frame, the one at "still" (default: the end of the window), with no animation at all.
+
+tui_capture.json records the readme screenshots from the real binary. it needs CAP_BIN (a macOS proj binary),
+CAP_WORK (an empty scratch directory: the orbit fixture project, HOME and PROJ_HOME are made inside it, so no real
+account data appears) and CAP_OUT (where the svgs go). the guest runs in a Linux container named proj-cap-guest that
+has fuse3, git and a Linux proj binary on its PATH, started with --device /dev/fuse --cap-add SYS_ADMIN.
 """
 import fcntl
 import html
@@ -44,15 +50,17 @@ from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.ttLib import TTFont
 
-BG = "#0d1117"
-FG = "#c9d1d9"
-BAR_BG = "#161b22"
-EDGE = "#30363d"
+BG = "#08090a"
+FG = "#f1f0ed"
+BAR_BG = "#0e0f11"
+EDGE = "#2a2b2f"
+DOT = "#3a3b40"
+BAR_FG = "#8a8a90"
 NAMED = {
-    "black": "#0d1117", "red": "#ff7b72", "green": "#3fb950", "brown": "#d29922", "blue": "#58a6ff",
-    "magenta": "#bc8cff", "cyan": "#39c5cf", "white": "#c9d1d9", "brightblack": "#6e7681",
-    "brightred": "#ffa198", "brightgreen": "#56d364", "brightbrown": "#e3b341", "brightblue": "#79c0ff",
-    "brightmagenta": "#d2a8ff", "brightcyan": "#56d4dd", "brightwhite": "#f0f6fc",
+    "black": "#08090a", "red": "#ff5c5c", "green": "#3ddc84", "brown": "#f5b14c", "blue": "#ff8c54",
+    "magenta": "#ffa366", "cyan": "#ff6b2c", "white": "#b4b4b8", "brightblack": "#8a8a90",
+    "brightred": "#ff5c5c", "brightgreen": "#3ddc84", "brightbrown": "#f5b14c", "brightblue": "#ff8c54",
+    "brightmagenta": "#ffa366", "brightcyan": "#ff6b2c", "brightwhite": "#f1f0ed",
 }
 FONT = "ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,'Liberation Mono','DejaVu Sans Mono',monospace"
 
@@ -756,8 +764,8 @@ def render_svg(pane, t_from, t_to, title, pause=2.5, fps=10, at=None, label="", 
         f"<style>{''.join(style)}</style>",
         f'<g clip-path="url(#w)"><rect width="{W}" height="{H}" fill="{BG}"/>',
         f'<rect width="{W}" height="{BAR_H}" fill="{BAR_BG}"/><rect y="{BAR_H - 1}" width="{W}" height="1" fill="{EDGE}"/>',
-        f'<circle cx="18" cy="{bar_mid:g}" r="4.5" fill="#484f58"/><circle cx="34" cy="{bar_mid:g}" r="4.5" fill="#484f58"/><circle cx="50" cy="{bar_mid:g}" r="4.5" fill="#484f58"/>',
-        f'<text x="{W / 2:g}" y="{bar_mid + 4:g}" text-anchor="middle" font-family="{FONT}" font-size="12" fill="#8b949e">{html.escape(title, quote=False)}</text>',
+        f'<circle cx="18" cy="{bar_mid:g}" r="4.5" fill="{DOT}"/><circle cx="34" cy="{bar_mid:g}" r="4.5" fill="{DOT}"/><circle cx="50" cy="{bar_mid:g}" r="4.5" fill="{DOT}"/>',
+        f'<text x="{W / 2:g}" y="{bar_mid + 4:g}" text-anchor="middle" font-family="{FONT}" font-size="12" fill="{BAR_FG}">{html.escape(title, quote=False)}</text>',
         f'<g transform="translate({PAD_X} {BAR_H + 4})" font-family="{FONT}" font-size="{FONT_PX}">{"".join(body)}</g></g>',
         f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" rx="10" fill="none" stroke="{EDGE}"/>',
         "</svg>",
@@ -820,7 +828,8 @@ def emit(spec, tl, frames_dir=None):
         t0 = marks[out["from"]] + out.get("from_offset", 0) if "from" in out else 0.0
         t1 = marks[out["to"]] + out.get("to_offset", 0) if "to" in out else marks["end"]
         still = marks[out["still"]] + out.get("still_offset", 0) - t0 if "still" in out else None
-        svg = render_svg(pane, t0, t1, out["title"], out.get("pause", 2.5), out.get("fps", 10), label=out.get("label", ""), still=still)
+        at = (t1 - t0 if still is None else still) if out.get("static") else None
+        svg = render_svg(pane, t0, t1, out["title"], out.get("pause", 2.5), out.get("fps", 10), label=out.get("label", ""), still=still, at=at)
         with open(out["file"], "w") as f:
             f.write(svg)
         print(f"{out['file']}: {len(svg) / 1024:.0f} KB, {t1 - t0:.1f}s window")

@@ -4,6 +4,7 @@ use super::{
     fuse::{Backend, BackgroundSession, MountOpts, mount},
     wipe,
 };
+use crate::settings::{self, MacBackend};
 use std::{
     ffi::OsStr,
     io,
@@ -19,7 +20,15 @@ const DAEMON_TIMEOUT_S: u32 = 600;
 const UNMOUNT_DEADLINE: Duration = Duration::from_secs(10);
 const FS_NAMES: [&str; 3] = ["macfuse", "fskit", "osxfuse"];
 
-// tries the fskit backend first and the kernel extension only when that mount fails
+// the backends to try, in order; auto tries fskit first and the kernel extension only when that mount fails
+fn backend_order(pref: MacBackend) -> &'static [Backend] {
+    match pref {
+        MacBackend::Auto => &[Backend::FsKit, Backend::Kext],
+        MacBackend::FsKit => &[Backend::FsKit],
+        MacBackend::Kext => &[Backend::Kext],
+    }
+}
+
 pub fn attach(
     core: &Arc<Core>,
     at: &Path,
@@ -32,14 +41,23 @@ pub fn attach(
         daemon_timeout: DAEMON_TIMEOUT_S,
         iosize: IO_MAX,
     };
-    let fskit = match mount(GuestFs::new(core.clone()), at, &opts, Backend::FsKit) {
-        Ok(bg) => return Ok(bg),
-        Err(e) => e,
-    };
-    match mount(GuestFs::new(core.clone()), at, &opts, Backend::Kext) {
-        Ok(bg) => Ok(bg),
-        Err(kext) => Err(failure(&fskit, &kext)),
+    let pref = settings::macos_backend();
+    let mut failed: Vec<io::Error> = Vec::new();
+    for &b in backend_order(pref) {
+        match mount(GuestFs::new(core.clone()), at, &opts, b) {
+            Ok(bg) => return Ok(bg),
+            Err(e) => failed.push(e),
+        }
     }
+    Err(match failed.as_slice() {
+        [fskit, kext] => failure(fskit, kext),
+        [one] => io::Error::other(format!(
+            "the {} mount failed ({one}); mount.macos_backend is set to {} in the config file",
+            pref.word(),
+            pref.word()
+        )),
+        _ => io::Error::other("no macFUSE backend is enabled"),
+    })
 }
 
 fn failure(fskit: &io::Error, kext: &io::Error) -> io::Error {
@@ -91,8 +109,7 @@ pub(super) fn shows_volume(fstype: &str, dev: u64, before: Option<u64>) -> bool 
     fuse_type(fstype) || before.is_some_and(|b| b != dev)
 }
 
-// the device of the volume the mount point shows now, None while it still shows what was under it. statfs is
-// asked of the path itself, so this holds before the mount table lists the mount
+// statfs on the path itself holds before the mount table lists the mount
 pub(super) fn volume_dev(at: &Path, before: Option<u64>) -> Option<u64> {
     let dev = wipe::device_of(at)?;
     let st = rustix::fs::statfs(at).ok()?;
@@ -163,8 +180,7 @@ fn dead(errno: i32) -> bool {
     errno == libc::ENOTCONN || errno == libc::ENXIO
 }
 
-// a killed daemon leaves a mount the kernel still lists; statfs reaches the daemon, so a dead answer there proves
-// nobody serves it. only a proj mount is ever touched, since ENXIO also means a vanished disk
+// only a proj mount is touched, since ENXIO also means a vanished disk
 pub fn clear_stale(at: &Path) {
     if !proj_mounted_at(at) {
         return;
@@ -283,6 +299,16 @@ mod tests {
         let e = failure(&io::Error::other("one"), &io::Error::other("two"));
         let s = e.to_string();
         assert!(s.contains("FSKit") && s.contains("one") && s.contains("two"));
+    }
+
+    #[test]
+    fn the_backend_setting_picks_the_order_and_auto_keeps_fskit_then_kext() {
+        assert_eq!(
+            backend_order(MacBackend::Auto),
+            [Backend::FsKit, Backend::Kext]
+        );
+        assert_eq!(backend_order(MacBackend::FsKit), [Backend::FsKit]);
+        assert_eq!(backend_order(MacBackend::Kext), [Backend::Kext]);
     }
 
     #[test]

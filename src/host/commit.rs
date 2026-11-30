@@ -1,6 +1,8 @@
+use super::engine::{Admission, Ask};
+use super::gitguard::{self, Guard};
 use super::{
-    Core, Guest, RULE_MAX, apply::copy_subtree, dir_meta, file_meta, hash_fd, link_meta, read_all,
-    read_exact_at, wire, wire_errno, write_all_at,
+    Core, Guest, RULE_MAX, apply::copy_subtree, content::Content, dir_meta, file_meta, hash_fd,
+    link_meta, read_all, read_exact_at, wire, wire_errno, write_all_at,
 };
 use crate::delta;
 use crate::ignore::rules::{Class, Rules};
@@ -61,7 +63,7 @@ impl Staged {
         Err(io::ErrorKind::AlreadyExists.into())
     }
 
-    fn consumed(&mut self) {
+    pub(crate) fn consumed(&mut self) {
         self.done = true;
     }
 
@@ -206,6 +208,8 @@ pub(crate) struct Job {
     pub(crate) id: ReqId,
     pub(crate) op: Op,
     pub(crate) payload: Payload,
+    // the admission hook's reservation, released once the write has landed and been published, or failed
+    pub(crate) adm: Option<Admission>,
 }
 
 pub(crate) fn run(core: &Core, rx: &Receiver<Job>) {
@@ -215,6 +219,7 @@ pub(crate) fn run(core: &Core, rx: &Receiver<Job>) {
             id,
             op,
             payload,
+            mut adm,
         } = job;
         let _fg = core.fg_guard();
         // a root moved away mid-session is a detached tree: nothing may land there
@@ -224,11 +229,53 @@ pub(crate) fn run(core: &Core, rx: &Receiver<Job>) {
             continue;
         }
         let asker = Asker::new(&guest, id);
-        let res = exec(core, op, payload, Some(&asker));
+        let res = exec_admitted(core, op, payload, Some(&asker), &mut adm);
         if !asker.answered.get() {
             guest.reply(id, res);
         }
     }
+}
+
+// an admission taken on arrival suffices only if it covered the whole new size (and the entry, for a create)
+fn admit_growth(
+    core: &Core,
+    adm: &mut Option<Admission>,
+    path: &RelPath,
+    old: Option<u64>,
+    new: u64,
+) -> Result<(), WireErr> {
+    let Some(admit) = &core.admit_write else {
+        return Ok(());
+    };
+    let grows = old.is_none_or(|o| new > o);
+    let covered = adm
+        .as_ref()
+        .is_some_and(|a| (!grows || a.ask.size >= new) && (old.is_some() || a.ask.entry));
+    if grows && !covered {
+        let ask = Ask {
+            size: new,
+            disk: new,
+            entry: old.is_none(),
+        };
+        *adm = Some(Admission::new(admit(path, ask)?, ask));
+    }
+    adm.as_mut().map_or(Ok(()), |a| a.reach(new))
+}
+
+// a new entry is counted by the admission hook before it is made
+fn admit_entry(core: &Core, adm: &mut Option<Admission>, path: &RelPath) -> Result<(), WireErr> {
+    let Some(admit) = &core.admit_write else {
+        return Ok(());
+    };
+    if adm.as_ref().is_some_and(|a| a.ask.entry) {
+        return Ok(());
+    }
+    let ask = Ask {
+        entry: true,
+        ..Ask::default()
+    };
+    *adm = Some(Admission::new(admit(path, ask)?, ask));
+    Ok(())
 }
 
 // the guest that sent a request; a reply it must see before later pushes goes out under the tree lock
@@ -280,12 +327,25 @@ impl Drop for Hold<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn exec(
     core: &Core,
     op: Op,
     payload: Payload,
     asker: Option<&Asker<'_>>,
 ) -> Result<Reply, WireErr> {
+    exec_admitted(core, op, payload, asker, &mut None)
+}
+
+// an admission taken here is left in `adm` for the caller to hold until the write is published
+pub(crate) fn exec_admitted(
+    core: &Core,
+    op: Op,
+    payload: Payload,
+    asker: Option<&Asker<'_>>,
+    adm: &mut Option<Admission>,
+) -> Result<Reply, WireErr> {
+    let _mutation = Content::hold_mutation(core);
     let origin = asker.map(|a| a.guest.id);
     let _hold = match &op {
         Op::Commit { path, .. }
@@ -305,9 +365,9 @@ pub(crate) fn exec(
             sync,
             mtime_ns,
         } => commit(
-            core, &path, base, new, perm, mtime_ns, payload, sync, origin,
+            core, &path, base, new, perm, mtime_ns, payload, sync, origin, adm,
         ),
-        Op::Mk { path, what } => mk(core, &path, &what, origin),
+        Op::Mk { path, what } => mk(core, &path, &what, origin, adm),
         Op::Remove { path, expect } => remove(core, &path, expect, origin),
         Op::Rename {
             from,
@@ -317,7 +377,7 @@ pub(crate) fn exec(
             body,
         } => {
             let body = body.map(|(v, _)| (v, payload));
-            rename(core, &from, &to, from_expect, to_expect, body, asker)
+            rename(core, &from, &to, from_expect, to_expect, body, asker, adm)
         }
         Op::SetAttr {
             path,
@@ -342,9 +402,51 @@ pub(crate) fn writable(rules: &Rules, p: &RelPath, is_dir: bool) -> Result<(), W
     }
     match rules.classify(p, is_dir) {
         Class::Synced => Ok(()),
+        Class::GitRo if rules.git_claim() => match gitguard::guard(p) {
+            Guard::Hooks => Err(WireErr::Denied),
+            _ => Ok(()),
+        },
         Class::GitRo => Err(WireErr::ReadOnly),
         Class::Ignored | Class::Internal => Err(WireErr::Ignored),
     }
+}
+
+// the guarded parts of a claimed .git: config must pass the allowlist and a redirect must lead into a .git tree
+fn content_guard(rules: &Rules, p: &RelPath) -> Guard {
+    if rules.git_claim() && rules.classify(p, false) == Class::GitRo {
+        gitguard::guard(p)
+    } else {
+        Guard::Free
+    }
+}
+
+fn admit_content(guard: Guard, p: &RelPath, fd: BorrowedFd<'_>) -> Result<(), WireErr> {
+    let ok = match guard {
+        Guard::Free => return Ok(()),
+        Guard::Hooks => false,
+        Guard::Config => read_small(fd)?.is_some_and(|t| gitguard::config_safe(&t)),
+        Guard::Redirect => read_small(fd)?.is_some_and(|t| gitguard::redirect_safe(p, &t)),
+    };
+    if ok { Ok(()) } else { Err(WireErr::Denied) }
+}
+
+// None when the file is over the guard's size limit
+fn read_small(fd: BorrowedFd<'_>) -> Result<Option<Vec<u8>>, WireErr> {
+    let mut out = vec![0u8; gitguard::CONTENT_MAX + 1];
+    let mut n = 0;
+    while n < out.len() {
+        match rustix::io::pread(fd, &mut out[n..], n as u64) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(wire_errno(e)),
+        }
+    }
+    if n > gitguard::CONTENT_MAX {
+        return Ok(None);
+    }
+    out.truncate(n);
+    Ok(Some(out))
 }
 
 // both answers are fixed before anything on disk is looked at, so a refusal cannot reveal an ignored entry
@@ -422,6 +524,18 @@ fn kind_of(st: Option<StatKey>) -> Option<Kind> {
     st.map(|s| sys::kind_of_mode(s.mode).unwrap_or(Kind::File))
 }
 
+fn has_unmaterialised_children(core: &Core, path: &RelPath) -> bool {
+    if core.content.is_none() {
+        return false;
+    }
+    let tree = core.tree();
+    let mut found = false;
+    if let Some(node) = tree.node_of(path) {
+        tree.children(node, &mut |_, _, e| found |= e.is_unmaterialised());
+    }
+    found
+}
+
 // the existing entry a remove, attribute change or rename source names, checked before it is opened or hashed
 fn existing(
     core: &Core,
@@ -430,6 +544,10 @@ fn existing(
     name: &str,
     gate: &Gate,
 ) -> Result<Cur, WireErr> {
+    if core.tree().get(path).is_some_and(|e| e.is_unmaterialised()) {
+        gate.file?;
+        Content::ensure_for_write(core, path)?;
+    }
     let st = lstat(dir, name)?;
     gate.pass(kind_of(st))?;
     if !spelled(core, dir, path, name) {
@@ -455,7 +573,7 @@ fn note_rule(core: &Core, path: &RelPath, keys: &[Option<Hash32>]) {
     }
 }
 
-// a moved directory must not carry ignored entries out from under their rules, nor symlinks that would then climb out of the root
+// a move must not carry ignored entries out from under their rules or symlinks out of the root; .git entries re-pass their guard where they land
 fn movable(core: &Core, from: &RelPath, to: &RelPath) -> Result<(), WireErr> {
     let rules = core.rules_r();
     let mut stack = vec![from.clone()];
@@ -466,11 +584,24 @@ fn movable(core: &Core, from: &RelPath, to: &RelPath) -> Result<(), WireErr> {
         ents.clear();
         sys::read_dir_plus(fd.as_fd(), &mut ents).map_err(|e| wire(&e))?;
         let depth = to.depth() + d.depth() - from.depth();
+        let lands = RelPath::new(&format!(
+            "{}{}",
+            to.as_str(),
+            &d.as_str()[from.as_str().len()..]
+        ))
+        .map_err(|_| WireErr::Denied)?;
         let mut ctx = rules.dir_ctx(&d);
         for e in &ents {
             match rules.classify_in(&mut ctx, e.name.as_str(), e.kind == Some(Kind::Dir)) {
                 Class::Synced => {}
-                Class::GitRo | Class::Internal => continue,
+                // without the claim no guest wrote anything under .git, and nothing there is guarded
+                Class::GitRo if !rules.git_claim() => continue,
+                Class::GitRo => {
+                    let src = d.join(&e.name).map_err(|_| WireErr::Denied)?;
+                    let dst = lands.join(&e.name).map_err(|_| WireErr::Denied)?;
+                    git_lands(&rules, fd.as_fd(), e, &src, &dst)?;
+                }
+                Class::Internal => continue,
                 Class::Ignored => return Err(WireErr::Denied),
             }
             match e.kind {
@@ -489,6 +620,73 @@ fn movable(core: &Core, from: &RelPath, to: &RelPath) -> Result<(), WireErr> {
         }
     }
     Ok(())
+}
+
+// unmaterialised files the move needs on disk first: .git files checked where they land, and files that would leave the index
+fn cold_movable(core: &Core, from: &RelPath, to: &RelPath) -> Result<Vec<RelPath>, WireErr> {
+    let cold = Content::cold_below(core, from);
+    let rules = core.rules_r();
+    let mut needed = Vec::new();
+    for src in cold {
+        let dst = RelPath::new(&format!(
+            "{}{}",
+            to.as_str(),
+            &src.as_str()[from.as_str().len()..]
+        ))
+        .map_err(|_| WireErr::Denied)?;
+        let size = core.tree().get(&src).map_or(0, |e| e.meta.size);
+        let mut fetch = false;
+        match rules.classify(&src, false) {
+            Class::Synced => {}
+            Class::GitRo if !rules.git_claim() => {}
+            Class::GitRo => match content_guard(&rules, &dst) {
+                Guard::Free => {}
+                Guard::Hooks if content_guard(&rules, &src) == Guard::Hooks => {}
+                Guard::Config | Guard::Redirect if size <= gitguard::CONTENT_MAX as u64 => {
+                    fetch = true
+                }
+                _ => return Err(WireErr::Denied),
+            },
+            Class::Internal => continue,
+            Class::Ignored => return Err(WireErr::Denied),
+        }
+        if fetch
+            || matches!(
+                rules.classify(&dst, false),
+                Class::Ignored | Class::Internal
+            )
+        {
+            needed.push(src);
+        }
+    }
+    Ok(needed)
+}
+
+// checked as if written at dst: hooks may travel with their repository but nothing becomes a hook
+fn git_lands(
+    rules: &Rules,
+    dir: BorrowedFd<'_>,
+    e: &sys::DirEntryPlus,
+    src: &RelPath,
+    dst: &RelPath,
+) -> Result<(), WireErr> {
+    let guard = content_guard(rules, dst);
+    match (guard, e.kind) {
+        (Guard::Free, _) => Ok(()),
+        (Guard::Hooks, _) if content_guard(rules, src) == Guard::Hooks => Ok(()),
+        (Guard::Config | Guard::Redirect, Some(Kind::Dir)) => Ok(()),
+        (Guard::Config | Guard::Redirect, Some(Kind::File)) => {
+            let f = rustix::fs::openat(
+                dir,
+                e.name.as_str(),
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(wire_errno)?;
+            admit_content(guard, dst, f.as_fd())
+        }
+        _ => Err(WireErr::Denied),
+    }
 }
 
 pub(crate) fn open_parent<'p>(core: &Core, p: &'p RelPath) -> Result<(OwnedFd, &'p str), WireErr> {
@@ -723,13 +921,25 @@ fn collides(core: &Core, dir: BorrowedFd<'_>, path: &RelPath, name: &str, exists
     exists && !listed(dir, name)
 }
 
+// a claimed .git keeps the git domain in the index, so a rescan sees its entries as the first scan did
+fn domain_at(rules: &Rules, path: &RelPath) -> Domain {
+    if rules.git_claim() && rules.classify(path, false) == Class::GitRo {
+        Domain::GitRo
+    } else {
+        Domain::Synced
+    }
+}
+
 fn record(
     core: &Core,
     path: &RelPath,
-    obs: Observed,
+    mut obs: Observed,
     mut changes: Vec<Change>,
     origin: Option<u64>,
 ) {
+    if let Observed::Present { domain, .. } = &mut obs {
+        *domain = domain_at(&core.rules_r(), path);
+    }
     let mut tree = core.tree();
     changes.extend(tree.observe(path, obs));
     core.publish_locked(&tree, changes, origin);
@@ -749,7 +959,7 @@ fn chmod(fd: BorrowedFd<'_>, perm: u32) -> Result<(), WireErr> {
 }
 
 // access and modification time both set to the guest's value
-fn stamp(fd: BorrowedFd<'_>, mtime_ns: i64) -> Result<(), WireErr> {
+pub(crate) fn stamp(fd: BorrowedFd<'_>, mtime_ns: i64) -> Result<(), WireErr> {
     let t = rustix::fs::Timespec {
         tv_sec: mtime_ns.div_euclid(1_000_000_000) as _,
         tv_nsec: mtime_ns.rem_euclid(1_000_000_000) as _,
@@ -796,6 +1006,7 @@ fn commit(
     payload: Payload,
     sync: bool,
     origin: Option<u64>,
+    adm: &mut Option<Admission>,
 ) -> Result<Reply, WireErr> {
     if new.size > FILE_MAX {
         return Err(WireErr::TooLarge);
@@ -803,6 +1014,7 @@ fn commit(
     let gate = Gate::new(&core.rules_r(), path)?;
     gate.file?;
     let (dir, name) = open_parent(core, path)?;
+    Content::ensure_for_write(core, path)?;
     let mut payload = payload;
     match &mut payload {
         Payload::File(s) | Payload::Delta { lits: Some(s), .. } => s.move_into(dir.as_fd())?,
@@ -835,6 +1047,7 @@ fn commit(
         Some(Kind::Symlink) => return Ok(conflict(cur.as_ref())),
         Some(Kind::File) | None => {}
     }
+    admit_growth(core, adm, path, cur.as_ref().map(|c| c.stat.size), new.size)?;
     let mode = perm
         .map(u32::from)
         .or(cur.as_ref().map(|c| c.stat.mode))
@@ -868,6 +1081,8 @@ fn commit(
         }
         Payload::None => return Err(WireErr::Invalid),
     };
+    let guard = content_guard(&core.rules_r(), path);
+    admit_content(guard, path, tmp.fd.as_fd())?;
     chmod(tmp.fd.as_fd(), mode)?;
     if let Some(t) = mtime_ns {
         stamp(tmp.fd.as_fd(), t)?;
@@ -1056,7 +1271,13 @@ fn build_delta(
     Ok(out)
 }
 
-fn mk(core: &Core, path: &RelPath, what: &Mk, origin: Option<u64>) -> Result<Reply, WireErr> {
+fn mk(
+    core: &Core,
+    path: &RelPath,
+    what: &Mk,
+    origin: Option<u64>,
+    adm: &mut Option<Admission>,
+) -> Result<Reply, WireErr> {
     let is_dir = matches!(what, Mk::Dir { .. });
     writable(&core.rules_r(), path, is_dir)?;
     if let Mk::Symlink { target } = what
@@ -1064,10 +1285,23 @@ fn mk(core: &Core, path: &RelPath, what: &Mk, origin: Option<u64>) -> Result<Rep
     {
         return Err(WireErr::Denied);
     }
+    // git follows a symlink inside .git as if it were the file, so a claimed .git takes none
+    if !is_dir && {
+        let r = core.rules_r();
+        r.git_claim() && r.classify(path, false) == Class::GitRo
+    } {
+        return Err(WireErr::Denied);
+    }
     let (dir, name) = open_parent(core, path)?;
+    if core.tree().get(path).is_some_and(|e| e.is_unmaterialised()) {
+        return Err(WireErr::Exists);
+    }
     let existing = sys::stat_key_at(dir.as_fd(), name).ok();
     if collides(core, dir.as_fd(), path, name, existing.is_some()) {
         return Err(WireErr::Exists);
+    }
+    if existing.is_none() {
+        admit_entry(core, adm, path)?;
     }
     let (meta, stat) = match what {
         Mk::Dir { perm } => {
@@ -1138,6 +1372,9 @@ fn remove(
         note_rule(core, path, &[None]);
     }
     if c.kind == Kind::Dir {
+        if has_unmaterialised_children(core, path) {
+            return Err(WireErr::NotEmpty);
+        }
         match rustix::fs::unlinkat(dir.as_fd(), name, AtFlags::REMOVEDIR) {
             Err(Errno::NOTEMPTY) if clear_leftovers(core, dir.as_fd(), path, name) => {
                 rustix::fs::unlinkat(dir.as_fd(), name, AtFlags::REMOVEDIR).map_err(wire_errno)?
@@ -1145,6 +1382,7 @@ fn remove(
             r => r.map_err(wire_errno)?,
         }
     } else {
+        Content::checkpoint(core)?;
         // move aside, verify it is still the inode we checked, then unlink; a racing replacement is put back
         let tmp = core.tmp_name();
         core.echoes.expect(path, &tmp, 1);
@@ -1169,8 +1407,7 @@ fn remove(
     Ok(Reply::Done { meta })
 }
 
-// what a guest's own self-ignoring rule left on the host (python -m venv, tool caches): empty directories,
-// links that stay inside, and rule files the guest wrote; anything else, a host file above all, keeps the directory
+// leftovers of a guest's self-ignoring rule (python -m venv): empty dirs, inside links, guest rule files; a host file keeps the dir
 fn clear_leftovers(core: &Core, parent: BorrowedFd<'_>, path: &RelPath, name: &str) -> bool {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let Ok(d) = rustix::fs::openat(parent, name, flags, Mode::empty()) else {
@@ -1355,6 +1592,7 @@ fn set_attr(
     Ok(Reply::Done { meta })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rename(
     core: &Core,
     from: &RelPath,
@@ -1363,6 +1601,7 @@ fn rename(
     te: Expect,
     body: Option<(Version, Payload)>,
     asker: Option<&Asker<'_>>,
+    adm: &mut Option<Admission>,
 ) -> Result<Reply, WireErr> {
     let origin = asker.map(|a| a.guest.id);
     if from == to || from.is_root() || to.is_root() || to.starts_with(from) {
@@ -1370,11 +1609,11 @@ fn rename(
     }
     if let Some((ver, payload)) = body {
         // the guest never sent `from`, so its bytes ride along and land directly at `to`
-        let r = commit(core, to, te, ver, None, None, payload, false, origin)?;
+        let r = commit(core, to, te, ver, None, None, payload, false, origin, adm)?;
         if matches!(r, Reply::Done { .. })
             && fe != Expect::Absent
             && let Ok((d, n)) = open_parent(core, from)
-            && sys::stat_key_at(d.as_fd(), n).is_ok()
+            && (core.tree().get(from).is_some() || sys::stat_key_at(d.as_fd(), n).is_ok())
         {
             let _ = remove(core, from, fe, origin);
         }
@@ -1387,6 +1626,25 @@ fn rename(
     let is_dir = fc.kind == Kind::Dir;
     let tgate = Gate::new(&core.rules_r(), to)?;
     if is_dir { tgate.dir } else { tgate.file }?;
+    {
+        // nothing moves into a claimed .git from outside, and no directory carrying git's files leaves one
+        let r = core.rules_r();
+        let src_git = r.classify(from, is_dir) == Class::GitRo;
+        let dst_git = r.classify(to, is_dir) == Class::GitRo;
+        if r.git_claim() && ((dst_git && !src_git) || (is_dir && src_git && !dst_git)) {
+            return Err(WireErr::Denied);
+        }
+    }
+    match content_guard(&core.rules_r(), to) {
+        Guard::Free => {}
+        guard => {
+            let src = match fc.kind {
+                Kind::File => fc.fd.as_ref().ok_or(WireErr::Busy)?,
+                _ => return Err(WireErr::Denied),
+            };
+            admit_content(guard, to, src.as_fd())?;
+        }
+    }
     if let Some(l) = &fc.link
         && !l.stays_within(to)
     {
@@ -1394,6 +1652,10 @@ fn rename(
     }
     if !matches_expect(Some(&fc), fe) {
         return Ok(conflict(Some(&fc)));
+    }
+    if core.tree().get(to).is_some_and(|e| e.is_unmaterialised()) {
+        tgate.file?;
+        Content::ensure_for_write(core, to)?;
     }
     let tst = lstat(tdir.as_fd(), tname)?;
     // a case or normalisation only rename: on a folding volume the new spelling resolves to the source itself
@@ -1414,6 +1676,18 @@ fn rename(
         return Ok(conflict(tc.as_ref()));
     }
     if is_dir {
+        if tkind == Some(Kind::Dir) && has_unmaterialised_children(core, to) {
+            return Err(WireErr::NotEmpty);
+        }
+        if core.content.is_some() {
+            // a case only rename cannot be told from its source on disk after a restart, so it moves no cold file
+            let needed = if respell {
+                Content::cold_below(core, from)
+            } else {
+                cold_movable(core, from, to)?
+            };
+            Content::ensure_all_for_write(core, &needed)?;
+        }
         movable(core, from, to)?;
     } else {
         note_rule(core, from, &[None]);
@@ -1423,6 +1697,12 @@ fn rename(
         };
         note_rule(core, to, &[moved]);
     }
+    Content::checkpoint(core)?;
+    let mut record = if is_dir {
+        Content::begin_move(core, from, to)?
+    } else {
+        None
+    };
     match &tc {
         None if respell => {
             rustix::fs::renameat(fdir.as_fd(), fname, tdir.as_fd(), tname).map_err(wire_errno)?
@@ -1480,7 +1760,11 @@ fn rename(
         Some(t) if t.kind == Kind::Dir => return Err(WireErr::IsDir),
         Some(_) => return Err(WireErr::NotDir),
     }
-    let st = sys::stat_key_at(tdir.as_fd(), tname).map_err(|e| wire(&e))?;
+    if let Some(r) = record.as_mut() {
+        r.renamed();
+    }
+    // the tree follows the rename even if the new name cannot be statted; an early return would strand a move record
+    let st = sys::stat_key_at(tdir.as_fd(), tname).unwrap_or(fc.stat);
     let meta = match fc.kind {
         Kind::File => {
             let hash = match fc.hash.filter(|_| sys::same_version(&st, &fc.stat)) {
@@ -1505,7 +1789,7 @@ fn rename(
     let present = Observed::Present {
         meta: meta.clone(),
         stat: st,
-        domain: Domain::Synced,
+        domain: domain_at(&core.rules_r(), to),
     };
     if is_dir {
         let mut rules = core.rules_w();
@@ -1516,16 +1800,21 @@ fn rename(
         // the origin may have moved its copy before host edits under the old path reached it
         let mut found = changes[start..].to_vec();
         changes.extend(tree.observe(from, Observed::Absent));
+        if let Some(r) = record.as_mut() {
+            r.indexed();
+        }
         core.publish_locked(&tree, changes, origin);
         // the origin moves its copy on this reply, so it must precede every push naming the new path
         if let Some(a) = asker {
             a.answer(tree.seq(), Reply::Done { meta: meta.clone() });
         }
-        // rule files and repos moved with the directory, so the new location is reconciled against disk;
-        // whatever that finds came from host writes the origin never saw, so it is told too
+        // rule files and repos moved too, so the new location is reconciled against disk and the origin told what it finds
         let _ = scan::scan_subtree(&core.root_path, to, &mut rules, &mut tree, &mut found);
         drop(rules);
         core.publish_locked(&tree, found, None);
+        drop(tree);
+        // saves an index holding the move before the record goes
+        drop(record);
     } else {
         let mut tree = core.tree();
         changes.extend(tree.observe(to, present));
@@ -2215,8 +2504,7 @@ mod tests {
         assert_eq!(class(".env"), Class::Synced);
     }
 
-    // python -m venv in a synced directory: what the guest's `*` rule left behind goes with the directory,
-    // a host file under it keeps it
+    // the guest's `*` rule leftovers go with the directory; a host file under it keeps it
     #[test]
     fn removing_a_self_ignored_dir_clears_only_guest_leftovers() {
         let t = tmpdir("venv");
@@ -2282,6 +2570,69 @@ mod tests {
             Err(WireErr::Denied)
         );
         assert!(t.0.join("b").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn directory_renames_check_git_redirects_and_config_where_they_land() {
+        let t = tmpdir("gitmv");
+        let files: [(&str, &[u8]); 9] = [
+            (".git/a/sub/.git", b"gitdir: ../x\n"),
+            (".git/a/b/commondir", b"../..\n"),
+            ("x/a/sub/.git", b"gitdir: ../../../.git/modules/sub\n"),
+            ("repo/.git/HEAD", b"ref: refs/heads/main\n"),
+            ("repo/.git/config", b"[core]\n\tbare = false\n"),
+            ("repo/.git/hooks/pre-commit.sample", b"#!/bin/sh\n"),
+            ("repo/.git/objects/ab/cdef", b"x"),
+            ("repo/lib/.git", b"gitdir: ../.git/modules/lib\n"),
+            ("evil/.git/config", b"[core]\n\tfsmonitor = touch /tmp/x\n"),
+        ];
+        for (p, body) in files {
+            let p = t.0.join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        for d in [".git/a/x", ".git/c", "plain", "y"] {
+            fs::create_dir_all(t.0.join(d)).unwrap();
+        }
+        let (core, _rx) = core_at(&t.0);
+        core.rules_w().set_git_claim(true);
+        let mv = |from, to| exec(&core, op_mv(from, to), Payload::None, None);
+        let done = |r: Result<Reply, WireErr>| matches!(r, Ok(Reply::Done { .. }));
+        for (p, body) in &files[..3] {
+            assert!(
+                gitguard::redirect_safe(&rp(p), body),
+                "{p} is accepted where it was written"
+            );
+        }
+
+        // the gitlink would lead to plain/x, which any guest may fill with a repository of its own
+        assert_eq!(mv(".git/a/sub", "plain/sub"), Err(WireErr::Denied));
+        // the commondir would name the work tree root as git's common dir
+        assert_eq!(mv(".git/a/b", ".git/b"), Err(WireErr::Denied));
+        // the gitlink would climb out of the project
+        assert_eq!(mv("x/a", "a"), Err(WireErr::Denied));
+        // config never checked where the host wrote it is checked before it moves under the claim
+        assert_eq!(mv("evil", "evil2"), Err(WireErr::Denied));
+        for p in [
+            ".git/a/sub/.git",
+            ".git/a/b/commondir",
+            "x/a/sub/.git",
+            "evil/.git/config",
+        ] {
+            assert!(t.0.join(p).exists(), "{p}");
+        }
+        for p in ["plain/sub", ".git/b", "a", "evil2"] {
+            assert!(!t.0.join(p).exists(), "{p}");
+        }
+
+        // moves where every redirect still leads into a .git tree go through, hooks travelling with their repository
+        assert!(done(mv(".git/a/b", ".git/c/b")));
+        assert!(done(mv("x/a", "y/a")));
+        assert!(done(mv("repo", "repo2")));
+        assert!(t.0.join(".git/c/b/commondir").exists());
+        assert!(t.0.join("y/a/sub/.git").exists());
+        assert!(t.0.join("repo2/.git/hooks/pre-commit.sample").exists());
+        assert!(t.0.join("repo2/lib/.git").exists());
     }
 
     #[test]

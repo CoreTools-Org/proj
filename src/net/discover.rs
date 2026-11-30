@@ -16,6 +16,8 @@ pub const SERVICE: &str = "_proj._tcp.local.";
 const TXT_PROJECT: &str = "p";
 const TXT_PROTO: &str = "v";
 const TXT_FPR: &str = "k";
+// the advertising machine's name, so a browser can say who hosts
+const TXT_MACHINE: &str = "m";
 const TXT_VAL_MAX: usize = 200;
 const LABEL_MAX: usize = 40;
 const ADDRS_MAX: usize = 8;
@@ -43,6 +45,8 @@ pub struct HostAd {
     pub proto: u16,
     pub fpr: [u8; 8],
     pub addrs: Vec<SocketAddr>,
+    // absent in adverts of older hosts
+    pub machine: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +115,12 @@ pub fn advertise(project: &Name, port: u16, key: &PeerKey, all_ifaces: bool) -> 
     );
     props.insert(TXT_PROTO.to_string(), PROTO.to_string());
     props.insert(TXT_FPR.to_string(), fpr);
+    if let Ok(m) = crate::config::machine_name(None) {
+        props.insert(
+            TXT_MACHINE.to_string(),
+            truncate(m.as_str(), LABEL_MAX).to_string(),
+        );
+    }
     let info = ServiceInfo::new(SERVICE, &instance, &host, (), port, props)
         .map_err(mdns_err)?
         .enable_addr_auto();
@@ -188,6 +198,10 @@ fn to_ad(r: &mdns_sd::ResolvedService) -> Option<HostAd> {
         LABEL_MAX + 17,
     ))
     .unwrap_or_else(|_| project.clone());
+    let machine = r
+        .get_property_val_str(TXT_MACHINE)
+        .and_then(|m| Name::new(truncate(m, LABEL_MAX)).ok())
+        .map(|n| n.as_str().to_owned());
     Some(HostAd {
         fullname,
         label,
@@ -195,6 +209,7 @@ fn to_ad(r: &mdns_sd::ResolvedService) -> Option<HostAd> {
         proto,
         fpr,
         addrs,
+        machine,
     })
 }
 

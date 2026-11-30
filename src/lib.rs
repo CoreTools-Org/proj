@@ -2,13 +2,20 @@
 
 pub mod bench;
 pub mod cli;
+pub mod cloud;
 pub mod config;
 #[cfg(unix)]
 pub mod ctl;
 pub mod delta;
 pub mod doctor;
+pub mod git;
+pub mod links;
 pub mod merge;
+pub mod output;
 pub mod proto;
+pub mod run;
+pub mod settings;
+pub mod skills;
 
 pub mod crypto {
     pub mod noise;

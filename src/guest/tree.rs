@@ -63,8 +63,7 @@ pub struct GNode {
     pub staging: Option<u32>,
     // errno of a commit that failed after its last handle closed, for the next flush, fsync or write; 0 when none
     pub werr: i32,
-    // a directory or link this guest made that the host has not answered yet: the pipe ticket of its mk (0 until
-    // the push returns). the guest is the truth for it meanwhile, so host removes and sweeps leave it alone
+    // pipe ticket of an unanswered mk (0 until the push returns); host removes and sweeps leave the entry alone
     pub unacked: Option<u64>,
     pub special: Special,
     pub children: Option<Children>,
@@ -240,9 +239,7 @@ pub struct GTree {
     // old kernel-visible location of a host rename until the injector replays it
     ghosts: FxHashMap<(NodeId, Name), NodeId>,
     moving: FxHashMap<NodeId, (NodeId, Name)>,
-    // a pending host rename that replaced an entry: readers see the new node under the target name at
-    // once, while the injector finds the kernel-known node it replaces (with its gen), so the replayed
-    // rename unlinks that one (IN_ATTRIB, IN_DELETE_SELF); keyed by the moving node
+    // keyed by the moving node; the injector finds the replaced kernel-known node so the replay unlinks it
     shadows: FxHashMap<NodeId, Option<(NodeId, u64)>>,
     snap: Option<Vec<NodeId>>,
     // commits the host acknowledged on the current link; a snapshot taken before them must not revert them
@@ -254,6 +251,8 @@ pub struct GTree {
     links: FxHashMap<NodeId, Vec<(NodeId, Name)>>,
     // moves with every node change, so a listing taken while it holds still is current
     stamp: u64,
+    // the host runs the git claim: it stamps .git entries writable, so they are told apart by path instead
+    git_claim: bool,
 }
 
 impl Default for GTree {
@@ -309,7 +308,25 @@ impl GTree {
             stack: Vec::new(),
             links: FxHashMap::default(),
             stamp: 0,
+            git_claim: false,
         }
+    }
+
+    pub fn set_git_claim(&mut self, on: bool) {
+        self.git_claim = on;
+    }
+
+    pub fn git_claim(&self) -> bool {
+        self.git_claim
+    }
+
+    // a synced entry named .git, or anywhere below one, keeps the git domain when the claim stamps it writable
+    fn place(&self, parent: NodeId, name: &str, domain: GDomain) -> GDomain {
+        let git = self.git_claim
+            && domain == GDomain::Synced
+            && (name.eq_ignore_ascii_case(".git")
+                || self.get(parent).is_some_and(|p| p.domain == GDomain::GitRo));
+        if git { GDomain::GitRo } else { domain }
     }
 
     pub fn stamp(&self) -> u64 {
@@ -599,6 +616,7 @@ impl GTree {
         {
             return DETACHED;
         }
+        let domain = self.place(parent, name.as_str(), domain);
         if let Some(old) = self.child(parent, name.as_str()) {
             let mut fx = std::mem::take(&mut self.deferred);
             self.detach_at(old, parent, name.as_str(), &mut fx);
@@ -644,6 +662,7 @@ impl GTree {
         meta: Meta,
         domain: GDomain,
     ) -> NodeId {
+        let domain = self.place(parent, name.as_str(), domain);
         if let Some(id) = self.child(parent, name.as_str())
             && !self.moving.contains_key(&id)
             && let Some(n) = self.get_mut(id)
@@ -1103,8 +1122,9 @@ impl GTree {
         if n.domain == GDomain::Local && n.is_dir() && meta.kind == Kind::Dir {
             // the host made the same directory: both sides' entries stay, and the guest's now-synced ones go up
             let path = self.rel_path(id);
+            let domain = self.place(parent, name, domain_of(&meta));
             let n = self.get_mut(id)?;
-            n.domain = domain_of(&meta);
+            n.domain = domain;
             n.meta = meta;
             if on {
                 fx.push(Effect::InvalInode(id));
@@ -1165,7 +1185,7 @@ impl GTree {
             && content
             && kind == Kind::File
             && n.domain == GDomain::GitRo
-            && meta.git_ro
+            && (meta.git_ro || self.git_claim)
             && (n.nlookup.load(Relaxed) > 0 || n.open.load(Relaxed) > 0)
             && !self.moving.contains_key(&id);
         if renew {
@@ -1192,8 +1212,9 @@ impl GTree {
             }
             return Some(nid);
         }
+        let domain = self.place(parent, name, domain_of(&meta));
         let n = self.get_mut(id)?;
-        n.domain = domain_of(&meta);
+        n.domain = domain;
         n.meta = meta;
         n.edited |= on && content;
         if was == Vis::PendingDelete {
@@ -1259,8 +1280,7 @@ impl GTree {
         }
     }
 
-    // a host subtree removal is deleted bottom-up like rm -r; a watch pins its inode, so only
-    // directories the kernel knows can have watchers that would see their entries go
+    // bottom-up like rm -r, so watchers on kernel-known directories see each entry go
     fn delete_known_kids(&mut self, dir: NodeId, fx: &mut Vec<Effect>) {
         let mut found: Vec<(NodeId, NodeId, Name, bool)> = Vec::new();
         let mut walk = vec![dir];
@@ -1528,8 +1548,7 @@ impl GTree {
         self.get_mut(id).map_or(0, |n| std::mem::take(&mut n.werr))
     }
 
-    // removes a refused entry with everything below it, bottom-up. returns the staging ids the writer must drop and
-    // how many nodes with an open handle got errno as a late write error
+    // returns the staging ids the writer must drop and how many open-handle nodes got errno as a late write error
     pub fn rollback(&mut self, id: NodeId, errno: i32, fx: &mut Vec<Effect>) -> (Vec<u32>, u32) {
         let mut order = Vec::new();
         let mut walk = vec![id];
@@ -1639,8 +1658,7 @@ impl GTree {
 
     fn sweep(&mut self, fx: &mut Vec<Effect>) {
         let ep = self.epoch;
-        // a file with a write in flight, or a directory or link whose mk is unanswered, may not be on the host yet;
-        // it and its directories stay until the host answers
+        // an in-flight write or unanswered mk may not be on the host yet, so it and its directories stay
         let mut keep = rustc_hash::FxHashSet::default();
         for (i, s) in self.slots.iter().enumerate() {
             let id = i as NodeId + 1;
@@ -1792,6 +1810,70 @@ mod tests {
         s.add_lookup(a);
         up(&mut s, "src/a.rs", file(4));
         assert_eq!(s.resolve(&rp("src/a.rs")), Some(a));
+    }
+
+    #[test]
+    fn in_claim_mode_entries_in_the_root_git_keep_the_git_domain_though_stamped_writable() {
+        let mut t = GTree::new();
+        t.set_git_claim(true);
+        up(&mut t, ".git", dir());
+        up(&mut t, ".git/refs", dir());
+        up(&mut t, ".git/refs/heads", dir());
+        up(&mut t, ".git/HEAD", file(1));
+        up(&mut t, "src", dir());
+        up(&mut t, "src/a.rs", file(1));
+        up(&mut t, "vendor", dir());
+        up(&mut t, "vendor/lib", dir());
+        up(&mut t, "vendor/lib/.git", file(1));
+        let dom = |t: &GTree, p: &str| t.get(t.resolve(&rp(p)).unwrap()).unwrap().domain;
+        for p in [
+            ".git",
+            ".git/refs",
+            ".git/refs/heads",
+            ".git/HEAD",
+            "vendor/lib/.git",
+        ] {
+            assert_eq!(dom(&t, p), GDomain::GitRo, "{p}");
+        }
+        for p in ["src", "src/a.rs", "vendor/lib"] {
+            assert_eq!(dom(&t, p), GDomain::Synced, "{p}");
+        }
+        // the same entries without the claim are plain synced ones
+        let mut plain = GTree::new();
+        up(&mut plain, ".git", dir());
+        up(&mut plain, ".git/HEAD", file(1));
+        assert_eq!(dom(&plain, ".git"), GDomain::Synced);
+        assert_eq!(dom(&plain, ".git/HEAD"), GDomain::Synced);
+    }
+
+    #[test]
+    fn in_claim_mode_a_replaced_git_file_still_gets_a_new_inode_and_a_nodes_own_insert_keeps_the_domain()
+     {
+        let mut t = GTree::new();
+        t.set_git_claim(true);
+        up(&mut t, ".git", dir());
+        up(&mut t, ".git/index", file(1));
+        up(&mut t, ".git/HEAD", file(1));
+        t.set_mounted(true);
+        let old = t.resolve(&rp(".git/index")).unwrap();
+        t.add_lookup(old);
+        up(&mut t, ".git/index", file(2));
+        let new = t.resolve(&rp(".git/index")).unwrap();
+        assert_ne!(new, old, "a held inode is replaced, not rewritten");
+        assert!(!t.get(old).unwrap().attached());
+        assert_eq!(t.get(new).unwrap().domain, GDomain::GitRo);
+        assert_eq!(t.get(new).unwrap().meta.size, 2);
+        let head = t.resolve(&rp(".git/HEAD")).unwrap();
+        up(&mut t, ".git/HEAD", file(3));
+        assert_eq!(t.resolve(&rp(".git/HEAD")), Some(head));
+        // a guest-made entry below .git lands in the git domain too
+        let gd = t.resolve(&rp(".git")).unwrap();
+        let made = t.insert(gd, nm("refs"), dir(), GDomain::Synced, Vis::Live);
+        assert_eq!(t.get(made).unwrap().domain, GDomain::GitRo);
+        let again = t.insert_dir(gd, nm("refs"), dir(), GDomain::Synced);
+        assert_eq!(again, made, "the same directory keeps its node");
+        let top = t.insert(ROOT, nm(".GIT"), dir(), GDomain::Synced, Vis::Live);
+        assert_eq!(t.get(top).unwrap().domain, GDomain::GitRo);
     }
 
     #[test]

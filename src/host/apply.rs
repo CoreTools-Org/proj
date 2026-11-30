@@ -62,8 +62,7 @@ pub(crate) struct Batch {
     pub(crate) rescan_all: bool,
 }
 
-// merges watcher bursts: 1 ms of quiet or 50 ms after the first event, one entry per path;
-// the first event after an idle spell is applied at once, since a lone edit has nothing to merge with
+// merges watcher bursts (1 ms quiet or 50 ms after the first event); the first event after idle applies at once
 #[derive(Default)]
 pub(crate) struct Coalescer {
     paths: FxHashMap<RelPath, u32>,
@@ -197,7 +196,7 @@ pub(crate) fn copy_subtree(
                 Class::Ignored | Class::Internal => continue,
             };
             let mut meta = e.meta;
-            meta.git_ro = domain == Domain::GitRo;
+            meta.git_ro = domain == Domain::GitRo && !rules.git_claim();
             out.extend(tree.observe(
                 &tc,
                 Observed::Present {
@@ -641,9 +640,28 @@ impl Applier {
         if !self.core.dirty.swap(false, Ordering::AcqRel) {
             return;
         }
+        let content = self.core.content.as_ref();
+        let _save = content.map(|c| super::lock(&c.save));
         let token = self.watcher.resume_token();
-        let snap = persist::snapshot_index(&self.core.tree(), token);
-        if persist::write_index(&self.index_path, &snap).is_err() {
+        let (snap, dirs) = {
+            let tree = self.core.tree();
+            let dirs = content.map(|c| {
+                c.promoted.store(false, Ordering::Release);
+                c.take_unsynced()
+            });
+            (persist::snapshot_index(&tree, token), dirs)
+        };
+        let synced = match (content, dirs) {
+            (Some(c), Some(dirs)) => c.sync_dirs(&self.core, dirs),
+            _ => Ok(()),
+        };
+        if synced
+            .and_then(|()| persist::write_index(&self.index_path, &snap))
+            .is_err()
+        {
+            if let Some(c) = content {
+                c.promoted.store(true, Ordering::Release);
+            }
             self.core.dirty.store(true, Ordering::Release);
         }
     }
@@ -675,8 +693,7 @@ impl Applier {
         if dirs.is_empty() {
             return;
         }
-        // armed before the walk, as at startup, so a write the walk has passed still raises an event;
-        // outside the locks, since the watcher's dir filter reads the rules
+        // armed before the walk so a write it has passed still raises an event; outside the locks, the dir filter reads the rules
         for d in &dirs {
             let _ = self.watcher.watch_dir(d);
         }
@@ -782,6 +799,7 @@ impl Applier {
                 match s {
                     Seen::Skip => {}
                     Seen::Raced => retry.push(p.path.clone()),
+                    Seen::Absent if tree.get(&p.path).is_some_and(Entry::is_unmaterialised) => {}
                     Seen::Absent => out.extend(tree.observe(&p.path, Observed::Absent)),
                     Seen::Present {
                         kind,
@@ -797,7 +815,7 @@ impl Applier {
                                 continue;
                             }
                         };
-                        let git_ro = domain == Domain::GitRo;
+                        let git_ro = domain == Domain::GitRo && !rules.git_claim();
                         let meta = match (kind, hash, link) {
                             (Kind::File, Some(h), _) => file_meta(&stat, h, git_ro),
                             (Kind::Symlink, _, Some(l)) => link_meta(&stat, l, git_ro),
@@ -925,25 +943,33 @@ impl Applier {
         self.exc_due = None;
         let pending: Vec<RelPath> = self.exc_pending.drain().collect();
         let mut dirs = Vec::new();
+        let untrusted = self.core.rules_r().untrusted_tree();
         for wt in pending {
-            let abs = if wt.is_root() {
-                self.core.root_path.clone()
-            } else {
-                self.core.root_path.join(wt.as_str())
+            let list = repo::tracked_exceptions(&self.core.root_path, &wt, untrusted);
+            // an untrusted tree lists every tracked path; only the ignored ones change what is synced
+            let key = |v: &[RelPath]| -> Vec<RelPath> {
+                let mut k: Vec<RelPath> = if untrusted {
+                    let r = self.core.rules_r();
+                    v.iter()
+                        .filter(|p| r.ignored_without_exceptions(p, false))
+                        .cloned()
+                        .collect()
+                } else {
+                    v.to_vec()
+                };
+                k.sort_unstable();
+                k
             };
-            let list = repo::tracked_ignored(&abs, &wt);
-            let mut sorted = list.clone();
-            sorted.sort_unstable();
+            let sorted = key(&list);
             // the first refresh compares against what registration already applied, not an empty cache
             let same = match self.exc.get(&wt) {
                 Some(v) => *v == sorted,
-                None => {
-                    let mut cur = self.core.rules_r().repo_exceptions(&wt);
-                    cur.sort_unstable();
-                    cur == sorted
-                }
+                None => key(&self.core.rules_r().repo_exceptions(&wt)) == sorted,
             };
             if same {
+                if untrusted {
+                    self.core.rules_w().set_repo_exceptions(&wt, list);
+                }
                 self.exc.insert(wt, sorted);
                 continue;
             }
@@ -996,7 +1022,7 @@ impl Applier {
             Class::GitRo => Domain::GitRo,
             Class::Ignored | Class::Internal => return false,
         };
-        let git_ro = domain == Domain::GitRo;
+        let git_ro = domain == Domain::GitRo && !rules.git_claim();
         let meta = match kind {
             Kind::File => match fe.meta.hash.filter(|_| sys::same_version(&fe.stat, &st)) {
                 Some(h) => file_meta(&st, h, git_ro),
@@ -1035,8 +1061,7 @@ impl Applier {
         true
     }
 
-    // the largest ignored top-level directories, which the watcher then skips entirely; returns the
-    // ones now synced, which no watch covers until a rescan arms one
+    // returns the dirs now synced, which no watch covers until a rescan arms one
     fn recompute_excludes(&mut self) -> Vec<RelPath> {
         let core = self.core.clone();
         let Ok(rfd) = sys::open_beneath(

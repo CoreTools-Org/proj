@@ -28,6 +28,29 @@ pub enum What {
     Notice(NoticeKind),
 }
 
+impl What {
+    // the verb a log shows for the change
+    pub fn word(self) -> &'static str {
+        match self {
+            What::Added => "added",
+            What::Modified => "modified",
+            What::Changed => "changed",
+            What::Removed => "removed",
+            What::Renamed => "renamed",
+            What::DirAdded => "mkdir",
+            What::DirRemoved => "rmdir",
+            What::Link => "link",
+            What::Burst(_) => "burst",
+            What::Notice(k) => crate::tui::view::notice_word(k),
+        }
+    }
+
+    // a change to one file's content, which has a size worth showing
+    pub fn is_file(self) -> bool {
+        matches!(self, What::Added | What::Modified | What::Changed)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum By {
     // host side: the watcher or the applier
@@ -526,6 +549,20 @@ mod tests {
         slot.set_source(Arc::new(Fixed));
         let s = slot.source().expect("source set");
         assert_eq!(s.sides(&ent("a", What::Added, 0)).label, "test");
+    }
+
+    #[test]
+    fn every_change_has_a_log_word_and_only_content_changes_count_as_files() {
+        assert_eq!(What::Modified.word(), "modified");
+        assert_eq!(What::DirAdded.word(), "mkdir");
+        assert_eq!(What::Burst(9).word(), "burst");
+        assert_eq!(What::Notice(NoticeKind::Refused).word(), "refused");
+        assert!(What::Added.is_file() && What::Changed.is_file());
+        assert!(
+            !What::Renamed.is_file()
+                && !What::DirRemoved.is_file()
+                && !What::Notice(NoticeKind::Merged).is_file()
+        );
     }
 
     #[test]

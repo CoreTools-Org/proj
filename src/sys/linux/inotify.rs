@@ -3,7 +3,7 @@ use crate::{
     proto::path::TMP_PREFIX,
     sys::{
         DirFilter, Echoes, ResumeToken, WatchEvent, Watcher, fs_unix::open_beneath,
-        linux::dir::subdirs, lock, strictly_under, wflag,
+        linux::dir::subdirs_current, lock, strictly_under, wflag,
     },
 };
 use ::inotify::{EventMask, Inotify, WatchDescriptor, WatchMask, Watches};
@@ -104,7 +104,7 @@ impl Table {
                     Err(e) => return Err(e),
                 };
             names.clear();
-            match subdirs(fd.as_fd(), &mut names) {
+            match subdirs_current(fd.as_fd(), &mut names) {
                 Ok(()) => {}
                 Err(e) if is_gone(&e) => continue,
                 Err(e) => return Err(e),

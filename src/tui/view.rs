@@ -8,15 +8,15 @@ use super::theme::{self, Depth, Rgb, Theme};
 use super::widgets::{
     self, BIG_ROWS, Fill, big_text, big_width, gradient, mid_trunc, put, put_right, str_width,
 };
-use super::{ConnState, PeerView, UiSnapshot};
-use crate::proto::{Notice, NoticeKind, hs::Role};
+use super::{ConnState, GitUi, PeerView, UiSnapshot};
+use crate::proto::{Notice, NoticeKind, RelPath, hs::Role};
 use ratatui::{
     Frame,
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear, Padding},
+    widgets::{Block, BorderType, Padding},
 };
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,16 @@ const QUIT_AGAIN: [(&str, &str); 1] = [("press q", "again to force quit")];
 
 pub fn is_hidden_char(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}')
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
 }
 
 // every peer-supplied string goes through here before it reaches the terminal
@@ -155,6 +164,11 @@ pub fn notice_word(k: NoticeKind) -> &'static str {
         NoticeKind::Discarded => "discarded",
         NoticeKind::Resynced => "resynced",
         NoticeKind::IgnoreChanged => "rules",
+        NoticeKind::GitClaimed => "git busy",
+        NoticeKind::GitHeld => "git held",
+        NoticeKind::GitReleased => "git free",
+        NoticeKind::GitMode => "git claim",
+        NoticeKind::GitRelease => "git release",
     }
 }
 
@@ -165,7 +179,10 @@ fn notice_rgb(k: NoticeKind) -> Rgb {
         NoticeKind::Merged => theme::VIOLET,
         NoticeKind::Promoted => theme::OK,
         NoticeKind::Resynced => theme::INFO,
-        NoticeKind::IgnoreChanged => theme::TEAL,
+        NoticeKind::IgnoreChanged => theme::ACCENT,
+        NoticeKind::GitClaimed => theme::WARN,
+        NoticeKind::GitHeld => theme::OK,
+        NoticeKind::GitReleased | NoticeKind::GitMode | NoticeKind::GitRelease => theme::INFO,
     }
 }
 
@@ -928,6 +945,111 @@ pub fn draw(f: &mut Frame, s: &UiSnapshot, vs: &ViewState) -> Hits {
     }
 }
 
+fn host_body_areas(body: Rect, s: &UiSnapshot) -> [Rect; 3] {
+    let room = body.height.saturating_sub(1);
+    let want = if s.peers.is_empty() {
+        4
+    } else {
+        s.peers.len() as u16 + 3
+    };
+    let guests_h = want.clamp(3, (room * 11 / 20).max(3));
+    Layout::vertical([
+        Constraint::Length(guests_h),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(body)
+}
+
+fn guest_body_areas(body: Rect, s: &UiSnapshot) -> [Rect; 2] {
+    let room = body.height;
+    let (main_h, act_min) = match phase(s) {
+        Phase::Pick => (room, 0),
+        Phase::Connect | Phase::Pair | Phase::Snapshot | Phase::Mount => (6.min(room), 3),
+        _ => (
+            live_height(s, body.width).min(room.saturating_sub(3).max(3)),
+            3,
+        ),
+    };
+    Layout::vertical([Constraint::Length(main_h), Constraint::Min(act_min)]).areas(body)
+}
+
+// the scene the body shows, for dissolves between scenes; the shell owns the size floor
+pub fn body_scene(s: &UiSnapshot, vs: &ViewState) -> Scene {
+    if vs.feed.diff.is_some() && feed_live(s, vs) {
+        return Scene::Diff;
+    }
+    match s.role {
+        Role::Host => match (vs.confirm_revoke, &s.pairing) {
+            (Some(id), _) => Scene::HostRevoke(id),
+            (None, Some(p)) => Scene::HostPair(p.peer),
+            (None, None) => Scene::Host,
+        },
+        Role::Guest if guest_prompt(s).is_some() => Scene::GuestPrompt,
+        Role::Guest => match phase(s) {
+            Phase::Pick => Scene::GuestPick,
+            Phase::Connect | Phase::Pair | Phase::Snapshot | Phase::Mount => Scene::GuestSetup,
+            Phase::Warm | Phase::Live | Phase::Offline => Scene::GuestLive,
+        },
+    }
+}
+
+// how many feed rows the activity panel shows in `body`
+pub fn body_feed_rows(s: &UiSnapshot, vs: &ViewState, body: Rect) -> usize {
+    let act = match s.role {
+        Role::Host => host_body_areas(body, s)[1],
+        Role::Guest => guest_body_areas(body, s)[1],
+    };
+    let inner = panel("Activity", &vs.theme).inner(act);
+    if inner.width == 0 || inner.height == 0 {
+        return 0;
+    }
+    activity_split(s, inner).rows
+}
+
+// the session screen without its header, key row or prompt cards: the shell draws those
+pub fn draw_body(f: &mut Frame, body: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits {
+    if vs.feed.diff.is_some() && feed_live(s, vs) {
+        return diff_body(f, body, vs);
+    }
+    match s.role {
+        Role::Host => host_body(f, host_body_areas(body, s), s, vs),
+        Role::Guest => guest_body(f, guest_body_areas(body, s), s, vs),
+    }
+}
+
+pub fn key_hints(s: &UiSnapshot, vs: &ViewState) -> Vec<(&'static str, &'static str)> {
+    if vs.feed.diff.is_some() && feed_live(s, vs) {
+        return diff_keys(vs);
+    }
+    match s.role {
+        Role::Host => host_keys(s, vs),
+        Role::Guest => guest_keys(s, vs),
+    }
+}
+
+// the pairing and revoke cards, drawn over whatever view is current
+pub fn draw_prompts(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
+    match s.role {
+        Role::Host => host_modal(f, area, s, vs),
+        Role::Guest => guest_modal(f, area, s, vs),
+    }
+}
+
+// whether a card is waiting for an answer
+pub fn prompt_open(s: &UiSnapshot, vs: &ViewState) -> bool {
+    match s.role {
+        Role::Host => vs.confirm_revoke.is_some() || s.pairing.is_some(),
+        Role::Guest => guest_prompt(s).is_some(),
+    }
+}
+
+// glyph, text and colour of the session badge for the app header
+pub fn badge_parts(s: &UiSnapshot, vs: &ViewState) -> (&'static str, String, Rgb) {
+    let b = badge(s, vs);
+    (b.glyph, b.text, b.rgb)
+}
+
 struct Badge {
     glyph: &'static str,
     text: String,
@@ -939,7 +1061,9 @@ fn breathing(base: Rgb, vs: &ViewState) -> Rgb {
     if vs.theme.depth == Depth::Ansi16 {
         return base;
     }
-    theme::FAINT.mix(base, 0.45 + 0.55 * vs.breath())
+    let t = &vs.theme;
+    t.tone_rgb(theme::FAINT)
+        .mix(t.tone_rgb(base), 0.45 + 0.55 * vs.breath())
 }
 
 fn host_badge(s: &UiSnapshot, vs: &ViewState) -> Badge {
@@ -954,7 +1078,7 @@ fn host_badge(s: &UiSnapshot, vs: &ViewState) -> Badge {
     } else if s.pairing.is_some() {
         ("●", "pairing request".into(), breathing(theme::WARN, vs))
     } else if n == 0 {
-        (vs.spin(), "waiting for guests".into(), theme::TEAL)
+        (vs.spin(), "waiting for guests".into(), theme::ACCENT)
     } else if s.peers.iter().any(|p| transitional(&p.state)) {
         (vs.spin(), format!("{live}/{n} live, syncing"), theme::INFO)
     } else {
@@ -970,7 +1094,7 @@ fn guest_badge(s: &UiSnapshot, vs: &ViewState) -> Badge {
         (vs.spin(), "unmounting".to_owned(), theme::WARN)
     } else {
         match phase(s) {
-            Phase::Pick if s.discovering => (vs.spin(), "scanning".into(), theme::TEAL),
+            Phase::Pick if s.discovering => (vs.spin(), "scanning".into(), theme::ACCENT),
             Phase::Pick => (vs.spin(), "starting".into(), theme::DIM),
             Phase::Connect => (vs.spin(), "connecting".into(), theme::INFO),
             Phase::Pair => ("●", "confirm the code".into(), breathing(theme::WARN, vs)),
@@ -1063,7 +1187,7 @@ fn header(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
         Role::Host => s.listen.map(|a| ("listen", a.to_string())),
         Role::Guest => {
             let host = s.peers.first().map(|p| clean(p.name.as_str(), NAME_COLS));
-            let addr = s.host_addr.map(|a| a.to_string());
+            let addr = s.host_addr.clone();
             match (host, addr) {
                 (Some(h), Some(a)) => Some(("host", format!("{h}  {a}"))),
                 (Some(h), None) => Some(("host", h)),
@@ -1117,19 +1241,12 @@ fn header_compact(buf: &mut Buffer, area: Rect, s: &UiSnapshot, vs: &ViewState) 
     draw_badge(buf, bx.max(x), area.y, right, &b, t);
 }
 
-fn panel<'a>(title: &'a str, t: &Theme) -> Block<'a> {
-    Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(t.border)
-        .title(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(title, t.bold),
-            Span::raw(" "),
-        ]))
-        .padding(Padding::horizontal(1))
+// takes the rows a bordered box did, so the row counts above hold
+fn panel<'a>(title: &'a str, t: &Theme) -> super::ds::Section<'a> {
+    super::ds::Section::new(Span::styled(title, t.bold), t).inset(1)
 }
 
-fn keys(buf: &mut Buffer, area: Rect, items: &[(&str, &str)], t: &Theme) {
+pub(crate) fn keys(buf: &mut Buffer, area: Rect, items: &[(&str, &str)], t: &Theme) {
     let right = area.right();
     let mut x = area.x + 1;
     for (i, (k, what)) in items.iter().enumerate() {
@@ -1171,7 +1288,9 @@ fn draw_chip(buf: &mut Buffer, x: u16, y: u16, right: u16, p: &PeerView, vs: &Vi
     let t = &vs.theme;
     let mut b = chip(&p.state, vs);
     let pulse = vs.pulse(p.id);
-    b.rgb = b.rgb.mix(theme::WHITE, pulse * 0.65);
+    b.rgb = t
+        .tone_rgb(b.rgb)
+        .mix(t.tone_rgb(theme::WHITE), pulse * 0.65);
     let x = draw_badge(buf, x, y, right, &b, t);
     if pulse > 0.05 && !t.mono() {
         let start = x.saturating_sub(badge_width(&b));
@@ -1187,19 +1306,23 @@ enum Col {
     Fpr,
     State,
     Rtt,
+    Via,
     In,
     Out,
     Traffic,
     Pending,
 }
 
-// the byte columns need a producer of per-peer counters; without one they would only ever read zero
-fn guest_cols(w: u16, bytes: bool) -> Vec<(Col, u16)> {
-    let mut cols = Vec::with_capacity(8);
+// byte columns need a per-peer counter producer, else they only read zero
+fn guest_cols(w: u16, bytes: bool, paths: bool) -> Vec<(Col, u16)> {
+    let mut cols = Vec::with_capacity(9);
     if w >= 100 {
         cols.push((Col::Fpr, 9));
     }
     cols.extend([(Col::State, 13), (Col::Rtt, 8)]);
+    if paths && w >= 48 {
+        cols.push((Col::Via, 8));
+    }
     if bytes && w >= 56 {
         cols.extend([(Col::In, 10), (Col::Out, 10)]);
     }
@@ -1219,11 +1342,21 @@ fn guest_cols(w: u16, bytes: bool) -> Vec<(Col, u16)> {
     cols
 }
 
+// the carrier a connection runs on, coloured by how good it is
+pub(crate) fn path_word(p: Option<&super::PeerPath>, t: &Theme) -> (&'static str, Style) {
+    match p.and_then(|p| p.via) {
+        Some(super::Via::Direct) => ("direct", t.ok),
+        Some(super::Via::Relay) => ("relay", t.info),
+        Some(super::Via::Cloud) => ("cloud", t.info),
+        None if p.is_some() => ("down", t.warn),
+        None => ("lan", t.dim),
+    }
+}
+
 fn guests(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     let t = &vs.theme;
     let count = format!(" {} ", s.peers.len());
-    let block =
-        panel("Guests", t).title_top(Line::from(Span::styled(count, t.dim)).right_aligned());
+    let block = panel("Guests", t).meta(Span::styled(count, t.dim));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let buf = f.buffer_mut();
@@ -1248,7 +1381,7 @@ fn guests(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
         return;
     }
     let bytes = s.io.iter().any(|p| p.tx > 0 || p.rx > 0);
-    let cols = guest_cols(inner.width, bytes);
+    let cols = guest_cols(inner.width, bytes, !s.paths.is_empty());
     let mut x = inner.x;
     for (c, w) in &cols {
         let label = match c {
@@ -1256,6 +1389,7 @@ fn guests(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
             Col::Fpr => "id",
             Col::State => "state",
             Col::Rtt => "rtt",
+            Col::Via => "path",
             Col::In => "in",
             Col::Out => "out",
             Col::Traffic => "traffic",
@@ -1301,6 +1435,10 @@ fn guests(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
                 Col::State => draw_chip(buf, x, y, end, p, vs),
                 Col::Rtt => {
                     put(buf, x, y, &fmt_rtt(p.rtt_us), end, t.text);
+                }
+                Col::Via => {
+                    let (word, style) = path_word(s.path_of(&p.fpr), t);
+                    put(buf, x, y, word, end, style);
                 }
                 Col::In => {
                     put(
@@ -1359,15 +1497,36 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 // one line of the activity panel, whether it came from the feed or from the snapshot's notices
-struct FeedRow {
-    id: u64,
-    ts: u64,
-    rgb: Rgb,
-    word: &'static str,
-    path: String,
-    who: Option<String>,
+pub(crate) struct FeedRow {
+    pub(crate) id: u64,
+    pub(crate) ts: u64,
+    pub(crate) rgb: Rgb,
+    pub(crate) word: &'static str,
+    pub(crate) path: String,
+    pub(crate) who: Option<String>,
     // a diff may be offered for this row
-    mark: Option<bool>,
+    pub(crate) mark: Option<bool>,
+}
+
+fn root_or_clean(p: &RelPath) -> String {
+    if p.is_root() {
+        "/".to_owned()
+    } else {
+        clean_path(p.as_str())
+    }
+}
+
+// a git claim notice carries the holder's name where other notices carry a path
+fn notice_path(k: NoticeKind, p: &RelPath) -> String {
+    match k {
+        NoticeKind::GitClaimed if p.is_root() => ".git is held by another session".to_owned(),
+        NoticeKind::GitClaimed => format!(".git is held by {}", clean_path(p.as_str())),
+        NoticeKind::GitHeld => ".git claim held by this session".to_owned(),
+        NoticeKind::GitReleased => ".git claim is free".to_owned(),
+        NoticeKind::GitMode => ".git is writable through a claim".to_owned(),
+        NoticeKind::GitRelease => ".git claim release requested".to_owned(),
+        _ => root_or_clean(p),
+    }
 }
 
 fn notice_row(ts: u64, n: &Notice) -> FeedRow {
@@ -1376,34 +1535,29 @@ fn notice_row(ts: u64, n: &Notice) -> FeedRow {
         ts,
         rgb: notice_rgb(n.kind),
         word: notice_word(n.kind),
-        path: if n.path.is_root() {
-            "/".to_owned()
-        } else {
-            clean_path(n.path.as_str())
-        },
+        path: notice_path(n.kind, &n.path),
         who: None,
         mark: None,
     }
 }
 
-fn entry_row(e: &Entry) -> FeedRow {
+pub(crate) fn entry_row(e: &Entry) -> FeedRow {
     let (word, rgb) = match e.what {
         What::Added => ("added", theme::OK),
         What::Modified if e.merged => ("merged", theme::VIOLET),
         What::Modified => ("modified", theme::INFO),
         What::Changed => ("changed", theme::INFO),
         What::Removed => ("removed", theme::ERR),
-        What::Renamed => ("renamed", theme::TEAL),
+        What::Renamed => ("renamed", theme::ACCENT),
         What::DirAdded => ("dir added", theme::OK),
         What::DirRemoved => ("dir gone", theme::WARN),
         What::Link => ("link", theme::DIM),
         What::Burst(_) => ("burst", theme::WARN),
         What::Notice(k) => (notice_word(k), notice_rgb(k)),
     };
-    let here = if e.path.is_root() {
-        "/".to_owned()
-    } else {
-        clean_path(e.path.as_str())
+    let here = match e.what {
+        What::Notice(k) => notice_path(k, &e.path),
+        _ => root_or_clean(&e.path),
     };
     let path = match (e.what, &e.from) {
         (What::Burst(n), _) => format!("{} changes not listed", fmt_count(u64::from(n))),
@@ -1444,12 +1598,11 @@ fn draw_row(buf: &mut Buffer, inner: Rect, y: u16, row: &FeedRow, selected: bool
     let age = fresh(row.ts, vs.now_ms)
         .then(|| vs.now_ms.saturating_sub(row.ts) as f32 / NOTICE_FADE_MS as f32);
     let glow = age.map_or(0.0, |p| 1.0 - anim::ease_out(p));
-    let kind_style = t.fg(row.rgb.mix(theme::WHITE, glow * 0.6));
+    let base = t.tone_rgb(row.rgb);
+    let (white, text) = (t.tone_rgb(theme::WHITE), t.tone_rgb(theme::TEXT));
+    let kind_style = t.fg(base.mix(white, glow * 0.6));
     let path_style = match age {
-        Some(p) => t.fg(row
-            .rgb
-            .mix(theme::WHITE, 0.5)
-            .mix(theme::TEXT, anim::ease_out(p))),
+        Some(p) => t.fg(base.mix(white, 0.5).mix(text, anim::ease_out(p))),
         None => t.text,
     };
     let x = put(buf, inner.x, y, &fmt_utc(row.ts), r, t.faint);
@@ -1527,9 +1680,9 @@ fn activity_tail(vs: &ViewState, live: bool) -> Line<'static> {
 
 fn activity(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState, live: bool) -> Hits {
     let t = &vs.theme;
-    let mut block = panel("Activity", t).title_top(activity_tail(vs, live));
+    let mut block = panel("Activity", t).meta(activity_tail(vs, live));
     if live && feed_focused(s, vs) {
-        block = block.border_style(t.accent);
+        block = block.focus(t.accent);
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -1673,53 +1826,7 @@ fn counters(buf: &mut Buffer, area: Rect, s: &UiSnapshot, vs: &ViewState) {
 }
 
 fn card(f: &mut Frame, area: Rect, w: u16, h: u16, title: &str, vs: &ViewState) -> Rect {
-    let t = &vs.theme;
-    let w = w.min(area.width);
-    let h = h.min(area.height);
-    let rect = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height - h) / 2,
-        w,
-        h,
-    );
-    f.render_widget(Clear, rect);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(t.accent)
-        .title(
-            Line::from(vec![
-                Span::raw(" "),
-                Span::styled(title, t.bold),
-                Span::raw(" "),
-            ])
-            .centered(),
-        )
-        .padding(Padding::horizontal(2));
-    let inner = block.inner(rect);
-    f.render_widget(block, rect);
-    if !t.mono() {
-        let buf = f.buffer_mut();
-        let span = f32::from(rect.width.max(2) - 1);
-        for y in rect.top()..rect.bottom() {
-            for x in rect.left()..rect.right() {
-                let edge = y == rect.top()
-                    || y + 1 == rect.bottom()
-                    || x == rect.left()
-                    || x + 1 == rect.right();
-                let cell = &mut buf[(x, y)];
-                if edge
-                    && cell.modifier.is_empty()
-                    && cell
-                        .symbol()
-                        .chars()
-                        .all(|c| ('\u{2500}'..='\u{257f}').contains(&c))
-                {
-                    cell.fg = t.color(Theme::grad_rgb(f32::from(x - rect.x) / span));
-                }
-            }
-        }
-    }
-    inner
+    super::widgets::card(f, area, w, h, title, &vs.theme)
 }
 
 fn centre(buf: &mut Buffer, area: Rect, y: u16, s: &str, style: Style) {
@@ -1909,12 +2016,22 @@ fn draw_host(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits 
     } else {
         header(f, head, s, vs);
     }
+    let hits = host_body(f, [gs, act, count], s, vs);
+    keys(f.buffer_mut(), key, &host_keys(s, vs), &vs.theme);
+    host_modal(f, area, s, vs);
+    hits
+}
+
+fn host_body(f: &mut Frame, [gs, act, count]: [Rect; 3], s: &UiSnapshot, vs: &ViewState) -> Hits {
     guests(f, gs, s, vs);
-    let live = feed_live(s, vs);
-    let hits = activity(f, act, s, vs, live);
+    let hits = activity(f, act, s, vs, feed_live(s, vs));
     counters(f.buffer_mut(), count, s, vs);
-    let t = &vs.theme;
-    let items: Vec<(&str, &str)> = if vs.quitting {
+    hits
+}
+
+fn host_keys(s: &UiSnapshot, vs: &ViewState) -> Vec<(&'static str, &'static str)> {
+    let live = feed_live(s, vs);
+    if vs.quitting {
         QUIT_AGAIN.to_vec()
     } else if vs.confirm_revoke.is_some() {
         vec![("y", "revoke"), ("any key", "cancel")]
@@ -1939,8 +2056,10 @@ fn draw_host(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits 
         ]
     } else {
         vec![("q", "quit"), ("↑↓", "select"), ("x", "revoke guest")]
-    };
-    keys(f.buffer_mut(), key, &items, t);
+    }
+}
+
+fn host_modal(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     if let Some(id) = vs.confirm_revoke {
         revoke_card(f, area, s, id, vs);
     } else if let Some(p) = &s.pairing {
@@ -1954,7 +2073,6 @@ fn draw_host(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits 
         };
         pairing_card(f, area, &pr, vs);
     }
-    hits
 }
 
 fn hosts(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
@@ -1968,7 +2086,7 @@ fn hosts(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
         let b = Badge {
             glyph: vs.spin(),
             text: "scanning".into(),
-            rgb: theme::TEAL,
+            rgb: theme::ACCENT,
         };
         let bx = right.saturating_sub(badge_width(&b) + 2);
         put(buf, bx, area.y, " ", right, Style::new());
@@ -1994,7 +2112,9 @@ fn hosts(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
         let mut b = [0u8; 4];
         for (i, c) in msg.chars().enumerate() {
             let d = ((i as f32 / n) - (sweep_at.fract() * 1.4 - 0.2)).abs();
-            let rgb = theme::DIM.mix(Theme::grad_rgb(i as f32 / n), 1.0 - (d * 4.0).min(1.0));
+            let rgb = t
+                .tone_rgb(theme::DIM)
+                .mix(t.grad_at(i as f32 / n), 1.0 - (d * 4.0).min(1.0));
             x = put(buf, x, mid, c.encode_utf8(&mut b), r, t.fg(rgb));
         }
         if inner.height > 2 {
@@ -2156,9 +2276,7 @@ fn setup(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     if inner.height < 4 {
         return;
     }
-    let addr = s
-        .host_addr
-        .map_or_else(|| "the host".to_owned(), |a| a.to_string());
+    let addr = s.host_addr.clone().unwrap_or_else(|| "the host".to_owned());
     let detail = match ph {
         Phase::Pick | Phase::Connect => format!("connecting to {addr}"),
         Phase::Pair => "confirm the pairing code".into(),
@@ -2192,9 +2310,11 @@ enum Row {
     Banner,
     Link,
     Cache,
+    Ram,
     Store,
     Fetch,
     Edits,
+    Git,
     Files,
     Data,
     Warm,
@@ -2220,13 +2340,15 @@ fn row_rank(r: Row) -> u8 {
         Row::Banner => 0,
         Row::Skew => 1,
         Row::Link => 2,
-        Row::Files => 3,
-        Row::Data => 4,
-        Row::Edits => 5,
-        Row::Warm => 6,
-        Row::Cache => 7,
-        Row::Fetch => 8,
-        Row::Store => 9,
+        Row::Git => 3,
+        Row::Files => 4,
+        Row::Data => 5,
+        Row::Edits => 6,
+        Row::Warm => 7,
+        Row::Cache => 8,
+        Row::Fetch => 9,
+        Row::Store => 10,
+        Row::Ram => 11,
     }
 }
 
@@ -2276,6 +2398,16 @@ fn live_rows(s: &UiSnapshot) -> Vec<Row> {
     ]);
     if phase(s) == Phase::Warm {
         rows.insert(rows.len() - 3, Row::Warm);
+    }
+    if s.guest.ram_cap > 0
+        && let Some(at) = rows.iter().position(|r| *r == Row::Store)
+    {
+        rows.insert(at, Row::Ram);
+    }
+    if s.git != GitUi::Off
+        && let Some(at) = rows.iter().position(|r| *r == Row::Files)
+    {
+        rows.insert(at, Row::Git);
     }
     if s.stats.skew_ms.unsigned_abs() >= 1000 {
         rows.push(Row::Skew);
@@ -2356,6 +2488,18 @@ fn live_row(buf: &mut Buffer, area: Rect, row: Row, s: &UiSnapshot, vs: &ViewSta
                 t.dim,
             );
         }
+        Row::Ram => {
+            let x = label(buf, "ram");
+            let total = g.ram_hits + g.ram_misses;
+            let rate = if total == 0 {
+                "no reads yet".to_owned()
+            } else {
+                format!("{:.0}% hits", g.ram_hits as f64 * 100.0 / total as f64)
+            };
+            let x = put(buf, x, y, &rate, r, t.text);
+            let held = format!("   {} of {}", fmt_bytes(g.ram_bytes), fmt_bytes(g.ram_cap));
+            put(buf, x, y, &held, r, t.dim);
+        }
         Row::Store => {
             let x = label(buf, "store");
             let used = ratio(st.cached_bytes, st.cache_cap);
@@ -2399,6 +2543,22 @@ fn live_row(buf: &mut Buffer, area: Rect, row: Row, s: &UiSnapshot, vs: &ViewSta
                 ("refused", refused, if refused > 0 { t.err } else { t.text }),
             ] {
                 x = stat(buf, x, y, r, (k, &fmt_count(v), style), t);
+            }
+        }
+        Row::Git => {
+            let x = label(buf, "git");
+            match &s.git {
+                GitUi::Held => {
+                    let x = put(buf, x, y, "claim held by this session", r, t.accent);
+                    put(buf, x, y, "   g releases it", r, t.dim);
+                }
+                GitUi::Busy(who) => {
+                    let who = clean(who, NAME_COLS);
+                    put(buf, x, y, &format!("claim held by {who}"), r, t.warn);
+                }
+                GitUi::Free | GitUi::Off => {
+                    put(buf, x, y, "claim free", r, t.dim);
+                }
             }
         }
         Row::Files => {
@@ -2521,29 +2681,37 @@ pub fn live_height(s: &UiSnapshot, width: u16) -> u16 {
 
 fn draw_guest(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits {
     let [head, main, act, key] = guest_areas(area, s);
-    let ph = phase(s);
     if area.height < COMPACT_H {
         header_compact(f.buffer_mut(), head, s, vs);
     } else {
         header(f, head, s, vs);
     }
-    match ph {
+    let hits = guest_body(f, [main, act], s, vs);
+    keys(f.buffer_mut(), key, &guest_keys(s, vs), &vs.theme);
+    guest_modal(f, area, s, vs);
+    hits
+}
+
+fn guest_body(f: &mut Frame, [main, act]: [Rect; 2], s: &UiSnapshot, vs: &ViewState) -> Hits {
+    match phase(s) {
         Phase::Pick => hosts(f, main, s, vs),
         Phase::Connect | Phase::Pair | Phase::Snapshot | Phase::Mount => setup(f, main, s, vs),
         _ => live(f, main, s, vs),
     }
-    let interactive = feed_live(s, vs);
-    let mut hits = Hits::default();
     if act.height > 0 {
-        hits = activity(f, act, s, vs, interactive);
+        return activity(f, act, s, vs, feed_live(s, vs));
     }
-    let t = &vs.theme;
+    Hits::default()
+}
+
+fn guest_keys(s: &UiSnapshot, vs: &ViewState) -> Vec<(&'static str, &'static str)> {
+    let interactive = feed_live(s, vs);
     let prompt = guest_prompt(s);
-    let items: Vec<(&str, &str)> = if vs.quitting {
+    let mut items: Vec<(&'static str, &'static str)> = if vs.quitting {
         QUIT_AGAIN.to_vec()
     } else if prompt.is_some() {
         vec![("y", "codes match"), ("n", "they differ"), ("q", "quit")]
-    } else if ph == Phase::Pick {
+    } else if phase(s) == Phase::Pick {
         vec![("↑↓", "select"), ("enter", "join"), ("q", "quit")]
     } else if interactive {
         vec![
@@ -2556,8 +2724,14 @@ fn draw_guest(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits
     } else {
         vec![("q", "unmount, wipe and quit")]
     };
-    keys(f.buffer_mut(), key, &items, t);
-    if let Some((name, sas)) = &prompt {
+    if s.git == GitUi::Held && !vs.quitting && prompt.is_none() {
+        items.insert(0, ("g", "release git claim"));
+    }
+    items
+}
+
+fn guest_modal(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
+    if let Some((name, sas)) = &guest_prompt(s) {
         let pr = Pairing {
             who: "host",
             name,
@@ -2572,7 +2746,6 @@ fn draw_guest(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits
         };
         pairing_card(f, area, &pr, vs);
     }
-    hits
 }
 
 fn short_hash(h: Option<&[u8; 32]>) -> String {
@@ -2645,7 +2818,6 @@ fn diff_title(path: &str, v: Option<&DiffView>, width: u16, t: &Theme) -> Line<'
 }
 
 fn draw_diff(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits {
-    let t = &vs.theme;
     let head_h = if area.height < COMPACT_H { 1 } else { 4 };
     let [head, body, key] = Layout::vertical([
         Constraint::Length(head_h),
@@ -2658,6 +2830,26 @@ fn draw_diff(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits 
     } else {
         header(f, head, s, vs);
     }
+    let hits = diff_body(f, body, vs);
+    keys(f.buffer_mut(), key, &diff_keys(vs), &vs.theme);
+    hits
+}
+
+fn diff_keys(vs: &ViewState) -> Vec<(&'static str, &'static str)> {
+    if vs.quitting {
+        QUIT_AGAIN.to_vec()
+    } else {
+        vec![
+            ("esc", "close"),
+            ("↑↓ pgup pgdn", "scroll"),
+            ("q", "quit"),
+            ("shift-drag", "to select text"),
+        ]
+    }
+}
+
+fn diff_body(f: &mut Frame, body: Rect, vs: &ViewState) -> Hits {
+    let t = &vs.theme;
     let mut hits = Hits::default();
     let Some(d) = &vs.feed.diff else {
         return hits;
@@ -2671,11 +2863,7 @@ fn draw_diff(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits 
     } else {
         clean_path(d.entry.path.as_str())
     };
-    let mut block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(t.border)
-        .title(diff_title(&path, ready, body.width, t))
-        .padding(Padding::horizontal(1));
+    let mut block = super::ds::Section::new(diff_title(&path, ready, body.width, t), t).inset(1);
     let inner = block.inner(body);
     if let Some(v) = ready.filter(|v| v.unavailable.is_none() && diff_total(v) > 0) {
         let total = diff_total(v);
@@ -2683,13 +2871,7 @@ fn draw_diff(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits 
             .scroll
             .min(total.saturating_sub(usize::from(inner.height)));
         let last = (top + usize::from(inner.height)).min(total);
-        block = block.title_top(
-            Line::from(Span::styled(
-                format!(" {}-{last}/{total} ", top + 1),
-                t.faint,
-            ))
-            .right_aligned(),
-        );
+        block = block.meta(Span::styled(format!("{}-{last}/{total}", top + 1), t.faint));
     }
     f.render_widget(block, body);
     if inner.width > 0 && inner.height > 0 {
@@ -2710,21 +2892,10 @@ fn draw_diff(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits 
             Some(v) => diff_lines(buf, inner, d, v, t),
         }
     }
-    let items: Vec<(&str, &str)> = if vs.quitting {
-        QUIT_AGAIN.to_vec()
-    } else {
-        vec![
-            ("esc", "close"),
-            ("↑↓ pgup pgdn", "scroll"),
-            ("q", "quit"),
-            ("shift-drag", "to select text"),
-        ]
-    };
-    keys(f.buffer_mut(), key, &items, t);
     hits
 }
 
-fn draw_tiny(buf: &mut Buffer, area: Rect, s: &UiSnapshot, vs: &ViewState) {
+pub(crate) fn draw_tiny(buf: &mut Buffer, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     let t = &vs.theme;
     let r = area.right();
     let mut y = area.y;
@@ -2753,6 +2924,7 @@ fn draw_tiny(buf: &mut Buffer, area: Rect, s: &UiSnapshot, vs: &ViewState) {
         (_, _, Some(_)) => "y revoke, any key cancels",
         (Role::Host, Some(_), _) => "a accept  r reject",
         (Role::Guest, Some(_), _) => "y match  n differ",
+        (Role::Guest, None, None) if s.git == GitUi::Held => "g release git  q quit",
         _ => "q quit",
     };
     line(buf, &|buf, y| {
@@ -2778,6 +2950,30 @@ mod tests {
     }
 
     #[test]
+    fn arabic_marks_line_separators_and_tag_characters_are_hidden() {
+        for c in [
+            '\u{061c}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{e0000}',
+            '\u{e0001}',
+            '\u{e0041}',
+            '\u{e007f}',
+        ] {
+            assert!(is_hidden_char(c), "{:x}", c as u32);
+        }
+        assert_eq!(
+            clean("a\u{061c}b\u{2028}c\u{2029}d\u{e0041}\u{e007f}e", 50),
+            "abcde"
+        );
+        assert!(
+            !is_hidden_char('\u{0627}')
+                && !is_hidden_char('\u{e0080}')
+                && !is_hidden_char('\u{2027}')
+        );
+    }
+
+    #[test]
     fn formatting_helpers() {
         assert_eq!(fmt_count(1_234_567), "1,234,567");
         assert_eq!(fmt_count(12), "12");
@@ -2786,6 +2982,21 @@ mod tests {
         assert_eq!(fmt_rtt(1500), "1.5 ms");
         assert_eq!(fmt_rtt(25_000), "25 ms");
         assert_eq!(fmt_utc(3_723_000), "01:02:03");
+    }
+
+    #[test]
+    fn a_git_claim_notice_names_its_holder_without_terminal_escapes() {
+        let held = |p: RelPath| Notice {
+            kind: NoticeKind::GitClaimed,
+            path: p,
+        };
+        let row = notice_row(1, &held(RelPath::new("alice").unwrap()));
+        assert_eq!(row.word, "git busy");
+        assert_eq!(row.path, ".git is held by alice");
+        let anon = notice_row(1, &held(RelPath::root()));
+        assert_eq!(anon.path, ".git is held by another session");
+        let plain = notice_row(1, &notice("src/a.rs"));
+        assert_eq!(plain.path, "src/a.rs");
     }
 
     const EVIL: &str = "vm\x1b[31m\u{202e}\x07";
@@ -3250,6 +3461,27 @@ mod tests {
     }
 
     #[test]
+    fn the_ram_row_shows_only_when_the_tier_is_on_and_reports_its_hit_rate() {
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let mut s = live_guest();
+        assert!(!live_rows(&s).contains(&Row::Ram));
+        s.guest.ram_cap = 8 << 30;
+        assert!(live_rows(&s).contains(&Row::Ram));
+        let t = text(&render(&s, &mut vs, 90, 40));
+        let ram_line = |t: &str| t.lines().find(|l| l.contains(" ram ")).map(str::to_owned);
+        assert!(
+            ram_line(&t).is_some_and(|l| l.contains("no reads yet")),
+            "{t}"
+        );
+        s.guest.ram_hits = 75;
+        s.guest.ram_misses = 25;
+        s.guest.ram_bytes = 3 << 20;
+        let t = text(&render(&s, &mut vs, 90, 40));
+        let l = ram_line(&t).unwrap_or_default();
+        assert!(l.contains("75% hits") && l.contains("of 8"), "{t}");
+    }
+
+    #[test]
     fn small_session_panels_keep_the_critical_rows_and_count_the_rest() {
         let s = snaps().pop().unwrap();
         let mut vs = ViewState::new(Depth::True, Instant::now());
@@ -3262,6 +3494,29 @@ mod tests {
             wide.contains("clock skew") && !wide.contains("more"),
             "{wide}"
         );
+    }
+
+    #[test]
+    fn the_git_claim_row_shows_held_busy_and_free_and_is_absent_without_a_claim() {
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let mut s = live_guest();
+        let t = text(&render(&s, &mut vs, 120, 40));
+        assert!(
+            !t.contains("claim held") && !t.contains("claim free"),
+            "{t}"
+        );
+        assert!(!live_rows(&s).contains(&Row::Git));
+        s.git = GitUi::Held;
+        let t = text(&render(&s, &mut vs, 120, 40));
+        assert!(t.contains("claim held by this session"), "{t}");
+        assert!(t.contains("release git claim"), "{t}");
+        s.git = GitUi::Busy("bob".into());
+        let t = text(&render(&s, &mut vs, 120, 40));
+        assert!(t.contains("claim held by bob"), "{t}");
+        assert!(!t.contains("release git claim"), "{t}");
+        s.git = GitUi::Free;
+        let t = text(&render(&s, &mut vs, 120, 40));
+        assert!(t.contains("claim free"), "{t}");
     }
 
     #[test]
@@ -3524,8 +3779,48 @@ mod tests {
             without.contains("queue") && without.contains("rtt"),
             "{without}"
         );
-        let cols: Vec<Col> = guest_cols(100, false).iter().map(|(c, _)| *c).collect();
+        let cols: Vec<Col> = guest_cols(100, false, false)
+            .iter()
+            .map(|(c, _)| *c)
+            .collect();
         assert!(cols == [Col::Name, Col::Fpr, Col::State, Col::Rtt, Col::Pending]);
+        let cols: Vec<Col> = guest_cols(100, false, true)
+            .iter()
+            .map(|(c, _)| *c)
+            .collect();
+        assert!(
+            cols == [
+                Col::Name,
+                Col::Fpr,
+                Col::State,
+                Col::Rtt,
+                Col::Via,
+                Col::Pending
+            ],
+            "a cloud session shows its path"
+        );
+    }
+
+    #[test]
+    fn cloud_guests_show_the_carrier_they_run_on() {
+        let mut s = snaps()[1].clone();
+        let fpr = s.peers[0].fpr;
+        s.paths.push(crate::tui::PeerPath {
+            id: 1,
+            peer: Some(fpr),
+            via: Some(crate::tui::Via::Direct),
+            rtt_us: 900,
+            relay_up: true,
+            direct_up: true,
+            upgradable: true,
+            since_ms: 0,
+        });
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let t = text(&render(&s, &mut vs, 100, 30));
+        assert!(t.contains("path") && t.contains("direct"), "{t}");
+        s.paths[0].via = None;
+        let t = text(&render(&s, &mut vs, 100, 30));
+        assert!(t.contains("down"), "{t}");
     }
 
     #[test]

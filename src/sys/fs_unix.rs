@@ -208,16 +208,12 @@ pub fn exchange_checked(
     dir: BorrowedFd<'_>,
     tmp: &str,
     dest: &str,
-    old: BorrowedFd<'_>,
+    _old: BorrowedFd<'_>,
     k1: &StatKey,
 ) -> io::Result<Swap> {
     exchange(dir, tmp, dest)?;
-    let ok = match (stat_key(old), stat_key_at(dir, tmp)) {
-        (Ok(now), Ok(moved)) => {
-            same_version(&now, k1) && moved.dev == now.dev && moved.ino == now.ino
-        }
-        _ => false,
-    };
+    // the caller's fd pins the expected inode; the displaced name gives its identity and version together
+    let ok = stat_key_at(dir, tmp).is_ok_and(|moved| same_version(&moved, k1));
     if ok {
         // a leftover tmp name is swept at host start, the commit itself is already in place
         let _ = rustix::fs::unlinkat(dir, tmp, AtFlags::empty());
@@ -433,7 +429,7 @@ pub fn clone_at(
         use std::os::fd::AsRawFd;
         let s = CString::new(src).map_err(|_| invalid("nul in name"))?;
         let d = CString::new(dst).map_err(|_| invalid("nul in name"))?;
-        // SAFETY: both names are valid nul-terminated strings and both fds are open for the call.
+        // safety: both names are valid nul-terminated strings and both fds are open for the call.
         let r = unsafe {
             libc::clonefileat(
                 src_dir.as_raw_fd(),
@@ -482,7 +478,7 @@ pub fn clone_fd_at(src: BorrowedFd<'_>, dst_dir: BorrowedFd<'_>, dst: &str) -> i
     use std::os::fd::AsRawFd;
     check_component(dst)?;
     let d = CString::new(dst).map_err(|_| invalid("nul in name"))?;
-    // SAFETY: the name is a valid nul-terminated string and both fds are open for the call.
+    // safety: the name is a valid nul-terminated string and both fds are open for the call.
     let r = unsafe { libc::fclonefileat(src.as_raw_fd(), dst_dir.as_raw_fd(), d.as_ptr(), 0) };
     if r == 0 {
         Ok(())
@@ -513,7 +509,7 @@ pub fn extend_allocated(fd: BorrowedFd<'_>, offset: u64, len: u64) -> io::Result
         fst_length: end - cur,
         fst_bytesalloc: 0,
     };
-    // SAFETY: store is a valid fstore_t for the call and fd is open.
+    // safety: store is a valid fstore_t for the call and fd is open.
     let r = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_PREALLOCATE, &raw mut store) };
     if r == -1 {
         return Err(io::Error::last_os_error());
@@ -528,7 +524,7 @@ pub fn mknod_at(dir: BorrowedFd<'_>, name: &str, mode: u32) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     check_component(name)?;
     let n = CString::new(name).map_err(|_| invalid("nul in name"))?;
-    // SAFETY: the name is a valid nul-terminated string and dir is open for the call.
+    // safety: the name is a valid nul-terminated string and dir is open for the call.
     let r = unsafe { libc::mknodat(dir.as_raw_fd(), n.as_ptr(), mode as libc::mode_t, 0) };
     if r == 0 {
         Ok(())
@@ -540,7 +536,7 @@ pub fn mknod_at(dir: BorrowedFd<'_>, name: &str, mode: u32) -> io::Result<()> {
 // lowers the calling thread alone; the rest of the process keeps its priority
 #[cfg(target_os = "macos")]
 pub fn lower_thread_priority() {
-    // SAFETY: the call only changes the scheduling class of the calling thread.
+    // safety: the call only changes the scheduling class of the calling thread.
     let _ = unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
 }
 
@@ -555,7 +551,7 @@ pub fn lower_thread_priority() {
     let tid = rustix::thread::gettid();
     let _ = rustix::process::setpriority_process(Some(tid), NICE);
     let prio = (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | IOPRIO_LOWEST;
-    // SAFETY: ioprio_set takes three plain integers and only changes the io priority of the thread named by tid.
+    // safety: ioprio_set takes three plain integers and only changes the io priority of the thread named by tid.
     let _ = unsafe {
         libc::syscall(
             libc::SYS_ioprio_set,
@@ -597,7 +593,7 @@ pub fn peer_uid(fd: BorrowedFd<'_>) -> io::Result<u32> {
             gid: 0,
         };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: cred and len are valid for writes and len holds the exact size of cred.
+        // safety: cred and len are valid for writes and len holds the exact size of cred.
         let r = unsafe {
             libc::getsockopt(
                 fd.as_raw_fd(),
@@ -621,7 +617,7 @@ pub fn peer_uid(fd: BorrowedFd<'_>) -> io::Result<u32> {
     #[cfg(not(target_os = "linux"))]
     {
         let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
-        // SAFETY: uid and gid are valid for writes for the duration of the call.
+        // safety: uid and gid are valid for writes for the duration of the call.
         let r = unsafe { libc::getpeereid(fd.as_raw_fd(), &mut uid, &mut gid) };
         if r != 0 {
             return Err(io::Error::last_os_error());
@@ -774,6 +770,39 @@ mod tests {
             b"new plus a host write"
         );
         assert!(!t.0.join("tmp2").exists());
+    }
+
+    #[test]
+    fn exchange_checked_rolls_back_when_the_destination_inode_changed() {
+        use std::fs::FileTimes;
+
+        let t = tmp("cas-replaced");
+        let d = open_dir(&t.0);
+        let dest = t.0.join("dest");
+        let replacement = t.0.join("replacement");
+        fs::write(&dest, b"old").unwrap();
+        fs::write(&replacement, b"new").unwrap();
+        fs::write(t.0.join("tmp"), b"guest").unwrap();
+
+        let old = fs::File::open(&dest).unwrap();
+        let k1 = stat_key(old.as_fd()).unwrap();
+        let new = fs::File::open(&replacement).unwrap();
+        new.set_times(FileTimes::new().set_modified(old.metadata().unwrap().modified().unwrap()))
+            .unwrap();
+        fs::rename(&replacement, &dest).unwrap();
+        let moved = stat_key(new.as_fd()).unwrap();
+        assert_eq!(
+            (moved.dev, moved.size, moved.mtime_ns, moved.mode),
+            (k1.dev, k1.size, k1.mtime_ns, k1.mode)
+        );
+        assert_ne!(moved.ino, k1.ino);
+
+        assert_eq!(
+            exchange_checked(d.as_fd(), "tmp", "dest", old.as_fd(), &k1).unwrap(),
+            Swap::Raced
+        );
+        assert_eq!(fs::read(&dest).unwrap(), b"new");
+        assert!(!t.0.join("tmp").exists());
     }
 
     #[test]

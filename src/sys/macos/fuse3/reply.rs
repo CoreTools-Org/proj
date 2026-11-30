@@ -13,13 +13,12 @@ use std::{
     time::Duration,
 };
 
-// the largest directory buffer one readdir reply may build
 const DIR_BUF_MAX: usize = 16 << 20;
 
 #[derive(Debug)]
 struct Req(Option<NonNull<std::ffi::c_void>>);
 
-// SAFETY: a libfuse3 request stays valid until it is replied to and may be replied to from any thread.
+// safety: a libfuse3 request stays valid until it is replied to and may be replied to from any thread.
 unsafe impl Send for Req {}
 
 impl Req {
@@ -39,7 +38,7 @@ impl Req {
     }
 
     fn error(&mut self, err: Errno) {
-        // SAFETY: r is the live request taken by finish and this is its only reply.
+        // safety: r is the live request taken by finish and this is its only reply.
         self.finish(|l, r| unsafe { (l.reply_err)(r, err.code()) });
     }
 }
@@ -72,7 +71,7 @@ impl ReplyEmpty {
     }
 
     pub fn ok(mut self) {
-        // SAFETY: r is the live request taken by finish; an error code of zero is success.
+        // safety: r is the live request taken by finish; an error code of zero is success.
         self.req.finish(|l, r| unsafe { (l.reply_err)(r, 0) });
     }
 
@@ -95,7 +94,6 @@ impl ReplyData {
         }
     }
 
-    // a readlink reply carries the target as a string
     pub(super) fn link(raw: RawReq) -> Self {
         Self {
             req: Req::new(raw),
@@ -108,13 +106,13 @@ impl ReplyData {
         self.req.finish(|l, r| {
             if link {
                 match CString::new(data) {
-                    // SAFETY: r is the live request taken by finish and target is nul-terminated.
+                    // safety: r is the live request taken by finish and target is nul-terminated.
                     Ok(target) => unsafe { (l.reply_readlink)(r, target.as_ptr()) },
-                    // SAFETY: r is the live request taken by finish.
+                    // safety: r is the live request taken by finish.
                     Err(_) => unsafe { (l.reply_err)(r, libc::EIO) },
                 }
             } else {
-                // SAFETY: r is the live request taken by finish and data is a readable slice that libfuse copies.
+                // safety: r is the live request taken by finish and data is a readable slice that libfuse copies.
                 unsafe { (l.reply_buf)(r, data.as_ptr().cast(), data.len()) }
             }
         });
@@ -137,7 +135,7 @@ impl ReplyEntry {
 
     pub fn entry(mut self, ttl: &Duration, attr: &FileAttr, generation: Generation) {
         let e = entry_param(ttl, attr, generation);
-        // SAFETY: r is the live request taken by finish and e outlives the call, which copies it.
+        // safety: r is the live request taken by finish and e outlives the call, which copies it.
         self.req.finish(|l, r| unsafe { (l.reply_entry)(r, &e) });
     }
 
@@ -158,7 +156,7 @@ impl ReplyAttr {
 
     pub fn attr(mut self, ttl: &Duration, attr: &FileAttr) {
         let a: DarwinAttr = darwin_attr(attr);
-        // SAFETY: r is the live request taken by finish and a outlives the call, which copies it.
+        // safety: r is the live request taken by finish and a outlives the call, which copies it.
         self.req
             .finish(|l, r| unsafe { (l.reply_attr)(r, &a, ttl.as_secs_f64()) });
     }
@@ -180,7 +178,7 @@ impl ReplyOpen {
 
     pub fn opened(mut self, fh: FileHandle, flags: FopenFlags) {
         let fi = open_info(fh, flags);
-        // SAFETY: r is the live request taken by finish and fi outlives the call, which copies it.
+        // safety: r is the live request taken by finish and fi outlives the call, which copies it.
         self.req.finish(|l, r| unsafe { (l.reply_open)(r, &fi) });
     }
 
@@ -208,7 +206,7 @@ impl ReplyWrite {
     }
 
     pub fn written(mut self, size: u32) {
-        // SAFETY: r is the live request taken by finish; the count is plain data.
+        // safety: r is the live request taken by finish; the count is plain data.
         self.req
             .finish(|l, r| unsafe { (l.reply_write)(r, size as usize) });
     }
@@ -242,7 +240,7 @@ impl ReplyStatfs {
         frsize: u32,
     ) {
         let st = statfs_of(blocks, bfree, bavail, files, ffree, bsize, frsize);
-        // SAFETY: r is the live request taken by finish and st outlives the call, which copies it.
+        // safety: r is the live request taken by finish and st outlives the call, which copies it.
         self.req.finish(|l, r| unsafe { (l.reply_statfs)(r, &st) });
     }
 
@@ -271,7 +269,7 @@ impl ReplyCreate {
     ) {
         let e = entry_param(ttl, attr, generation);
         let fi = open_info(fh, flags);
-        // SAFETY: r is the live request taken by finish; e and fi outlive the call, which copies them.
+        // safety: r is the live request taken by finish; e and fi outlive the call, which copies them.
         self.req
             .finish(|l, r| unsafe { (l.reply_create)(r, &e, &fi) });
     }
@@ -297,7 +295,6 @@ impl ReplyCreate {
     }
 }
 
-// entries are packed into a buffer sized by the kernel's request; add reports true once one no longer fits
 fn dir_buffer(size: usize) -> Vec<u8> {
     vec![0; size.min(DIR_BUF_MAX)]
 }
@@ -341,7 +338,7 @@ impl ReplyDirectory {
         let room = self.buf.len() - self.used;
         let raw = self.req.raw();
         let tail = &mut self.buf[self.used..];
-        // SAFETY: raw is the live request, tail is room writable bytes, and an entry that does not fit is not written.
+        // safety: raw is the live request, tail is room writable bytes, and an entry that does not fit is not written.
         let need = unsafe {
             (ffi::active().add_direntry)(
                 raw,
@@ -361,7 +358,7 @@ impl ReplyDirectory {
 
     pub fn ok(mut self) {
         let Self { req, buf, used } = &mut self;
-        // SAFETY: r is the live request taken by finish and the first used bytes of buf are initialised.
+        // safety: r is the live request taken by finish and the first used bytes of buf are initialised.
         req.finish(|l, r| unsafe { (l.reply_buf)(r, buf.as_ptr().cast(), *used) });
     }
 
@@ -407,7 +404,7 @@ impl ReplyDirectoryPlus {
         let room = self.buf.len() - self.used;
         let raw = self.req.raw();
         let tail = &mut self.buf[self.used..];
-        // SAFETY: raw is the live request, tail is room writable bytes, and an entry that does not fit is not written.
+        // safety: raw is the live request, tail is room writable bytes, and an entry that does not fit is not written.
         let need = unsafe {
             (ffi::active().add_direntry_plus)(
                 raw,
@@ -427,7 +424,7 @@ impl ReplyDirectoryPlus {
 
     pub fn ok(mut self) {
         let Self { req, buf, used } = &mut self;
-        // SAFETY: r is the live request taken by finish and the first used bytes of buf are initialised.
+        // safety: r is the live request taken by finish and the first used bytes of buf are initialised.
         req.finish(|l, r| unsafe { (l.reply_buf)(r, buf.as_ptr().cast(), *used) });
     }
 

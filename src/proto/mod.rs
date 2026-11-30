@@ -181,6 +181,8 @@ pub enum WireErr {
     Io,
     Denied,
     Gone,
+    // sent only by a claim-enabled host; last so older variants keep their numbering
+    GitClaimed,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -227,6 +229,16 @@ pub enum NoticeKind {
     Discarded,
     Resynced,
     IgnoreChanged,
+    // sent to a session whose .git change was refused; the path is the holder's name
+    GitClaimed,
+    // the four below are appended after GitClaimed and only sent by or to a claim-enabled host
+    GitMode,
+    // host to guest: this session now holds the claim
+    GitHeld,
+    // host to guest: the claim is free, or this session no longer holds it
+    GitReleased,
+    // guest to host: release the claim this session holds; ignored by a host without the claim
+    GitRelease,
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -805,5 +817,49 @@ mod tests {
             },
         };
         assert!(expect.validate().is_err());
+    }
+
+    #[test]
+    fn git_claim_variants_append_without_renumbering_older_ones() {
+        let old = postcard::to_stdvec(&WireErr::Gone).unwrap();
+        assert_eq!(old, [12]);
+        let new = postcard::to_stdvec(&WireErr::GitClaimed).unwrap();
+        assert_eq!(new, [13]);
+        assert_eq!(
+            postcard::to_stdvec(&NoticeKind::IgnoreChanged).unwrap(),
+            [5]
+        );
+        roundtrip(&Msg::Resp {
+            id: 1,
+            res: Err(WireErr::GitClaimed),
+        });
+        roundtrip(&Msg::Push(Push::Notice(Notice {
+            kind: NoticeKind::GitClaimed,
+            path: RelPath::new("alice").unwrap(),
+        })));
+    }
+
+    #[test]
+    fn git_claim_session_notices_append_after_git_claimed() {
+        let all = [
+            NoticeKind::Refused,
+            NoticeKind::Merged,
+            NoticeKind::Promoted,
+            NoticeKind::Discarded,
+            NoticeKind::Resynced,
+            NoticeKind::IgnoreChanged,
+            NoticeKind::GitClaimed,
+            NoticeKind::GitMode,
+            NoticeKind::GitHeld,
+            NoticeKind::GitReleased,
+            NoticeKind::GitRelease,
+        ];
+        for (i, k) in all.iter().enumerate() {
+            assert_eq!(postcard::to_stdvec(k).unwrap(), [i as u8], "{k:?}");
+            roundtrip(&Msg::Push(Push::Notice(Notice {
+                kind: *k,
+                path: RelPath::root(),
+            })));
+        }
     }
 }

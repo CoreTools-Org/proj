@@ -1,5 +1,4 @@
-// the optional fuse operations real tools reach for: fallocate, copy_file_range, fifos and sockets in the
-// overlay, metadata on a file still being written, and the errno contract of what is refused
+// optional fuse operations real tools use (fallocate, copy_file_range, overlay fifos) and the errno contract of refusals
 
 #[test]
 fn fuse_fsops() {

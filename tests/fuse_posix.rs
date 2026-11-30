@@ -1,4 +1,3 @@
-// posix conformance gaps found with pjdfstest, fsx and real tools (cargo, tar, rsync, sqlite) on both domains:
 // src/ is synced to the host, target/ is gitignored and lives in the guest overlay
 
 macro_rules! linux_test {
@@ -147,7 +146,7 @@ mod posix {
     #[allow(unsafe_code)]
     fn truncate_path(p: &Path, len: i64) -> io::Result<()> {
         let c = cpath(p);
-        // SAFETY: c is a valid nul-terminated path that outlives the call.
+        // safety: c is a valid nul-terminated path that outlives the call.
         if unsafe { libc::truncate(c.as_ptr(), len) } == 0 {
             Ok(())
         } else {
@@ -155,8 +154,7 @@ mod posix {
         }
     }
 
-    // rustc's incremental cache and cargo's uplifting try a hard link into another directory first,
-    // then copy on failure; after the refused link the source reads back empty, so ld finds no main
+    // after a refused hard link the source must not read back empty, or ld finds no main
     pub fn overlay_failed_cross_dir_link_keeps_source() {
         let Some(e) = Env::up("posix-link-ov") else {
             return;
@@ -202,8 +200,7 @@ mod posix {
         fs::remove_file(e.m("target/inc/m2.o")).unwrap();
     }
 
-    // directories and files moved between the synced tree and the overlay in both directions, as mv and
-    // build tools do; the host gains exactly the synced side
+    // moves between synced tree and overlay in both directions; the host gains exactly the synced side
     pub fn dir_moves_across_domains() {
         let Some(e) = Env::up("posix-xmove") else {
             return;
@@ -262,8 +259,7 @@ mod posix {
         eventually("host drops src/back", SYNC, || !e.h("src/back").exists());
     }
 
-    // tar x and cp -a of trees with hard links fail with EPERM in synced directories; the host index has no
-    // hard links, so a synced link is a documented independent copy with st_nlink 1, and crossing domains is EXDEV
+    // the host index has no hard links, so a synced link is an independent copy with st_nlink 1; crossing domains is EXDEV
     pub fn synced_hardlink() {
         let Some(e) = Env::up("posix-link-sync") else {
             return;
@@ -453,8 +449,7 @@ mod posix {
         });
     }
 
-    // a save over a file a reader holds: the kernel flushes the old inode's times as it unlinks it, and a
-    // refusal is kept as a writeback error that fails the reader's fsync, close and direct reads with EIO
+    // a refused flush of the old inode's times on unlink is kept as a writeback error that fails the reader's fsync, close and direct reads with EIO
     pub fn replaced_read_only_open_synced() {
         let Some(e) = Env::up("posix-replace-ro") else {
             return;
@@ -515,8 +510,7 @@ mod posix {
         }
     }
 
-    // one handle writing past 2 GiB in the overlay: the backing file is complete but the mount often reports
-    // 0 bytes after close; intermittent, so a few rounds
+    // past 2 GiB the mount often reports 0 bytes after close; intermittent, so a few rounds
     pub fn overlay_file_over_2gib_keeps_size() {
         let Some(e) = Env::up("posix-big") else {
             return;
@@ -573,9 +567,7 @@ mod posix {
         });
     }
 
-    // xattrs stay unsupported: answering getxattr would cost a round trip per write (the kernel probes
-    // security.capability before each one), so every call fails with ENOTSUP, which cp -a, tar and ls treat as
-    // a filesystem without xattrs
+    // the kernel probes security.capability before each write, so getxattr fails with ENOTSUP to save a round trip
     pub fn overlay_user_xattrs() {
         let Some(e) = Env::up("posix-xattr") else {
             return;
@@ -704,7 +696,7 @@ mod posix {
         fs::write(&p, vec![0u8; 8192]).unwrap();
         e.host_has("src/mm.bin", &[0u8; 8192]);
         let f = OpenOptions::new().read(true).write(true).open(&p).unwrap();
-        // SAFETY: a fresh shared mapping of 8192 bytes of an open regular file of that size; unmapped below.
+        // safety: a fresh shared mapping of 8192 bytes of an open regular file of that size; unmapped below.
         let m = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -716,7 +708,7 @@ mod posix {
             )
         };
         assert_ne!(m, libc::MAP_FAILED, "mmap: {}", io::Error::last_os_error());
-        // SAFETY: m points to 8192 writable mapped bytes until munmap.
+        // safety: m points to 8192 writable mapped bytes until munmap.
         unsafe {
             std::ptr::copy_nonoverlapping(b"hello".as_ptr(), m.cast::<u8>(), 5);
             std::ptr::copy_nonoverlapping(b"world".as_ptr(), m.cast::<u8>().add(4096), 5);
@@ -733,8 +725,7 @@ mod posix {
         e.host_has("src/mm.bin", &want);
     }
 
-    // mkdir -p with a file made in each level right away: every create is queued behind its parent in one order,
-    // so one fsync of the deepest file (which waits for the host) leaves the whole chain on the host, no polling
+    // creates queue behind their parent in one order, so one fsync of the deepest file leaves the whole chain on the host
     pub fn deep_ordered_creation_is_whole_after_one_fsync() {
         let Some(e) = Env::up("posix-deep") else {
             return;
@@ -766,9 +757,7 @@ mod posix {
         close_checked(deepest).unwrap();
     }
 
-    // tar extracting: each file is created, written and closed, then given its mtime and mode; each directory gets
-    // its mtime after its children. nothing waits on the host per entry, yet after one fsync of the last file the
-    // host holds every byte, mode and nanosecond, and no temporary file of the committer is left behind
+    // nothing waits on the host per entry, yet one fsync of the last file leaves every byte, mode and nanosecond on the host
     pub fn tar_like_extraction_lands_complete_and_exact() {
         const DIRS: usize = 30;
         const PER: usize = 10;

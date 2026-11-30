@@ -23,6 +23,10 @@ pub mod pipe;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod prefetch;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod ramcache;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod retain;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod wipe;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod write;
@@ -32,7 +36,7 @@ pub use live::run;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod live {
-    use super::cache::{BlobCache, CacheConfig, Remote, RemoteSlot, lock};
+    use super::cache::{BlobCache, CacheConfig, Done, Remote, RemoteSlot, lock};
     #[cfg(target_os = "macos")]
     use super::coherence::{self, BackendKind, Env};
     use super::fs::{self, Core, Counters, Mounted};
@@ -42,6 +46,7 @@ mod live {
     use super::peek::{self, GuestPeek};
     use super::pipe::Pipe;
     use super::prefetch::{Hint, Prefetch, TreeView};
+    use super::ramcache::Watch;
     use super::tree::{Effect, GDomain, GNode, GTree, NodeId, ROOT, Vis};
     use super::wipe::{self, HostPaths};
     use super::write::{FeedFn, NoticeFn, Writer};
@@ -50,15 +55,16 @@ mod live {
     use crate::crypto::trust::{Identity, PeerKey, TrustEntry, now_unix};
     use crate::host::peek::rows_dropped;
     use crate::ignore::rules::{Class, Rules};
-    use crate::net::conn::{self, CloseReason, Dial, In, Link, NetError, Session};
-    use crate::net::rpc::Rpc;
+    use crate::net::conn::{CloseReason, Dial, Dialer, In, Link, NetError, Session};
+    use crate::net::rpc::{ChunkSink, Rpc, RpcError};
     use crate::proto::{
         BATCH_MAX, Bye, Change, ExcludeSrc, Hash32, Hello, IndexId, Kind, Msg, Name, Notice,
-        NoticeKind, Op, PROTO, Push, RelPath, Reply, TEXT_MAX, VerKey, Want, Welcome,
+        NoticeKind, Op, PROTO, Push, RelPath, Reply, ReqId, TEXT_MAX, VerKey, Want, Welcome,
+        WireErr,
         hs::{HsHello, PAIR_TIMEOUT_S, PairStep, Role},
     };
     use crate::tui::feed::Entry;
-    use crate::tui::{ConnState, PeerView, UiBus, UiCmd, now_ms};
+    use crate::tui::{ConnState, GitUi, PeerView, UiBus, UiCmd, now_ms};
     use crossbeam_channel::{
         Receiver, RecvTimeoutError, Sender, after, bounded, never, select, unbounded,
     };
@@ -69,7 +75,6 @@ mod live {
     use std::{
         collections::VecDeque,
         io,
-        net::SocketAddr,
         sync::{
             Arc, Condvar, Mutex, OnceLock, RwLock,
             atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
@@ -175,13 +180,13 @@ mod live {
     }
 
     fn dial(
-        addr: SocketAddr,
+        dialer: &dyn Dialer,
         id: &Identity,
         how: Dial,
         me: &HsHello,
         first: bool,
     ) -> Result<Session, Fail> {
-        conn::dial(addr, id, how, me).map_err(|e| classify(e, first))
+        dialer.dial(id, how, me).map_err(|e| classify(e, first))
     }
 
     fn peer_view(name: &Name, key: &PeerKey, state: ConnState, rtt_us: u32) -> PeerView {
@@ -310,8 +315,7 @@ mod live {
         }
     }
 
-    // the wait before the first dial after a lost session, and the backoff carried to the next loss; only a healthy
-    // session clears it, so one that dies right after its snapshot cannot loop at full speed
+    // only a healthy session clears the backoff, so one dying right after its snapshot cannot loop at full speed
     fn redial_policy(carried: Duration, healthy: bool) -> (Duration, Duration) {
         if healthy {
             return (Duration::ZERO, Duration::ZERO);
@@ -436,10 +440,73 @@ mod live {
         Arc::new(move |e: Entry| bus.feed().push_batch([e]))
     }
 
+    fn mutates(op: &Op) -> bool {
+        matches!(
+            op,
+            Op::Commit { .. }
+                | Op::Mk { .. }
+                | Op::Remove { .. }
+                | Op::Rename { .. }
+                | Op::SetAttr { .. }
+        )
+    }
+
+    // a viewer's mutations never leave this machine; the host refuses them with the same error
+    struct ViewerRemote(Arc<dyn Remote>);
+
+    impl Remote for ViewerRemote {
+        fn call(&self, op: Op, deadline: Instant) -> Result<Reply, RpcError> {
+            if mutates(&op) {
+                return Err(RpcError::Wire(WireErr::ReadOnly));
+            }
+            self.0.call(op, deadline)
+        }
+        fn call_stream(
+            &self,
+            op: Op,
+            sink: Box<dyn ChunkSink>,
+            deadline: Instant,
+        ) -> Result<Reply, RpcError> {
+            if mutates(&op) {
+                return Err(RpcError::Wire(WireErr::ReadOnly));
+            }
+            self.0.call_stream(op, sink, deadline)
+        }
+        fn submit(&self, op: Op, done: Done) -> Result<ReqId, RpcError> {
+            if mutates(&op) {
+                return Err(RpcError::Wire(WireErr::ReadOnly));
+            }
+            self.0.submit(op, done)
+        }
+        fn submit_stream(
+            &self,
+            op: Op,
+            sink: Box<dyn ChunkSink>,
+            done: Done,
+        ) -> Result<ReqId, RpcError> {
+            if mutates(&op) {
+                return Err(RpcError::Wire(WireErr::ReadOnly));
+            }
+            self.0.submit_stream(op, sink, done)
+        }
+        fn send_chunk(
+            &self,
+            id: ReqId,
+            off: u64,
+            last: bool,
+            data: Vec<u8>,
+        ) -> Result<(), RpcError> {
+            self.0.send_chunk(id, off, last, data)
+        }
+        fn cancel(&self, id: ReqId) {
+            self.0.cancel(id)
+        }
+    }
+
     pub fn run(cfg: GuestCfg, bus: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
         bus.update(|s| {
             s.mount = Some(cfg.mount.clone());
-            s.host_addr = Some(cfg.addr);
+            s.host_addr = Some(cfg.dialer.label());
             s.mounted = false;
         });
         let hs = me(&cfg);
@@ -450,7 +517,7 @@ mod live {
                 (false, Some(k)) => Dial::Resume(k),
                 _ => Dial::Pair,
             };
-            let r = dial(cfg.addr, &cfg.identity, how, &hs, true).and_then(|s| {
+            let r = dial(cfg.dialer.as_ref(), &cfg.identity, how, &hs, true).and_then(|s| {
                 if pairing {
                     pair(&s, &cfg, &bus, &cmds)?;
                 }
@@ -459,7 +526,11 @@ mod live {
             match r {
                 Ok(s) => break s,
                 Err(Fail::Retry | Fail::Unverified) => {
-                    if !backoff_wait(&cmds, &mut backoff) {
+                    let wait = backoff.as_millis() as u64;
+                    bus.update(|s| s.retry_at_ms = Some(now_ms() + wait));
+                    let go_on = backoff_wait(&cmds, &mut backoff);
+                    bus.update(|s| s.retry_at_ms = None);
+                    if !go_on {
                         return Ok(());
                     }
                 }
@@ -526,6 +597,10 @@ mod live {
             },
             remote.clone(),
         )?);
+        let ram_watch = match cfg.ram {
+            Some(cap) => Some(Watch::system(cache.enable_ram(cap))?),
+            None => None,
+        };
         let link_slot: Arc<Mutex<Option<Link>>> = Arc::new(Mutex::new(None));
         let ctr = Arc::new(Counters::default());
         let notice = notice_fn(bus.clone(), link_slot.clone(), ctr.clone());
@@ -549,6 +624,7 @@ mod live {
             writer,
             prefetch,
             rules: RwLock::new(Rules::new(&[])),
+            initial_rules: OnceLock::new(),
             inj: OnceLock::new(),
             inval: OnceLock::new(),
             overlay,
@@ -568,6 +644,7 @@ mod live {
             own_scopes: Mutex::new(FxHashSet::default()),
             dir_moves: Mutex::new(Vec::new()),
             dir_moved: Condvar::new(),
+            git: fs::GitView::default(),
         });
         let rules = Arc::new(RuleState::default());
         let (rules_tx, rules_rx) = bounded(RULE_JOBS);
@@ -589,6 +666,7 @@ mod live {
             hash_run: Arc::new(AtomicBool::new(false)),
             hash_stop: Arc::new(AtomicBool::new(false)),
             hash_join: None,
+            ram_watch,
             bus,
             cmds,
             core,
@@ -665,6 +743,8 @@ mod live {
         hash_run: Arc<AtomicBool>,
         hash_stop: Arc<AtomicBool>,
         hash_join: Option<JoinHandle<()>>,
+        // samples memory pressure for the ram tier while it holds data being read; absent when the tier is off
+        ram_watch: Option<Watch>,
         dial_tx: Sender<Result<(Session, Welcome), Fail>>,
         dial_rx: Receiver<Result<(Session, Welcome), Fail>>,
         dial_stop: Arc<AtomicBool>,
@@ -720,8 +800,7 @@ mod live {
         join: JoinHandle<()>,
     }
 
-    // the startup self-test, run by the injector thread once the root is verified to be on the mounted volume: the
-    // identification it decides is how requests are told from injected ones, and Claim keeps events from being replayed
+    // its identification is how requests are told from injected ones; Claim keeps events from being replayed
     #[cfg(target_os = "macos")]
     fn probe_boot(core: Arc<Core>, inval: fs::Inval, backend: BackendKind) -> Boot {
         Box::new(move |root| {
@@ -740,8 +819,7 @@ mod live {
         })
     }
 
-    // a kernel notification can wait on a page or directory lock held by a request that is itself
-    // waiting for a host change, so they are sent from here and never hold up the loop applying changes
+    // a notification can wait on a lock held by a request awaiting a host change, so it never runs on the apply loop
     fn notify_loop(core: &Core, inval: &fs::Inval, rx: &Receiver<Vec<Effect>>) {
         loop {
             // the timeout runs only while a page cache waits for its readers to let go
@@ -871,6 +949,7 @@ mod live {
                     recv(cmds) -> c => match c {
                         Ok(UiCmd::Quit) | Err(_) => return Ok(()),
                         Ok(UiCmd::Revoke(HOST_PEER)) => return Err(self.forget_host()),
+                        Ok(UiCmd::ReleaseGit) => self.release_git(),
                         Ok(_) => {}
                     },
                     recv(timer) -> _ => self.tick(),
@@ -920,9 +999,27 @@ mod live {
                 link, inbox, hello, ..
             } = sess;
             self.host_name = hello.name;
+            if self.cfg.dialer.fetch_on_demand() {
+                self.core.prefetch.set_demand_only();
+                self.core.initial_rules.get_or_init(|| {
+                    let rules = self.rules.clone();
+                    Box::new(move |core| {
+                        let _loading = lock(&rules.loading);
+                        if !rules.loaded.load(Relaxed) {
+                            rules_scan(core, &rules);
+                            rules.loaded.store(true, Relaxed);
+                        }
+                    })
+                });
+            }
             let rpc = Rpc::new(link.clone());
             self.core.tw().clear_acked();
-            self.remote.set(Some(rpc.clone() as Arc<dyn Remote>));
+            let remote: Arc<dyn Remote> = if self.cfg.read_only {
+                Arc::new(ViewerRemote(rpc.clone()))
+            } else {
+                rpc.clone()
+            };
+            self.remote.set(Some(remote));
             *lock(&self.link_slot) = Some(link.clone());
             self.link = Some(link);
             self.rpc = Some(rpc);
@@ -941,8 +1038,52 @@ mod live {
             }
             self.bus.update(|s| s.project = Some(project));
             rules_reset(&self.core, &self.rules, &w.excludes, &w.repos);
+            self.core.git.relink();
+            self.publish_git();
             self.set_peer(ConnState::Syncing { done: 0, total: 0 });
             self.ping();
+        }
+
+        fn publish_git(&self) {
+            let g = self.core.git.ui();
+            self.bus.update(|s| s.git = g);
+        }
+
+        // asks the host to free the claim this session holds; the host's answer updates the state
+        fn release_git(&self) {
+            if self.core.git.ui() != GitUi::Held {
+                return;
+            }
+            if let Some(l) = &self.link {
+                let n = Notice {
+                    kind: NoticeKind::GitRelease,
+                    path: RelPath::root(),
+                };
+                let _ = l.send(Msg::Push(Push::Notice(n)));
+            }
+        }
+
+        // the host's claim notices drive the guest's view of it; the rest only reach the screen
+        fn on_notice(&mut self, n: Notice) {
+            match n.kind {
+                NoticeKind::GitMode => {
+                    self.core.tw().set_git_claim(true);
+                    self.core.git.announce(!self.cfg.read_only);
+                    self.publish_git();
+                }
+                NoticeKind::GitHeld | NoticeKind::GitReleased | NoticeKind::GitClaimed => {
+                    let changed = self.core.git.apply(&n);
+                    if changed {
+                        self.publish_git();
+                    }
+                    // the host already limits how often it names a holder
+                    if changed || n.kind == NoticeKind::GitClaimed {
+                        self.bus.notice(now_ms(), n);
+                    }
+                }
+                NoticeKind::GitRelease => {}
+                _ => self.bus.notice(now_ms(), n),
+            }
         }
 
         // the user withdrew trust in this host: drop its entry, then end like a revoked session
@@ -965,6 +1106,8 @@ mod live {
             self.link = None;
             self.rpc = None;
             self.inbox = never();
+            self.core.git.relink();
+            self.publish_git();
             self.abort_snapshot();
             let healthy = self
                 .synced_at
@@ -1004,8 +1147,8 @@ mod live {
             self.dial_stop.store(true, Relaxed);
             let stop = Arc::new(AtomicBool::new(false));
             self.dial_stop = stop.clone();
-            let (addr, id, hs, key, tree, tx, bus) = (
-                self.cfg.addr,
+            let (dialer, id, hs, key, tree, tx, bus) = (
+                self.cfg.dialer.clone(),
                 self.cfg.identity.clone(),
                 me(&self.cfg),
                 self.key,
@@ -1017,9 +1160,11 @@ mod live {
                 .name("proj-dial".into())
                 .spawn(move || {
                     let mut backoff = BACKOFF_MIN;
+                    bus.update(|s| s.retry_at_ms = Some(now_ms() + first_wait.as_millis() as u64));
                     wait_or_stop(&stop, Instant::now() + first_wait);
                     while !stop.load(Relaxed) {
-                        match dial(addr, &id, Dial::Resume(key), &hs, false)
+                        bus.update(|s| s.retry_at_ms = None);
+                        match dial(dialer.as_ref(), &id, Dial::Resume(key), &hs, false)
                             .and_then(|s| hello(&s, &tree).map(|w| (s, w)))
                         {
                             Ok(x) => {
@@ -1035,6 +1180,9 @@ mod live {
                                     BACKOFF_MAX
                                 };
                                 let until = Instant::now() + backoff;
+                                bus.update(|s| {
+                                    s.retry_at_ms = Some(now_ms() + backoff.as_millis() as u64)
+                                });
                                 backoff = (backoff * 2).min(max);
                                 wait_or_stop(&stop, until);
                             }
@@ -1213,7 +1361,7 @@ mod live {
                     self.queue(fx);
                     self.synced(seq, false)?;
                 }
-                Push::Notice(n) => self.bus.notice(now_ms(), n),
+                Push::Notice(n) => self.on_notice(n),
                 // a pushed hash only labels a node: bytes fetched by it are verified before they are stored
                 Push::Hashes { index, items } => {
                     let applied: Vec<(RelPath, NodeId, Hash32)> = {
@@ -1292,7 +1440,9 @@ mod live {
             }
             if !self.synced {
                 self.rule_paths.clear();
-                rules_scan(&self.core, &self.rules);
+                if self.core.initial_rules.get().is_none() {
+                    rules_scan(&self.core, &self.rules);
+                }
                 self.mount()?;
             } else {
                 if snapshot {
@@ -1411,6 +1561,7 @@ mod live {
             let passthrough = self.core.passthrough.load(Relaxed);
             let pg = &self.core.prefetch.progress;
             let (pf_total, pf_done) = (pg.total.load(Relaxed), pg.done.load(Relaxed));
+            let ram = self.core.cache.ram_stats().unwrap_or_default();
             let (mounted, skew, rtt) = (self.mounted.is_some(), self.skew_ms, self.rtt_us);
             #[cfg(target_os = "macos")]
             let (backend, inval) = coherence::status().unwrap_or_default();
@@ -1440,6 +1591,11 @@ mod live {
                 s.guest.passthrough = passthrough;
                 s.guest.prefetch_total = pf_total;
                 s.guest.prefetch_done = pf_done.min(pf_total);
+                s.guest.ram_cap = ram.cap;
+                s.guest.ram_bytes = ram.bytes;
+                s.guest.ram_hits = ram.hits;
+                s.guest.ram_misses = ram.misses;
+                s.guest.ram_evictions = ram.evictions;
                 s.mounted = mounted;
                 if let Some(p) = s.peers.iter_mut().find(|p| p.id == HOST_PEER) {
                     p.rtt_us = rtt;
@@ -1447,9 +1603,7 @@ mod live {
             });
         }
 
-        // the injector stops before the unmount; closes still waiting on the host settle next, then the write pipe and
-        // the link close so final commits can land, and the settler stops once the pipe has failed what it never sent.
-        // nothing is saved: the caller wipes the local state unless the returned reason says it is still in use
+        // order matters: injector, unmount, pending closes, write pipe and link (so final commits land), then settler
         fn shutdown(mut self) -> Option<&'static str> {
             self.dial_stop.store(true, Relaxed);
             // handlers the unmount waits on must not wait for a link the stopped dialer never brings
@@ -1482,6 +1636,10 @@ mod live {
                 let _ = j.join();
             }
             self.core.prefetch.stop();
+            if let Some(mut w) = self.ram_watch.take() {
+                w.stop();
+            }
+            self.core.cache.drop_ram();
             self.rules_tx = None;
             if let Some(j) = self.rules_join.take() {
                 let _ = j.join();
@@ -1505,6 +1663,8 @@ mod live {
     #[derive(Default)]
     struct RuleState {
         known: Mutex<KnownRules>,
+        loading: Mutex<()>,
+        loaded: AtomicBool,
     }
 
     enum RuleJob {
@@ -1584,10 +1744,12 @@ mod live {
             for p in down {
                 core.demote(&p);
             }
-            if scan {
-                rules_scan(core, st);
-            } else if !paths.is_empty() {
-                rules_paths(core, st, paths);
+            if core.initial_rules.get().is_none() || st.loaded.load(Relaxed) {
+                if scan {
+                    rules_scan(core, st);
+                } else if !paths.is_empty() {
+                    rules_paths(core, st, paths);
+                }
             }
             promote_all(core, up);
         }

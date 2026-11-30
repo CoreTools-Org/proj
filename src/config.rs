@@ -1,9 +1,9 @@
 use crate::crypto::trust::{self, Identity, PeerKey, Trust};
+use crate::net::conn::Dialer;
 use crate::proto::Name;
 use std::{
     env, fs,
     io::{self, Read},
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -27,13 +27,13 @@ pub struct Dirs {
     pub cache: PathBuf,
 }
 
-fn abs_env(key: &str) -> Option<PathBuf> {
+pub(crate) fn abs_env(key: &str) -> Option<PathBuf> {
     let v = env::var_os(key)?;
     let p = PathBuf::from(v);
     p.is_absolute().then_some(p)
 }
 
-fn home() -> io::Result<PathBuf> {
+pub(crate) fn home() -> io::Result<PathBuf> {
     abs_env("HOME").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -86,7 +86,10 @@ impl Dirs {
     pub fn ensure(&self) -> io::Result<()> {
         ensure_private_dir(&self.config)?;
         ensure_private_dir(&self.state)?;
-        ensure_private_dir(&self.cache)
+        ensure_private_dir(&self.cache)?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        crate::guest::retain::schedule(self);
+        Ok(())
     }
 
     pub fn trust_dir(&self) -> &Path {
@@ -239,6 +242,25 @@ pub fn default_cache_cap(cache_dir: &Path) -> io::Result<u64> {
     Ok(cache_cap_for_free(free_bytes(cache_dir)?))
 }
 
+// the default ram tier is a quarter of the memory available at join, never below this
+pub const RAM_DEFAULT_DIV: u64 = 4;
+pub const RAM_DEFAULT_MIN: u64 = 64 << 20;
+
+pub fn ram_cap_for_avail(avail: u64) -> u64 {
+    (avail / RAM_DEFAULT_DIV).max(RAM_DEFAULT_MIN)
+}
+
+// None when the machine's available memory cannot be measured
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn default_ram_cap() -> Option<u64> {
+    crate::guest::ramcache::available_memory().map(|m| ram_cap_for_avail(m.avail))
+}
+
+// a size such as "8G" for the ram tier
+pub fn parse_ram_size(s: &str) -> Result<u64, String> {
+    parse_size(s)
+}
+
 pub fn parse_size(s: &str) -> Result<u64, String> {
     let t = s.trim();
     let split = t
@@ -331,11 +353,15 @@ pub fn machine_name(arg: Option<&str>) -> Result<Name, String> {
 
 pub struct GuestCfg {
     pub mount: PathBuf,
-    pub addr: SocketAddr,
+    pub dialer: Arc<dyn Dialer>,
     pub host_key: Option<PeerKey>,
     pub repair: bool,
+    // a viewer: the host refuses its writes, and the mount refuses them before they are sent
+    pub read_only: bool,
     pub allow_other: bool,
     pub cache_cap: u64,
+    // the memory read tier in front of the disk cache: None is off, Some is its byte cap
+    pub ram: Option<u64>,
     pub name: Name,
     pub identity: Arc<Identity>,
     pub trust: Arc<Trust>,
@@ -357,6 +383,24 @@ mod tests {
         assert!(parse_size("5X").is_err());
         assert!(parse_size("99999999999T").is_err());
         assert!(parse_size("-1G").is_err());
+    }
+
+    #[test]
+    fn ram_sizes_parse_like_cache_sizes_and_the_default_is_a_quarter_of_available() {
+        assert_eq!(parse_ram_size("8G"), Ok(8 << 30));
+        assert_eq!(parse_ram_size("512M"), Ok(512 << 20));
+        assert!(parse_ram_size("8X").is_err());
+        assert!(parse_ram_size("").is_err());
+        assert_eq!(ram_cap_for_avail(16 << 30), 4 << 30);
+        assert_eq!(ram_cap_for_avail(100 << 20), RAM_DEFAULT_MIN);
+        assert_eq!(ram_cap_for_avail(0), RAM_DEFAULT_MIN);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_default_ram_cap_is_measured_from_this_machine() {
+        let cap = default_ram_cap().expect("memory is measurable");
+        assert!(cap >= RAM_DEFAULT_MIN);
     }
 
     #[test]

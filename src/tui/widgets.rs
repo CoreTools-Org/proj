@@ -1,6 +1,13 @@
 use super::anim::{EIGHTHS, Hist, SPARK, spark_level};
 use super::theme::{Rgb, Theme};
-use ratatui::{buffer::Buffer, layout::Rect, style::Style, text::Span};
+use ratatui::{
+    Frame,
+    buffer::Buffer,
+    layout::Rect,
+    style::Style,
+    text::{Line, Span},
+    widgets::{Block, BorderType, Clear, Padding},
+};
 
 pub fn str_width(s: &str) -> usize {
     Span::raw(s).width()
@@ -104,7 +111,7 @@ pub fn bar(buf: &mut Buffer, area: Rect, ratio: f64, t: &Theme, fill: &Fill) {
             break;
         }
         let colour = match fill {
-            Fill::Gradient => Theme::grad_rgb(i as f32 / (w.max(2) - 1) as f32),
+            Fill::Gradient => t.grad_at(i as f32 / (w.max(2) - 1) as f32),
             Fill::Solid(c) => *c,
         };
         let cell = &mut buf[(x, y)];
@@ -147,8 +154,8 @@ pub fn sweep(buf: &mut Buffer, area: Rect, phase: f32, t: &Theme) {
         if d < 4.0 {
             let glow = 1.0 - d / 4.0;
             cell.set_symbol(if glow > 0.5 { "█" } else { "▓" });
-            let c = Theme::grad_rgb(f32::from(i) / f32::from(w.max(2) - 1));
-            let rgb = super::theme::TRACK.mix(c, glow);
+            let c = t.grad_at(f32::from(i) / f32::from(w.max(2) - 1));
+            let rgb = t.tone_rgb(super::theme::TRACK).mix(c, glow);
             cell.set_style(t.fg(rgb));
             if t.mono() {
                 cell.set_symbol(if glow > 0.5 { "█" } else { "░" });
@@ -177,7 +184,7 @@ pub fn spark(buf: &mut Buffer, area: Rect, h: &Hist, max: f32, t: &Theme, colour
         let cell = &mut buf[(x, area.y)];
         match slot.and_then(|v| spark_level(v, max)) {
             Some(l) => {
-                let c = colour.unwrap_or_else(|| Theme::grad_rgb(l as f32 / 7.0));
+                let c = colour.unwrap_or_else(|| t.grad_at(l as f32 / 7.0));
                 cell.set_symbol(SPARK[l]).set_style(t.fg(c));
             }
             None => {
@@ -185,6 +192,357 @@ pub fn spark(buf: &mut Buffer, area: Rect, h: &Hist, max: f32, t: &Theme, colour
             }
         }
     }
+}
+
+// the grid every screen shares, in cells
+pub const PAD: u16 = 1;
+pub const COL_GAP: usize = 2;
+// first columns of a table row: the selection bar and one space
+pub const LEAD: u16 = 2;
+
+// cuts to `max` display columns with a trailing ellipsis, never mid-glyph
+pub fn ellipsize(s: &str, max: usize) -> String {
+    if str_width(s) <= max {
+        return s.to_owned();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = char_width(c);
+        if w + cw + 1 > max {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+// ellipsized, then padded with spaces to exactly `w` columns
+pub fn pad_to(s: &str, w: usize) -> String {
+    let mut out = ellipsize(s, w);
+    let used = str_width(&out);
+    out.extend(std::iter::repeat_n(' ', w.saturating_sub(used)));
+    out
+}
+
+pub fn right_pad(s: &str, w: usize) -> String {
+    let t = ellipsize(s, w);
+    let used = str_width(&t);
+    let mut out = " ".repeat(w.saturating_sub(used));
+    out.push_str(&t);
+    out
+}
+
+// a rounded panel; `ring` is the focus tween, 0 idle and 1 focused
+pub fn panel_block<'a>(title: &'a str, t: &Theme, ring: f32) -> Block<'a> {
+    let mut b = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(t.ring(ring))
+        .padding(Padding::horizontal(PAD));
+    if !title.is_empty() {
+        b = b.title(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(title, t.bold),
+            Span::raw(" "),
+        ]));
+    }
+    b
+}
+
+// a centred modal card with an accent gradient edge; returns the inside
+pub fn card(f: &mut Frame, area: Rect, w: u16, h: u16, title: &str, t: &Theme) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    let rect = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    f.render_widget(Clear, rect);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(t.accent)
+        .title(
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(title, t.bold),
+                Span::raw(" "),
+            ])
+            .centered(),
+        )
+        .padding(Padding::horizontal(2));
+    let inner = block.inner(rect);
+    f.render_widget(block, rect);
+    if !t.mono() {
+        let buf = f.buffer_mut();
+        let span = f32::from(rect.width.max(2) - 1);
+        for y in rect.top()..rect.bottom() {
+            for x in rect.left()..rect.right() {
+                let edge = y == rect.top()
+                    || y + 1 == rect.bottom()
+                    || x == rect.left()
+                    || x + 1 == rect.right();
+                let cell = &mut buf[(x, y)];
+                if edge
+                    && cell.modifier.is_empty()
+                    && cell
+                        .symbol()
+                        .chars()
+                        .all(|c| ('\u{2500}'..='\u{257f}').contains(&c))
+                {
+                    cell.fg = t.color(t.grad_at(f32::from(x - rect.x) / span));
+                }
+            }
+        }
+    }
+    inner
+}
+
+// `label  value` on one row, the label dim and padded to `label_w`; returns the next column
+#[derive(Clone, Copy, Debug)]
+pub struct KvRow<'a> {
+    pub label: &'a str,
+    pub label_w: usize,
+    pub value: &'a str,
+    pub style: Style,
+}
+
+pub fn kv(buf: &mut Buffer, x: u16, y: u16, right: u16, row: KvRow, t: &Theme) -> u16 {
+    let KvRow {
+        label,
+        label_w,
+        value,
+        style: vstyle,
+    } = row;
+    let x = put(buf, x, y, &pad_to(label, label_w), right, t.dim);
+    let x = put(buf, x, y, " ", right, Style::new());
+    let room = usize::from(right.saturating_sub(x));
+    put(buf, x, y, &ellipsize(value, room), right, vstyle)
+}
+
+// `label  ████░░░░  text` on one row; the bar takes what the label and text leave
+pub fn gauge(
+    buf: &mut Buffer,
+    area: Rect,
+    label: &str,
+    label_w: usize,
+    ratio: f64,
+    text: &str,
+    t: &Theme,
+) {
+    if area.width == 0 {
+        return;
+    }
+    let right = area.right();
+    let x = put(buf, area.x, area.y, &pad_to(label, label_w), right, t.dim);
+    let x = x + 1;
+    let tw = str_width(text) as u16;
+    let bar_w = right
+        .saturating_sub(x + tw + 1)
+        .max(4)
+        .min(right.saturating_sub(x));
+    bar(
+        buf,
+        Rect::new(x, area.y, bar_w, 1),
+        ratio,
+        t,
+        &Fill::Gradient,
+    );
+    put(buf, x + bar_w + 1, area.y, text, right, t.text);
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Txt {
+    pub text: String,
+    pub style: Style,
+}
+
+impl Txt {
+    pub fn new(text: impl Into<String>, style: Style) -> Self {
+        Self {
+            text: text.into(),
+            style,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Col<'a> {
+    pub title: &'a str,
+    pub w: u16,
+    // takes the space the fixed columns leave
+    pub flex: bool,
+    pub right: bool,
+    // columns with the highest prio are dropped first when the pane is narrow
+    pub prio: u8,
+}
+
+impl<'a> Col<'a> {
+    pub fn fixed(title: &'a str, w: u16, prio: u8) -> Self {
+        Self {
+            title,
+            w,
+            flex: false,
+            right: false,
+            prio,
+        }
+    }
+
+    pub fn flex(title: &'a str, min: u16) -> Self {
+        Self {
+            title,
+            w: min,
+            flex: true,
+            right: false,
+            prio: 0,
+        }
+    }
+
+    pub fn right(mut self) -> Self {
+        self.right = true;
+        self
+    }
+}
+
+// (column index, x offset, width) for the columns that fit `width`
+pub fn col_layout(cols: &[Col], width: u16) -> Vec<(usize, u16, u16)> {
+    let avail = usize::from(width.saturating_sub(LEAD));
+    let mut keep: Vec<usize> = (0..cols.len()).collect();
+    let need = |keep: &[usize]| {
+        keep.iter().map(|&i| usize::from(cols[i].w)).sum::<usize>()
+            + COL_GAP * keep.len().saturating_sub(1)
+    };
+    while need(&keep) > avail && keep.len() > 1 {
+        let Some(drop) = keep
+            .iter()
+            .copied()
+            .filter(|&i| !cols[i].flex)
+            .max_by_key(|&i| (cols[i].prio, i))
+        else {
+            break;
+        };
+        keep.retain(|&i| i != drop);
+    }
+    let fixed: usize = keep
+        .iter()
+        .filter(|&&i| !cols[i].flex)
+        .map(|&i| usize::from(cols[i].w))
+        .sum();
+    let gaps = COL_GAP * keep.len().saturating_sub(1);
+    let flex_n = keep.iter().filter(|&&i| cols[i].flex).count().max(1);
+    let spare = avail.saturating_sub(fixed + gaps);
+    let mut x = LEAD;
+    let mut out = Vec::with_capacity(keep.len());
+    for &i in &keep {
+        let w = if cols[i].flex {
+            (spare / flex_n) as u16
+        } else {
+            cols[i].w
+        };
+        let w = w.min(width.saturating_sub(x));
+        out.push((i, x, w));
+        x += w + COL_GAP as u16;
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TableView {
+    pub top: usize,
+    pub bar_row: Option<f32>,
+    pub focused: bool,
+}
+
+// a header row then data rows; `bar_row` is the (animated) selected row index. returns rows drawn
+pub fn table(
+    buf: &mut Buffer,
+    area: Rect,
+    cols: &[Col],
+    rows: &[Vec<Txt>],
+    view: TableView,
+    t: &Theme,
+) -> usize {
+    let TableView {
+        top,
+        bar_row,
+        focused,
+    } = view;
+    if area.width == 0 || area.height == 0 {
+        return 0;
+    }
+    let lay = col_layout(cols, area.width);
+    let right = area.right();
+    for &(i, x, w) in &lay {
+        let c = &cols[i];
+        let s = if c.right {
+            right_pad(c.title, usize::from(w))
+        } else {
+            pad_to(c.title, usize::from(w))
+        };
+        put(buf, area.x + x, area.y, &s, right, t.dim);
+    }
+    let body = usize::from(area.height.saturating_sub(1));
+    let shown = rows.len().saturating_sub(top).min(body);
+    let bar_at = bar_row.map(|v| v.round().max(0.0) as usize);
+    // while the bar glides between rows, the row it is leaving or reaching keeps a share of the highlight
+    let glow = |idx: usize| -> Option<Style> {
+        let v = bar_row?.max(0.0);
+        if t.depth != super::theme::Depth::True {
+            return None;
+        }
+        let (lo, frac) = (v.floor() as usize, v - v.floor());
+        let w = if frac < 0.02 || frac > 0.98 {
+            return None;
+        } else if idx == lo {
+            1.0 - frac
+        } else if idx == lo + 1 {
+            frac
+        } else {
+            return None;
+        };
+        Some(Style::new().bg(t.color_raw(t.bg_rgb().mix(t.tone_rgb(super::theme::TRACK), w))))
+    };
+    for k in 0..shown {
+        let y = area.y + 1 + k as u16;
+        let idx = top + k;
+        let on = bar_at == Some(idx);
+        if !on && let Some(st) = glow(idx) {
+            for x in area.x..right {
+                buf[(x, y)].set_style(st);
+            }
+        }
+        if on {
+            for x in area.x..right {
+                let cell = &mut buf[(x, y)];
+                cell.set_style(t.sel);
+            }
+            let bar_style = if focused { t.accent } else { t.dim };
+            put(buf, area.x, y, "▌", right, t.sel.patch(bar_style));
+        }
+        for &(i, x, w) in &lay {
+            let Some(cell) = rows[idx].get(i) else {
+                continue;
+            };
+            let s = if cols[i].right {
+                right_pad(&cell.text, usize::from(w))
+            } else {
+                pad_to(&cell.text, usize::from(w))
+            };
+            let st = if on {
+                t.sel.patch(cell.style)
+            } else {
+                cell.style
+            };
+            put(buf, area.x + x, y, &s, right, st);
+        }
+    }
+    shown
 }
 
 const GLYPHS: [(char, [&str; 5]); 37] = [
@@ -228,7 +586,7 @@ const GLYPHS: [(char, [&str; 5]); 37] = [
 ];
 const DASH: [&str; 5] = ["...", "...", "###", "...", "..."];
 
-fn glyph(c: char) -> Option<&'static [&'static str; 5]> {
+pub(crate) fn glyph(c: char) -> Option<&'static [&'static str; 5]> {
     if c == '-' {
         return Some(&DASH);
     }
@@ -261,9 +619,9 @@ pub fn big_text(buf: &mut Buffer, x: u16, y: u16, text: &str, t: &Theme, shine: 
         let gw = g[0].len() as u16;
         for col in 0..gw {
             let pos = f32::from(cx + col - x) / f32::from(total.max(2) - 1);
-            let mut rgb = Theme::grad_rgb(pos);
+            let mut rgb = t.grad_at(pos);
             let glint = 1.0 - ((pos - shine).abs() * 6.0).min(1.0);
-            rgb = rgb.mix(super::theme::WHITE, glint * 0.55);
+            rgb = rgb.mix(t.tone_rgb(super::theme::WHITE), glint * 0.55);
             let style = t.fg(rgb);
             for row in 0..BIG_ROWS {
                 let px = |r: usize| {

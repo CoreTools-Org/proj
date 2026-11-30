@@ -354,9 +354,9 @@ impl Shared {
 #[derive(Clone, Copy)]
 struct SePtr(NonNull<c_void>);
 
-// SAFETY: libfuse serialises its own session state and the pointer is only used until teardown destroys the session.
+// safety: libfuse serialises its own session state and the pointer is only used until teardown destroys the session.
 unsafe impl Send for SePtr {}
-// SAFETY: see Send; notifications and exit may be issued from any thread.
+// safety: see Send; notifications and exit may be issued from any thread.
 unsafe impl Sync for SePtr {}
 
 impl SePtr {
@@ -367,16 +367,15 @@ impl SePtr {
 
 struct UdPtr(NonNull<c_void>);
 
-// SAFETY: the userdata is a Ud<F> whose contents are Send + Sync, freed once by the session owner.
+// safety: the userdata is a Ud<F> whose contents are Send + Sync, freed once by the session owner.
 unsafe impl Send for UdPtr {}
-// SAFETY: see Send; the pointer itself is only dereferenced at teardown.
+// safety: see Send; the pointer itself is only dereferenced at teardown.
 unsafe impl Sync for UdPtr {}
 
-// SAFETY contract for the callbacks below: libfuse hands them a live request or connection, valid pointers for the
-// duration of the call, and userdata that is the Ud<F> leaked by mount and freed only after the session is destroyed.
+// safety for the callbacks below: libfuse passes live pointers for the call, and userdata is the Ud<F> leaked by mount, freed after destroy
 fn enter<'a, F: Filesystem>(req: RawReq) -> (&'a Ud<F>, Request) {
     let lib = ffi::active();
-    // SAFETY: req is the live request being dispatched; its userdata is the leaked Ud<F> and its context lives as long as the request.
+    // safety: req is the live request being dispatched; its userdata is the leaked Ud<F> and its context lives as long as the request.
     unsafe {
         let ud = &*(lib.req_userdata)(req).cast::<Ud<F>>();
         let c = &*(lib.req_ctx)(req);
@@ -391,7 +390,7 @@ fn os_name<'a>(p: *const c_char) -> &'a OsStr {
     if p.is_null() {
         return OsStr::new("");
     }
-    // SAFETY: libfuse passes nul-terminated names that stay valid for the callback.
+    // safety: libfuse passes nul-terminated names that stay valid for the callback.
     OsStr::from_bytes(unsafe { CStr::from_ptr(p) }.to_bytes())
 }
 
@@ -399,12 +398,12 @@ fn payload<'a>(buf: *const c_char, len: usize) -> &'a [u8] {
     if len == 0 || buf.is_null() {
         return &[];
     }
-    // SAFETY: libfuse passes a buffer of len readable bytes that stays valid for the callback.
+    // safety: libfuse passes a buffer of len readable bytes that stays valid for the callback.
     unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), len) }
 }
 
 fn fi_opt(fi: *mut FileInfo) -> Option<FileInfo> {
-    // SAFETY: libfuse passes null or a valid fuse_file_info that stays valid for the callback.
+    // safety: libfuse passes null or a valid fuse_file_info that stays valid for the callback.
     unsafe { fi.as_ref().copied() }
 }
 
@@ -413,7 +412,7 @@ fn fi_of(fi: *mut FileInfo) -> FileInfo {
 }
 
 fn attr_in(attr: *mut DarwinAttr) -> DarwinAttr {
-    // SAFETY: libfuse passes null or a valid fuse_darwin_attr that stays valid for the callback.
+    // safety: libfuse passes null or a valid fuse_darwin_attr that stays valid for the callback.
     unsafe { attr.as_ref().copied() }.unwrap_or_default()
 }
 
@@ -422,7 +421,7 @@ fn size32(size: usize) -> u32 {
 }
 
 extern "C" fn tr_init<F: Filesystem>(ud: *mut c_void, conn: *mut ConnInfo) {
-    // SAFETY: libfuse passes the userdata given at session creation and a live connection only this callback touches.
+    // safety: libfuse passes the userdata given at session creation and a live connection only this callback touches.
     let (ud, conn) = unsafe { (&mut *ud.cast::<Ud<F>>(), &mut *conn) };
     let lib = ffi::active();
     let mut cfg = KernelConfig::from_conn(conn);
@@ -433,7 +432,7 @@ extern "C" fn tr_init<F: Filesystem>(ud: *mut c_void, conn: *mut ConnInfo) {
             *lock(&ud.shared.init_err) = Some(e);
             let guard = ud.shared.se.read().unwrap_or_else(|e| e.into_inner());
             if let Some(se) = *guard {
-                // SAFETY: the session pointer is live while the read guard is held.
+                // safety: the session pointer is live while the read guard is held.
                 unsafe { (lib.session_exit)(se.as_ptr()) };
             }
         }
@@ -446,16 +445,16 @@ fn apply_config(lib: &Lib, conn: &mut ConnInfo, cfg: &KernelConfig) {
     for bit in 0..32 {
         let flag = 1u64 << bit;
         if wanted & flag != 0 {
-            // SAFETY: conn is the live connection of this init callback and flag is one capability bit.
+            // safety: conn is the live connection of this init callback and flag is one capability bit.
             unsafe { (lib.set_feature_flag)(conn, flag) };
         } else if conn.want_ext & flag != 0 {
-            // SAFETY: as above.
+            // safety: as above.
             unsafe { (lib.unset_feature_flag)(conn, flag) };
         }
     }
     for flag in [DARWIN_CAP_THREAD_SAFE, DARWIN_CAP_RENAME_EXT] {
         if conn.capable_darwin & flag != 0 {
-            // SAFETY: conn is the live connection and the kernel offered this darwin capability.
+            // safety: conn is the live connection and the kernel offered this darwin capability.
             unsafe { (lib.darwin_set_feature_flag)(conn, flag) };
         }
     }
@@ -465,7 +464,7 @@ fn apply_config(lib: &Lib, conn: &mut ConnInfo, cfg: &KernelConfig) {
 }
 
 extern "C" fn tr_destroy<F: Filesystem>(ud: *mut c_void) {
-    // SAFETY: libfuse passes the userdata given at session creation, and no request runs once destroy is called.
+    // safety: libfuse passes the userdata given at session creation, and no request runs once destroy is called.
     let ud = unsafe { &mut *ud.cast::<Ud<F>>() };
     ud.fs.destroy();
 }
@@ -479,7 +478,7 @@ extern "C" fn tr_lookup<F: Filesystem>(req: RawReq, parent: u64, name: *const c_
 extern "C" fn tr_forget<F: Filesystem>(req: RawReq, ino: u64, nlookup: u64) {
     let (ud, rq) = enter::<F>(req);
     ud.fs.forget(&rq, INodeNo(ino), nlookup);
-    // SAFETY: req is the live request and forget is answered by fuse_reply_none, which also frees it.
+    // safety: req is the live request and forget is answered by fuse_reply_none, which also frees it.
     unsafe { (ffi::active().reply_none)(req) };
 }
 
@@ -936,13 +935,13 @@ impl Notifier {
     }
 
     pub fn inval_inode(&self, ino: INodeNo, offset: i64, len: i64) -> io::Result<()> {
-        // SAFETY: the session is live while call holds its read guard and the arguments are plain integers.
+        // safety: the session is live while call holds its read guard and the arguments are plain integers.
         self.call(|l, se| unsafe { (l.notify_inval_inode)(se, ino.0, offset, len) })
     }
 
     pub fn inval_entry(&self, parent: INodeNo, name: &OsStr) -> io::Result<()> {
         let n = name.as_bytes();
-        // SAFETY: the session is live while call holds its read guard and n is a readable slice libfuse copies.
+        // safety: the session is live while call holds its read guard and n is a readable slice libfuse copies.
         self.call(|l, se| unsafe {
             (l.notify_inval_entry)(se, parent.0, n.as_ptr().cast(), n.len())
         })
@@ -950,7 +949,7 @@ impl Notifier {
 
     pub fn delete(&self, parent: INodeNo, child: INodeNo, name: &OsStr) -> io::Result<()> {
         let n = name.as_bytes();
-        // SAFETY: the session is live while call holds its read guard and n is a readable slice libfuse copies.
+        // safety: the session is live while call holds its read guard and n is a readable slice libfuse copies.
         self.call(|l, se| unsafe {
             (l.notify_delete)(se, parent.0, child.0, n.as_ptr().cast(), n.len())
         })
@@ -1003,7 +1002,7 @@ impl BackgroundSession {
         };
         let lib = self.lib;
         let se = live.se.as_ptr();
-        // SAFETY: se is the live session this value owns; exit and unmount may run while the loop is blocked in a read.
+        // safety: se is the live session this value owns; exit and unmount may run while the loop is blocked in a read.
         unsafe {
             (lib.session_exit)(se);
             (lib.session_unmount)(se);
@@ -1022,8 +1021,7 @@ impl BackgroundSession {
         }
         let _ = live.thread.join();
         self.shared.set_session(None);
-        // SAFETY: the loop thread has exited, so nothing uses the session; destroy runs the filesystem's destroy callback
-        // if the kernel never sent one, then the userdata is freed exactly once.
+        // safety: the loop thread has exited; destroy runs the destroy callback if the kernel never did, freeing userdata once
         unsafe {
             (lib.session_destroy)(se);
             (live.drop_fs)(live.ud.0.as_ptr());
@@ -1042,7 +1040,7 @@ impl Drop for BackgroundSession {
 }
 
 unsafe fn drop_ud<F>(p: *mut c_void) {
-    // SAFETY: p is the Ud<F> leaked by mount, and the caller frees it once after the session is gone.
+    // safety: p is the Ud<F> leaked by mount, and the caller frees it once after the session is gone.
     drop(unsafe { Box::from_raw(p.cast::<Ud<F>>()) });
 }
 
@@ -1068,9 +1066,9 @@ fn create_session<F: Filesystem>(
         allocated: 0,
     };
     for a in args {
-        // SAFETY: fargs is a valid fuse_args under construction and a is a nul-terminated string that libfuse copies.
+        // safety: fargs is a valid fuse_args under construction and a is a nul-terminated string that libfuse copies.
         if unsafe { (lib.opt_add_arg)(&mut fargs, a.as_ptr()) } != 0 {
-            // SAFETY: fargs was built by fuse_opt_add_arg above.
+            // safety: fargs was built by fuse_opt_add_arg above.
             unsafe { (lib.opt_free_args)(&mut fargs) };
             return Err(io::Error::from_raw_os_error(libc::ENOMEM));
         }
@@ -1082,7 +1080,7 @@ fn create_session<F: Filesystem>(
         hotfix: VERSION.2,
         flags: VERSION_DARWIN_EXTENSIONS,
     };
-    // SAFETY: every pointer is valid for the call, libfuse copies the ops table, and op_size is its size.
+    // safety: every pointer is valid for the call, libfuse copies the ops table, and op_size is its size.
     let se = unsafe {
         (lib.session_new_versioned)(
             &mut fargs,
@@ -1092,7 +1090,7 @@ fn create_session<F: Filesystem>(
             userdata,
         )
     };
-    // SAFETY: fargs was built by fuse_opt_add_arg above and libfuse no longer reads it.
+    // safety: fargs was built by fuse_opt_add_arg above and libfuse no longer reads it.
     unsafe { (lib.opt_free_args)(&mut fargs) };
     NonNull::new(se)
         .map(SePtr)
@@ -1100,20 +1098,20 @@ fn create_session<F: Filesystem>(
 }
 
 fn run_loop(lib: &Lib, se: SePtr) -> c_int {
-    // SAFETY: creating a config has no preconditions and returns an owned config or null.
+    // safety: creating a config has no preconditions and returns an owned config or null.
     let cfg = unsafe { (lib.loop_cfg_create)() };
     if cfg.is_null() {
         return -libc::ENOMEM;
     }
-    // SAFETY: cfg is the live config created above and the setters only store integers in it.
+    // safety: cfg is the live config created above and the setters only store integers in it.
     unsafe {
         (lib.loop_cfg_set_max_threads)(cfg, LOOP_THREADS);
         (lib.loop_cfg_set_idle_threads)(cfg, LOOP_THREADS);
         (lib.loop_cfg_set_clone_fd)(cfg, 0);
     }
-    // SAFETY: se is a mounted session destroyed only after this loop reports done, and cfg is live.
+    // safety: se is a mounted session destroyed only after this loop reports done, and cfg is live.
     let rc = unsafe { (lib.session_loop_mt)(se.as_ptr(), cfg) };
-    // SAFETY: cfg was created above and the loop no longer reads it.
+    // safety: cfg was created above and the loop no longer reads it.
     unsafe { (lib.loop_cfg_destroy)(cfg) };
     rc
 }
@@ -1137,14 +1135,14 @@ pub fn mount<F: Filesystem>(
     let se = match create_session::<F>(lib, &mount_args(opts, backend), ud.as_ptr()) {
         Ok(se) => se,
         Err(e) => {
-            // SAFETY: ud is the Ud<F> leaked above and no session holds it.
+            // safety: ud is the Ud<F> leaked above and no session holds it.
             unsafe { drop_ud::<F>(ud.as_ptr()) };
             return Err(e);
         }
     };
-    // SAFETY: se is the live session just created and c_mount is a nul-terminated path.
+    // safety: se is the live session just created and c_mount is a nul-terminated path.
     if unsafe { (lib.session_mount)(se.as_ptr(), c_mount.as_ptr()) } != 0 {
-        // SAFETY: the session never ran, so destroying it and freeing its userdata cannot race a callback.
+        // safety: the session never ran, so destroying it and freeing its userdata cannot race a callback.
         unsafe {
             (lib.session_destroy)(se.as_ptr());
             drop_ud::<F>(ud.as_ptr());
@@ -1164,7 +1162,7 @@ pub fn mount<F: Filesystem>(
         Ok(t) => t,
         Err(e) => {
             shared.set_session(None);
-            // SAFETY: the loop never started, so unmounting, destroying and freeing cannot race a callback.
+            // safety: the loop never started, so unmounting, destroying and freeing cannot race a callback.
             unsafe {
                 (lib.session_unmount)(se.as_ptr());
                 (lib.session_destroy)(se.as_ptr());
@@ -1187,10 +1185,9 @@ pub fn mount<F: Filesystem>(
     })
 }
 
-// getfsstat with mnt_nowait answers from the kernel's mount table without touching any filesystem, which
-// matters because the daemon that would answer a statfs on this mount has already stopped
+// getfsstat with mnt_nowait never touches a filesystem; the daemon that would answer a statfs here has already stopped
 fn still_mounted(path: &Path) -> bool {
-    // SAFETY: a null buffer of size zero only asks for the number of mounts.
+    // safety: a null buffer of size zero only asks for the number of mounts.
     let n = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     let Ok(n) = usize::try_from(n) else {
         return false;
@@ -1198,7 +1195,7 @@ fn still_mounted(path: &Path) -> bool {
     let mut buf: Vec<libc::statfs> = Vec::new();
     buf.resize_with(n + 8, zeroed_statfs);
     let bytes = c_int::try_from(buf.len() * size_of::<libc::statfs>()).unwrap_or(c_int::MAX);
-    // SAFETY: buf holds bytes writable bytes of statfs records.
+    // safety: buf holds bytes writable bytes of statfs records.
     let got = unsafe { libc::getfsstat(buf.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
     let got = usize::try_from(got).unwrap_or(0).min(buf.len());
     let want = path.as_os_str().as_bytes();
@@ -1213,7 +1210,7 @@ fn still_mounted(path: &Path) -> bool {
 
 fn force_unmount(path: &Path) {
     if let Ok(c) = CString::new(path.as_os_str().as_bytes()) {
-        // SAFETY: c is a valid nul-terminated path that unmount only reads.
+        // safety: c is a valid nul-terminated path that unmount only reads.
         unsafe { libc::unmount(c.as_ptr(), libc::MNT_FORCE) };
     }
     if still_mounted(path) {

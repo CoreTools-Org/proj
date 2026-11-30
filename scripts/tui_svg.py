@@ -1,8 +1,8 @@
 import os, pty, sys, time, select, fcntl, termios, struct, signal, json, html, pyte
 
-NAMED = {"black":"#0d1117","red":"#ff7b72","green":"#3fb950","brown":"#d29922","blue":"#58a6ff","magenta":"#bc8cff","cyan":"#39c5cf","white":"#c9d1d9",
-         "brightblack":"#6e7681","brightred":"#ffa198","brightgreen":"#56d364","brightbrown":"#e3b341","brightblue":"#79c0ff","brightmagenta":"#d2a8ff","brightcyan":"#56d4dd","brightwhite":"#f0f6fc"}
-BG = "#0d1117"; FG = "#c9d1d9"
+NAMED = {"black":"#08090a","red":"#ff5c5c","green":"#3ddc84","brown":"#f5b14c","blue":"#ff8c54","magenta":"#ffa366","cyan":"#ff6b2c","white":"#b4b4b8",
+         "brightblack":"#8a8a90","brightred":"#ff5c5c","brightgreen":"#3ddc84","brightbrown":"#f5b14c","brightblue":"#ff8c54","brightmagenta":"#ffa366","brightcyan":"#ff6b2c","brightwhite":"#f1f0ed"}
+BG = "#08090a"; FG = "#f1f0ed"
 def col(c, default):
     if c == "default": return default
     if c in NAMED: return NAMED[c]
@@ -20,7 +20,6 @@ def svg(screen, cols, rows, title):
     for y in range(rows):
         row = screen.buffer[y]
         x = 0
-        # background runs
         while x < cols:
             c = row[x]; b = col(c.bg, None) if not c.reverse else col(c.fg, FG)
             x2 = x
@@ -31,7 +30,6 @@ def svg(screen, cols, rows, title):
             if b and b != BG:
                 out.append(f'<rect x="{12+x*cw:.1f}" y="{12+y*ch:.1f}" width="{(x2-x)*cw:.1f}" height="{ch:.1f}" fill="{b}"/>')
             x = x2
-        # text runs by fg
         x = 0
         while x < cols:
             c = row[x]

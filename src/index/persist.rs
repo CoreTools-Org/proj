@@ -1,4 +1,4 @@
-use super::tree::{Domain, Entry, ROOT, StatKey, Tree};
+use super::tree::{Domain, Entry, StatKey, Tree};
 use crate::proto::{FILE_MAX, Hash32, IndexId, Kind, LinkTarget, Meta, Name, Seq, SnapEntry};
 use crate::sys::ResumeToken;
 use rkyv::{
@@ -126,21 +126,7 @@ pub fn meta_to_disk(m: &Meta) -> DiskMeta {
 
 // local files are still re-validated: a damaged file must cause a rescan, never a bad tree
 pub fn meta_from_disk(d: &DiskMeta) -> Option<Meta> {
-    let kind = match d.kind {
-        0 => Kind::File,
-        1 => Kind::Dir,
-        2 => Kind::Symlink,
-        _ => return None,
-    };
-    let link = match (&d.link, kind) {
-        (Some(s), Kind::Symlink) => Some(LinkTarget::new(s).ok()?),
-        (None, Kind::File | Kind::Dir) => None,
-        _ => return None,
-    };
-    // a file without a hash is pending: its hash is learned after the entry was recorded
-    if d.size > FILE_MAX || d.perm > 0o7777 || (kind != Kind::File && d.hash.is_some()) {
-        return None;
-    }
+    let (kind, link) = validated_meta_tags(d.kind, d.link.as_deref(), d.hash, d.size, d.perm)?;
     Some(Meta {
         kind,
         perm: d.perm,
@@ -151,6 +137,31 @@ pub fn meta_from_disk(d: &DiskMeta) -> Option<Meta> {
         link,
         git_ro: d.git_ro,
     })
+}
+
+fn validated_meta_tags(
+    kind: u8,
+    link: Option<&str>,
+    hash: Option<Hash32>,
+    size: u64,
+    perm: u16,
+) -> Option<(Kind, Option<LinkTarget>)> {
+    let kind = match kind {
+        0 => Kind::File,
+        1 => Kind::Dir,
+        2 => Kind::Symlink,
+        _ => return None,
+    };
+    let link = match (link, kind) {
+        (Some(s), Kind::Symlink) => Some(LinkTarget::new(s).ok()?),
+        (None, Kind::File | Kind::Dir) => None,
+        _ => return None,
+    };
+    // a file without a hash is pending: its hash is learned after the entry was recorded
+    if size > FILE_MAX || perm > 0o7777 || (kind != Kind::File && hash.is_some()) {
+        return None;
+    }
+    Some((kind, link))
 }
 
 pub fn save<T>(path: &Path, kind: FileKind, v: &T) -> io::Result<()>
@@ -175,6 +186,10 @@ where
     T::Archived: for<'a> CheckBytes<HighValidator<'a, rancor::Error>>
         + rkyv::Deserialize<T, HighDeserializer<rancor::Error>>,
 {
+    rkyv::from_bytes::<T, rancor::Error>(&read_body(path, kind)?).ok()
+}
+
+fn read_body(path: &Path, kind: FileKind) -> Option<AlignedVec> {
     let mut f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -193,12 +208,14 @@ where
     if len > LOAD_MAX || Some(len) != md.len().checked_sub(HEADER as u64) {
         return None;
     }
-    let mut body: AlignedVec = AlignedVec::with_capacity(usize::try_from(len).ok()?);
-    body.extend_from_reader(&mut f.take(len)).ok()?;
-    if body.len() as u64 != len || blake3::hash(&body).as_bytes()[..] != hdr[24..56] {
+    let len = usize::try_from(len).ok()?;
+    let mut body: AlignedVec = AlignedVec::with_capacity(len);
+    body.resize(len, 0);
+    f.read_exact(&mut body).ok()?;
+    if blake3::hash(&body).as_bytes()[..] != hdr[24..56] {
         return None;
     }
-    rkyv::from_bytes::<T, rancor::Error>(&body).ok()
+    Some(body)
 }
 
 fn write_atomic(path: &Path, hdr: &[u8], body: &[u8]) -> io::Result<()> {
@@ -326,22 +343,63 @@ pub fn take_clean(index: &Path, tree: &Tree) -> bool {
 }
 
 pub fn load_index(path: &Path) -> Option<(Tree, Option<ResumeToken>)> {
-    index_from_disk(load::<DiskIndex>(path, FileKind::Index)?)
+    let body = read_body(path, FileKind::Index)?;
+    let d = rkyv::access::<ArchivedDiskIndex, rancor::Error>(&body).ok()?;
+    let resume = d.resume.as_ref().map(|r| ResumeToken {
+        volume: r.volume,
+        event_id: r.event_id.to_native(),
+    });
+    // borrow the names from the archive until the tree interns them
+    let nodes = d.nodes.iter().map(|n| {
+        let m = &n.meta;
+        let perm = m.perm.to_native();
+        let size = m.size.to_native();
+        let hash = m.hash.as_ref().copied();
+        let (kind, link) = validated_meta_tags(
+            m.kind,
+            m.link.as_ref().map(|l| l.as_str()),
+            hash,
+            size,
+            perm,
+        )?;
+        let s = &n.stat;
+        let entry = Entry {
+            meta: Meta {
+                kind,
+                perm,
+                size,
+                mtime_ns: m.mtime_ns.to_native(),
+                ctime_ns: m.ctime_ns.to_native(),
+                hash,
+                link,
+                git_ro: m.git_ro,
+            },
+            stat: StatKey {
+                dev: s.dev.to_native(),
+                ino: s.ino.to_native(),
+                size: s.size.to_native(),
+                mtime_ns: s.mtime_ns.to_native(),
+                ctime_ns: s.ctime_ns.to_native(),
+                mode: s.mode.to_native(),
+            },
+            domain: disk_domain(n.domain)?,
+            seq: n.seq.to_native(),
+        };
+        Some((n.parent.to_native(), n.name.as_str(), entry))
+    });
+    Some((restore_index(d.index, d.seq.to_native(), nodes)?, resume))
+}
+
+fn disk_domain(domain: u8) -> Option<Domain> {
+    match domain {
+        0 => Some(Domain::Synced),
+        1 => Some(Domain::GitRo),
+        _ => None,
+    }
 }
 
 pub fn index_from_disk(d: DiskIndex) -> Option<(Tree, Option<ResumeToken>)> {
-    let mut t = Tree::restored(IndexId::from_le_bytes(d.index), d.seq);
-    let mut map: Vec<u32> = Vec::with_capacity(d.nodes.len() + 1);
-    map.push(ROOT);
-    for (k, n) in d.nodes.iter().enumerate() {
-        let parent = *map
-            .get(n.parent as usize)
-            .filter(|_| (n.parent as usize) <= k)?;
-        let domain = match n.domain {
-            0 => Domain::Synced,
-            1 => Domain::GitRo,
-            _ => return None,
-        };
+    let nodes = d.nodes.iter().map(|n| {
         let s = &n.stat;
         let stat = StatKey {
             dev: s.dev,
@@ -351,22 +409,36 @@ pub fn index_from_disk(d: DiskIndex) -> Option<(Tree, Option<ResumeToken>)> {
             ctime_ns: s.ctime_ns,
             mode: s.mode,
         };
-        if n.seq > d.seq {
-            return None;
-        }
         let entry = Entry {
             meta: meta_from_disk(&n.meta)?,
             stat,
-            domain,
+            domain: disk_domain(n.domain)?,
             seq: n.seq,
         };
-        map.push(t.restore_child(parent, &n.name, entry)?);
-    }
+        Some((n.parent, n.name.as_str(), entry))
+    });
     let resume = d.resume.map(|r| ResumeToken {
         volume: r.volume,
         event_id: r.event_id,
     });
-    Some((t, resume))
+    Some((restore_index(d.index, d.seq, nodes)?, resume))
+}
+
+fn restore_index<'a>(
+    index: [u8; 16],
+    seq: Seq,
+    nodes: impl ExactSizeIterator<Item = Option<(u32, &'a str, Entry)>>,
+) -> Option<Tree> {
+    let mut t = Tree::restored(IndexId::from_le_bytes(index), seq, nodes.len());
+    // the archive ids match the append-only tree slots during restore
+    for node in nodes {
+        let (parent, name, entry) = node?;
+        if entry.seq > seq {
+            return None;
+        }
+        t.restore_child(parent, name, entry)?;
+    }
+    Some(t)
 }
 
 pub fn save_guest_tree(
@@ -561,6 +633,26 @@ mod tests {
         assert_eq!(u.changes_since(u.seq()).map(|c| c.len()), Some(0));
         assert!(u.changes_since(0).is_none());
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn archived_and_owned_indexes_restore_the_same_tree() {
+        let dir = tmp_dir();
+        let path = dir.join("index.rkyv");
+        let t = sample();
+        let tok = ResumeToken {
+            volume: [12; 16],
+            event_id: u64::MAX - 1,
+        };
+        save_index(&path, &t, Some(tok)).unwrap();
+        let (owned_tree, owned_resume) =
+            index_from_disk(load::<DiskIndex>(&path, FileKind::Index).unwrap()).unwrap();
+        let (archived_tree, archived_resume) = load_index(&path).unwrap();
+        assert_eq!(
+            snapshot_index(&archived_tree, archived_resume),
+            snapshot_index(&owned_tree, owned_resume)
+        );
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

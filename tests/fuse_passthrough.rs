@@ -1,5 +1,4 @@
-// kernel passthrough only engages when the cache sits on a filesystem that can back it, so this mounts a tmpfs
-// for the whole world; needs PROJ_BIN, root and a kernel that offers passthrough, and skips otherwise
+// passthrough needs a backing-capable cache fs, so this mounts a tmpfs; needs PROJ_BIN, root and kernel passthrough, else skips
 
 #[test]
 fn edits_reach_a_file_another_process_holds_open() {

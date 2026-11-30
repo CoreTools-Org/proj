@@ -6,7 +6,7 @@ a guest must never reach outside the project root, and the guest mount should fe
 ## Build and test
 
 ```sh
-git clone https://github.com/Seggys116/proj
+git clone https://github.com/CoreTools-Org/proj
 cd proj
 cargo build
 cargo test
@@ -43,6 +43,17 @@ docker run --rm -it --device /dev/fuse --cap-add SYS_ADMIN \
 
 `CARGO_TARGET_DIR` keeps the Linux build out of your local `target/`. The container runs as root, which matches the
 CI `root` leg. On hosts with AppArmor, add `--security-opt apparmor:unconfined` if the mount is denied.
+
+## Graphics and screenshots
+
+The SVGs in `.github/assets/` use the proj palette: accent `#ff6b2c`, live green `#3ddc84`, error `#ff5c5c`, warning
+`#f5b14c`, text `#f1f0ed`, secondary text `#b4b4b8`, muted `#8a8a90`, lines `#2a2b2f` and background `#08090a`. The
+logo is a filled tile at the top left overlapped by an outlined tile at the bottom right. `hero`, `divider`, `flow`,
+`merge`, `pairing` and `security` are plain SVG, written by hand. `speed.svg` comes from `scripts/speed_svg.py`
+and the benchmark medians in it. The `tui-*.svg` screenshots are recorded from the real binary by
+`scripts/tui_capture.py` and `scripts/tui_capture.json`, on a throwaway project in a scratch `HOME` and `PROJ_HOME`;
+the header of `tui_capture.py` lists what it needs. Regenerate them after any change to the console that shows up
+in them.
 
 ## Fuzzing
 

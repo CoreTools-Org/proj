@@ -17,9 +17,13 @@ use std::{
     path::Path,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
+
+// live counters of the walk in progress, read by the terminal interface for its loading card
+pub static SCANNED_DIRS: AtomicU64 = AtomicU64::new(0);
+pub static SCANNED_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
 pub const HASH_BUF: usize = 1 << 20;
 pub const RAYON_MIN: u64 = 4 << 20;
@@ -337,6 +341,8 @@ impl Walk<'_> {
             return Vec::new();
         };
         let raw = read_one(fd.as_fd(), self.dev, class);
+        SCANNED_DIRS.fetch_add(1, Ordering::Relaxed);
+        SCANNED_ENTRIES.fetch_add(raw.ents.len() as u64, Ordering::Relaxed);
         self.enroll(&path, class, &raw);
         let mut cooked = if raw.ok {
             let kept = {
@@ -448,8 +454,7 @@ fn enter(
         emit(out, removed);
         return Ok(None);
     }
-    let git_ro = class == Class::GitRo;
-    let domain = if git_ro {
+    let domain = if class == Class::GitRo {
         Domain::GitRo
     } else {
         Domain::Synced
@@ -459,7 +464,7 @@ fn enter(
         tree.observe(
             dir,
             Observed::Present {
-                meta: dir_meta(&stat, git_ro),
+                meta: dir_meta(&stat, rules.stamps_read_only(class)),
                 stat,
                 domain,
             },
@@ -486,7 +491,7 @@ fn emit(out: &mut Option<&mut Vec<Change>>, changes: impl IntoIterator<Item = Ch
 fn read_one(fd: BorrowedFd<'_>, dev: u64, class: Class) -> Raw {
     let mut raw = Raw::default();
     let mut ents: Vec<DirEntryPlus> = Vec::new();
-    if sys::read_dir_plus(fd, &mut ents).is_err() {
+    if sys::read_dir_plus_current(fd, &mut ents).is_err() {
         return raw;
     }
     raw.ok = true;
@@ -572,24 +577,24 @@ fn register(root: &Path, rules: &mut Rules, path: &RelPath, raw: &Raw) {
     }
 }
 
-// the entries of one directory that sync, each with whether it is git read-only
-fn classify_all(rules: &Rules, path: &RelPath, ents: Vec<RawEnt>) -> Vec<(RawEnt, bool)> {
+// the entries of one directory that sync, each with whether it is inside .git and whether guests see it read-only
+fn classify_all(rules: &Rules, path: &RelPath, ents: Vec<RawEnt>) -> Vec<(RawEnt, bool, bool)> {
     let mut ctx = rules.dir_ctx(path);
     ents.into_iter()
         .filter_map(
             |e| match rules.classify_in(&mut ctx, e.name.as_str(), e.kind == Kind::Dir) {
-                Class::Synced => Some((e, false)),
-                Class::GitRo => Some((e, true)),
+                Class::Synced => Some((e, false, false)),
+                Class::GitRo => Some((e, true, rules.stamps_read_only(Class::GitRo))),
                 Class::Ignored | Class::Internal => None,
             },
         )
         .collect()
 }
 
-fn cook(tree: &Tree, node: Option<u32>, kept: Vec<(RawEnt, bool)>) -> Vec<Item> {
+fn cook(tree: &Tree, node: Option<u32>, kept: Vec<(RawEnt, bool, bool)>) -> Vec<Item> {
     let mut items = Vec::with_capacity(kept.len());
-    for (e, git_ro) in kept {
-        let domain = if git_ro {
+    for (e, in_git, git_ro) in kept {
+        let domain = if in_git {
             Domain::GitRo
         } else {
             Domain::Synced
@@ -620,9 +625,8 @@ fn cook(tree: &Tree, node: Option<u32>, kept: Vec<(RawEnt, bool)>) -> Vec<Item> 
                 let cached = node
                     .and_then(|n| tree.child(n, e.name.as_str()))
                     .and_then(|n| tree.entry(n))
-                    .filter(|x| x.stat == e.stat && x.meta.kind == Kind::File)
-                    .and_then(|x| x.meta.hash);
-                let hash = match cached {
+                    .filter(|x| x.stat == e.stat && x.meta.kind == Kind::File);
+                let hash = match cached.and_then(|x| x.meta.hash) {
                     Some(h) => Some(h),
                     None if e.stat.size == 0 => Some(*blake3::hash(&[]).as_bytes()),
                     None => None,
@@ -633,7 +637,7 @@ fn cook(tree: &Tree, node: Option<u32>, kept: Vec<(RawEnt, bool)>) -> Vec<Item> 
                     perm: perm(stat.mode),
                     size: stat.size,
                     mtime_ns: stat.mtime_ns,
-                    ctime_ns: stat.ctime_ns,
+                    ctime_ns: cached.map_or(stat.ctime_ns, |x| x.meta.ctime_ns),
                     hash,
                     link: None,
                     git_ro,
@@ -664,17 +668,17 @@ fn apply(
         return;
     }
     let want = out.is_some();
-    let mut stale = Vec::new();
-    {
+    if tree.has_children(node) {
         let present: FxHashSet<&str> = c.items.iter().map(|i| i.name.as_str()).collect();
-        tree.children(node, &mut |n, name, _| {
-            if !present.contains(name.as_str()) {
+        let mut stale = Vec::new();
+        tree.children(node, &mut |n, name, entry| {
+            if !present.contains(name.as_str()) && !entry.is_unmaterialised() {
                 stale.push(n);
             }
         });
-    }
-    for n in stale {
-        emit(out, tree.remove_at(n, want));
+        for n in stale {
+            emit(out, tree.remove_at(n, want));
+        }
     }
     for it in c.items {
         let o = Observed::Present {
@@ -947,6 +951,67 @@ mod tests {
         learn_all(&root, &mut tree);
         assert_matches_fs(&root, &rules, &tree, true);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rescan_populates_empty_directories_and_removes_stale_children() {
+        let root = std::env::temp_dir().join(format!("proj-scan-children-{}", std::process::id()));
+        fs::create_dir_all(root.join("empty")).unwrap();
+        fs::create_dir_all(root.join("populated")).unwrap();
+        fs::write(root.join("populated/old.txt"), "data").unwrap();
+
+        let mut rules = Rules::new(&[]);
+        let tree = scan(&root, &mut rules).unwrap();
+        let seq = tree.seq();
+        fs::rename(
+            root.join("populated/old.txt"),
+            root.join("populated/new.txt"),
+        )
+        .unwrap();
+        fs::write(root.join("empty/new.txt"), "data").unwrap();
+
+        let tree = rescan(&root, &mut rules, tree).unwrap();
+        assert_matches_fs(&root, &rules, &tree, false);
+        let changes = tree.changes_since(seq).unwrap();
+        assert!(
+            changes.iter().any(
+                |c| matches!(c, Change::Remove { path } if path.as_str() == "populated/old.txt")
+            )
+        );
+        for added in ["empty/new.txt", "populated/new.txt"] {
+            assert!(
+                changes
+                    .iter()
+                    .any(|c| matches!(c, Change::Upsert { path, .. } if path.as_str() == added))
+            );
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_git_claim_scan_keeps_the_git_domain_but_stamps_nothing_read_only() {
+        let root = std::env::temp_dir().join(format!("proj-scan-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".git/objects/ab")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(root.join(".git/objects/ab/cd"), "obj").unwrap();
+        fs::write(root.join("src/a.rs"), "a").unwrap();
+        for claim in [false, true] {
+            let mut rules = Rules::new(&[]);
+            rules.set_git_claim(claim);
+            let tree = scan(&root, &mut rules).unwrap();
+            for p in [".git", ".git/HEAD", ".git/objects/ab", ".git/objects/ab/cd"] {
+                let e = tree.get(&rp(p)).unwrap();
+                assert_eq!(e.domain, Domain::GitRo, "{p}");
+                assert_eq!(e.meta.git_ro, !claim, "{p} claim={claim}");
+            }
+            let a = tree.get(&rp("src/a.rs")).unwrap();
+            assert_eq!(a.domain, Domain::Synced);
+            assert!(!a.meta.git_ro);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

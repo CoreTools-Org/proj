@@ -31,8 +31,7 @@ struct KeptFd {
     used: Instant,
 }
 
-// git keeps reading a pack it opened even after gc or repack deleted it; the last pack files served
-// stay open here by hash, so a guest still reading one gets what a local reader would
+// git reads a pack after gc deleted it, so recently served packs stay open by hash for guests still reading
 #[derive(Default)]
 pub(crate) struct Kept(Mutex<Vec<KeptFd>>);
 
@@ -87,7 +86,7 @@ pub(crate) fn run(core: &Core, rx: &Receiver<FetchJob>) {
     for job in rx.iter() {
         let FetchJob { guest, id, op } = job;
         let _fg = core.fg_guard();
-        let res = if guest.cancelled(id) {
+        let res = if guest.cancelled(id) || guest.link.is_closed() {
             Err(WireErr::Gone)
         } else {
             match op {
@@ -316,7 +315,7 @@ struct Src {
 
 // the indexed file, or for a version the index no longer has, a .git file kept from an earlier fetch
 fn source(core: &Core, path: &RelPath, want: Option<Want>) -> Result<Src, WireErr> {
-    let live = readable(core, path).and_then(|l| {
+    let check = |l: &Live| {
         let asked = match want {
             Some(Want::Hash(h)) => {
                 if l.meta.hash.is_some_and(|m| m != h) {
@@ -325,11 +324,21 @@ fn source(core: &Core, path: &RelPath, want: Option<Want>) -> Result<Src, WireEr
                 Some(h)
             }
             Some(Want::Ver(k)) => {
-                at_ver(&l, &k)?;
+                at_ver(l, &k)?;
                 None
             }
             None => None,
         };
+        Ok(asked)
+    };
+    let live = (|| {
+        let mut l = readable(core, path)?;
+        let mut asked = check(&l)?;
+        if l.stat.mode == 0 {
+            super::content::Content::ensure(core, path)?;
+            l = readable(core, path)?;
+            asked = check(&l)?;
+        }
         let fd = Arc::new(open_verified(core, path, &l.stat)?);
         let (hash, unverified) = match (l.meta.hash, asked) {
             (Some(h), _) => (h, None),
@@ -346,11 +355,14 @@ fn source(core: &Core, path: &RelPath, want: Option<Want>) -> Result<Src, WireEr
             hash,
             unverified,
         })
-    });
+    })();
     match live {
         Ok(s) => {
             let packed = path.as_str().contains("/objects/pack/");
-            if s.unverified.is_none() && s.meta.git_ro && packed {
+            if s.unverified.is_none()
+                && packed
+                && (s.meta.git_ro || core.rules_r().classify(path, false) == Class::GitRo)
+            {
                 core.kept.keep(s.hash, &s.meta, s.stat, &s.fd);
             }
             Ok(s)
@@ -467,27 +479,32 @@ fn many_one(
     want: &Want,
     budget: &mut usize,
 ) -> Result<(Hash32, Bytes), WireErr> {
-    let live = readable(core, path)?;
-    let asked = match *want {
-        Want::Hash(h) => {
-            if live.meta.hash.is_some_and(|m| m != h) {
-                return Err(WireErr::Gone);
-            }
-            Some(h)
+    let check = |live: &Live| match *want {
+        Want::Hash(h) if live.meta.hash.is_some_and(|m| m != h) => Err(WireErr::Gone),
+        Want::Hash(h) => Ok(Some(h)),
+        Want::Ver(k) => at_ver(live, &k).map(|()| None),
+    };
+    let mut live = readable(core, path)?;
+    let mut asked = check(&live)?;
+    let cost = |live: &Live| {
+        if live.meta.size > MANY_ITEM_MAX {
+            return Err(WireErr::TooLarge);
         }
-        Want::Ver(k) => {
-            at_ver(&live, &k)?;
-            None
+        let cost = live.meta.size as usize + 16;
+        if cost > *budget {
+            Err(WireErr::Busy)
+        } else {
+            Ok(cost)
         }
     };
+    let mut bytes = cost(&live)?;
+    if live.stat.mode == 0 {
+        super::content::Content::ensure(core, path)?;
+        live = readable(core, path)?;
+        asked = check(&live)?;
+        bytes = cost(&live)?;
+    }
     let (meta, stat) = (&live.meta, live.stat);
-    if meta.size > MANY_ITEM_MAX {
-        return Err(WireErr::TooLarge);
-    }
-    let cost = meta.size as usize + 16;
-    if cost > *budget {
-        return Err(WireErr::Busy);
-    }
     let fd = open_verified(core, path, &stat)?;
     let want = match (meta.hash, asked) {
         (Some(h), _) | (None, Some(h)) => h,
@@ -497,17 +514,39 @@ fn many_one(
     if *blake3::hash(&buf).as_bytes() != want || !unchanged(fd.as_fd(), &stat) {
         return Err(gone(core, path));
     }
-    *budget -= cost;
+    *budget -= bytes;
     Ok((want, Bytes(buf)))
 }
 
 // items that do not fit the frame budget come back Busy, or are left out once even their path no longer fits
 fn many(core: &Core, g: &Guest, id: ReqId, items: &[(RelPath, Want)]) -> Result<(), WireErr> {
     let mut budget = FRAME_MAX - MANY_SLACK;
+    if core.content.is_some() {
+        // the cold files the reply can carry are fetched together before it is built
+        let mut room = budget;
+        let mut cold = Vec::new();
+        for (path, _) in items {
+            let entry = path.as_str().len() + 16;
+            if entry > room {
+                break;
+            }
+            room -= entry;
+            let size = core.tree().get(path).map_or(0, |e| e.meta.size);
+            if size > MANY_ITEM_MAX || size as usize + 16 > room {
+                continue;
+            }
+            room -= size as usize + 16;
+            cold.push(path);
+        }
+        // a guest that left, as when the api restarts, no longer waits for the rest
+        super::content::Content::ensure_many(core, &cold, &|| {
+            !g.link.is_closed() && !g.cancelled(id)
+        });
+    }
     let mut out = Vec::with_capacity(items.len());
     let mut sent = 0u64;
     for (path, hash) in items {
-        if g.cancelled(id) {
+        if g.cancelled(id) || g.link.is_closed() {
             return Err(WireErr::Gone);
         }
         let entry = path.as_str().len() + 16;
@@ -528,14 +567,22 @@ fn many(core: &Core, g: &Guest, id: ReqId, items: &[(RelPath, Want)]) -> Result<
 }
 
 // the verified hash of one index entry, with the bytes when they were asked for and fit
-fn resolve_blob(
+pub(crate) fn resolve_blob(
     core: &Core,
     path: &RelPath,
     at: &VerKey,
     inline: bool,
 ) -> Result<(Meta, Body), WireErr> {
-    let live = readable(core, path)?;
+    let mut live = readable(core, path)?;
     at_ver(&live, at)?;
+    if live.stat.mode == 0 {
+        if !inline && live.meta.hash.is_some() {
+            return Ok((live.meta, Body::Empty));
+        }
+        super::content::Content::ensure(core, path)?;
+        live = readable(core, path)?;
+        at_ver(&live, at)?;
+    }
     let fd = open_verified(core, path, &live.stat)?;
     let (hash, body) = if inline && live.stat.size <= INLINE_MAX as u64 {
         let (buf, h) = read_hashed(core, path, fd.as_fd(), &live.stat)?;

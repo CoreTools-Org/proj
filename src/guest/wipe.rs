@@ -1,5 +1,4 @@
-// removal of one host's local guest state: nothing is followed, locked directories are opened up on the way down
-// and anything on another device is left alone
+// nothing is followed, locked directories are opened on the way down, other devices are left alone
 use super::fsops;
 use crate::config::{Dirs, write_private};
 use crate::crypto::trust::{PeerKey, now_unix};
@@ -133,8 +132,7 @@ pub fn device_of(at: &Path) -> Option<u64> {
     rustix::fs::stat(at).ok().map(|s| dev_of(&s))
 }
 
-// whether something is mounted at `at` now that was not there before: `before` is the device under it earlier.
-// a path that cannot be inspected counts as mounted, since a dead mount answers with an error
+// an uninspectable path counts as mounted, since a dead mount answers with an error
 pub fn is_mounted_over(at: &Path, before: Option<u64>) -> bool {
     let own = match rustix::fs::stat(at) {
         Ok(s) => s,
@@ -316,8 +314,7 @@ impl Walker {
     }
 }
 
-// removes `target` (which must be `<root>/<fpr>`) with everything under it. a symlink is deleted as a link and never
-// entered. an exclusive lock on the directory is taken first, so a cache another proj process holds is refused
+// `target` must be `<root>/<fpr>`; the exclusive lock refuses a cache another proj process holds
 pub fn wipe_host_dir(root: &Path, fpr: &str, target: &Path) -> io::Result<Summary> {
     check_target(root, fpr, target)?;
     let root_fd = match rustix::fs::open(

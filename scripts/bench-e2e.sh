@@ -1,6 +1,5 @@
 #!/bin/bash
-# end-to-end benchmark: host + FUSE guest in one container. run with the repo mounted at /src and a corpus of source trees at /corpus:
-# docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined -v "$PWD":/src -v /path/to/trees:/corpus:ro -v "$PWD"/scripts/bench-e2e.sh:/bench.sh:ro -v /tmp/out:/out -w /src rust:latest bash /bench.sh
+# usage (repo at /src, corpus at /corpus): docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined -v "$PWD":/src -v /path/to/trees:/corpus:ro -v "$PWD"/scripts/bench-e2e.sh:/bench.sh:ro -v /tmp/out:/out -w /src rust:latest bash /bench.sh
 set -u
 apt-get update -qq >/dev/null && apt-get install -y -qq fuse3 inotify-tools git ripgrep >/dev/null 2>&1
 cd /src && cargo build --release --locked 2>&1 | tail -1

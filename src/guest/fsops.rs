@@ -146,8 +146,7 @@ fn fix_special_mode(dir: BorrowedFd<'_>, name: &str, perm: u32) -> Result<(), i3
     chmod_at(dir, name, perm)
 }
 
-// chmod that never follows a symlink swapped in at name: an O_PATH handle is reached through procfs,
-// which also covers fifos and sockets that cannot be opened for fchmod
+// an O_PATH handle through procfs never follows a swapped-in symlink and covers fifos and sockets
 #[cfg(target_os = "linux")]
 pub fn chmod_at(dir: BorrowedFd<'_>, name: &str, perm: u32) -> Result<(), i32> {
     let fd = rustix::fs::openat(

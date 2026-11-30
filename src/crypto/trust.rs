@@ -78,6 +78,18 @@ impl Identity {
         Self::from_secret(secret)
     }
 
+    // x25519 with this identity's private key; None for a bad peer key or a low-order point
+    pub fn dh(&self, peer: &[u8]) -> Option<[u8; 32]> {
+        if peer.len() != 32 {
+            return None;
+        }
+        let mut d = DefaultResolver.resolve_dh(&DHChoice::Curve25519)?;
+        d.set(&self.secret[..]);
+        let mut out = Zeroizing::new([0u8; 32]);
+        d.dh(peer, &mut out[..]).ok()?;
+        out.iter().any(|b| *b != 0).then_some(*out)
+    }
+
     pub(crate) fn secret(&self) -> &[u8; 32] {
         &self.secret
     }
@@ -394,13 +406,24 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
 }
 
-pub fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
-    let tmp = dir.join(format!(".{name}.tmp"));
-    match fs::remove_file(&tmp) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+// unpredictable, exclusively created temp name: a planted file or symlink cannot be written through, writers never share one
+fn create_temp(dir: &Path, name: &str) -> io::Result<(PathBuf, File)> {
+    let mut last = None;
+    for _ in 0..8 {
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).map_err(|_| io::Error::other("system random source failed"))?;
+        let tmp = dir.join(format!(".{name}.{:016x}.tmp", u64::from_le_bytes(r)));
+        match create_private(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
     }
-    let mut f = create_private(&tmp)?;
+    Err(last.unwrap_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists)))
+}
+
+pub fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+    let (tmp, mut f) = create_temp(dir, name)?;
     let r = f.write_all(data).and_then(|()| f.sync_all());
     drop(f);
     if let Err(e) = r.and_then(|()| fs::rename(&tmp, dir.join(name))) {
@@ -497,6 +520,18 @@ mod tests {
     }
 
     #[test]
+    fn dh_is_symmetric_and_refuses_bad_peers() {
+        let a = Identity::from_secret(Zeroizing::new([1u8; 32])).unwrap();
+        let b = Identity::from_secret(Zeroizing::new([2u8; 32])).unwrap();
+        let ab = a.dh(&b.public.0).unwrap();
+        assert_eq!(ab, b.dh(&a.public.0).unwrap());
+        assert_ne!(ab, a.dh(&a.public.0).unwrap());
+        assert!(a.dh(&[0u8; 32]).is_none());
+        assert!(a.dh(&[9u8; 5]).is_none());
+        assert!(a.dh(&[]).is_none());
+    }
+
+    #[test]
     fn identity_persists_and_refuses_loose_permissions() {
         let d = tmpdir("id");
         let a = Identity::load_or_create(&d).unwrap();
@@ -554,6 +589,32 @@ mod tests {
         let gone = t2.forget(&k.fpr_hex()[..6]).unwrap();
         assert_eq!(gone.len(), 1);
         assert!(Trust::load(&d).unwrap().get(&k).is_none());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_never_writes_through_a_planted_temp_and_leaves_no_temp_behind() {
+        let d = tmpdir("atomic");
+        let victim = d.join("victim");
+        fs::write(&victim, b"untouched").unwrap();
+        // the old fixed temp name, planted as a symlink to another file
+        std::os::unix::fs::symlink(&victim, d.join(".peers.tmp")).unwrap();
+        write_atomic(&d, "peers", b"new").unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(fs::read(d.join("peers")).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(d.join("peers")).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let temps: Vec<_> = fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with(".peers.") && n != ".peers.tmp")
+            .collect();
+        assert!(temps.is_empty(), "{temps:?}");
+        let (a, _) = create_temp(&d, "peers").unwrap();
+        let (b, _) = create_temp(&d, "peers").unwrap();
+        assert_ne!(a, b);
         fs::remove_dir_all(&d).unwrap();
     }
 }

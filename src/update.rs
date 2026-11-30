@@ -1,5 +1,4 @@
-// self-update with the install script's trust model: https from github.com/Seggys116/proj releases only,
-// the archive checked against the release's .sha256 file and its listing before anything is installed
+// trust model of the install script: https releases only, archive checked against its .sha256 and listing before install
 
 use crate::cli::{Coded, EXIT_ENV, EXIT_FAIL, EXIT_OK, EXIT_UPDATE_AVAILABLE, EXIT_USAGE};
 use crate::crypto::trust::hex;
@@ -21,8 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RELEASES: &str = "https://github.com/Seggys116/proj/releases";
-const TAG_PREFIX: &str = "https://github.com/Seggys116/proj/releases/tag/";
+const RELEASES: &str = "https://github.com/CoreTools-Org/proj/releases";
+const TAG_PREFIX: &str = "https://github.com/CoreTools-Org/proj/releases/tag/";
 const INSTALL_URL: &str = "https://proj.sh";
 // the three entries every release archive has, in byte order
 const ARCHIVE_ENTRIES: [&str; 3] = ["LICENSE", "README.md", "proj"];
@@ -374,6 +373,11 @@ fn fetch(url: &str, dest: &Path, limit: Duration) -> Result<(), Coded> {
     }
 }
 
+// the newest release's version, for interfaces that show an update hint
+pub fn latest_version() -> Result<String, Coded> {
+    latest_release().map(|r| r.text)
+}
+
 // the final url of github's releases/latest redirect names the newest release tag
 fn latest_release() -> Result<Release, Coded> {
     let mut cmd = Command::new("curl");
@@ -719,9 +723,75 @@ pub fn run(opts: &Opts) -> Result<u8, Coded> {
     install(&release, current_text)
 }
 
+const HINT_FILE: &str = "update-check";
+const HINT_EVERY_S: u64 = 86_400;
+
+// stamp format: `<unix time of the last lookup> <latest tag, if found>`
+pub fn hint_from(stamp: &str, now: u64, current: &str) -> (Option<String>, bool) {
+    let mut it = stamp.split_whitespace();
+    let at = it.next().and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
+    let stale = at == 0 || now.saturating_sub(at) >= HINT_EVERY_S;
+    let hint = it
+        .next()
+        .and_then(|t| parse_release(t).ok())
+        .zip(parse_version(current))
+        .filter(|(r, c)| r.version > *c)
+        .map(|(r, _)| {
+            format!(
+                "proj {} is available (you have {current}); run `proj update`",
+                r.text
+            )
+        });
+    (hint, stale)
+}
+
+// never installs; a failed lookup is silent
+pub fn daily_hint(dirs: &crate::config::Dirs) -> Option<String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let stamp = fs::read_to_string(dirs.state.join(HINT_FILE)).unwrap_or_default();
+    let now = crate::crypto::trust::now_unix();
+    let (hint, stale) = hint_from(&stamp, now, current);
+    if stale {
+        let state = dirs.state.clone();
+        let known = stamp.split_whitespace().nth(1).map(str::to_owned);
+        // claim the interval first so a second process starting meanwhile does not repeat the lookup
+        let claim = format!("{now} {}", known.as_deref().unwrap_or_default());
+        let _ = crate::config::write_private(&state, HINT_FILE, claim.as_bytes());
+        let _ = thread::Builder::new()
+            .name("proj-update-check".into())
+            .spawn(move || {
+                let tag = latest_release()
+                    .ok()
+                    .map(|r| r.tag)
+                    .or(known)
+                    .unwrap_or_default();
+                let _ = crate::config::write_private(
+                    &state,
+                    HINT_FILE,
+                    format!("{now} {tag}").as_bytes(),
+                );
+            });
+    }
+    hint
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_daily_hint_needs_a_newer_release_and_refreshes_after_a_day() {
+        let now = 10_000_000;
+        let (h, stale) = hint_from(&format!("{now} v9.0.0"), now, "0.1.0");
+        assert!(h.unwrap().contains("9.0.0") && !stale);
+        let (h, stale) = hint_from(&format!("{} v9.0.0", now - HINT_EVERY_S), now, "0.1.0");
+        assert!(h.is_some() && stale);
+        assert_eq!(hint_from(&format!("{now} v0.1.0"), now, "0.1.0").0, None);
+        assert_eq!(hint_from(&format!("{now} v0.0.9"), now, "0.1.0").0, None);
+        assert_eq!(hint_from(&format!("{now} "), now, "0.1.0"), (None, false));
+        assert_eq!(hint_from("", now, "0.1.0"), (None, true));
+        assert_eq!(hint_from("junk", now, "0.1.0"), (None, true));
+    }
 
     fn v(s: &str) -> Version {
         parse_version(strip_v(s)).unwrap_or_else(|| panic!("{s} should parse"))
@@ -805,20 +875,20 @@ mod tests {
 
     #[test]
     fn reads_the_tag_from_the_redirect_url() {
-        let r =
-            release_from_url("https://github.com/Seggys116/proj/releases/tag/v0.2.0\n").unwrap();
+        let r = release_from_url("https://github.com/CoreTools-Org/proj/releases/tag/v0.2.0\n")
+            .unwrap();
         assert_eq!(r.tag, "v0.2.0");
         assert_eq!(r.version, v("0.2.0"));
         for u in [
             "",
-            "http://github.com/Seggys116/proj/releases/tag/v0.2.0",
-            "https://github.com.evil.example/Seggys116/proj/releases/tag/v0.2.0",
+            "http://github.com/CoreTools-Org/proj/releases/tag/v0.2.0",
+            "https://github.com.evil.example/CoreTools-Org/proj/releases/tag/v0.2.0",
             "https://github.com/Other/proj/releases/tag/v0.2.0",
-            "https://github.com/Seggys116/proj/releases/tag/",
-            "https://github.com/Seggys116/proj/releases/tag/v0.2.0/extra",
-            "https://github.com/Seggys116/proj/releases/tag/v0.2.0?x=1",
-            "https://github.com/Seggys116/proj/releases",
-            "https://github.com/Seggys116/proj/releases/tag/nightly",
+            "https://github.com/CoreTools-Org/proj/releases/tag/",
+            "https://github.com/CoreTools-Org/proj/releases/tag/v0.2.0/extra",
+            "https://github.com/CoreTools-Org/proj/releases/tag/v0.2.0?x=1",
+            "https://github.com/CoreTools-Org/proj/releases",
+            "https://github.com/CoreTools-Org/proj/releases/tag/nightly",
         ] {
             assert!(release_from_url(u).is_none(), "{u:?}");
         }

@@ -80,7 +80,7 @@ pub struct Opts {
 }
 
 pub fn run(dirs: &Dirs, o: &Opts) -> Vec<Check> {
-    let mut out = Vec::with_capacity(14);
+    let mut out = Vec::with_capacity(20);
     if cfg!(target_os = "linux") {
         out.push(dev_fuse());
         out.push(fusermount());
@@ -109,8 +109,216 @@ pub fn run(dirs: &Dirs, o: &Opts) -> Vec<Check> {
     }
     out.push(clock_skew(dirs));
     out.push(git());
+    out.push(github());
+    out.push(build_cache());
     out.push(trust_files(&dirs.config));
+    out.push(config_file());
+    out.push(server_url());
+    #[cfg(target_os = "macos")]
+    out.push(macos_backend());
+    out.push(skills_installed());
+    out.push(frust_check(
+        crate::run::frust::available(),
+        std::env::current_dir().is_ok_and(|d| crate::run::frust::preferred(&d)),
+    ));
     out
+}
+
+fn frust_check(available: bool, preferred: bool) -> Check {
+    const N: &str = "frust";
+    if available {
+        let state = if preferred { "on" } else { "off" };
+        check(
+            N,
+            Level::Pass,
+            format!("fcargo and fclippy on PATH (prefer_frust {state})"),
+            None,
+        )
+    } else {
+        check(N, Level::Info, "not installed: proj uses cargo", None)
+    }
+}
+
+// the heading a check sits under in the styled report
+pub const GROUPS: [&str; 5] = ["Mounting", "Storage", "Tools", "proj", "Other"];
+
+pub fn group(name: &str) -> &'static str {
+    match name {
+        "/dev/fuse" | "fusermount3" | "kernel" | "CAP_SYS_ADMIN" | "fuse.conf" | "macFUSE"
+        | "libfuse3" | "FSKit module" | "kernel extension" | "macOS" | "macOS backend"
+        | "mount point" | "stale mounts" => "Mounting",
+        "cache space" | "reflink" | "clonefile" | "max_user_watches" | "project volume" => {
+            "Storage"
+        }
+        "git" | "github" | "build cache" | "agent skill" | "frust" => "Tools",
+        "clock skew" | "trust files" | "config file" | "server" => "proj",
+        _ => "Other",
+    }
+}
+
+fn config_file() -> Check {
+    use crate::settings;
+    const N: &str = "config file";
+    let path = match settings::config_path() {
+        Ok(p) => p,
+        Err(e) => {
+            return check(
+                N,
+                Level::Warn,
+                format!("cannot locate: {e}"),
+                Some("set HOME to an absolute path".into()),
+            );
+        }
+    };
+    if fs::metadata(&path).is_err() {
+        return check(
+            N,
+            Level::Info,
+            format!("{} does not exist; built-in defaults apply", path.display()),
+            None,
+        );
+    }
+    match settings::Settings::load(&path) {
+        Err(e) => check(
+            N,
+            Level::Fail,
+            e,
+            Some("fix it with `proj config edit`".into()),
+        ),
+        Ok(s) => {
+            let warnings = s.warnings(&path);
+            if warnings.is_empty() {
+                check(N, Level::Pass, path.display().to_string(), None)
+            } else {
+                check(
+                    N,
+                    Level::Warn,
+                    warnings.join("; "),
+                    Some("remove the unknown keys with `proj config edit`".into()),
+                )
+            }
+        }
+    }
+}
+
+fn server_url() -> Check {
+    use crate::cloud::CloudCfg;
+    const N: &str = "server";
+    let (settings, _) = crate::settings::load_default().unwrap_or_default();
+    let env_url = crate::settings::env_url();
+    match CloudCfg::resolve(None, env_url.as_deref(), settings.server()) {
+        Ok((c, src)) => check(
+            N,
+            Level::Info,
+            format!("{} (from {})", c.url, src.word()),
+            None,
+        ),
+        Err(e) => check(
+            N,
+            Level::Fail,
+            e,
+            Some("fix it with `proj config set server URL` or unset PROJ_CLOUD_URL".into()),
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_backend() -> Check {
+    const N: &str = "macOS backend";
+    let b = crate::settings::macos_backend();
+    let detail = match b {
+        crate::settings::MacBackend::Auto => {
+            "auto: FSKit first, then the kernel extension".to_owned()
+        }
+        other => format!(
+            "{} only (mount.macos_backend in the config file)",
+            other.word()
+        ),
+    };
+    check(N, Level::Info, detail, None)
+}
+
+fn skills_installed() -> Check {
+    use crate::skills::{self, State};
+    const N: &str = "agent skill";
+    let Ok(home) = config::home() else {
+        return check(N, Level::Info, "HOME is not set", None);
+    };
+    let all = skills::status(&home);
+    let detail: Vec<String> = all
+        .iter()
+        .map(|s| format!("{}: {}", s.label, s.state.word()))
+        .collect();
+    let detail = detail.join(", ");
+    let fix = Some("proj skills install".to_owned());
+    if all.iter().any(|s| s.state == State::Outdated) {
+        return check(N, Level::Warn, detail, fix);
+    }
+    if all.iter().any(|s| s.state == State::Current) {
+        return check(N, Level::Pass, detail, None);
+    }
+    check(N, Level::Info, detail, fix)
+}
+
+// the toolchains the build cache would wire in the current directory, and which of them are not installed
+fn build_cache() -> Check {
+    use crate::cloud::buildcache;
+    const N: &str = "build cache";
+    let Ok(root) = std::env::current_dir() else {
+        return check(N, Level::Info, "current directory unknown", None);
+    };
+    let central = crate::settings::load_default()
+        .map(|(s, _)| s.build_defaults())
+        .unwrap_or_default();
+    let cfg = match buildcache::effective_config(&root, &central) {
+        Ok(c) => c,
+        Err(e) => {
+            return check(
+                N,
+                Level::Warn,
+                e,
+                Some("fix the .proj file; see docs/configuration.md".into()),
+            );
+        }
+    };
+    if !cfg.enabled {
+        return check(N, Level::Info, "disabled by .proj or the config file", None);
+    }
+    let tools = cfg
+        .tools
+        .unwrap_or_else(|| buildcache::detect(&root, &buildcache::which));
+    if tools.is_empty() {
+        return check(
+            N,
+            Level::Info,
+            "no cacheable build tools detected here",
+            None,
+        );
+    }
+    let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+    let missing: Vec<&str> = tools
+        .iter()
+        .map(|t| t.binary())
+        .filter(|b| !buildcache::which(b))
+        .collect();
+    if missing.is_empty() {
+        return check(
+            N,
+            Level::Pass,
+            format!("{} (use `proj run`)", names.join(", ")),
+            None,
+        );
+    }
+    check(
+        N,
+        Level::Warn,
+        format!(
+            "detected {}; not installed: {}",
+            names.join(", "),
+            missing.join(", ")
+        ),
+        Some("install the missing tools, or limit them with `tools = [...]` in .proj".into()),
+    )
 }
 
 pub fn failed(checks: &[Check]) -> bool {
@@ -378,7 +586,7 @@ fn first_entries(p: &Path) -> io::Result<Vec<OsString>> {
         .collect()
 }
 
-// Finder creates a .DS_Store in any directory it has shown
+// finder creates a .DS_Store in any directory it has shown
 pub fn only_finder_litter(names: &[OsString]) -> bool {
     matches!(names, [n] if n.as_os_str() == OsStr::new(FINDER_LITTER))
 }
@@ -926,6 +1134,58 @@ fn git() -> Check {
     }
 }
 
+// the gh cli for github.com and the backend the git view will use; no token is read or shown
+fn github() -> Check {
+    use crate::git::forge::gh;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let found = gh::detect(std::ffi::OsStr::new("gh"), "github.com", &cwd);
+    let env_token = ["GH_TOKEN", "GITHUB_TOKEN"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()));
+    github_report(&found, env_token)
+}
+
+fn github_report(found: &crate::git::forge::gh::Detect, env_token: bool) -> Check {
+    use crate::git::forge::gh::Detect;
+    const N: &str = "github";
+    match found {
+        Detect::Ready(v) => check(
+            N,
+            Level::Pass,
+            format!("gh {v}, signed in to github.com; backend: gh"),
+            None,
+        ),
+        Detect::SignedOut(v) if env_token => check(
+            N,
+            Level::Info,
+            format!(
+                "gh {v} is not signed in to github.com; backend: api (GH_TOKEN or GITHUB_TOKEN)"
+            ),
+            Some("gh auth login".into()),
+        ),
+        Detect::SignedOut(v) => check(
+            N,
+            Level::Warn,
+            format!(
+                "gh {v} is not signed in to github.com; pull requests, issues and actions are unavailable"
+            ),
+            Some("gh auth login".into()),
+        ),
+        Detect::Missing if env_token => check(
+            N,
+            Level::Info,
+            "gh is not installed; backend: api (GH_TOKEN or GITHUB_TOKEN)",
+            Some("install gh from https://cli.github.com".into()),
+        ),
+        Detect::Missing => check(
+            N,
+            Level::Info,
+            "gh is not installed and no GH_TOKEN or GITHUB_TOKEN is set; GitHub features in the git view are unavailable",
+            Some("install gh from https://cli.github.com and run gh auth login".into()),
+        ),
+    }
+}
+
 fn trust_files(dir: &Path) -> Check {
     const N: &str = "trust files";
     let fix = Some(format!(
@@ -962,6 +1222,36 @@ fn trust_files(dir: &Path) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_github_check_names_the_backend_and_never_a_token() {
+        use crate::git::forge::gh::Detect;
+        let c = github_report(&Detect::Ready("2.40.1".into()), false);
+        assert_eq!((c.name, c.level), ("github", Level::Pass));
+        assert!(
+            c.detail.contains("gh 2.40.1") && c.detail.contains("backend: gh"),
+            "{}",
+            c.detail
+        );
+        let c = github_report(&Detect::SignedOut("2.40.1".into()), true);
+        assert!(
+            c.level == Level::Info && c.detail.contains("backend: api"),
+            "{}",
+            c.detail
+        );
+        assert_eq!(
+            github_report(&Detect::SignedOut("2.40.1".into()), false).level,
+            Level::Warn
+        );
+        assert_eq!(github_report(&Detect::Missing, true).level, Level::Info);
+        let c = github_report(&Detect::Missing, false);
+        assert!(c.detail.contains("not installed") && c.fix.is_some());
+        assert!(
+            !github_report(&Detect::Missing, true)
+                .detail
+                .contains("ghp_")
+        );
+    }
 
     #[test]
     fn parses_kernel_and_caps() {
@@ -1075,6 +1365,61 @@ mod tests {
             skew_from_report("peer id=1 state=disconnected\nstats skew_ms=9\n"),
             None
         );
+    }
+
+    #[test]
+    fn the_frust_check_reports_availability_and_preference() {
+        let c = frust_check(true, true);
+        assert_eq!(
+            (c.level, c.detail.as_str()),
+            (Level::Pass, "fcargo and fclippy on PATH (prefer_frust on)")
+        );
+        assert!(
+            frust_check(true, false)
+                .detail
+                .ends_with("(prefer_frust off)")
+        );
+        let c = frust_check(false, true);
+        assert_eq!(
+            (c.level, c.detail.as_str()),
+            (Level::Info, "not installed: proj uses cargo")
+        );
+    }
+
+    #[test]
+    fn every_check_belongs_to_a_named_group() {
+        for n in [
+            "/dev/fuse",
+            "fusermount3",
+            "kernel",
+            "CAP_SYS_ADMIN",
+            "fuse.conf",
+            "macFUSE",
+            "libfuse3",
+            "FSKit module",
+            "kernel extension",
+            "macOS",
+            "macOS backend",
+            "mount point",
+            "stale mounts",
+            "cache space",
+            "reflink",
+            "clonefile",
+            "max_user_watches",
+            "project volume",
+            "git",
+            "github",
+            "build cache",
+            "agent skill",
+            "frust",
+            "clock skew",
+            "trust files",
+            "config file",
+            "server",
+        ] {
+            assert_ne!(group(n), "Other", "{n}");
+            assert!(GROUPS.contains(&group(n)));
+        }
     }
 
     #[test]

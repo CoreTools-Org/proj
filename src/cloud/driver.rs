@@ -1,0 +1,1256 @@
+// sending is pulled: data leaves the core only while the active carrier has byte budget, so a slow carrier slows the app
+
+use crate::cloud::{
+    path::{
+        Act, CLOSE_NORMAL, CLOSE_TIMEOUT, CarrierId, DATA_HEAD, Delivery, Ev, PathCore, PathRole,
+        PathStatus, SEG_DATA_MAX, SEG_MAX, supersedes,
+    },
+    rt,
+};
+use futures_util::{SinkExt, StreamExt};
+use std::{
+    collections::VecDeque,
+    fmt, io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{UnixStream, unix::OwnedWriteHalf},
+    sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot, watch},
+    task::JoinHandle,
+    time::{interval_at, sleep_until, timeout},
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        self, Message,
+        client::IntoClientRequest,
+        http::{HeaderValue, header::AUTHORIZATION},
+    },
+};
+
+const FLUSH_WAIT: Duration = Duration::from_secs(5);
+const WS_PING_EVERY: Duration = Duration::from_secs(15);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// inbound text frames waiting for the session's reader; a peer that floods them loses the excess
+const TEXT_QUEUE: usize = 64;
+// a cand or path frame is a few addresses or a carrier name; anything larger is refused as one
+pub const SIGNAL_MAX: usize = 4 << 10;
+
+// control segments queue apart from data, where a newer ack, sync, ping or pong replaces an older one
+pub const LINK_IN_FRAMES: usize = 64;
+pub const LINK_OUT_BYTES: usize = 2 << 20;
+
+type Segs = mpsc::Sender<Vec<u8>>;
+type DataTx = mpsc::UnboundedSender<(Vec<u8>, OwnedSemaphorePermit)>;
+type CtlQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// a full budget is backpressure, never a failure; the carrier is gone only once its receiving side is dropped
+pub struct SegTx {
+    data: DataTx,
+    budget: Arc<Semaphore>,
+    ctl: CtlQueue,
+    wake: mpsc::Sender<()>,
+}
+
+impl SegTx {
+    // queues a data segment once its bytes fit the budget
+    pub async fn send(&self, seg: Vec<u8>) -> Result<(), mpsc::error::SendError<Vec<u8>>> {
+        let need = seg.len().clamp(1, LINK_OUT_BYTES) as u32;
+        let Ok(p) = self.budget.clone().acquire_many_owned(need).await else {
+            return Err(mpsc::error::SendError(seg));
+        };
+        self.data
+            .send((seg, p))
+            .map_err(|e| mpsc::error::SendError(e.0.0))
+    }
+
+    // queues a control segment without waiting; false once the carrier is gone
+    fn control(&self, seg: Vec<u8>) -> bool {
+        if self.data.is_closed() {
+            return false;
+        }
+        {
+            let mut q = lock(&self.ctl);
+            match q.iter_mut().find(|old| supersedes(&seg, old)) {
+                Some(old) => *old = seg,
+                None => q.push_back(seg),
+            }
+        }
+        let _ = self.wake.try_send(());
+        true
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.data.is_closed()
+    }
+}
+
+// the carrier's end of a `SegTx`
+pub struct SegRx {
+    data: mpsc::UnboundedReceiver<(Vec<u8>, OwnedSemaphorePermit)>,
+    budget: Arc<Semaphore>,
+    ctl: CtlQueue,
+    wake: mpsc::Receiver<()>,
+    ended: bool,
+}
+
+impl SegRx {
+    // control first, then data; cancel safe so it can sit in a select
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        loop {
+            if let Some(s) = lock(&self.ctl).pop_front() {
+                return Some(s);
+            }
+            if self.ended {
+                return self.data.recv().await.map(|(s, _)| s);
+            }
+            tokio::select! {
+                biased;
+                w = self.wake.recv() => self.ended = w.is_none(),
+                d = self.data.recv() => match d {
+                    Some((s, _)) => return Some(s),
+                    None => self.ended = true,
+                },
+            }
+        }
+    }
+}
+
+impl Drop for SegRx {
+    fn drop(&mut self) {
+        // wakes a driver waiting for budget, which then sees the carrier is gone
+        self.budget.close();
+    }
+}
+
+// a closed `rx` or a dropped `SegRx` means the carrier is dead
+pub struct Link {
+    pub tx: SegTx,
+    pub rx: mpsc::Receiver<Vec<u8>>,
+}
+
+// `inn.send` awaits room, so a driver that falls behind stops the carrier from reading
+pub struct LinkPorts {
+    pub out: SegRx,
+    pub inn: Segs,
+}
+
+impl Link {
+    pub fn open() -> (Link, LinkPorts) {
+        let (data_tx, data_rx) = mpsc::unbounded_channel();
+        let budget = Arc::new(Semaphore::new(LINK_OUT_BYTES));
+        let ctl: CtlQueue = Arc::default();
+        let (wake_tx, wake_rx) = mpsc::channel(1);
+        let (in_tx, in_rx) = mpsc::channel(LINK_IN_FRAMES);
+        (
+            Link {
+                tx: SegTx {
+                    data: data_tx,
+                    budget: budget.clone(),
+                    ctl: ctl.clone(),
+                    wake: wake_tx,
+                },
+                rx: in_rx,
+            },
+            LinkPorts {
+                out: SegRx {
+                    data: data_rx,
+                    budget,
+                    ctl,
+                    wake: wake_rx,
+                    ended: false,
+                },
+                inn: in_tx,
+            },
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CloseCause {
+    Normal,
+    Timeout,
+    Protocol,
+    AppGone,
+}
+
+impl CloseCause {
+    fn from_reason(r: u8) -> Self {
+        match r {
+            CLOSE_NORMAL => CloseCause::Normal,
+            CLOSE_TIMEOUT => CloseCause::Timeout,
+            _ => CloseCause::Protocol,
+        }
+    }
+}
+
+// cloneable control side of a running session
+#[derive(Clone)]
+pub struct PathHandle {
+    attach: mpsc::UnboundedSender<(CarrierId, Link)>,
+    status: watch::Receiver<PathStatus>,
+}
+
+impl PathHandle {
+    // a carrier already attached under this id is replaced; false once the session has ended
+    pub fn attach(&self, id: CarrierId, link: Link) -> bool {
+        self.attach.send((id, link)).is_ok()
+    }
+
+    pub fn status(&self) -> PathStatus {
+        *self.status.borrow()
+    }
+
+    pub fn watch(&self) -> watch::Receiver<PathStatus> {
+        self.status.clone()
+    }
+}
+
+// receiving side handed to `run`
+pub struct Carriers {
+    attach: mpsc::UnboundedReceiver<(CarrierId, Link)>,
+    status: watch::Sender<PathStatus>,
+}
+
+pub fn channel() -> (PathHandle, Carriers) {
+    let (attach_tx, attach_rx) = mpsc::unbounded_channel();
+    let (status_tx, status_rx) = watch::channel(PathStatus::default());
+    (
+        PathHandle {
+            attach: attach_tx,
+            status: status_rx,
+        },
+        Carriers {
+            attach: attach_rx,
+            status: status_tx,
+        },
+    )
+}
+
+enum In {
+    Seg(CarrierId, u64, Vec<u8>),
+    Down(CarrierId, u64),
+}
+
+#[derive(Default)]
+struct Slot {
+    epoch: u64,
+    tx: Option<SegTx>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl Slot {
+    fn clear(&mut self) {
+        self.tx = None;
+        if let Some(r) = self.reader.take() {
+            r.abort();
+        }
+    }
+}
+
+// what the app writer has written since the driver last looked
+struct Taken {
+    bytes: AtomicU64,
+    wake: mpsc::Sender<()>,
+}
+
+struct Driver {
+    core: PathCore,
+    slots: [Slot; 2],
+    acts: Vec<Act>,
+    // delivery never waits: what is queued here is bounded by the window, since acks only cover taken bytes
+    w_tx: Option<mpsc::UnboundedSender<Delivery>>,
+    paused: bool,
+    closed: Option<CloseCause>,
+}
+
+impl Driver {
+    fn feed(&mut self, ev: Ev) {
+        self.run_events(VecDeque::from([ev]));
+    }
+
+    fn run_events(&mut self, mut queue: VecDeque<Ev>) {
+        loop {
+            while let Some(ev) = queue.pop_front() {
+                self.core.on(Ev::Tick(Instant::now()), &mut self.acts);
+                self.core.on(ev, &mut self.acts);
+                self.exec(&mut queue);
+            }
+            self.pull(&mut queue);
+            if queue.is_empty() {
+                return;
+            }
+        }
+    }
+
+    fn exec(&mut self, queue: &mut VecDeque<Ev>) {
+        let mut acts = std::mem::take(&mut self.acts);
+        for a in acts.drain(..) {
+            match a {
+                Act::Send(c, seg) => {
+                    let slot = &mut self.slots[c.idx()];
+                    if slot.tx.as_ref().is_some_and(|t| !t.control(seg)) {
+                        slot.clear();
+                        queue.push_back(Ev::CarrierDown(c));
+                    }
+                }
+                Act::Deliver(b) => {
+                    if !self.w_tx.as_ref().is_some_and(|w| w.send(b).is_ok()) {
+                        self.closed.get_or_insert(CloseCause::AppGone);
+                    }
+                }
+                Act::PauseApp => self.paused = true,
+                Act::ResumeApp => self.paused = false,
+                Act::DropCarrier(c) => self.slots[c.idx()].clear(),
+                Act::Close(r) => {
+                    self.closed.get_or_insert(CloseCause::from_reason(r));
+                }
+            }
+        }
+        self.acts = acts;
+    }
+
+    // the active carrier's budget and what the next data segment takes from it
+    fn want(&self) -> Option<(CarrierId, Arc<Semaphore>, u32)> {
+        let (c, pending) = self.core.data_pending()?;
+        let tx = self.slots[c.idx()].tx.as_ref()?;
+        Some((
+            c,
+            tx.budget.clone(),
+            (pending.min(SEG_DATA_MAX) + DATA_HEAD) as u32,
+        ))
+    }
+
+    // moves data onto the active carrier while its budget has room
+    fn pull(&mut self, queue: &mut VecDeque<Ev>) {
+        while let Some((c, budget, need)) = self.want() {
+            match budget.try_acquire_many_owned(need) {
+                Ok(p) => {
+                    if !self.send_data(c, p) {
+                        queue.push_back(Ev::CarrierDown(c));
+                        return;
+                    }
+                }
+                Err(TryAcquireError::NoPermits) => return,
+                Err(TryAcquireError::Closed) => {
+                    self.slots[c.idx()].clear();
+                    queue.push_back(Ev::CarrierDown(c));
+                    return;
+                }
+            }
+        }
+    }
+
+    // false when the carrier turned out to be gone; its slot is cleared then
+    fn send_data(&mut self, c: CarrierId, permit: OwnedSemaphorePermit) -> bool {
+        let max = permit.num_permits().saturating_sub(DATA_HEAD);
+        let Some(seg) = self.core.next_data(c, max) else {
+            return true;
+        };
+        let slot = &mut self.slots[c.idx()];
+        if slot
+            .tx
+            .as_ref()
+            .is_some_and(|t| t.data.send((seg, permit)).is_ok())
+        {
+            return true;
+        }
+        slot.clear();
+        false
+    }
+
+    // budget a waiting pull asked for came free, or the carrier went away while it waited
+    fn granted(&mut self, c: CarrierId, permit: Option<OwnedSemaphorePermit>) {
+        let mut queue = VecDeque::new();
+        let ok = match permit {
+            Some(p) => self.send_data(c, p),
+            None => {
+                self.slots[c.idx()].clear();
+                false
+            }
+        };
+        if !ok {
+            queue.push_back(Ev::CarrierDown(c));
+        }
+        self.run_events(queue);
+    }
+
+    fn attach(&mut self, id: CarrierId, link: Link, evt: &mpsc::Sender<In>) {
+        let had = self.slots[id.idx()].tx.is_some();
+        self.slots[id.idx()].clear();
+        if had {
+            self.feed(Ev::CarrierDown(id));
+        }
+        let slot = &mut self.slots[id.idx()];
+        slot.epoch += 1;
+        let epoch = slot.epoch;
+        slot.tx = Some(link.tx);
+        let evt = evt.clone();
+        let mut rx = link.rx;
+        slot.reader = Some(tokio::spawn(async move {
+            while let Some(seg) = rx.recv().await {
+                if evt.send(In::Seg(id, epoch, seg)).await.is_err() {
+                    return;
+                }
+            }
+            let _ = evt.send(In::Down(id, epoch)).await;
+        }));
+        self.feed(Ev::CarrierUp(id));
+    }
+}
+
+async fn room(
+    want: Option<(CarrierId, Arc<Semaphore>, u32)>,
+) -> (CarrierId, Option<OwnedSemaphorePermit>) {
+    match want {
+        Some((c, budget, need)) => (c, budget.acquire_many_owned(need).await.ok()),
+        None => std::future::pending().await,
+    }
+}
+
+async fn write_app(
+    mut w: OwnedWriteHalf,
+    mut rx: mpsc::UnboundedReceiver<Delivery>,
+    taken: Arc<Taken>,
+) {
+    while let Some(b) = rx.recv().await {
+        let bytes = b.as_ref();
+        if w.write_all(bytes).await.is_err() {
+            return;
+        }
+        taken.bytes.fetch_add(bytes.len() as u64, Ordering::AcqRel);
+        let _ = taken.wake.try_send(());
+    }
+    let _ = w.shutdown().await;
+}
+
+async fn wait(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => sleep_until(tokio::time::Instant::from_std(d)).await,
+        None => std::future::pending().await,
+    }
+}
+
+// runs one session until it closes. the app end sees EOF when the session ends for any reason.
+pub async fn run(app: UnixStream, carriers: Carriers, role: PathRole) -> CloseCause {
+    let Carriers { mut attach, status } = carriers;
+    let (mut app_r, app_w) = app.into_split();
+    let (w_tx, w_rx) = mpsc::unbounded_channel();
+    let (took_tx, mut took_rx) = mpsc::channel(1);
+    let taken = Arc::new(Taken {
+        bytes: AtomicU64::new(0),
+        wake: took_tx,
+    });
+    let writer = tokio::spawn(write_app(app_w, w_rx, taken.clone()));
+    let (evt_tx, mut evt_rx) = mpsc::channel::<In>(LINK_IN_FRAMES);
+    let mut d = Driver {
+        core: PathCore::new(role),
+        slots: Default::default(),
+        acts: Vec::new(),
+        w_tx: Some(w_tx),
+        paused: false,
+        closed: None,
+    };
+    let mut buf = vec![0u8; SEG_DATA_MAX];
+    let mut attach_open = true;
+    let mut eof = false;
+    let mut shown = PathStatus::default();
+
+    let cause = loop {
+        if let Some(c) = d.closed {
+            break c;
+        }
+        let deadline = d.core.next_deadline();
+        let want = d.want();
+        tokio::select! {
+            a = attach.recv(), if attach_open => match a {
+                Some((id, link)) => d.attach(id, link, &evt_tx),
+                None => attach_open = false,
+            },
+            Some(i) = evt_rx.recv() => match i {
+                In::Seg(c, epoch, seg) => {
+                    if d.slots[c.idx()].epoch == epoch && d.slots[c.idx()].tx.is_some() {
+                        d.feed(Ev::Seg(c, seg));
+                    }
+                }
+                In::Down(c, epoch) => {
+                    let slot = &mut d.slots[c.idx()];
+                    if slot.epoch == epoch && slot.tx.is_some() {
+                        slot.clear();
+                        d.feed(Ev::CarrierDown(c));
+                    }
+                }
+            },
+            Some(()) = took_rx.recv() => {
+                let n = taken.bytes.swap(0, Ordering::AcqRel);
+                if n > 0 {
+                    d.feed(Ev::Taken(n));
+                }
+            },
+            (c, p) = room(want) => d.granted(c, p),
+            r = app_r.read(&mut buf), if !d.paused && !eof => match r {
+                Ok(n) if n > 0 => d.feed(Ev::App(buf[..n].to_vec())),
+                _ => {
+                    eof = true;
+                    d.feed(Ev::AppEof);
+                }
+            },
+            () = wait(deadline) => d.feed(Ev::Tick(Instant::now())),
+        }
+        let now = d.core.status();
+        if now != shown {
+            shown = now;
+            status.send_replace(now);
+        }
+    };
+
+    d.w_tx = None;
+    for s in &mut d.slots {
+        s.tx = None;
+        if let Some(r) = s.reader.take() {
+            r.abort();
+        }
+    }
+    let _ = timeout(FLUSH_WAIT, writer).await;
+    cause
+}
+
+// for callers on plain threads: hands the std end to the runtime and drives the session there
+pub fn spawn_session(
+    app: std::os::unix::net::UnixStream,
+    carriers: Carriers,
+    role: PathRole,
+) -> io::Result<JoinHandle<CloseCause>> {
+    app.set_nonblocking(true)?;
+    let h = rt::handle()?;
+    let _guard = h.enter();
+    let app = UnixStream::from_std(app)?;
+    Ok(h.spawn(run(app, carriers, role)))
+}
+
+pub fn stream_link<R, W>(mut r: R, mut w: W) -> Link
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (
+        link,
+        LinkPorts {
+            out: mut out_rx,
+            inn: in_tx,
+        },
+    ) = Link::open();
+    tokio::spawn(async move {
+        loop {
+            let mut len = [0u8; 4];
+            if r.read_exact(&mut len).await.is_err() {
+                return;
+            }
+            let n = u32::from_be_bytes(len) as usize;
+            if n == 0 || n > SEG_MAX {
+                return;
+            }
+            let mut seg = vec![0u8; n];
+            if r.read_exact(&mut seg).await.is_err() || in_tx.send(seg).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(seg) = out_rx.recv().await {
+            let mut frame = Vec::with_capacity(4 + seg.len());
+            frame.extend_from_slice(&(seg.len() as u32).to_be_bytes());
+            frame.extend_from_slice(&seg);
+            if w.write_all(&frame).await.is_err() {
+                return;
+            }
+        }
+        let _ = w.shutdown().await;
+    });
+    link
+}
+
+// direct carrier: one quic bidi stream, segments length-prefixed
+pub fn quic_link(send: quinn::SendStream, recv: quinn::RecvStream) -> Link {
+    stream_link(recv, send)
+}
+
+pub struct WsPorts {
+    pub link: Link,
+    pub text_tx: mpsc::UnboundedSender<String>,
+    pub text_rx: mpsc::Receiver<String>,
+}
+
+// the "t" of a json text frame
+pub fn frame_kind(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    Some(v.get("t")?.as_str()?.to_owned())
+}
+
+// a cand or path frame over SIGNAL_MAX; only frames that long are parsed to find out
+pub fn oversized_signal(text: &str) -> bool {
+    text.len() > SIGNAL_MAX && frame_kind(text).is_some_and(|k| k == "cand" || k == "path")
+}
+
+// binary messages are path segments; text messages are json signalling on the same socket
+pub fn ws_ports<S>(ws: WebSocketStream<S>) -> WsPorts
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sink, mut stream) = ws.split();
+    let (
+        link,
+        LinkPorts {
+            out: mut seg_out_rx,
+            inn: seg_in_tx,
+        },
+    ) = Link::open();
+    let (txt_out_tx, mut txt_out_rx) = mpsc::unbounded_channel::<String>();
+    let (txt_in_tx, txt_in_rx) = mpsc::channel::<String>(TEXT_QUEUE);
+    let (done_tx, mut done_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _done = done_tx;
+        while let Some(m) = stream.next().await {
+            match m {
+                Ok(Message::Binary(b)) => {
+                    if b.len() > SEG_MAX || seg_in_tx.send(b.to_vec()).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(Message::Text(t)) => {
+                    if !oversized_signal(t.as_str()) {
+                        let _ = txt_in_tx.try_send(t.as_str().to_owned());
+                    }
+                }
+                Ok(Message::Close(_)) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut ping = interval_at(tokio::time::Instant::now() + WS_PING_EVERY, WS_PING_EVERY);
+        let mut text_open = true;
+        loop {
+            let m = tokio::select! {
+                s = seg_out_rx.recv() => match s {
+                    Some(s) => Message::binary(s),
+                    None => break,
+                },
+                t = txt_out_rx.recv(), if text_open => match t {
+                    Some(t) => Message::text(t),
+                    None => {
+                        text_open = false;
+                        continue;
+                    }
+                },
+                _ = ping.tick() => Message::Ping(Vec::<u8>::new().into()),
+                _ = &mut done_rx => break,
+            };
+            if sink.send(m).await.is_err() {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+    WsPorts {
+        link,
+        text_tx: txt_out_tx,
+        text_rx: txt_in_rx,
+    }
+}
+
+#[derive(Debug)]
+pub enum WsError {
+    // the upgrade was refused with this http status (401, 402, 421, ...)
+    Status(u16),
+    Timeout,
+    Other(String),
+}
+
+impl fmt::Display for WsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WsError::Status(s) => write!(f, "server refused the connection (HTTP {s})"),
+            WsError::Timeout => write!(f, "connecting timed out"),
+            WsError::Other(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for WsError {}
+
+// url is ws:// or wss://; the machine token goes in the bearer header of the upgrade request
+pub async fn ws_connect(url: &str, bearer: &str) -> Result<WsPorts, WsError> {
+    let mut req = url
+        .into_client_request()
+        .map_err(|e| WsError::Other(e.to_string()))?;
+    let auth = HeaderValue::from_str(&format!("Bearer {bearer}"))
+        .map_err(|_| WsError::Other("token contains invalid characters".into()))?;
+    req.headers_mut().insert(AUTHORIZATION, auth);
+    match timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req)).await {
+        Err(_) => Err(WsError::Timeout),
+        Ok(Err(tungstenite::Error::Http(resp))) => Err(WsError::Status(resp.status().as_u16())),
+        Ok(Err(e)) => Err(WsError::Other(e.to_string())),
+        Ok(Ok((ws, _))) => Ok(ws_ports(ws)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cloud::path::{CarrierId::*, PathRole, UNACKED_CAP};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    const WAIT: Duration = Duration::from_secs(20);
+
+    fn pattern(n: usize, salt: u8) -> Vec<u8> {
+        (0..n)
+            .map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[2] ^ salt)
+            .collect()
+    }
+
+    // forwards both ways until `kill_after` guest-to-host bytes pass, then drops everything in flight
+    fn mem_carrier(kill_after: Option<usize>, killed: Arc<AtomicBool>) -> (Link, Link) {
+        let (
+            a_link,
+            LinkPorts {
+                out: mut a_out_rx,
+                inn: a_in_tx,
+            },
+        ) = Link::open();
+        let (
+            b_link,
+            LinkPorts {
+                out: mut b_out_rx,
+                inn: b_in_tx,
+            },
+        ) = Link::open();
+        tokio::spawn(async move {
+            let mut moved = 0usize;
+            loop {
+                tokio::select! {
+                    m = a_out_rx.recv() => {
+                        let Some(m) = m else { break };
+                        moved += m.len();
+                        if kill_after.is_some_and(|k| moved > k) || b_in_tx.send(m).await.is_err() {
+                            break;
+                        }
+                    }
+                    m = b_out_rx.recv() => {
+                        let Some(m) = m else { break };
+                        if a_in_tx.send(m).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            killed.store(true, Ordering::SeqCst);
+        });
+        (a_link, b_link)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn link_budgets_data_by_bytes_lets_control_pass_and_bounds_frames_in() {
+        use crate::cloud::path::Seg;
+        let (mut link, mut ports) = Link::open();
+        let mut queued = 0;
+        while queued + SEG_MAX <= LINK_OUT_BYTES {
+            link.tx.send(vec![0; SEG_MAX]).await.unwrap();
+            queued += SEG_MAX;
+        }
+        {
+            let late = link.tx.send(vec![7; SEG_MAX]);
+            tokio::pin!(late);
+            assert!(
+                timeout(Duration::from_millis(100), &mut late)
+                    .await
+                    .is_err(),
+                "a full budget makes data wait"
+            );
+            assert!(link.tx.control(Seg::Ack(1).encode()));
+            assert!(link.tx.control(Seg::Ping(5).encode()));
+            assert!(link.tx.control(Seg::Ack(2).encode()));
+            assert_eq!(
+                ports.out.recv().await.unwrap(),
+                Seg::Ack(2).encode(),
+                "control first, newest ack only"
+            );
+            assert_eq!(ports.out.recv().await.unwrap(), Seg::Ping(5).encode());
+            assert_eq!(ports.out.recv().await.unwrap(), vec![0; SEG_MAX]);
+            timeout(WAIT, late).await.unwrap().unwrap();
+        }
+
+        for _ in 0..LINK_IN_FRAMES {
+            ports.inn.try_send(vec![1]).unwrap();
+        }
+        assert!(matches!(
+            ports.inn.try_send(vec![1]),
+            Err(mpsc::error::TrySendError::Full(_))
+        ));
+        let inn = ports.inn.clone();
+        let mut waiting = tokio::spawn(async move { inn.send(vec![2]).await.is_ok() });
+        assert!(
+            timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err()
+        );
+        assert_eq!(link.rx.recv().await.unwrap(), vec![1]);
+        assert!(timeout(WAIT, waiting).await.unwrap().unwrap());
+
+        drop(ports);
+        assert!(link.tx.is_closed());
+        assert!(!link.tx.control(Seg::Ack(3).encode()));
+        assert!(link.tx.send(vec![1]).await.is_err());
+    }
+
+    // naps `nap` after every `burst` bytes and stalls while `hold` is set
+    fn slow_carrier(
+        burst: usize,
+        nap: Duration,
+        hold: Arc<AtomicBool>,
+        dead: Arc<AtomicBool>,
+    ) -> (Link, Link, [JoinHandle<()>; 2]) {
+        async fn pipe(
+            mut from: SegRx,
+            to: Segs,
+            burst: usize,
+            nap: Duration,
+            hold: Arc<AtomicBool>,
+            dead: Arc<AtomicBool>,
+        ) {
+            let mut since = 0;
+            while let Some(seg) = from.recv().await {
+                while hold.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                since += seg.len();
+                if since >= burst {
+                    since = 0;
+                    tokio::time::sleep(nap).await;
+                }
+                if to.send(seg).await.is_err() {
+                    break;
+                }
+            }
+            dead.store(true, Ordering::SeqCst);
+        }
+        let (
+            a,
+            LinkPorts {
+                out: a_out,
+                inn: a_in,
+            },
+        ) = Link::open();
+        let (
+            b,
+            LinkPorts {
+                out: b_out,
+                inn: b_in,
+            },
+        ) = Link::open();
+        let ab = tokio::spawn(pipe(a_out, b_in, burst, nap, hold.clone(), dead.clone()));
+        let ba = tokio::spawn(pipe(b_out, a_in, burst, nap, hold, dead));
+        (a, b, [ab, ba])
+    }
+
+    // writes `data` in `chunk`-byte writes and records how far it ever ran ahead of what the reader took
+    async fn send_all(
+        mut w: OwnedWriteHalf,
+        data: Vec<u8>,
+        chunk: usize,
+        written: Arc<AtomicUsize>,
+        read: Arc<AtomicUsize>,
+    ) -> (OwnedWriteHalf, usize) {
+        let mut ahead = 0;
+        for c in data.chunks(chunk) {
+            w.write_all(c).await.unwrap();
+            let n = written.fetch_add(c.len(), Ordering::SeqCst) + c.len();
+            ahead = ahead.max(n.saturating_sub(read.load(Ordering::SeqCst)));
+        }
+        (w, ahead)
+    }
+
+    async fn recv_all(
+        mut r: tokio::net::unix::OwnedReadHalf,
+        len: usize,
+        chunk: usize,
+        read: Arc<AtomicUsize>,
+    ) -> Vec<u8> {
+        let mut got = Vec::with_capacity(len);
+        let mut buf = vec![0u8; chunk];
+        while got.len() < len {
+            let n = r.read(&mut buf).await.unwrap();
+            assert!(n > 0, "eof after {} of {len} bytes", got.len());
+            got.extend_from_slice(&buf[..n]);
+            read.fetch_add(n, Ordering::SeqCst);
+        }
+        got
+    }
+
+    // the most that may sit between writer and reader: the window, one app read and buffer slack
+    const AHEAD_MAX: usize = UNACKED_CAP + (4 << 20);
+    const BIG: Duration = Duration::from_secs(90);
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_throttled_carrier_moves_more_than_a_window_each_way_without_being_dropped() {
+        let p = pair();
+        let (hold, dead) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (g, h, _tasks) = slow_carrier(
+            256 << 10,
+            Duration::from_millis(1),
+            hold.clone(),
+            dead.clone(),
+        );
+        p.guest.attach(Relay, g);
+        p.host.attach(Relay, h);
+
+        let n = UNACKED_CAP + (4 << 20);
+        let (up, down) = (pattern(n, 5), pattern(n, 6));
+        let (g_r, g_w) = p.app_g.into_split();
+        let (h_r, h_w) = p.app_h.into_split();
+        let counters = || (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let ((up_w, up_r), (down_w, down_r)) = (counters(), counters());
+        // guest to host: short writes, full-size reads; host to guest: big writes, short reads
+        let send_up = tokio::spawn(send_all(g_w, up.clone(), 1000, up_w, up_r.clone()));
+        let send_down = tokio::spawn(send_all(h_w, down.clone(), 1 << 20, down_w, down_r.clone()));
+        let recv_up = tokio::spawn(recv_all(h_r, n, 1 << 20, up_r));
+        let recv_down = tokio::spawn(recv_all(g_r, n, 777, down_r.clone()));
+
+        // one long stall partway through
+        timeout(BIG, async {
+            while down_r.load(Ordering::SeqCst) < 4 << 20 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        hold.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        hold.store(false, Ordering::SeqCst);
+
+        let ((_g_w, up_ahead), (_h_w, down_ahead)) = timeout(BIG, async {
+            (send_up.await.unwrap(), send_down.await.unwrap())
+        })
+        .await
+        .unwrap();
+        let (got_up, got_down) = timeout(BIG, async {
+            (recv_up.await.unwrap(), recv_down.await.unwrap())
+        })
+        .await
+        .unwrap();
+        assert!(got_up == up, "guest-to-host stream differs");
+        assert!(got_down == down, "host-to-guest stream differs");
+        assert!(!dead.load(Ordering::SeqCst), "the carrier was dropped");
+        assert!(p.guest.status().relay_up && p.host.status().relay_up);
+        assert!(up_ahead <= AHEAD_MAX, "guest ran {up_ahead} bytes ahead");
+        assert!(down_ahead <= AHEAD_MAX, "host ran {down_ahead} bytes ahead");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_app_that_stops_reading_does_not_stop_the_session_answering_pings() {
+        let p = pair();
+        let dead = Arc::new(AtomicBool::new(false));
+        let (g, h, _tasks) = slow_carrier(
+            usize::MAX,
+            Duration::ZERO,
+            Arc::new(AtomicBool::new(false)),
+            dead.clone(),
+        );
+        p.guest.attach(Direct, g);
+        p.host.attach(Direct, h);
+        wait_via(&p.guest, Some(Direct)).await;
+
+        let n = UNACKED_CAP + (2 << 20);
+        let down = pattern(n, 7);
+        let (g_r, _g_w) = p.app_g.into_split();
+        let (_h_r, h_w) = p.app_h.into_split();
+        let (written, read) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let send_down = tokio::spawn(send_all(
+            h_w,
+            down.clone(),
+            1 << 20,
+            written.clone(),
+            read.clone(),
+        ));
+        // the guest app reads nothing for twice the direct carrier's missed-pong limit
+        tokio::time::sleep(crate::cloud::path::PING_DIRECT * crate::cloud::path::MISSED_PONGS * 2)
+            .await;
+        assert!(
+            !dead.load(Ordering::SeqCst),
+            "the carrier was dropped while the app was not reading"
+        );
+        assert_eq!(p.guest.status().via, Some(Direct));
+        let ahead = written.load(Ordering::SeqCst);
+        assert!(
+            ahead <= AHEAD_MAX,
+            "the sender ran {ahead} bytes ahead of a reader that took nothing"
+        );
+        assert!(
+            ahead >= UNACKED_CAP / 2,
+            "the window filled ({ahead} bytes)"
+        );
+
+        let got = timeout(BIG, recv_all(g_r, n, 1 << 16, read)).await.unwrap();
+        assert!(got == down);
+        timeout(BIG, send_down).await.unwrap().unwrap();
+        assert!(!dead.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_drop_with_a_full_window_resumes_on_a_new_carrier_paced_by_its_budget() {
+        let p = pair();
+        let hold = Arc::new(AtomicBool::new(false));
+        let (g1, h1, first) = slow_carrier(
+            256 << 10,
+            Duration::from_millis(1),
+            hold.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        p.guest.attach(Relay, g1);
+        p.host.attach(Relay, h1);
+
+        let n = UNACKED_CAP * 2;
+        let down = pattern(n, 8);
+        let (g_r, _g_w) = p.app_g.into_split();
+        let (_h_r, h_w) = p.app_h.into_split();
+        let (written, read) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let send_down = tokio::spawn(send_all(
+            h_w,
+            down.clone(),
+            1 << 20,
+            written.clone(),
+            read.clone(),
+        ));
+        let recv_down = tokio::spawn(recv_all(g_r, n, 1 << 16, read.clone()));
+
+        // stall the carrier until the host has a full window outstanding, then cut it
+        timeout(BIG, async {
+            while read.load(Ordering::SeqCst) < 1 << 20 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        hold.store(true, Ordering::SeqCst);
+        let mut last = 0;
+        timeout(BIG, async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let now = written.load(Ordering::SeqCst);
+                if now == last {
+                    return;
+                }
+                last = now;
+            }
+        })
+        .await
+        .unwrap();
+        let outstanding = written.load(Ordering::SeqCst) - read.load(Ordering::SeqCst);
+        assert!(
+            outstanding >= UNACKED_CAP - (1 << 20),
+            "only {outstanding} bytes were outstanding"
+        );
+        for t in first {
+            t.abort();
+        }
+
+        let dead = Arc::new(AtomicBool::new(false));
+        let (g2, h2, _second) = slow_carrier(
+            256 << 10,
+            Duration::from_millis(1),
+            Arc::new(AtomicBool::new(false)),
+            dead.clone(),
+        );
+        p.guest.attach(Relay, g2);
+        p.host.attach(Relay, h2);
+
+        let got = timeout(BIG, recv_down).await.unwrap().unwrap();
+        assert!(got == down, "the stream differs after the resume");
+        let (_h_w, ahead) = timeout(BIG, send_down).await.unwrap().unwrap();
+        assert!(ahead <= AHEAD_MAX, "the host ran {ahead} bytes ahead");
+        assert!(
+            !dead.load(Ordering::SeqCst),
+            "the replay overflowed the new carrier"
+        );
+        assert_eq!(p.guest.status().via, Some(Relay));
+    }
+
+    async fn wait_via(h: &PathHandle, want: Option<CarrierId>) {
+        let mut w = h.watch();
+        timeout(WAIT, async {
+            loop {
+                if w.borrow().via == want {
+                    return;
+                }
+                if w.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("path never reached via {want:?}, now {:?}", h.status()));
+        assert_eq!(h.status().via, want);
+    }
+
+    struct Pair {
+        guest: PathHandle,
+        host: PathHandle,
+        app_g: UnixStream,
+        app_h: UnixStream,
+        jg: JoinHandle<CloseCause>,
+        jh: JoinHandle<CloseCause>,
+    }
+
+    fn pair() -> Pair {
+        let (guest, cg) = channel();
+        let (host, ch) = channel();
+        let (drv_g, app_g) = UnixStream::pair().unwrap();
+        let (drv_h, app_h) = UnixStream::pair().unwrap();
+        Pair {
+            guest,
+            host,
+            app_g,
+            app_h,
+            jg: tokio::spawn(run(drv_g, cg, PathRole::Guest)),
+            jh: tokio::spawn(run(drv_h, ch, PathRole::Host)),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn killing_direct_mid_transfer_falls_back_to_relay_and_direct_returns() {
+        let p = pair();
+        let relay_dead = Arc::new(AtomicBool::new(false));
+        let (rg, rh) = mem_carrier(None, relay_dead.clone());
+        p.guest.attach(Relay, rg);
+        p.host.attach(Relay, rh);
+        let direct_dead = Arc::new(AtomicBool::new(false));
+        let (dg, dh) = mem_carrier(Some(1536 * 1024), direct_dead.clone());
+        p.guest.attach(Direct, dg);
+        p.host.attach(Direct, dh);
+        wait_via(&p.guest, Some(Direct)).await;
+
+        let up = pattern(4 << 20, 1);
+        let down = pattern(1 << 20, 2);
+        let (mut g_r, mut g_w) = p.app_g.into_split();
+        let (mut h_r, mut h_w) = p.app_h.into_split();
+        let (up_tx, down_tx) = (up.clone(), down.clone());
+        let send_up = tokio::spawn(async move {
+            g_w.write_all(&up_tx).await.unwrap();
+            g_w
+        });
+        let send_down = tokio::spawn(async move {
+            h_w.write_all(&down_tx).await.unwrap();
+            h_w
+        });
+        let (up_len, down_len) = (up.len(), down.len());
+        let recv_up = tokio::spawn(async move {
+            let mut b = vec![0u8; up_len];
+            h_r.read_exact(&mut b).await.unwrap();
+            (b, h_r)
+        });
+        let recv_down = tokio::spawn(async move {
+            let mut b = vec![0u8; down_len];
+            g_r.read_exact(&mut b).await.unwrap();
+            (b, g_r)
+        });
+        let (mut g_w, mut h_w) = timeout(WAIT, async {
+            (send_up.await.unwrap(), send_down.await.unwrap())
+        })
+        .await
+        .unwrap();
+        let ((got_up, _h_r), (got_down, _g_r)) = timeout(WAIT, async {
+            (recv_up.await.unwrap(), recv_down.await.unwrap())
+        })
+        .await
+        .unwrap();
+        assert!(got_up == up, "guest-to-host stream differs");
+        assert!(got_down == down, "host-to-guest stream differs");
+        assert!(
+            direct_dead.load(Ordering::SeqCst),
+            "direct was never killed"
+        );
+        assert!(!relay_dead.load(Ordering::SeqCst));
+        wait_via(&p.guest, Some(Relay)).await;
+
+        let (dg, dh) = mem_carrier(None, Arc::new(AtomicBool::new(false)));
+        p.guest.attach(Direct, dg);
+        p.host.attach(Direct, dh);
+        wait_via(&p.guest, Some(Direct)).await;
+
+        g_w.shutdown().await.unwrap();
+        h_w.shutdown().await.unwrap();
+        assert_eq!(
+            timeout(WAIT, p.jg).await.unwrap().unwrap(),
+            CloseCause::Normal
+        );
+        assert_eq!(
+            timeout(WAIT, p.jh).await.unwrap().unwrap(),
+            CloseCause::Normal
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn length_prefixed_stream_carrier_moves_data_both_ways() {
+        let p = pair();
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let (ar, aw) = tokio::io::split(a);
+        let (br, bw) = tokio::io::split(b);
+        p.guest.attach(Relay, stream_link(ar, aw));
+        p.host.attach(Relay, stream_link(br, bw));
+
+        let up = pattern(900_000, 3);
+        let down = pattern(300_000, 4);
+        let (mut g_r, mut g_w) = p.app_g.into_split();
+        let (mut h_r, mut h_w) = p.app_h.into_split();
+        let (up_tx, down_tx) = (up.clone(), down.clone());
+        tokio::spawn(async move {
+            g_w.write_all(&up_tx).await.unwrap();
+            g_w
+        });
+        tokio::spawn(async move {
+            h_w.write_all(&down_tx).await.unwrap();
+            h_w
+        });
+        let mut got_up = vec![0u8; up.len()];
+        let mut got_down = vec![0u8; down.len()];
+        timeout(WAIT, async {
+            h_r.read_exact(&mut got_up).await.unwrap();
+            g_r.read_exact(&mut got_down).await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(got_up == up);
+        assert!(got_down == down);
+        // closing is symmetric: both ends see eof once either app side is done
+        drop((g_r, h_r));
+        assert_eq!(
+            timeout(WAIT, p.jg).await.unwrap().unwrap(),
+            CloseCause::Normal
+        );
+        assert_eq!(
+            timeout(WAIT, p.jh).await.unwrap().unwrap(),
+            CloseCause::Normal
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn app_eof_with_nothing_pending_closes_the_session_at_once() {
+        let (_h, c) = channel();
+        let (drv, app) = UnixStream::pair().unwrap();
+        let j = tokio::spawn(run(drv, c, PathRole::Guest));
+        drop(app);
+        assert_eq!(timeout(WAIT, j).await.unwrap().unwrap(), CloseCause::Normal);
+    }
+}

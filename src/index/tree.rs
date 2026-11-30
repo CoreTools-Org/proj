@@ -2,7 +2,10 @@ use crate::proto::{
     Change, DEPTH_MAX, Hash32, IndexId, Kind, Meta, Name, PATH_MAX, RelPath, Seq, SnapEntry,
 };
 use rustc_hash::{FxHashMap, FxHasher};
-use std::{collections::VecDeque, hash::Hasher};
+use std::{
+    collections::{VecDeque, hash_map::Entry as MapEntry},
+    hash::Hasher,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct StatKey {
@@ -29,6 +32,18 @@ pub struct Entry {
 }
 
 impl Entry {
+    pub fn is_unmaterialised(&self) -> bool {
+        self.meta.kind == Kind::File && self.meta.hash.is_some() && self.stat.mode == 0
+    }
+
+    fn local_bytes(&self) -> u64 {
+        if self.meta.kind == Kind::File && !self.is_unmaterialised() {
+            self.stat.size
+        } else {
+            0
+        }
+    }
+
     // a file whose content hash has not been computed yet
     pub fn is_pending(&self) -> bool {
         self.meta.kind == Kind::File && self.meta.hash.is_none()
@@ -83,7 +98,10 @@ struct Names {
 
 impl Names {
     fn find(&self, s: &str) -> Option<u32> {
-        let mut i = *self.heads.get(&fx(s))?;
+        self.find_from(*self.heads.get(&fx(s))?, s)
+    }
+
+    fn find_from(&self, mut i: u32, s: &str) -> Option<u32> {
         while i != NIL {
             let slot = self.slots.get(i as usize)?;
             if slot.name.as_ref().is_some_and(|n| n.as_str() == s) {
@@ -99,15 +117,13 @@ impl Names {
     }
 
     fn intern(&mut self, s: &str) -> Option<u32> {
-        if let Some(id) = self.find(s) {
-            if let Some(slot) = self.slots.get_mut(id as usize) {
-                slot.refs += 1;
-            }
+        let hash = fx(s);
+        let next = self.heads.get(&hash).copied().unwrap_or(NIL);
+        if let Some(id) = self.find_from(next, s) {
+            self.slots[id as usize].refs += 1;
             return Some(id);
         }
         let name = Name::new(s).ok()?;
-        let hash = fx(s);
-        let next = self.heads.get(&hash).copied().unwrap_or(NIL);
         let slot = NameSlot {
             name: Some(name),
             hash,
@@ -208,28 +224,34 @@ pub struct Tree {
     journal_max: usize,
     live: usize,
     pending: usize,
+    local_bytes: u64,
     scratch: Vec<u32>,
 }
 
 impl Tree {
     pub fn new(index: IndexId) -> Self {
-        Self::restored(index, 0)
+        Self::restored(index, 0, 0)
     }
 
-    pub(crate) fn restored(index: IndexId, seq: Seq) -> Self {
+    pub(crate) fn restored(index: IndexId, seq: Seq, entries: usize) -> Self {
+        let mut nodes = Vec::with_capacity(entries + 1);
+        nodes.push(Node::vacant());
+        let mut edges = FxHashMap::default();
+        edges.reserve(entries);
         Self {
             index,
             seq,
-            nodes: vec![Node::vacant()],
+            nodes,
             free: Vec::new(),
             names: Names::default(),
-            edges: FxHashMap::default(),
+            edges,
             journal: VecDeque::new(),
             floor: seq,
             journaling: true,
             journal_max: JOURNAL_MAX,
             live: 0,
             pending: 0,
+            local_bytes: 0,
             scratch: Vec::new(),
         }
     }
@@ -294,13 +316,32 @@ impl Tree {
         self.entry(self.node_of(p)?)
     }
 
+    pub(crate) fn local_bytes(&self) -> u64 {
+        self.local_bytes
+    }
+
+    pub(crate) fn materialised(&mut self, path: &RelPath, stat: StatKey) {
+        let node = self.node_of(path).expect("materialised path is indexed");
+        let entry = self.nodes[node as usize]
+            .entry
+            .as_mut()
+            .expect("materialised file");
+        debug_assert!(entry.is_unmaterialised());
+        entry.stat = stat;
+        self.local_bytes += entry.local_bytes();
+    }
+
+    pub(crate) fn seed(&mut self, path: &RelPath, entry: Entry) -> Option<()> {
+        let (dir, name) = path.split_last()?;
+        self.restore_child(self.lookup(dir)?, name, entry)
+    }
+
     // files whose hash is still unknown
     pub fn pending(&self) -> usize {
         self.pending
     }
 
-    // fills a pending file's hash if the entry is still the version and stat key the hash was computed for;
-    // the entry keeps its seq and nothing is journaled, so guests learn the hash out of band
+    // keeps the seq and journals nothing, so guests learn the hash out of band
     pub fn set_hash(&mut self, p: &RelPath, ver: Seq, stat: &StatKey, h: Hash32) -> bool {
         if p.is_root() {
             return false;
@@ -323,8 +364,7 @@ impl Tree {
         true
     }
 
-    // looks at up to SCAN_NODES nodes from `cursor` in node order and pushes at most `max` pending files that
-    // `keep` accepts; returns where to continue, or 0 once the pass reached the end of the tree
+    // returns where to continue, or 0 once the pass reached the end of the tree
     pub fn pending_from(
         &self,
         cursor: u32,
@@ -399,8 +439,10 @@ impl Tree {
                 let seq = self.seq + 1;
                 if let Some(n) = self.child(parent, name) {
                     let e = self.nodes.get_mut(n as usize)?.entry.as_mut()?;
+                    self.local_bytes -= e.local_bytes();
                     if e.meta == meta && e.domain == domain {
                         e.stat = stat;
+                        self.local_bytes += e.local_bytes();
                         return None;
                     }
                     let drop_kids = e.meta.kind == Kind::Dir && meta.kind != Kind::Dir;
@@ -413,6 +455,7 @@ impl Tree {
                         seq,
                     };
                     let now = e.is_pending();
+                    self.local_bytes += e.local_bytes();
                     self.pending = (self.pending + usize::from(now)) - usize::from(was);
                     if drop_kids {
                         self.free_children(n);
@@ -490,6 +533,12 @@ impl Tree {
         }
     }
 
+    pub(crate) fn has_children(&self, node: u32) -> bool {
+        self.nodes
+            .get(node as usize)
+            .is_some_and(|n| n.first != NIL)
+    }
+
     pub(crate) fn children(&self, node: u32, f: &mut dyn FnMut(u32, &Name, &Entry)) {
         let Some(p) = self.nodes.get(node as usize) else {
             return;
@@ -531,6 +580,24 @@ impl Tree {
     }
 
     pub(crate) fn walk(&self, f: &mut dyn FnMut(u32, &Name, &Entry)) {
+        self.walk_nodes(|id, _, name, e| f(id, name, e));
+    }
+
+    pub(crate) fn walk_matching_paths(
+        &self,
+        keep: impl Fn(&Name, &Entry) -> bool,
+        mut visit: impl FnMut(RelPath, &Entry),
+    ) {
+        self.walk_nodes(|_, node, name, e| {
+            if keep(name, e)
+                && let Some(path) = self.path_of(node)
+            {
+                visit(path, e);
+            }
+        });
+    }
+
+    fn walk_nodes(&self, mut f: impl FnMut(u32, u32, &Name, &Entry)) {
         let mut q: VecDeque<(u32, u32)> = VecDeque::new();
         q.push_back((ROOT, 0));
         let mut next: u32 = 1;
@@ -539,7 +606,7 @@ impl Tree {
             while c != NIL {
                 let x = &self.nodes[c as usize];
                 if let (Some(e), Some(name)) = (&x.entry, self.names.get(x.name)) {
-                    f(id, name, e);
+                    f(id, c, name, e);
                     if x.first != NIL {
                         q.push_back((c, next));
                     }
@@ -551,12 +618,13 @@ impl Tree {
     }
 
     // rebuild from persisted state without touching seq or the journal
-    pub(crate) fn restore_child(&mut self, parent: u32, name: &str, entry: Entry) -> Option<u32> {
+    pub(crate) fn restore_child(&mut self, parent: u32, name: &str, entry: Entry) -> Option<()> {
         let p = self.nodes.get(parent as usize)?;
-        if (parent != ROOT && !p.is_dir()) || self.child(parent, name).is_some() {
+        if parent != ROOT && !p.is_dir() {
             return None;
         }
-        self.insert(parent, name, entry)
+        self.insert(parent, name, entry)?;
+        Some(())
     }
 
     pub(crate) fn path_of(&self, n: u32) -> Option<RelPath> {
@@ -624,7 +692,12 @@ impl Tree {
             return None;
         }
         let nid = self.names.intern(name)?;
+        let MapEntry::Vacant(edge) = self.edges.entry((parent, nid)) else {
+            self.names.release(nid);
+            return None;
+        };
         let pending = entry.is_pending();
+        let bytes = entry.local_bytes();
         let node = Node {
             parent,
             name: nid,
@@ -653,9 +726,10 @@ impl Tree {
             self.nodes[old_first as usize].prev = id;
         }
         self.nodes[parent as usize].first = id;
-        self.edges.insert((parent, nid), id);
+        edge.insert(id);
         self.live += 1;
         self.pending += usize::from(pending);
+        self.local_bytes += bytes;
         Some(id)
     }
 
@@ -708,6 +782,7 @@ impl Tree {
         if let Some(e) = &node.entry {
             self.live -= 1;
             self.pending -= usize::from(e.is_pending());
+            self.local_bytes -= e.local_bytes();
         }
     }
 }
@@ -748,6 +823,23 @@ mod tests {
                 domain: Domain::Synced,
             },
         )
+    }
+
+    #[test]
+    fn matching_paths_keep_ancestry_of_filtered_entries() {
+        let mut tree = Tree::new(7);
+        put(&mut tree, "nested", Kind::Dir, 1);
+        put(&mut tree, "nested/sub", Kind::Dir, 2);
+        put(&mut tree, "nested/sub/.gitignore", Kind::File, 3);
+        put(&mut tree, ".gitignore", Kind::File, 4);
+        put(&mut tree, "source", Kind::File, 5);
+
+        let mut found = Vec::new();
+        tree.walk_matching_paths(
+            |name, _| name.as_str() == ".gitignore",
+            |path, _| found.push(path),
+        );
+        assert_eq!(found, [rp(".gitignore"), rp("nested/sub/.gitignore")]);
     }
 
     #[test]

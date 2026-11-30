@@ -4,10 +4,10 @@ use crate::net::rpc::RpcError;
 use crate::proto::{
     BATCH_MAX, Hash32, Kind, Op, RANGE_FILE_MIN, RelPath, Reply, Seq, VerKey, Version,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -87,11 +87,11 @@ pub enum Hint {
     Warm(NodeId, Hash32),
     // a file whose hash the host has not computed yet: fetched by version key
     WarmPending(NodeId),
+    // files a git scan is about to read whole, in its order; fetched in batches from the first cold open of one
+    Scan(Vec<NodeId>),
 }
 
-// skip: Local overlay or pending delete, never fetched from the host
-// ver: set only for a pending file (no hash yet), naming the host version to fetch
-// used: open now or read before, so a new version of it is wanted soon
+// `ver` is set only for a pending file (no hash yet); `skip` covers overlay and pending delete
 #[derive(Clone, Debug)]
 pub struct Item {
     pub node: NodeId,
@@ -364,6 +364,9 @@ struct Walk {
     objects: bool,
     urgent: bool,
     saved: bool,
+    // a git scan's files and where each sits in it, until a cold open shows the scan has begun
+    scan: Vec<NodeId>,
+    scan_at: FxHashMap<NodeId, usize>,
 }
 
 impl Walk {
@@ -450,6 +453,7 @@ pub struct Prefetch {
     pub progress: Arc<Progress>,
     cache: Arc<BlobCache>,
     tree: Arc<dyn TreeView>,
+    demand_only: AtomicBool,
 }
 
 impl Prefetch {
@@ -485,7 +489,12 @@ impl Prefetch {
             progress,
             cache,
             tree,
+            demand_only: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn set_demand_only(&self) {
+        self.demand_only.store(true, Relaxed);
     }
 
     // a cold open fetches its small siblings with its own bytes and lands them, so their readers wait on one burst
@@ -562,8 +571,11 @@ impl Prefetch {
         self.cache.evict();
     }
 
-    // never blocks the caller; the worker is only woken when it is parked
+    // a demand-only guest skips the whole-tree warm and fetches what reads and scans reach
     pub fn hint(&self, h: Hint) {
+        if matches!(h, Hint::Start) && self.demand_only.load(Relaxed) {
+            return;
+        }
         let mut st = lock(&self.sh.st);
         if st.stop || st.hints.len() >= HINTS_MAX {
             return;
@@ -701,6 +713,9 @@ impl Worker {
                 w.saved = false;
             }
             Hint::Open { dir, node, cold } => {
+                if cold {
+                    self.scan_from(node);
+                }
                 if cold && self.inflight < HOT_DEPTH {
                     self.burst(t, dir);
                     self.siblings(dir, node, items);
@@ -720,6 +735,11 @@ impl Worker {
                     }
                 }
             }
+            Hint::Scan(nodes) => {
+                let w = &mut self.walk;
+                w.scan_at = nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+                w.scan = nodes;
+            }
             Hint::WarmPending(node) => {
                 if let Some(i) = self.tree.item(node)
                     && i.hash.is_none()
@@ -729,6 +749,25 @@ impl Worker {
                     self.walk.urgent = true;
                 }
             }
+        }
+    }
+
+    // the scan reached `node`: its files from there on go out in full batches ahead of the reader
+    fn scan_from(&mut self, node: NodeId) {
+        let Some(&at) = self.walk.scan_at.get(&node) else {
+            return;
+        };
+        self.walk.scan_at.clear();
+        let scan = std::mem::take(&mut self.walk.scan);
+        let mut queued = false;
+        for id in scan.into_iter().skip(at) {
+            if let Some(i) = self.tree.item(id) {
+                queued |= self.add(i, WARM_MAX, true);
+            }
+        }
+        if queued {
+            self.walk.scan_until = Some(Instant::now() + BURST_WINDOW * 4);
+            self.walk.urgent = true;
         }
     }
 
@@ -1021,8 +1060,7 @@ impl Worker {
         true
     }
 
-    // a file the host replaced fails its item and is dropped: its new version arrives as a change
-    // false only when disconnected
+    // a replaced file fails its item and is dropped: its new version arrives as a change
     fn issue_ver(&mut self, group: &[Vec<PendingWant>]) -> bool {
         if self.cache.remote().current().is_none() {
             return false;
@@ -1643,6 +1681,47 @@ mod tests {
         let p = Prefetch::start(r.w.cache.clone(), r.tree.clone()).unwrap();
         p.open_batch(ROOT, 2, Instant::now() + Duration::from_secs(30));
         assert_eq!(r.host.hash_rounds.load(Relaxed), 0);
+        assert!(!r.w.cache.contains(&hash_of(a)));
+    }
+
+    #[test]
+    fn a_git_scan_list_fetches_nothing_until_a_cold_open_reaches_it_then_batches_the_rest() {
+        let (a, b, c) = (&b"alpha"[..], &b"bravo"[..], &b"charlie"[..]);
+        let items = vec![
+            known(2, "a.txt", a),
+            known(3, "b.txt", b),
+            known(4, "c.txt", c),
+        ];
+        let mut r = rig(items, &[(1, a), (2, b), (3, c)]);
+        let mut items = Vec::new();
+        r.w.on_hint(Instant::now(), Hint::Scan(vec![2, 3, 4]), &mut items);
+        r.w.step(&mut items);
+        land_all(&mut r.w);
+        assert_eq!(
+            r.host.hash_rounds.load(Relaxed),
+            0,
+            "an index read alone fetches nothing"
+        );
+        r.w.inflight = HOT_DEPTH;
+        r.w.on_hint(
+            Instant::now(),
+            Hint::Open {
+                dir: ROOT,
+                node: 3,
+                cold: true,
+            },
+            &mut items,
+        );
+        r.w.inflight = 0;
+        assert_eq!(
+            r.w.walk.batch.len(),
+            2,
+            "the scan from b on joins one batch"
+        );
+        r.w.step(&mut items);
+        land_all(&mut r.w);
+        assert_eq!(r.host.hash_rounds.load(Relaxed), 1);
+        assert!(r.w.cache.contains(&hash_of(b)) && r.w.cache.contains(&hash_of(c)));
         assert!(!r.w.cache.contains(&hash_of(a)));
     }
 }

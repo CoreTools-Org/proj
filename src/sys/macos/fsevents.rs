@@ -196,7 +196,7 @@ impl Ctx {
                 if p.is_null() {
                     continue;
                 }
-                // SAFETY: every non-null entry is a nul-terminated path that lives for the whole callback.
+                // safety: every non-null entry is a nul-terminated path that lives for the whole callback.
                 let raw = unsafe { CStr::from_ptr(p) }.to_bytes();
                 let Some(rel) = relativise(&self.prefixes, raw) else {
                     continue;
@@ -285,9 +285,9 @@ unsafe extern "C-unwind" fn on_events(
     if info.is_null() || n == 0 {
         return;
     }
-    // SAFETY: info is the ctx box registered for this stream; it is freed only after invalidate and a queue drain.
+    // safety: info is the ctx box registered for this stream; it is freed only after invalidate and a queue drain.
     let ctx = unsafe { &*info.cast::<Ctx>() };
-    // SAFETY: without kFSEventStreamCreateFlagUseCFTypes fsevents passes n c-string pointers, n flags and n ids.
+    // safety: without kFSEventStreamCreateFlagUseCFTypes fsevents passes n c-string pointers, n flags and n ids.
     let (paths, flags, ids) = unsafe {
         (
             std::slice::from_raw_parts(paths.as_ptr().cast::<*const c_char>(), n),
@@ -303,12 +303,12 @@ struct Stream {
     ctx: *mut Ctx,
 }
 
-// SAFETY: the stream is only touched on its serial queue or after that queue is drained, and ctx is only freed then.
+// safety: the stream is only touched on its serial queue or after that queue is drained, and ctx is only freed then.
 unsafe impl Send for Stream {}
 
 struct SendPtr(FSEventStreamRef);
 
-// SAFETY: the pointer is handed to the stream's own serial queue and used there exclusively.
+// safety: the pointer is handed to the stream's own serial queue and used there exclusively.
 unsafe impl Send for SendPtr {}
 
 impl SendPtr {
@@ -324,7 +324,7 @@ fn stop_stream(queue: &DispatchQueue, st: Stream, shared: &Shared) {
     let lp = &mut latest;
     queue.exec_sync(move || {
         let s = sp.get();
-        // SAFETY: s is a live stream we created; running on its own serial queue excludes a concurrent callback.
+        // safety: s is a live stream we created; running on its own serial queue excludes a concurrent callback.
         unsafe {
             FSEventStreamStop(s);
             *lp = FSEventStreamGetLatestEventId(s.cast_const());
@@ -336,7 +336,7 @@ fn stop_stream(queue: &DispatchQueue, st: Stream, shared: &Shared) {
     if latest != 0 && latest != kFSEventStreamEventIdSinceNow {
         shared.last_id.fetch_max(latest, Ordering::AcqRel);
     }
-    // SAFETY: the stream is released and its queue drained, so no callback can still reach ctx.
+    // safety: the stream is released and its queue drained, so no callback can still reach ctx.
     drop(unsafe { Box::from_raw(ctx) });
 }
 
@@ -401,10 +401,10 @@ impl FsEventsWatcher {
             }
         }
 
-        // SAFETY: a plain query by device number with no pointer arguments.
+        // safety: a plain query by device number with no pointer arguments.
         let volume =
             unsafe { FSEventsCopyUUIDForDevice(dev) }.map(|u| <[u8; 16]>::from(u.uuid_bytes()));
-        // SAFETY: takes no arguments and only reads fseventsd state.
+        // safety: takes no arguments and only reads fseventsd state.
         let now = unsafe { FSEventsGetCurrentEventId() };
         let (since, start_id, rescan) = match (resume, volume) {
             (Some(t), Some(v)) if t.volume == v && t.event_id != 0 => {
@@ -475,7 +475,7 @@ impl FsEventsWatcher {
             | kFSEventStreamCreateFlagMarkSelf
             | kFSEventStreamCreateFlagWatchRoot;
         let cb: Callback = on_events;
-        // SAFETY: the callback matches FSEventStreamCallback, the context struct is copied by the call, and the array holds cfstrings.
+        // safety: the callback matches FSEventStreamCallback, the context struct is copied by the call, and the array holds cfstrings.
         let s = unsafe {
             FSEventStreamCreateRelativeToDevice(
                 None,
@@ -489,7 +489,7 @@ impl FsEventsWatcher {
             )
         };
         if s.is_null() {
-            // SAFETY: no stream was created, so nothing else holds ctx.
+            // safety: no stream was created, so nothing else holds ctx.
             drop(unsafe { Box::from_raw(ctx) });
             return Err(io::Error::other(
                 "FSEventStreamCreateRelativeToDevice failed",
@@ -497,13 +497,13 @@ impl FsEventsWatcher {
         }
         if !excludes.is_empty() {
             let arr = CFArray::from_retained_objects(&excludes);
-            // SAFETY: s is a valid, not yet started stream and the array holds cfstrings.
+            // safety: s is a valid, not yet started stream and the array holds cfstrings.
             unsafe { FSEventStreamSetExclusionPaths(s, arr.as_opaque()) };
         }
-        // SAFETY: s is valid and the queue outlives the stream, which is torn down before the watcher drops the queue.
+        // safety: s is valid and the queue outlives the stream, which is torn down before the watcher drops the queue.
         unsafe { FSEventStreamSetDispatchQueue(s, Some(&*self.queue)) };
         let st = Stream { s, ctx };
-        // SAFETY: s is valid and scheduled on a queue.
+        // safety: s is valid and scheduled on a queue.
         if !unsafe { FSEventStreamStart(s) } {
             stop_stream(&self.queue, st, &self.shared);
             return Err(io::Error::other("FSEventStreamStart failed"));

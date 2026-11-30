@@ -26,8 +26,7 @@ use std::{
     time::Duration,
 };
 
-// set when the kernel takes file sizes from attribute replies: a truncate would then only hold back
-// every size it learns until its own reply, so a modify is raised another way
+// set when the kernel takes sizes from attribute replies: a truncate would hold back every size until its reply
 pub static SIZES_FROM_ATTRS: AtomicBool = AtomicBool::new(false);
 
 pub const QUEUE_MAX: usize = 4_096;
@@ -60,9 +59,7 @@ pub const UNSEEN_HINT: &str = "host changes are not replayed through the mount: 
 pub const ROOT_HINT: &str =
     "some host changes were not replayed through the mount because its root could not be verified";
 
-// runs on the injector thread before its first event with the mount root once it is verified to be the mounted
-// volume, or None when it never was; the identification decided is what the handlers will recognise requests by,
-// and Claim means events must not be replayed through the mount
+// the decided identification is how handlers recognise requests; Claim means events must not be replayed
 #[cfg(target_os = "macos")]
 pub type Boot = Box<dyn FnOnce(Option<&OwnedFd>) -> Ident + Send>;
 
@@ -106,8 +103,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// what a request asks the filesystem to do, or what the injector is about to ask of the kernel. names are the
-// bytes the kernel carries; a name operation is keyed by its parent inode and name, an inode operation by its inode
+// a name operation is keyed by parent inode and raw name bytes, an inode operation by its inode
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act<'a> {
     Lookup(NodeId, &'a [u8]),
@@ -168,8 +164,7 @@ impl<'a> Act<'a> {
     }
 }
 
-// the exact operations the injector has in flight. a request is the injector's only while the very same operation
-// is armed, so a user's request that arrives meanwhile is never taken for one
+// a request is the injector's only while the very same operation is armed, so a user's is never mistaken for one
 pub struct Window {
     on: AtomicBool,
     held: Mutex<Vec<Held>>,
@@ -345,8 +340,7 @@ impl Injector {
         Self::spawn(mount, tree)
     }
 
-    // as start, with the startup self-test run on the injector thread before any event. `before` is the device that
-    // was under the mount point before the mount: the thread waits for the volume to show before it opens the root
+    // `before` is the device under the mount point earlier; the thread waits for the volume to show before opening the root
     #[cfg(target_os = "macos")]
     pub fn start_probed(
         mount: &Path,
@@ -394,8 +388,7 @@ impl Injector {
         ))
     }
 
-    // a full queue applies backpressure, so a burst reaches watchers as events or as their own queue
-    // overflow; false (settle without an event) only once the injector has been stuck for OFFER_WAIT
+    // a full queue applies backpressure; false (settle without an event) only after the injector is stuck for OFFER_WAIT
     pub fn offer(&self, s: Synth) -> bool {
         #[cfg(target_os = "macos")]
         if self.sh.off.load(Ordering::Acquire) {
@@ -441,8 +434,7 @@ impl Injector {
         self.tx.len()
     }
 
-    // whether a request for `act` is the injector's, by the identification the self-test decided: until then and
-    // under Claim nothing is
+    // until the self-test decides, and under Claim, no request is the injector's
     #[cfg(target_os = "macos")]
     pub fn recognises(&self, req_pid: u32, act: &Act<'_>) -> bool {
         match self.sh.ident.load(Ordering::Acquire) {
@@ -565,8 +557,7 @@ impl Worker {
             };
             #[cfg(target_os = "linux")]
             let target = root.as_ref();
-            // events that cannot be told from a user's requests are settled without touching the mount, and so is
-            // one whose root no longer names the mounted volume
+            // events indistinguishable from a user's requests, or with a stale root, settle without touching the mount
             #[cfg(target_os = "macos")]
             let target = if replay {
                 root.as_mut().and_then(Root::verified)

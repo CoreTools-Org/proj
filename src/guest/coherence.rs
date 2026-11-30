@@ -74,8 +74,7 @@ impl From<super::fuse::Backend> for BackendKind {
 pub enum Ident {
     // a request's process id is proj's own, and only the injector thread touches the mount
     Pid,
-    // requests carry no usable process id (fskit sends 0), so the injector arms what it is about to do and a request is
-    // its own only while an exact description of it is armed
+    // fskit sends pid 0, so a request is the injector's only while an exact description of it is armed
     Window,
     // the requests could not be told from an injected one at all, so events are not replayed
     Claim,

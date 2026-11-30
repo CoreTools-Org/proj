@@ -1,16 +1,32 @@
-use crate::proto::{Name, Notice, hs::Role};
+use crate::proto::{Name, Notice, NoticeKind, hs::Role};
 use crossbeam_channel::Sender;
 use std::{collections::VecDeque, net::SocketAddr, path::PathBuf, sync::Mutex};
 
 pub mod anim;
+pub mod app;
+pub mod compose;
+pub mod dash;
 pub mod diff;
 pub mod dither;
+pub mod ds;
 pub mod feed;
 pub mod theme;
 pub mod view;
+pub mod views;
 pub mod widgets;
 
 pub const NOTICES_MAX: usize = 200;
+
+// a long start-up step with real counts, shown as a loading card until it ends
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadProgress {
+    pub step: &'static str,
+    pub done: u64,
+    // 0 when the size of the work is not known yet
+    pub total: u64,
+    pub bytes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnState {
     Waiting,
@@ -80,11 +96,88 @@ pub struct UiSnapshot {
     pub hints: Vec<&'static str>,
     pub root: Option<PathBuf>,
     pub listen: Option<SocketAddr>,
-    pub host_addr: Option<SocketAddr>,
+    // what the guest dials, as its dialer names it: an address for tcp, a project for the cloud
+    pub host_addr: Option<String>,
     pub mounted: bool,
     pub discovering: bool,
     pub io: Vec<PeerIo>,
     pub guest: GuestStats,
+    pub git: GitUi,
+    pub load: Option<LoadProgress>,
+    // host side: the guest holding the git claim; not part of the line protocol
+    pub claim_by: Option<String>,
+    // cloud and relay sessions: the carrier each connection runs on; empty for lan sessions. not in the line protocol
+    pub paths: Vec<PeerPath>,
+    // guest: when the next dial to the host starts, while it is waiting to retry
+    pub retry_at_ms: Option<u64>,
+}
+
+// which carrier a cloud or relay connection uses
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    // through the proj cloud websocket to a cloud-hosted project
+    Cloud,
+    // through the cloud relay to a host machine
+    Relay,
+    // a direct quic path found by hole punching
+    Direct,
+}
+
+impl Via {
+    pub fn word(self) -> &'static str {
+        match self {
+            Via::Cloud => "cloud",
+            Via::Relay => "relay",
+            Via::Direct => "direct",
+        }
+    }
+}
+
+// one connection's path: `peer` is the fingerprint of the other side, None on a guest (its one host)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerPath {
+    // one per path session, so a reconnect's new path and the old one's teardown never mix
+    pub id: u64,
+    pub peer: Option<[u8; 8]>,
+    // None while no carrier is up
+    pub via: Option<Via>,
+    pub rtt_us: u64,
+    pub relay_up: bool,
+    pub direct_up: bool,
+    // relay projects try to upgrade to a direct path; cloud projects never do
+    pub upgradable: bool,
+    pub since_ms: u64,
+}
+
+impl UiSnapshot {
+    // the path of the connection to `peer`, or the guest's own path
+    pub fn path_of(&self, fpr: &[u8; 8]) -> Option<&PeerPath> {
+        self.paths
+            .iter()
+            .rev()
+            .find(|p| p.peer.as_ref() == Some(fpr))
+            .or_else(|| self.paths.iter().rev().find(|p| p.peer.is_none()))
+    }
+}
+// the guest's view of the host's git claim; Off when the host has no claim (every LAN host)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GitUi {
+    #[default]
+    Off,
+    Free,
+    Held,
+    // another session holds it, by the name the host gave
+    Busy(String),
+}
+impl GitUi {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Free => "free",
+            Self::Held => "held",
+            Self::Busy(_) => "busy",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub enum UiCmd {
@@ -93,6 +186,8 @@ pub enum UiCmd {
     Join(usize),
     Confirm(bool),
     Revoke(u64),
+    // guest: let go of the git claim this session holds
+    ReleaseGit,
     Quit,
 }
 pub struct UiBus {
@@ -143,15 +238,19 @@ impl UiBus {
     }
 }
 
+// the pre-shell compositor kept for tests leaves some of these unused in release builds
+#[allow(unused_imports)]
 use crossbeam_channel::{Receiver, at, bounded, never, select};
 use diff::{DiffSource, DiffView};
 use feed::{Entry, FeedSlot};
+#[allow(unused_imports)]
 use ratatui::{
     DefaultTerminal, Terminal,
     backend::Backend,
     buffer::Buffer,
     crossterm::{
         Command,
+        cursor::SetCursorStyle,
         event::{
             self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste,
             EnableFocusChange, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton,
@@ -162,6 +261,8 @@ use ratatui::{
     },
     layout::Rect,
 };
+#[cfg(test)]
+use std::time::Instant;
 use std::{
     fmt::{self, Write as _},
     io::{self, BufRead, Read, Write},
@@ -172,19 +273,18 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[allow(unused_imports)]
 use theme::Depth;
+#[allow(unused_imports)]
 use view::{FeedUi, Focus, Hits, ViewState};
 
 const FRAME_MIN: Duration = anim::FRAME;
 const UNFOCUSED_FRAME: Duration = Duration::from_secs(1);
 const CMD_TIMEOUT: Duration = Duration::from_secs(1);
-const INPUT_QUEUE: usize = 64;
 const LINE_MAX: u64 = 4096;
 const REPORT_NOTICES: usize = 20;
-// producers push into the feed without waking the screen, so a focused one looks now and then
-const FEED_POLL: Duration = Duration::from_millis(250);
 
 // per-peer transfer counters, kept beside PeerView so producers update them in place
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -202,6 +302,12 @@ pub struct GuestStats {
     pub inflight: u32,
     pub prefetch_done: u64,
     pub prefetch_total: u64,
+    // the memory read tier; a zero cap means it is off
+    pub ram_cap: u64,
+    pub ram_bytes: u64,
+    pub ram_hits: u64,
+    pub ram_misses: u64,
+    pub ram_evictions: u64,
     pub passthrough: bool,
     // the macfuse backend and how a host change reaches the kernel (native, injected, off, probing); empty elsewhere
     pub backend: &'static str,
@@ -234,6 +340,11 @@ impl UiSnapshot {
             discovering: false,
             io: Vec::new(),
             guest: GuestStats::default(),
+            git: GitUi::Off,
+            load: None,
+            claim_by: None,
+            paths: Vec::new(),
+            retry_at_ms: None,
         }
     }
 
@@ -290,7 +401,7 @@ impl UiBus {
     }
 }
 
-enum Action {
+pub(crate) enum Action {
     None,
     Redraw,
     Cmd(UiCmd),
@@ -363,7 +474,7 @@ fn feed_key(k: KeyEvent, s: &UiSnapshot, vs: &mut ViewState, repeat: bool) -> Op
     Some(Action::Redraw)
 }
 
-fn on_mouse(ev: MouseEvent, hits: &Hits, vs: &mut ViewState) -> Action {
+pub(crate) fn on_mouse(ev: MouseEvent, hits: &Hits, vs: &mut ViewState) -> Action {
     if !view::wants_mouse(vs) {
         return Action::None;
     }
@@ -394,7 +505,7 @@ fn on_mouse(ev: MouseEvent, hits: &Hits, vs: &mut ViewState) -> Action {
     Action::Redraw
 }
 
-fn on_key(k: KeyEvent, s: &UiSnapshot, vs: &mut ViewState) -> Action {
+pub(crate) fn on_key(k: KeyEvent, s: &UiSnapshot, vs: &mut ViewState) -> Action {
     if k.kind == KeyEventKind::Release {
         return Action::None;
     }
@@ -452,6 +563,9 @@ fn on_key(k: KeyEvent, s: &UiSnapshot, vs: &mut ViewState) -> Action {
         },
         (Role::Guest, KeyCode::Char('y' | 'Y')) if prompt => Action::Cmd(UiCmd::Confirm(true)),
         (Role::Guest, KeyCode::Char('n' | 'N')) if prompt => Action::Cmd(UiCmd::Confirm(false)),
+        (Role::Guest, KeyCode::Char('g' | 'G')) if s.git == GitUi::Held => {
+            Action::Cmd(UiCmd::ReleaseGit)
+        }
         (Role::Guest, KeyCode::Enter) if s.peers.is_empty() && vs.sel < s.hosts.len() => {
             Action::Cmd(UiCmd::Join(vs.sel))
         }
@@ -494,7 +608,7 @@ fn mouse_on() -> io::Result<()> {
 }
 
 // capture is held only while the activity panel can be clicked, so codes and addresses elsewhere stay selectable
-fn mouse_follow(on: &mut bool, want: bool) {
+pub(crate) fn mouse_follow(on: &mut bool, want: bool) {
     if want == *on {
         return;
     }
@@ -519,19 +633,19 @@ fn paste_off() {
 }
 
 // pasted text then arrives as one Paste event instead of keys that could answer a prompt
-fn paste_on() -> io::Result<()> {
+pub(crate) fn paste_on() -> io::Result<()> {
     execute!(io::stdout(), EnableBracketedPaste)?;
     PASTE_REPORTING.store(true, Ordering::SeqCst);
     Ok(())
 }
 
-fn bell() {
+pub(crate) fn bell() {
     let mut out = io::stdout();
     let _ = out.write_all(b"\x07");
     let _ = out.flush();
 }
 
-fn frame_gap(focused: bool, urgent: bool) -> Duration {
+pub(crate) fn frame_gap(focused: bool, urgent: bool) -> Duration {
     if focused || urgent {
         FRAME_MIN
     } else {
@@ -539,12 +653,12 @@ fn frame_gap(focused: bool, urgent: bool) -> Duration {
     }
 }
 
-fn prompt_appeared(old: &UiSnapshot, new: &UiSnapshot) -> bool {
+pub(crate) fn prompt_appeared(old: &UiSnapshot, new: &UiSnapshot) -> bool {
     view::guest_prompt(old).is_none() && view::guest_prompt(new).is_some()
 }
 
 // asks the terminal to report focus; the panic hook and Restore both turn it off again
-fn focus_on() -> io::Result<()> {
+pub(crate) fn focus_on() -> io::Result<()> {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
         let prev = std::panic::take_hook();
@@ -560,18 +674,20 @@ fn focus_on() -> io::Result<()> {
     Ok(())
 }
 
-struct Restore;
+pub(crate) struct Restore;
 
 impl Drop for Restore {
     fn drop(&mut self) {
         focus_off();
         paste_off();
         mouse_off();
+        let _ = execute!(io::stdout(), SetCursorStyle::DefaultUserShape);
         ratatui::restore();
     }
 }
 
-// owns what is on screen: the snapshot, view state and the last composited frame for transitions
+// the pre-shell compositor, kept as the reference the app shell's tests compare against
+#[cfg(test)]
 struct Screen {
     snap: UiSnapshot,
     vs: ViewState,
@@ -581,6 +697,7 @@ struct Screen {
     redraws: u64,
 }
 
+#[cfg(test)]
 impl Screen {
     fn new(snap: UiSnapshot, depth: Depth, now: Instant) -> Self {
         Self {
@@ -669,29 +786,13 @@ impl Screen {
     }
 }
 
-// one frame wrapped in a synchronized update so terminals that support it never show a torn dissolve
-fn frame(
-    term: &mut DefaultTerminal,
-    screen: &mut Screen,
-    slot: &FeedSlot,
-    now: Instant,
-) -> io::Result<()> {
-    let size = term.size()?;
-    screen.sync_feed(slot, Rect::new(0, 0, size.width, size.height));
-    queue!(term.backend_mut(), BeginSynchronizedUpdate)?;
-    let r = screen.render(term, now, now_ms());
-    queue!(term.backend_mut(), EndSynchronizedUpdate)?;
-    Write::flush(term.backend_mut())?;
-    r
-}
-
 pub struct Ends<'a> {
     pub done: &'a Receiver<io::Result<()>>,
     pub signals: &'a Receiver<i32>,
     pub got_signal: Option<i32>,
 }
 
-fn forced() -> io::Error {
+pub(crate) fn forced() -> io::Error {
     io::Error::new(
         io::ErrorKind::Interrupted,
         "stopped before a clean shutdown finished",
@@ -699,7 +800,7 @@ fn forced() -> io::Error {
 }
 
 // first signal asks the session to quit cleanly, a second one stops waiting
-fn on_signal(sig: i32, ends: &mut Ends<'_>, cmds: &Sender<UiCmd>) -> bool {
+pub(crate) fn on_signal(sig: i32, ends: &mut Ends<'_>, cmds: &Sender<UiCmd>) -> bool {
     let again = ends.got_signal.is_some();
     ends.got_signal = Some(sig);
     if again {
@@ -730,15 +831,15 @@ fn compute_diff(source: Option<&dyn DiffSource>, entry: &Entry) -> DiffView {
 }
 
 // one short-lived thread per open diff, and only one at a time; a newer open waits its turn and replaces an older waiting one
-struct DiffWorker {
+pub(crate) struct DiffWorker {
     tx: Sender<(u64, DiffView)>,
-    rx: Receiver<(u64, DiffView)>,
+    pub(crate) rx: Receiver<(u64, DiffView)>,
     busy: bool,
     queued: Option<(u64, Entry)>,
 }
 
 impl DiffWorker {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (tx, rx) = bounded(2);
         Self {
             tx,
@@ -748,7 +849,7 @@ impl DiffWorker {
         }
     }
 
-    fn start(&mut self, req: u64, entry: Entry, slot: &FeedSlot) {
+    pub(crate) fn start(&mut self, req: u64, entry: Entry, slot: &FeedSlot) {
         if self.busy {
             self.queued = Some((req, entry));
             return;
@@ -769,7 +870,13 @@ impl DiffWorker {
     }
 
     // whether the screen changed
-    fn finish(&mut self, vs: &mut ViewState, slot: &FeedSlot, req: u64, view: DiffView) -> bool {
+    pub(crate) fn finish(
+        &mut self,
+        vs: &mut ViewState,
+        slot: &FeedSlot,
+        req: u64,
+        view: DiffView,
+    ) -> bool {
         self.busy = false;
         let shown = vs.feed.finish(req, view);
         if let Some((next, entry)) = self.queued.take()
@@ -781,41 +888,6 @@ impl DiffWorker {
     }
 }
 
-enum Step {
-    Idle,
-    Dirty,
-    ForceQuit,
-}
-
-fn apply(
-    act: Action,
-    vs: &mut ViewState,
-    cmds: &Sender<UiCmd>,
-    worker: &mut DiffWorker,
-    slot: &FeedSlot,
-) -> Step {
-    match act {
-        Action::None => Step::Idle,
-        Action::Redraw => Step::Dirty,
-        Action::Cmd(c) => {
-            let _ = cmds.send_timeout(c, CMD_TIMEOUT);
-            Step::Dirty
-        }
-        Action::Open(entry) => {
-            worker.start(vs.feed.req, *entry, slot);
-            Step::Dirty
-        }
-        Action::Quit => {
-            if vs.quitting {
-                return Step::ForceQuit;
-            }
-            vs.quitting = true;
-            let _ = cmds.send_timeout(UiCmd::Quit, CMD_TIMEOUT);
-            Step::Dirty
-        }
-    }
-}
-
 // outer error: the terminal failed; inner: the worker's own result
 pub fn run_interactive(
     bus: &UiBus,
@@ -823,152 +895,13 @@ pub fn run_interactive(
     cmds: &Sender<UiCmd>,
     ends: &mut Ends<'_>,
 ) -> io::Result<io::Result<()>> {
-    if std::env::var_os("TERM").is_some_and(|t| t == "dumb") {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "TERM=dumb has no cursor control",
-        ));
-    }
-    let done = ends.done;
-    let signals = ends.signals;
-    let _restore = Restore;
-    let mut term = ratatui::try_init()?;
-    focus_on()?;
-    paste_on()?;
-    let (itx, irx) = bounded::<Event>(INPUT_QUEUE);
-    thread::Builder::new()
-        .name("proj-input".into())
-        .spawn(move || {
-            while let Ok(ev) = event::read() {
-                if itx.send(ev).is_err() {
-                    return;
-                }
-            }
-        })?;
-    let mut input_open = true;
-    let mut sig_open = true;
-    let slot = bus.feed();
-    slot.enable();
-    let mut seen_ver = bus.ver.load(Ordering::Acquire);
-    let mut seen_feed = slot.version();
-    let mut screen = Screen::new(bus.read(), Depth::detect(), Instant::now());
-    screen.vs.feed.on = true;
-    let mut worker = DiffWorker::new();
-    let mut mouse = false;
-    let mut poll_at = Instant::now() + FEED_POLL;
-    let mut dirty = true;
-    let mut urgent = false;
-    loop {
-        let now = Instant::now();
-        let focused = screen.vs.focused;
-        let gap = frame_gap(focused, urgent);
-        let ready = screen
-            .last
-            .is_none_or(|t| now.saturating_duration_since(t) >= gap);
-        let due = screen.deadline().is_some_and(|d| d <= now);
-        if (dirty || due) && ready {
-            frame(&mut term, &mut screen, slot, now)?;
-            mouse_follow(&mut mouse, view::wants_mouse(&screen.vs));
-            dirty = false;
-            urgent = false;
-        }
-        // with nothing dirty and nothing animating the only timer is the slow feed check
-        let target = if dirty { Some(now) } else { screen.deadline() };
-        let gap = frame_gap(screen.vs.focused, urgent);
-        let timer = match target {
-            Some(d) => at(screen.last.map_or(d, |t| d.max(t + gap))),
-            None => never(),
-        };
-        let poll = if screen.vs.focused {
-            at(poll_at)
-        } else {
-            never()
-        };
-        let input = if input_open { irx.clone() } else { never() };
-        let sigs = if sig_open { signals.clone() } else { never() };
-        let results = worker.rx.clone();
-        let vs = &mut screen.vs;
-        select! {
-            recv(wake) -> _ => {
-                let v = bus.ver.load(Ordering::Acquire);
-                if v != seen_ver {
-                    seen_ver = v;
-                    let fresh = bus.read();
-                    if fresh != screen.snap {
-                        if !vs.focused && prompt_appeared(&screen.snap, &fresh) {
-                            urgent = true;
-                            bell();
-                        }
-                        screen.snap = fresh;
-                        vs.touch(Instant::now());
-                        dirty = true;
-                    }
-                }
-                let fv = slot.version();
-                if fv != seen_feed {
-                    seen_feed = fv;
-                    dirty = true;
-                }
-            },
-            recv(poll) -> _ => {
-                poll_at = Instant::now() + FEED_POLL;
-                let fv = slot.version();
-                if fv != seen_feed {
-                    seen_feed = fv;
-                    dirty = true;
-                }
-            },
-            recv(results) -> r => {
-                if let Ok((req, done_view)) = r
-                    && worker.finish(vs, slot, req, done_view)
-                {
-                    dirty = true;
-                }
-            },
-            recv(input) -> ev => match ev {
-                Ok(Event::FocusLost) => vs.focused = false,
-                Ok(Event::FocusGained) => {
-                    vs.focused = true;
-                    vs.touch(Instant::now());
-                    dirty = true;
-                }
-                Ok(Event::Key(k)) => {
-                    vs.touch(Instant::now());
-                    let act = on_key(k, &screen.snap, vs);
-                    match apply(act, vs, cmds, &mut worker, slot) {
-                        Step::Idle => {}
-                        Step::Dirty => dirty = true,
-                        Step::ForceQuit => return Ok(Err(forced())),
-                    }
-                }
-                Ok(Event::Mouse(m)) => {
-                    vs.touch(Instant::now());
-                    let hits = vs.feed.hits.clone();
-                    let act = on_mouse(m, &hits, vs);
-                    match apply(act, vs, cmds, &mut worker, slot) {
-                        Step::Idle => {}
-                        Step::Dirty => dirty = true,
-                        Step::ForceQuit => return Ok(Err(forced())),
-                    }
-                }
-                Ok(Event::Resize(..)) => dirty = true,
-                Ok(_) => {}
-                Err(_) => input_open = false,
-            },
-            recv(done) -> r => return Ok(r.unwrap_or(Ok(()))),
-            recv(sigs) -> s => match s {
-                Ok(sig) => {
-                    if on_signal(sig, ends, cmds) {
-                        return Ok(Err(forced()));
-                    }
-                    vs.quitting = true;
-                    dirty = true;
-                }
-                Err(_) => sig_open = false,
-            },
-            recv(timer) -> _ => {}
-        }
-    }
+    app::run(app::Launch::Session {
+        bus,
+        wake,
+        cmds,
+        ends,
+        root: bus.read().root,
+    })
 }
 
 fn escape_into(out: &mut String, v: &str) {
@@ -1066,8 +999,8 @@ fn session_fields(s: &UiSnapshot) -> Vec<(&'static str, String)> {
     if let Some(a) = s.listen {
         f.push(("listen", a.to_string()));
     }
-    if let Some(a) = s.host_addr {
-        f.push(("host", a.to_string()));
+    if let Some(a) = &s.host_addr {
+        f.push(("host", a.clone()));
     }
     if let Some(m) = &s.mount {
         f.push(("mount", path_str(m)));
@@ -1131,11 +1064,25 @@ fn stats_fields(st: &Stats) -> Vec<(&'static str, String)> {
     ]
 }
 
+fn git_fields(g: &GitUi) -> Vec<(&'static str, String)> {
+    let mut f = vec![("state", g.word().to_owned())];
+    if let GitUi::Busy(holder) = g {
+        f.push(("holder", holder.clone()));
+    }
+    f
+}
+
 fn notice_fields(ts: u64, n: &Notice) -> Vec<(&'static str, String)> {
+    // a git claim notice carries the holder's name where other notices carry a path
+    let who = if n.kind == NoticeKind::GitClaimed {
+        "holder"
+    } else {
+        "path"
+    };
     vec![
         ("ts", ts.to_string()),
         ("kind", view::notice_word(n.kind).to_owned()),
-        ("path", n.path.as_str().to_owned()),
+        (who, n.path.as_str().to_owned()),
     ]
 }
 
@@ -1165,8 +1112,16 @@ pub fn report(s: &UiSnapshot) -> String {
                 ("prefetch_done", g.prefetch_done.to_string()),
                 ("prefetch_total", g.prefetch_total.to_string()),
                 ("passthrough", g.passthrough.to_string()),
+                ("ram_cap", g.ram_cap.to_string()),
+                ("ram_bytes", g.ram_bytes.to_string()),
+                ("ram_hits", g.ram_hits.to_string()),
+                ("ram_misses", g.ram_misses.to_string()),
+                ("ram_evictions", g.ram_evictions.to_string()),
             ],
         );
+        if s.git != GitUi::Off {
+            rec(&mut out, "gitclaim", &git_fields(&s.git));
+        }
     }
     let skip = s.notices.len().saturating_sub(REPORT_NOTICES);
     for (ts, n) in s.notices.iter().skip(skip) {
@@ -1179,7 +1134,7 @@ pub fn report(s: &UiSnapshot) -> String {
 }
 
 const LIST_KINDS: [&str; 5] = ["peer", "host", "notice", "hint", "found"];
-const NUM_KEYS: [&str; 27] = [
+const NUM_KEYS: [&str; 32] = [
     "id",
     "pid",
     "rtt_us",
@@ -1207,6 +1162,11 @@ const NUM_KEYS: [&str; 27] = [
     "prefetch_total",
     "index",
     "peer",
+    "ram_cap",
+    "ram_bytes",
+    "ram_hits",
+    "ram_misses",
+    "ram_evictions",
 ];
 const BOOL_KEYS: [&str; 3] = ["paired", "passthrough", "mounted"];
 
@@ -1316,6 +1276,7 @@ struct Emitter {
     stats: Option<(u64, u64, u64, u64)>,
     hints: Vec<&'static str>,
     mounted: bool,
+    git: GitUi,
 }
 
 impl Emitter {
@@ -1361,6 +1322,10 @@ impl Emitter {
             );
         }
         self.peers = seen;
+        if s.git != self.git {
+            rec(out, "gitclaim", &git_fields(&s.git));
+            self.git = s.git.clone();
+        }
         let pairing = s.pairing.as_ref().map(|p| p.peer);
         if pairing != self.pairing {
             match &s.pairing {
@@ -1429,8 +1394,7 @@ enum Line {
     Help,
 }
 
-const HELP: &str =
-    "commands: accept [ID] | reject [ID] | confirm yes|no | join N | revoke ID | status | quit";
+const HELP: &str = "commands: accept [ID] | reject [ID] | confirm yes|no | join N | revoke ID | release | status | quit";
 
 fn parse_line(line: &str, s: &UiSnapshot) -> Result<Option<Line>, String> {
     let mut it = line.split_whitespace();
@@ -1471,6 +1435,13 @@ fn parse_line(line: &str, s: &UiSnapshot) -> Result<Option<Line>, String> {
             Line::Ui(UiCmd::Join(n))
         }
         "revoke" => Line::Ui(UiCmd::Revoke(num("peer id")?)),
+        "release" => match &s.git {
+            GitUi::Held => Line::Ui(UiCmd::ReleaseGit),
+            GitUi::Off => return Err("this session has no git claim".into()),
+            GitUi::Free | GitUi::Busy(_) => {
+                return Err("this session does not hold the git claim".into());
+            }
+        },
         "quit" | "exit" => Line::Ui(UiCmd::Quit),
         "status" => Line::Status,
         "help" => Line::Help,
@@ -1643,6 +1614,36 @@ mod tests {
     }
 
     #[test]
+    fn the_guest_line_appends_ram_stats_after_the_older_fields() {
+        let mut s = UiSnapshot::new(Role::Guest);
+        s.guest.hits = 3;
+        s.guest.passthrough = true;
+        s.guest.ram_cap = 8 << 30;
+        s.guest.ram_bytes = 4096;
+        s.guest.ram_hits = 90;
+        s.guest.ram_misses = 10;
+        s.guest.ram_evictions = 2;
+        let text = report(&s);
+        let line = text.lines().find(|l| l.starts_with("guest ")).unwrap();
+        assert!(
+            line.contains(" passthrough=true ram_cap=8589934592 ram_bytes=4096 "),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(" ram_hits=90 ram_misses=10 ram_evictions=2"),
+            "{line}"
+        );
+        assert!(line.starts_with("guest hits=3 misses=0 inflight=0 prefetch_done=0"));
+        let j = report_json(&text);
+        assert!(
+            j.contains("\"ram_hits\":90,\"ram_misses\":10,\"ram_evictions\":2"),
+            "{j}"
+        );
+        let off = report(&UiSnapshot::new(Role::Guest));
+        assert!(off.contains("ram_cap=0 ram_bytes=0 ram_hits=0 ram_misses=0 ram_evictions=0"));
+    }
+
+    #[test]
     fn notices_are_capped_and_emitted_once() {
         let mut s = sample();
         for i in 0..(NOTICES_MAX as u64 + 5) {
@@ -1680,6 +1681,25 @@ mod tests {
         assert_eq!(out.lines().filter(|l| l.starts_with("notice ")).count(), 1);
         assert!(out.contains("state=disconnected since_ms=3"));
         assert!(!out.contains("reason="), "{out}");
+    }
+
+    #[test]
+    fn a_git_claim_notice_is_reported_with_its_holder() {
+        let mut s = sample();
+        s.push_notice(
+            7,
+            Notice {
+                kind: NoticeKind::GitClaimed,
+                path: RelPath::new("alice").unwrap(),
+            },
+        );
+        let text = report(&s);
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("notice ") && l.contains("holder="))
+            .unwrap_or_else(|| panic!("no holder line in {text}"));
+        assert!(line.contains("holder=alice"), "{line}");
+        assert!(!line.contains("path="), "{line}");
     }
 
     #[test]
@@ -1761,14 +1781,8 @@ mod tests {
         assert_eq!(sc.shown, before, "t=0 of the dissolve is the old frame");
         let mid = t1 + anim::TRANSITION / 2;
         sc.render(&mut term, mid, 1_004_180).unwrap();
-        let shaded = sc
-            .shown
-            .content
-            .iter()
-            .filter(|c| matches!(c.symbol(), "▒" | "░"))
-            .count();
-        assert!(shaded > 20, "{shaded}");
-        assert_ne!(sc.shown, before);
+        let halfway = sc.shown.clone();
+        assert_ne!(halfway, before);
         let end = t1 + anim::TRANSITION + Duration::from_millis(1);
         sc.render(&mut term, end, 1_004_400).unwrap();
         assert_eq!(sc.vs.trans, None);
@@ -1779,6 +1793,15 @@ mod tests {
             })
             .unwrap();
         assert_eq!(&sc.shown, plain.backend().buffer());
+        // truecolor cross-fades blend each cell's colour, so halfway cells match neither end
+        let between = halfway
+            .content
+            .iter()
+            .zip(&before.content)
+            .zip(&sc.shown.content)
+            .filter(|((m, b), e)| m != b && m != e)
+            .count();
+        assert!(between > 20, "{between}");
         assert!(
             sc.deadline().is_some(),
             "the pairing countdown keeps ticking"
@@ -1811,6 +1834,58 @@ mod tests {
         assert!(parse_line("revoke x", &s).is_err());
         assert!(parse_line("frobnicate", &s).is_err());
         assert!(matches!(parse_line("   ", &s), Ok(None)));
+    }
+
+    #[test]
+    fn the_git_claim_is_released_by_key_or_line_only_while_held() {
+        let mut s = live_guest();
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let g = KeyCode::Char('g');
+        for st in [GitUi::Off, GitUi::Free, GitUi::Busy("bob".into())] {
+            s.git = st;
+            assert!(matches!(on_key(press(g), &s, &mut vs), Action::None));
+            assert!(parse_line("release", &s).is_err());
+        }
+        s.git = GitUi::Held;
+        assert!(matches!(
+            on_key(press(g), &s, &mut vs),
+            Action::Cmd(UiCmd::ReleaseGit)
+        ));
+        assert!(matches!(
+            on_key(key(g, KeyEventKind::Repeat), &s, &mut vs),
+            Action::None
+        ));
+        assert!(matches!(
+            parse_line("release", &s),
+            Ok(Some(Line::Ui(UiCmd::ReleaseGit)))
+        ));
+    }
+
+    #[test]
+    fn the_git_claim_state_is_reported_and_emitted_once_per_change() {
+        let mut s = live_guest();
+        assert!(!report(&s).contains("gitclaim"));
+        let lines = |out: &str| {
+            out.lines()
+                .filter(|l| l.starts_with("gitclaim "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let mut em = Emitter::default();
+        let mut out = String::new();
+        em.emit(&s, &mut out);
+        assert!(lines(&out).is_empty());
+        s.git = GitUi::Busy("bob".into());
+        assert_eq!(lines(&report(&s)), ["gitclaim state=busy holder=bob"]);
+        out.clear();
+        em.emit(&s, &mut out);
+        assert_eq!(lines(&out), ["gitclaim state=busy holder=bob"]);
+        out.clear();
+        em.emit(&s, &mut out);
+        assert!(lines(&out).is_empty());
+        s.git = GitUi::Held;
+        em.emit(&s, &mut out);
+        assert_eq!(lines(&out), ["gitclaim state=held"]);
     }
 
     fn key(code: KeyCode, kind: KeyEventKind) -> KeyEvent {

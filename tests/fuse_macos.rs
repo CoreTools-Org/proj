@@ -1,6 +1,4 @@
-// a real macos host on apfs with a linux guest in docker: case and unicode folding, macos metadata files,
-// extended attributes. needs PROJ_BIN (the macos build) and PROJ_GUEST_IMAGE (an image with fuse3 and a
-// linux proj at PROJ_GUEST_BIN, default /usr/local/bin/proj; PROJ_GUEST_VOLUME adds a `-v` mount for it)
+// needs PROJ_BIN (macos build) and PROJ_GUEST_IMAGE (fuse3 plus linux proj at PROJ_GUEST_BIN, default /usr/local/bin/proj); PROJ_GUEST_VOLUME adds a `-v` mount
 
 #[test]
 fn fuse_macos() {

@@ -1,5 +1,4 @@
-// randomised differential soak: a host and a guest edit the same tree at once, then both sides must agree exactly
-// PROJ_SOAK_SECS (default 20), PROJ_SOAK_SEED to replay, PROJ_SOAK_RATE ops per second per side (default 20)
+// env: PROJ_SOAK_SECS (default 20), PROJ_SOAK_SEED to replay, PROJ_SOAK_RATE ops per second per side (default 20)
 
 #[test]
 fn fuse_soak() {
