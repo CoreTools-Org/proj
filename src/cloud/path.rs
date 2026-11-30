@@ -1218,12 +1218,13 @@ mod tests {
 
     #[test]
     fn hello_mac_binds_secret_session_and_sender_role() {
-        let secret = [9u8; 32];
+        let secret: [u8; 32] = crate::cloud::random_bytes();
         let session = [3u8; 16];
         let seg = hello_segment(&secret, &session, PathRole::Guest);
         assert!(check_hello(&secret, &session, PathRole::Guest, &seg));
         assert!(!check_hello(&secret, &session, PathRole::Host, &seg));
-        assert!(!check_hello(&[8u8; 32], &session, PathRole::Guest, &seg));
+        let other: [u8; 32] = crate::cloud::random_bytes();
+        assert!(!check_hello(&other, &session, PathRole::Guest, &seg));
         assert!(!check_hello(&secret, &[4u8; 16], PathRole::Guest, &seg));
         let mut bad = seg.clone();
         let last = bad.len() - 1;

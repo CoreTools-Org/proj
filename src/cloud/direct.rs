@@ -1131,7 +1131,7 @@ mod tests {
         let p = Params {
             role: PathRole::Host,
             session: [1; 16],
-            secret: [2; 32],
+            secret: crate::cloud::random_bytes(),
             stun: Vec::new(),
         };
         let host = tokio::spawn(host_loop(
@@ -1240,7 +1240,7 @@ mod tests {
         let (host, host_addr, host_fp) = local_endpoint();
         let k = Secrets {
             session: [4; 16],
-            secret: [5; 32],
+            secret: crate::cloud::random_bytes(),
         };
 
         let acceptor = accepting(&host, k);
@@ -1268,7 +1268,7 @@ mod tests {
 
         let wrong = Secrets {
             session: [4; 16],
-            secret: [6; 32],
+            secret: crate::cloud::random_bytes(),
         };
         let acceptor = accepting(&host, k);
         let cfg = client_config(host_fp).unwrap();

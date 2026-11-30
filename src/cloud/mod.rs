@@ -211,6 +211,14 @@ pub fn require_account(dirs: &Dirs) -> Result<Account, api::ApiError> {
     }
 }
 
+// test keys and payloads come from the os so no fixed secret sits in the tests
+#[cfg(test)]
+pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0; N];
+    getrandom::fill(&mut b).unwrap();
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

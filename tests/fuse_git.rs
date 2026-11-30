@@ -1414,7 +1414,8 @@ mod git {
     fn all_differences(m: &Path, proj: &Path) -> Vec<String> {
         let mut out: Vec<String> = git_files(&proj.join(".git"))
             .iter()
-            .filter(|r| !r.ends_with(".lock") && !r.contains("/.tmp-"))
+            // the guest never serves the host's hooks
+            .filter(|r| !r.starts_with("hooks/") && !r.ends_with(".lock") && !r.contains("/.tmp-"))
             .filter_map(|r| differs(m, proj, r))
             .collect();
         let stage = |d: &Path| {
@@ -1479,6 +1480,7 @@ mod git {
             eventually("the step's files on the guest", SYNC, || {
                 files.iter().all(|r| {
                     r == "index"
+                        || r.starts_with("hooks/")
                         || r.ends_with(".lock")
                         || r.contains("/.tmp-")
                         || fs::read(proj.join(".git").join(r)).ok()

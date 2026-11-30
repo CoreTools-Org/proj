@@ -712,10 +712,10 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(20);
 
-    fn pattern(n: usize, salt: u8) -> Vec<u8> {
-        (0..n)
-            .map(|i| (i as u32).wrapping_mul(2654435761).to_le_bytes()[2] ^ salt)
-            .collect()
+    fn pattern(n: usize) -> Vec<u8> {
+        let mut v = vec![0; n];
+        getrandom::fill(&mut v).unwrap();
+        v
     }
 
     // forwards both ways until `kill_after` guest-to-host bytes pass, then drops everything in flight
@@ -917,7 +917,7 @@ mod tests {
         p.host.attach(Relay, h);
 
         let n = UNACKED_CAP + (4 << 20);
-        let (up, down) = (pattern(n, 5), pattern(n, 6));
+        let (up, down) = (pattern(n), pattern(n));
         let (g_r, g_w) = p.app_g.into_split();
         let (h_r, h_w) = p.app_h.into_split();
         let counters = || (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -973,7 +973,7 @@ mod tests {
         wait_via(&p.guest, Some(Direct)).await;
 
         let n = UNACKED_CAP + (2 << 20);
-        let down = pattern(n, 7);
+        let down = pattern(n);
         let (g_r, _g_w) = p.app_g.into_split();
         let (_h_r, h_w) = p.app_h.into_split();
         let (written, read) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -1022,7 +1022,7 @@ mod tests {
         p.host.attach(Relay, h1);
 
         let n = UNACKED_CAP * 2;
-        let down = pattern(n, 8);
+        let down = pattern(n);
         let (g_r, _g_w) = p.app_g.into_split();
         let (_h_r, h_w) = p.app_h.into_split();
         let (written, read) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -1141,8 +1141,8 @@ mod tests {
         p.host.attach(Direct, dh);
         wait_via(&p.guest, Some(Direct)).await;
 
-        let up = pattern(4 << 20, 1);
-        let down = pattern(1 << 20, 2);
+        let up = pattern(4 << 20);
+        let down = pattern(1 << 20);
         let (mut g_r, mut g_w) = p.app_g.into_split();
         let (mut h_r, mut h_w) = p.app_h.into_split();
         let (up_tx, down_tx) = (up.clone(), down.clone());
@@ -1210,8 +1210,8 @@ mod tests {
         p.guest.attach(Relay, stream_link(ar, aw));
         p.host.attach(Relay, stream_link(br, bw));
 
-        let up = pattern(900_000, 3);
-        let down = pattern(300_000, 4);
+        let up = pattern(900_000);
+        let down = pattern(300_000);
         let (mut g_r, mut g_w) = p.app_g.into_split();
         let (mut h_r, mut h_w) = p.app_h.into_split();
         let (up_tx, down_tx) = (up.clone(), down.clone());

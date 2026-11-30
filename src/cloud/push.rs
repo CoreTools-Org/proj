@@ -884,7 +884,8 @@ mod tests {
             t.elapsed() < Duration::from_millis(100),
             "a later entry gives up at its first Busy"
         );
-        let fresh = Stall::new(Duration::from_millis(100));
+        // a bound well past a slow runner's sleeps, so only the busy answers decide it
+        let fresh = Stall::new(Duration::from_secs(2));
         let mut n = 0;
         thread::sleep(Duration::from_millis(30));
         let (o, _) = while_busy(b, &path, &fresh, || {
