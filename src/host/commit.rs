@@ -424,7 +424,7 @@ fn admit_content(guard: Guard, p: &RelPath, fd: BorrowedFd<'_>) -> Result<(), Wi
     let ok = match guard {
         Guard::Free => return Ok(()),
         Guard::Hooks => false,
-        Guard::Config => read_small(fd)?.is_some_and(|t| gitguard::config_safe(&t)),
+        Guard::Config => read_small(fd)?.is_some_and(|t| gitguard::config_safe(Some(p), &t)),
         Guard::Redirect => read_small(fd)?.is_some_and(|t| gitguard::redirect_safe(p, &t)),
     };
     if ok { Ok(()) } else { Err(WireErr::Denied) }

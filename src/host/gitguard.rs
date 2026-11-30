@@ -60,7 +60,8 @@ fn key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-'
 }
 
-const CORE_DENY: [&str; 11] = [
+// core.worktree is checked on its own: only a submodule's git dir may name one, and only inside the project
+const CORE_DENY: [&str; 10] = [
     "fsmonitor",
     "hookspath",
     "sshcommand",
@@ -68,7 +69,6 @@ const CORE_DENY: [&str; 11] = [
     "editor",
     "askpass",
     "gitproxy",
-    "worktree",
     "alternaterefscommand",
     "excludesfile",
     "attributesfile",
@@ -109,6 +109,17 @@ const FETCH_KEYS: [&str; 7] = [
     "showforcedupdates",
     "all",
     "output",
+];
+
+// submodule.<name>.update is only checkout, rebase, merge or none: `!command` runs a shell
+const SUBMODULE_KEYS: [&str; 7] = [
+    "url",
+    "active",
+    "branch",
+    "shallow",
+    "ignore",
+    "fetchrecursesubmodules",
+    "update",
 ];
 
 const PUSH_KEYS: [&str; 4] = ["default", "followtags", "autosetupremote", "usebitmaps"];
@@ -152,6 +163,8 @@ fn allowed(section: &str, sub: bool, key: &str) -> bool {
         ("extensions", false) => EXTENSIONS.contains(&key),
         ("init", false) => key != "templatedir",
         ("diff", false) => DIFF_KEYS.contains(&key),
+        ("submodule", true) => SUBMODULE_KEYS.contains(&key),
+        ("submodule", false) => key == "active",
         _ => false,
     }
 }
@@ -193,7 +206,46 @@ fn fetch_safe(remote: &str, v: Option<&str>) -> bool {
 
 // a remote or branch name that git would read as an option where proj passes it on a command line
 fn subsection_safe(section: &str, sub: &str) -> bool {
-    !(matches!(section, "remote" | "branch") && sub.starts_with('-'))
+    !(matches!(section, "remote" | "branch" | "submodule") && sub.starts_with('-'))
+}
+
+fn update_safe(v: Option<&str>) -> bool {
+    v.is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "checkout" | "rebase" | "merge" | "none"
+        )
+    })
+}
+
+// git resolves core.worktree against the git dir; from .git/modules/... it must land in the project, outside every .git tree
+fn worktree_safe(file: Option<&RelPath>, v: Option<&str>) -> bool {
+    let (Some(file), Some(v)) = (file, v) else {
+        return false;
+    };
+    let comps: Vec<&str> = file.components().collect();
+    let Some(at) = comps.iter().position(|c| is_dotgit(c)) else {
+        return false;
+    };
+    let in_modules = comps.len() >= at + 4
+        && fold(comps[at + 1]) == "modules"
+        && comps.last().is_some_and(|c| fold(c) == "config");
+    if !in_modules || v.is_empty() || v.starts_with('/') || v.contains(['\\', '\n', '\r']) {
+        return false;
+    }
+    let mut parts: Vec<&str> = comps[..comps.len() - 1].to_vec();
+    for c in v.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return false;
+                }
+            }
+            c => parts.push(c),
+        }
+    }
+    !parts.is_empty() && !parts.iter().any(|c| is_dotgit(c))
 }
 
 // https, ssh or scp-style only: local paths, file:// and <transport>::<address> helpers would run hooks or a named program
@@ -404,7 +456,8 @@ fn value(src: &mut Src) -> Option<String> {
 }
 
 // anything not understood is refused
-pub(crate) fn config_safe(text: &[u8]) -> bool {
+// `file` is where the config sits in the project, None when unknown
+pub(crate) fn config_safe(file: Option<&RelPath>, text: &[u8]) -> bool {
     let Some(text) = plain_text(text) else {
         return false;
     };
@@ -417,7 +470,11 @@ pub(crate) fn config_safe(text: &[u8]) -> bool {
         ok &= allowed(section, sub.is_some(), key);
         ok &= sub.is_none_or(|sub| subsection_safe(section, sub));
         match (section, sub, key) {
-            ("remote", Some(_), "url" | "pushurl") => ok &= value.is_some_and(url_safe),
+            ("remote", Some(_), "url" | "pushurl") | ("submodule", Some(_), "url") => {
+                ok &= value.is_some_and(url_safe)
+            }
+            ("submodule", Some(_), "update") => ok &= update_safe(value),
+            ("core", None, "worktree") => ok &= worktree_safe(file, value),
             ("remote", Some(name), "fetch") => ok &= fetch_safe(name, value),
             ("branch", Some(_), "rebase") | ("pull", None, "rebase") => ok &= rebase_safe(value),
             _ => {}
@@ -501,23 +558,27 @@ mod tests {
     fn config_from_everyday_git_commands_is_accepted() {
         let init = b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\
             \tlogallrefupdates = true\n\tignorecase = true\n\tprecomposeunicode = true\n";
-        assert!(config_safe(init));
+        assert!(config_safe(None, init));
         let remote = b"[remote \"origin\"]\n\turl = git@github.com:o/r.git\n\
             \tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch \"main\"]\n\tremote = origin\n\
             \tmerge = refs/heads/main\n[user]\n\tname = A \"B\" ; c\n[pull]\n\trebase\n\
             [extensions]\n\tobjectformat = sha256\n[color \"diff\"]\n\tmeta = yellow\n";
-        assert!(config_safe(remote));
-        assert!(config_safe(b"[branch.main]\n\tremote = origin\n"));
-        assert!(config_safe(b"\xef\xbb\xbf[core]\r\n\tbare = false\r\n"));
-        assert!(config_safe(b"[user]\n\tname = long \\\n\tname\n"));
+        assert!(config_safe(None, remote));
+        assert!(config_safe(None, b"[branch.main]\n\tremote = origin\n"));
+        assert!(config_safe(
+            None,
+            b"\xef\xbb\xbf[core]\r\n\tbare = false\r\n"
+        ));
+        assert!(config_safe(None, b"[user]\n\tname = long \\\n\tname\n"));
     }
 
     // the configs git itself writes for init, clone, tracking branches, sparse checkouts and storage formats
     #[test]
     fn configs_that_git_writes_by_itself_are_accepted() {
         let linux = b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n";
-        assert!(config_safe(linux));
+        assert!(config_safe(None, linux));
         assert!(config_safe(
+            None,
             b"[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n\
             \tlogallrefupdates = true\n\tsymlinks = false\n\tignorecase = true\n"
         ));
@@ -557,7 +618,7 @@ mod tests {
         let config =
             |repo: &str, f: &str| std::fs::read(dir.join(repo).join(".git").join(f)).unwrap();
         run(&dir, &["init", "-q", "origin"]);
-        assert!(config_safe(&config("origin", "config")));
+        assert!(config_safe(None, &config("origin", "config")));
         run(
             &dir.join("origin"),
             &["commit", "-q", "--allow-empty", "-m", "one"],
@@ -565,7 +626,7 @@ mod tests {
         run(&dir.join("origin"), &["branch", "feat"]);
         run(&dir, &["clone", "-q", "--no-local", "origin", "clone"]);
         // a local-path clone names that path as its remote, letting a guest point fetches at any repo on a member's disk
-        assert!(!config_safe(&config("clone", "config")));
+        assert!(!config_safe(None, &config("clone", "config")));
         let clone = dir.join("clone");
         run(
             &clone,
@@ -582,13 +643,13 @@ mod tests {
         );
         run(&clone, &["sparse-checkout", "set", "--cone", "src"]);
         assert!(
-            config_safe(&config("clone", "config")),
+            config_safe(None, &config("clone", "config")),
             "{}",
             String::from_utf8_lossy(&config("clone", "config"))
         );
-        assert!(config_safe(&config("clone", "config.worktree")));
+        assert!(config_safe(None, &config("clone", "config.worktree")));
         run(&dir, &["init", "-q", "--object-format=sha256", "modern"]);
-        assert!(config_safe(&config("modern", "config")));
+        assert!(config_safe(None, &config("modern", "config")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -630,8 +691,71 @@ mod tests {
             b"\xff[core]\n",
             b"[core]\n\tbare = false\n[core \"a\\\"]\n\tfsmonitor = x\n",
         ] {
-            assert!(!config_safe(bad), "{}", String::from_utf8_lossy(bad));
+            assert!(!config_safe(None, bad), "{}", String::from_utf8_lossy(bad));
         }
+    }
+
+    #[test]
+    fn a_superproject_and_its_submodule_git_dirs_are_accepted() {
+        let top = b"[core]\n\tbare = false\n[submodule]\n\tactive = .\n\
+            [submodule \"crates/core\"]\n\turl = https://github.com/o/core.git\n\tactive = true\n\
+            \tbranch = main\n\tshallow = true\n\tignore = dirty\n\tfetchRecurseSubmodules = on-demand\n\
+            \tupdate = rebase\n";
+        assert!(config_safe(Some(&rp(".git/config")), top));
+        let module = b"[core]\n\tbare = false\n\tworktree = ../../../../crates/core\n\
+            [remote \"origin\"]\n\turl = https://github.com/o/core.git\n";
+        assert!(config_safe(
+            Some(&rp(".git/modules/crates/core/config")),
+            module
+        ));
+        let nested = b"[core]\n\tworktree = ../../../../../../a/b\n";
+        assert!(config_safe(
+            Some(&rp("x/.git/modules/a/modules/b/config")),
+            nested
+        ));
+    }
+
+    #[test]
+    fn submodule_settings_that_run_commands_or_leave_the_project_are_refused() {
+        let at = rp(".git/modules/crates/core/config");
+        for bad in [
+            &b"[submodule \"s\"]\n\tupdate = !touch /tmp/x\n"[..],
+            b"[submodule \"s\"]\n\tupdate\n",
+            b"[submodule \"s\"]\n\turl = /srv/repo\n",
+            b"[submodule \"s\"]\n\turl = file:///srv/repo\n",
+            b"[submodule \"s\"]\n\turl = ext::sh -c x\n",
+            b"[submodule \"--upload-pack=x\"]\n\turl = https://h/r\n",
+            b"[submodule \"s\"]\n\tpath = x\n",
+            b"[submodule]\n\trecurse = true\n",
+            b"[core]\n\tworktree = /\n",
+            b"[core]\n\tworktree = ../../../../..\n",
+            b"[core]\n\tworktree = ../../../../../outside\n",
+            b"[core]\n\tworktree = ../..\n",
+            b"[core]\n\tworktree = ../../../../.git\n",
+            b"[core]\n\tworktree = ../../../../a\\\\b\n",
+            b"[core]\n\tworktree\n",
+        ] {
+            assert!(
+                !config_safe(Some(&at), bad),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        // only a submodule's git dir may name a work tree
+        let wt = b"[core]\n\tworktree = crates/core\n";
+        assert!(!config_safe(Some(&rp(".git/config")), wt));
+        assert!(!config_safe(
+            Some(&rp(".git/worktrees/w/config.worktree")),
+            wt
+        ));
+        assert!(!config_safe(
+            None,
+            b"[core]\n\tworktree = ../../../../crates/core\n"
+        ));
+        assert!(!config_safe(
+            Some(&rp(".git/modules/crates/core/config.worktree")),
+            b"[core]\n\tworktree = ../../../../crates/core\n"
+        ));
     }
 
     #[test]
@@ -642,9 +766,9 @@ mod tests {
             b"[branch \"--force\"]\n\tremote = origin\n",
             b"[branch.--exec=x]\n\tmerge = refs/heads/main\n",
         ] {
-            assert!(!config_safe(bad), "{}", String::from_utf8_lossy(bad));
+            assert!(!config_safe(None, bad), "{}", String::from_utf8_lossy(bad));
         }
-        assert!(config_safe(b"[remote \"up-stream\"]\n\turl = https://example.com/r.git\n[branch \"a-b\"]\n\tremote = up-stream\n"));
+        assert!(config_safe(None, b"[remote \"up-stream\"]\n\turl = https://example.com/r.git\n[branch \"a-b\"]\n\tremote = up-stream\n"));
     }
 
     #[test]
@@ -659,7 +783,7 @@ mod tests {
         ] {
             assert!(url_safe(good), "{good}");
             let text = format!("[remote \"origin\"]\n\turl = {good}\n\tpushurl = {good}\n");
-            assert!(config_safe(text.as_bytes()), "{good}");
+            assert!(config_safe(None, text.as_bytes()), "{good}");
         }
         for bad in [
             "./evil.git",
@@ -684,15 +808,17 @@ mod tests {
             assert!(!url_safe(bad), "{bad}");
             for key in ["url", "pushurl"] {
                 let text = format!("[remote \"origin\"]\n\t{key} = \"{bad}\"\n");
-                assert!(!config_safe(text.as_bytes()), "{key} {bad}");
+                assert!(!config_safe(None, text.as_bytes()), "{key} {bad}");
             }
         }
-        assert!(!config_safe(b"[remote \"origin\"]\n\turl\n"));
+        assert!(!config_safe(None, b"[remote \"origin\"]\n\turl\n"));
         // url rewriting is refused outright, so an allowed url cannot be turned into a local one
         assert!(!config_safe(
+            None,
             b"[url \"./evil.git\"]\n\tinsteadOf = https://github.com/\n"
         ));
         assert!(!config_safe(
+            None,
             b"[url \"./evil.git\"]\n\tpushInsteadOf = https://github.com/\n"
         ));
     }
@@ -706,9 +832,10 @@ mod tests {
             b"[submodule]\n\trecurse = true\n",
             b"[status]\n\tsubmoduleSummary = true\n",
         ] {
-            assert!(!config_safe(bad), "{}", String::from_utf8_lossy(bad));
+            assert!(!config_safe(None, bad), "{}", String::from_utf8_lossy(bad));
         }
         assert!(config_safe(
+            None,
             b"[fetch]\n\tprune = true\n[push]\n\tdefault = simple\n[diff]\n\trenames = true\n"
         ));
     }
@@ -732,9 +859,9 @@ mod tests {
             b"[diff]\n\torderFile = /etc/passwd\n",
             b"[diff]\n\tguitool = x\n",
         ] {
-            assert!(!config_safe(bad), "{}", String::from_utf8_lossy(bad));
+            assert!(!config_safe(None, bad), "{}", String::from_utf8_lossy(bad));
         }
-        assert!(config_safe(
+        assert!(config_safe(None,
             b"[fetch]\n\tprune = true\n\tpruneTags = true\n\twriteCommitGraph = true\n\tparallel = 4\n\
               [push]\n\tdefault = simple\n\tfollowTags = true\n\tautoSetupRemote = true\n\
               [merge]\n\tconflictStyle = zdiff3\n\tff = only\n\trenames = true\n\
@@ -758,9 +885,9 @@ mod tests {
             b"[pull]\n\ttwohead = x\n",
             b"[pull]\n\toctopus = x\n",
         ] {
-            assert!(!config_safe(bad), "{}", String::from_utf8_lossy(bad));
+            assert!(!config_safe(None, bad), "{}", String::from_utf8_lossy(bad));
         }
-        assert!(config_safe(
+        assert!(config_safe(None,
             b"[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n\trebase = merges\n\
               \tpushRemote = fork\n\tdescription = the trunk\n[branch \"b\"]\n\trebase\n\trebase = FALSE\n\
               [branch]\n\tautoSetupMerge = always\n\tsort = -committerdate\n[pull]\n\trebase = true\n\tff = only\n"
@@ -783,14 +910,16 @@ mod tests {
             b"[remote \"origin\"]\n\tfetch = ^refs/heads/x:refs/heads/y\n",
             b"[remote \"origin\"]\n\tfetch\n",
         ] {
-            assert!(!config_safe(bad), "{}", String::from_utf8_lossy(bad));
+            assert!(!config_safe(None, bad), "{}", String::from_utf8_lossy(bad));
         }
         assert!(config_safe(
+            None,
             b"[remote \"origin\"]\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n\
               \tfetch = refs/heads/main:refs/remotes/origin/main\n\tfetch = ^refs/heads/wip\n\
               \tfetch = refs/heads/main\n\tfetch = +refs/pull/*/head:refs/remotes/origin/pr/*\n"
         ));
         assert!(config_safe(
+            None,
             b"[remote \"up/stream\"]\n\tfetch = +refs/heads/*:refs/remotes/up/stream/*\n"
         ));
     }
@@ -803,9 +932,10 @@ mod tests {
             b"[extensions]\n\tpartialClone = origin\n",
             b"[extensions]\n\tunknownext = x\n",
         ] {
-            assert!(!config_safe(bad), "{}", String::from_utf8_lossy(bad));
+            assert!(!config_safe(None, bad), "{}", String::from_utf8_lossy(bad));
         }
         assert!(config_safe(
+            None,
             b"[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n\
               \trefStorage = reftable\n\tworktreeConfig = true\n"
         ));
@@ -844,7 +974,7 @@ mod tests {
         let names: Vec<&[u8]> = es.iter().map(|(k, _)| &k[..]).collect();
         assert_eq!(names, [&b"user.name"[..], b"core.fsmonitor"]);
         assert_eq!(es[0].1.as_deref(), Some(&b"a x"[..]));
-        assert!(!config_safe(text));
+        assert!(!config_safe(None, text));
         for bad in [
             &b"[user]\n\tname = \"open\n"[..],
             b"[user]\n\tname = \"a \\\n",
@@ -852,12 +982,16 @@ mod tests {
             b"[user]\n\tname = a\\r\n",
             b"[pull]\n\trebase # c\n",
         ] {
-            assert!(!config_safe(bad), "{}", String::from_utf8_lossy(bad));
+            assert!(!config_safe(None, bad), "{}", String::from_utf8_lossy(bad));
         }
         assert!(config_safe(
+            None,
             b"[user]\n\tname = \"a ; \\\nb\" ; c \\\n[core]\n\tbare = true\n"
         ));
-        assert!(config_safe(b"[user]\n\tname = a\\tb\\nc\\\\d\\\"e\\b\n"));
+        assert!(config_safe(
+            None,
+            b"[user]\n\tname = a\\tb\\nc\\\\d\\\"e\\b\n"
+        ));
         // the header is swallowed into the value, so the key after it is still in [user]
         let swallowed = "[user]\n\tname = \"a \\\nb # \" \\\n[core]\n\tfsmonitor = x\n";
         let names: Vec<Vec<u8>> = entries(swallowed)
@@ -1160,7 +1294,7 @@ mod tests {
                 Some(es) => proptest::prop_assert_eq!(&Some(es), &model),
                 None => proptest::prop_assert!(model.is_none() || strict, "{:?}", text),
             }
-            if config_safe(text.as_bytes()) {
+            if config_safe(None, text.as_bytes()) {
                 for (k, _) in model.unwrap() {
                     let k = String::from_utf8(k).unwrap();
                     let (stem, key) = k.rsplit_once('.').unwrap();
@@ -1299,7 +1433,7 @@ mod tests {
         let first = git_list(&git, &dir, CORPUS[0]).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(first.iter().any(|(k, _)| k == b"core.fsmonitor"));
-        assert!(!config_safe(CORPUS[0].as_bytes()));
+        assert!(!config_safe(None, CORPUS[0].as_bytes()));
         assert!(compared > 100, "only {compared} configs parsed");
     }
 

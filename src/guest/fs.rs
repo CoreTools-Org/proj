@@ -3024,7 +3024,7 @@ impl GuestFs {
                     b.read_all(gitguard::CONTENT_MAX as u64).map_err(en)?
                 };
                 match guard {
-                    Guard::Config => gitguard::config_safe(&text),
+                    Guard::Config => gitguard::config_safe(Some(path), &text),
                     _ => gitguard::redirect_safe(path, &text),
                 }
             }

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.1
+
+* Repositories with submodules work in cloud projects. The git guard accepts `submodule.active` and the
+  `submodule.<name>` keys `url` (https, ssh or scp-style only), `active`, `branch`, `shallow`, `ignore`,
+  `fetchRecurseSubmodules` and `update` (`checkout`, `rebase`, `merge` or `none`; `!command` is still refused), and a
+  submodule's own `.git/modules/<name>/config` may set `core.worktree` when it leads to a folder inside the project and
+  outside every `.git` tree. Before, the host refused such a `.git/config` and git on the guest failed with an I/O error.
+
 ## 0.2.0
 
 * `PROJ_BUILD_HOME` bakes a default `PROJ_HOME` into a build, so a development binary such as `proj-dev` keeps its own

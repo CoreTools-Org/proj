@@ -7,6 +7,7 @@ pub mod status;
 pub mod suggest;
 
 use crate::host::gitguard;
+use crate::proto::RelPath;
 use crate::tui::app::msg::Data;
 use crossbeam_channel::Sender;
 use exec::Output;
@@ -528,12 +529,20 @@ fn read_small(path: &Path) -> Result<Option<Vec<u8>>, GitError> {
     Ok(Some(text))
 }
 
+// where path sits in the project, for the checks that depend on it
+fn project_rel(root: &Path, path: &Path) -> Option<RelPath> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let root = std::fs::canonicalize(root).ok()?;
+    RelPath::new(real.strip_prefix(root).ok()?.to_str()?).ok()
+}
+
 // the config file at path, if any, must pass the guard that host commits apply to a guest's .git writes
-fn config_file_safe(path: &Path) -> Result<(), GitError> {
+fn config_file_safe(root: &Path, path: &Path) -> Result<(), GitError> {
     let Some(text) = read_small(path)? else {
         return Ok(());
     };
-    if text.len() <= gitguard::CONTENT_MAX && gitguard::config_safe(&text) {
+    let rel = project_rel(root, path);
+    if text.len() <= gitguard::CONTENT_MAX && gitguard::config_safe(rel.as_ref(), &text) {
         return Ok(());
     }
     Err(exit_err(format!(
@@ -544,15 +553,15 @@ fn config_file_safe(path: &Path) -> Result<(), GitError> {
 }
 
 // symlinks are never followed and `budget` caps entries read, so a planted tree cannot stall the walk; submodule names may hold slashes
-fn git_dir_safe(dir: &Path, depth: usize, budget: &mut usize) -> Result<(), GitError> {
+fn git_dir_safe(root: &Path, dir: &Path, depth: usize, budget: &mut usize) -> Result<(), GitError> {
     if depth > MODULES_DEPTH {
         return Err(exit_err(format!(
             "{} nests too deep for proj to check",
             dir.display()
         )));
     }
-    config_file_safe(&dir.join("config"))?;
-    config_file_safe(&dir.join("config.worktree"))?;
+    config_file_safe(root, &dir.join("config"))?;
+    config_file_safe(root, &dir.join("config.worktree"))?;
     let unreadable = |e: io::Error| exit_err(format!("cannot read {}: {e}", dir.display()));
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
@@ -590,7 +599,7 @@ fn git_dir_safe(dir: &Path, depth: usize, budget: &mut usize) -> Result<(), GitE
             )));
         }
         if ft.is_dir() {
-            git_dir_safe(&path, depth + 1, budget)?;
+            git_dir_safe(root, &path, depth + 1, budget)?;
         }
     }
     Ok(())
@@ -906,9 +915,9 @@ impl Git {
         in_git_class(&common)?;
         in_git_class(&dir)?;
         let mut budget = WALK_BUDGET;
-        git_dir_safe(&common, 0, &mut budget)?;
+        git_dir_safe(&self.root, &common, 0, &mut budget)?;
         if dir != common {
-            config_file_safe(&dir.join("config.worktree"))?;
+            config_file_safe(&self.root, &dir.join("config.worktree"))?;
         }
         let top = self
             .top
@@ -938,9 +947,9 @@ impl Git {
             };
             in_git_class(&dir)?;
             in_git_class(&common)?;
-            git_dir_safe(&common, 0, budget)?;
+            git_dir_safe(&self.root, &common, 0, budget)?;
             if dir != common {
-                git_dir_safe(&dir, 0, budget)?;
+                git_dir_safe(&self.root, &dir, 0, budget)?;
             }
             self.guard_gitlinks(&wt, Some((&dir, &common)), depth + 1, budget)?;
         }
@@ -4320,7 +4329,7 @@ mod tests {
         }
         let dotgit = t.0.join(".git");
         let mut budget = 30;
-        let text = git_dir_safe(&dotgit, 0, &mut budget)
+        let text = git_dir_safe(&t.0, &dotgit, 0, &mut budget)
             .unwrap_err()
             .to_string();
         assert!(
@@ -4328,7 +4337,7 @@ mod tests {
             "{text}"
         );
         let mut budget = WALK_BUDGET;
-        git_dir_safe(&dotgit, 0, &mut budget).unwrap();
+        git_dir_safe(&t.0, &dotgit, 0, &mut budget).unwrap();
         assert!(budget < WALK_BUDGET - 80);
 
         // a fifo where a config belongs is refused without blocking
