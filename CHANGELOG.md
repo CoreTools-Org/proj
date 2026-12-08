@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
 
 * Proj.app, a native macOS app, ships with each release as `Proj-macos.zip` (universal, Developer ID signed, notarized;
   macOS 27 or later) with the command line tool inside at `Contents/Helpers/proj`. On macOS 27 and later `install.sh`
