@@ -4,7 +4,10 @@ use super::{
     fuse::{Backend, BackgroundSession, MountOpts, mount},
     wipe,
 };
-use crate::settings::{self, MacBackend};
+use crate::{
+    settings::{self, MacBackend},
+    sys::macos::{fskit, fuse3},
+};
 use std::{
     ffi::OsStr,
     io,
@@ -18,14 +21,16 @@ use std::{
 // the longest a macfuse kernel accepts; handler waits scale with file size and can pass it, a mount that stalls that long is dead
 const DAEMON_TIMEOUT_S: u32 = 600;
 const UNMOUNT_DEADLINE: Duration = Duration::from_secs(10);
-const FS_NAMES: [&str; 3] = ["macfuse", "fskit", "osxfuse"];
+const FS_NAMES: [&str; 4] = ["macfuse", "fskit", "osxfuse", "proj"];
 
-// the backends to try, in order; auto tries fskit first and the kernel extension only when that mount fails
-fn backend_order(pref: MacBackend) -> &'static [Backend] {
+// the backends to try; auto never touches macfuse while proj's own module is installed, since a macfuse mount can prompt to enable its extensions
+fn backend_order(pref: MacBackend, native_installed: bool, macfuse_loads: bool) -> Vec<Backend> {
     match pref {
-        MacBackend::Auto => &[Backend::FsKit, Backend::Kext],
-        MacBackend::FsKit => &[Backend::FsKit],
-        MacBackend::Kext => &[Backend::Kext],
+        MacBackend::Auto if native_installed => vec![Backend::Native],
+        MacBackend::Auto if macfuse_loads => vec![Backend::FsKit],
+        MacBackend::Auto => Vec::new(),
+        MacBackend::Native => vec![Backend::Native],
+        MacBackend::FsKit => vec![Backend::FsKit],
     }
 }
 
@@ -42,28 +47,49 @@ pub fn attach(
         iosize: IO_MAX,
     };
     let pref = settings::macos_backend();
-    let mut failed: Vec<io::Error> = Vec::new();
-    for &b in backend_order(pref) {
+    let native = fskit::installed();
+    // macfuse is only loaded when it is the backend in play
+    let macfuse_loads = match pref {
+        MacBackend::Auto if !native => Some(fuse3::probe()),
+        _ => None,
+    };
+    if let Some(Err(e)) = macfuse_loads {
+        return Err(fskit::probe().err().unwrap_or(e));
+    }
+    let mut failed: Vec<(Backend, io::Error)> = Vec::new();
+    for b in backend_order(pref, native, macfuse_loads.is_some()) {
         match mount(GuestFs::new(core.clone()), at, &opts, b) {
             Ok(bg) => return Ok(bg),
-            Err(e) => failed.push(e),
+            Err(e) => failed.push((b, e)),
         }
     }
     Err(match failed.as_slice() {
-        [fskit, kext] => failure(fskit, kext),
-        [one] => io::Error::other(format!(
-            "the {} mount failed ({one}); mount.macos_backend is set to {} in the config file",
-            pref.word(),
-            pref.word()
-        )),
-        _ => io::Error::other("no macFUSE backend is enabled"),
+        [(b, one)] if pref != MacBackend::Auto => io::Error::new(
+            one.kind(),
+            format!(
+                "the {} mount failed ({one}); mount.macos_backend is set to {} in the config file",
+                label(*b),
+                pref.word()
+            ),
+        ),
+        _ => failure(&failed),
     })
 }
 
-fn failure(fskit: &io::Error, kext: &io::Error) -> io::Error {
-    io::Error::other(format!(
-        "the FSKit mount failed ({fskit}) and so did the kernel extension mount ({kext})"
-    ))
+fn label(b: Backend) -> &'static str {
+    match b {
+        Backend::Native => "proj module",
+        Backend::FsKit => "FSKit",
+    }
+}
+
+// every attempted backend and why it failed
+fn failure(failed: &[(Backend, io::Error)]) -> io::Error {
+    let each: Vec<String> = failed
+        .iter()
+        .map(|(b, e)| format!("the {} mount failed ({e})", label(*b)))
+        .collect();
+    io::Error::other(each.join("; "))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -295,20 +321,52 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_pair_of_mounts_names_both_causes() {
-        let e = failure(&io::Error::other("one"), &io::Error::other("two"));
+    fn failed_mounts_name_every_attempted_backend_and_its_cause() {
+        let e = failure(&[
+            (Backend::Native, io::Error::other("one")),
+            (Backend::FsKit, io::Error::other("two")),
+        ]);
         let s = e.to_string();
-        assert!(s.contains("FSKit") && s.contains("one") && s.contains("two"));
+        assert!(s.contains("proj module") && s.contains("(one)"));
+        assert!(s.contains("FSKit") && s.contains("(two)"));
+        let s = failure(&[(Backend::FsKit, io::Error::other("x"))]).to_string();
+        assert!(s.contains("FSKit") && !s.contains("proj module"));
     }
 
     #[test]
-    fn the_backend_setting_picks_the_order_and_auto_keeps_fskit_then_kext() {
+    fn auto_uses_native_alone_when_installed_and_macfuse_only_without_it() {
+        use Backend::{FsKit, Native};
+        let auto = |native, macfuse| backend_order(MacBackend::Auto, native, macfuse);
+        assert_eq!(auto(true, true), [Native]);
+        assert_eq!(auto(true, false), [Native]);
+        assert_eq!(auto(false, true), [FsKit]);
+        assert!(auto(false, false).is_empty());
+    }
+
+    #[test]
+    fn a_forced_backend_is_the_only_one_tried_whatever_is_installed() {
+        for (native, macfuse) in [(true, true), (true, false), (false, true), (false, false)] {
+            let forced = |pref| backend_order(pref, native, macfuse);
+            assert_eq!(forced(MacBackend::Native), [Backend::Native]);
+            assert_eq!(forced(MacBackend::FsKit), [Backend::FsKit]);
+        }
+    }
+
+    #[test]
+    fn the_native_mount_is_recognised_by_its_url_source_and_type() {
+        let at = Path::new("/private/tmp/proj");
+        let line = "proj://mach/H2X57PJPJ6.app.coretools.proj.m00112233445566778899aabbccddeeff?v=my%20proj on /private/tmp/proj (proj, nodev, nosuid, mounted by me)";
+        let e = parse_line(line).unwrap();
         assert_eq!(
-            backend_order(MacBackend::Auto),
-            [Backend::FsKit, Backend::Kext]
+            e.from,
+            "proj://mach/H2X57PJPJ6.app.coretools.proj.m00112233445566778899aabbccddeeff?v=my%20proj"
         );
-        assert_eq!(backend_order(MacBackend::FsKit), [Backend::FsKit]);
-        assert_eq!(backend_order(MacBackend::Kext), [Backend::Kext]);
+        assert_eq!(e.fstype, "proj");
+        assert!(is_proj(&e, at));
+        assert!(!is_proj(&e, Path::new("/private/tmp/other")));
+        let other = parse_line("other://x on /private/tmp/proj (proj)").unwrap();
+        assert!(!is_proj(&other, at));
+        assert!(shows_volume("proj", 7, Some(7)));
     }
 
     #[test]

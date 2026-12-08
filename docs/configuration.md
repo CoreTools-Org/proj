@@ -6,6 +6,8 @@ Behaviour is set by command-line flags, an optional [central config file](#centr
 
 `install.sh` in the repository downloads the latest release for the current machine, checks it against its `.sha256` file and installs the `proj` binary.
 
+On macOS 27 and later it installs the native app instead: it downloads `Proj-macos.zip`, checks its `.sha256`, requires a valid Developer ID signature from team `H2X57PJPJ6` and a bundled `Contents/Helpers/proj` of the same version, and replaces `~/Applications/Proj.app`. It registers the app and its File System Extension, and links `proj` in the install directory to the bundled binary. Enable "proj" under System Settings > General > Login Items & Extensions > File System Extensions once. `PROJ_NO_APP=1` installs the bare binary there instead.
+
 | Platform | Release target |
 |---|---|
 | macOS, Apple silicon or Intel | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
@@ -18,7 +20,7 @@ Behaviour is set by command-line flags, an optional [central config file](#centr
 
 On Linux the script also checks for `fusermount3` and prints the package to install. Building from source needs Rust 1.89 or later: `cargo install --path .` in a checkout.
 
-A macOS guest (experimental) also needs macFUSE 5.5 or later from https://macfuse.github.io, which the install script does not install. Enable the FSKit extension in System Settings > General > Login Items & Extensions > File System Extensions (macOS 15.4 or later), or allow the macFUSE kernel extension in System Settings > Privacy & Security, which needs Reduced Security on Apple silicon. A Mac that only runs `proj host` needs none of this.
+A macOS guest (experimental) on macOS 27 or later mounts through proj's own FSKit module, `ProjFS`, which ships inside `Proj.app` (the install script installs the app in `~/Applications`); enable it once in System Settings > General > Login Items & Extensions > File System Extensions. It needs no macFUSE. Otherwise the guest needs macFUSE 5.5 or later from https://macfuse.github.io, which the install script does not install: enable its FSKit extension in the same pane (macOS 15.4 or later). proj mounts on macOS only through FSKit. A Mac that only runs `proj host` needs none of this.
 
 Run `proj doctor` afterwards on each machine.
 
@@ -36,7 +38,7 @@ Commands that run and exit (`login`, `whoami`, `machines`, `projects`, `cloud`, 
 
 - **Styled**, for a person: when stdout is a terminal and none of `--no-tui`, `--json`, a non-empty `NO_COLOR` or `TERM=dumb` applies. Results appear as framed cards, aligned tables, bars and a one-line status with a glyph (`✓` done, `▲` warning, `✗` failure, `●` note). The palette follows `ui.theme` (`auto` reads `COLORFGBG`) and the colour depth follows `COLORTERM` and `TERM`, as in the terminal interface. Columns are sized to their content and shortened with an ellipsis to the terminal width, dropping the least important columns on narrow terminals; text wraps between words only. A terminal whose locale (`LC_ALL`, `LC_CTYPE`, `LANG`) is not UTF-8 gets an ASCII set of the same marks.
 - **Plain**, for scripts and pipes: exactly the lines described in this document, unchanged. Errors are `proj: MESSAGE` on stderr.
-- **JSON**, with the global `--json` flag: the data and nothing else on stdout. Supported by `whoami`, `machines`, `projects`, `cache token` (the list), `config list`, `links`, `doctor`, `status` and `bench`; any other command exits with code 2. `whoami` prints an object (`name`, `email`, `server`, `plan`, `usage`); `machines`, `projects` and `cache token` print arrays of the objects the server returns, with `current` added for machines. `--json` may come before or after the command.
+- **JSON**, with the global `--json` flag: the data and nothing else on stdout. Supported by `whoami`, `machines`, `projects`, `cache token` (the list), `config list`, `links`, `doctor`, `status`, `bench` and `update`; any other command exits with code 2. `whoami` prints an object (`name`, `email`, `server`, `plan`, `usage`); `machines`, `projects` and `cache token` print arrays of the objects the server returns, with `current` added for machines. `--json` may come before or after the command.
 
 While a command waits (signing in, creating or deleting a project, scanning and uploading a tree, looking up a release, running the checks of `doctor`), a spinner or a progress bar redraws one line of stderr in place, and only when stderr is a terminal. `cloud push` shows a bar with entries, bytes, rate and time left. Ctrl-C wipes the line, restores the cursor and exits with the usual code (130 for SIGINT). `ui.motion = "reduced"` slows the spinner; `ui.motion = "off"` prints one static `working...` style line instead of animating.
 
@@ -58,7 +60,7 @@ The host checks that the listen address is free before it scans the project. The
 
 ### `proj join [MOUNTPOINT]`
 
-Connects to a host and mounts its project with FUSE. Runs on Linux, and experimentally on macOS with macFUSE 5.5 or later; on other systems it exits with code 3. On macOS, `join` first loads macFUSE's `libfuse3` and, if that fails, exits with code 3 and the message from the loader, which says what to install. It then mounts with the FSKit backend and falls back to the kernel extension (`mount.macos_backend` in the [config file](#central-config-file) can force one of them). The macOS guest has not been verified against a real macFUSE mount; see [the macOS guest](how-it-works.md#the-macos-guest-experimental).
+Connects to a host and mounts its project with FUSE. Runs on Linux, and experimentally on macOS; on other systems it exits with code 3. On macOS, `join` mounts through proj's own FSKit module when `Proj.app` with the module is installed (macOS 27 or later), and through macFUSE's FSKit backend only when it is not, so macFUSE is never loaded while the module is installed (`mount.macos_backend` in the [config file](#central-config-file) can force one). With no module and no usable macFUSE `libfuse3`, it exits with code 3 and a message that says what to install. The native module has been verified on real mounts on macOS 27.2; the macFUSE paths have not been verified against a real mount. See [the macOS guest](how-it-works.md#the-macos-guest-experimental).
 
 `MOUNTPOINT` must be an empty directory owned by you, or not exist yet (it is then created). On macOS a `.DS_Store` that is the only entry is removed first. Without `MOUNTPOINT`, proj mounts at `./<project>` in the current directory once a host is chosen. A stale proj mount left at that path is unmounted first.
 
@@ -123,7 +125,11 @@ Exits with 3 if any check fails.
 
 Shows every proj session running on this machine under the same user and `PROJ_HOME`, by asking each one over its control socket. `--json` prints an array with one object per session. Exits with 5 when no session is running.
 
-### `proj update [--check] [--version VERSION]`
+### `proj update [--check] [--version VERSION] [--json]`
+
+When the running binary resolves (through symlinks) to `<name>.app/Contents/Helpers/proj`, `update` replaces the whole app from `Proj-macos.zip` with the same checks as `install.sh` (checksum, `codesign --verify --deep --strict`, team `H2X57PJPJ6`, helper version), swaps the `.app` directory in place and registers it again. A bare binary on macOS 27 or later keeps updating the bare binary, and `--check` mentions the app. The rest of this section describes the bare binary.
+
+`--json` prints one object on stdout. With `--check`: `{"current", "latest", "available", "target", "path"}`, still exiting with 10 when an update is available. Without it, the result: `{"updated", "from", "to", "target", "path"}`. `target` is `app` or `cli` and `path` is the `.app` directory or the binary. Progress lines go to stderr.
 
 Installs the latest release over the running binary, with the trust model of `install.sh`: HTTPS from `github.com/CoreTools-Org/proj` releases only, the archive checked against its published `.sha256` file before anything is unpacked, and exactly `LICENSE`, `README.md` and `proj` in the archive. It uses the system `curl` and `tar`, picks the same release target as the install script, and refuses to run when neither is on `PATH`.
 
@@ -298,7 +304,7 @@ prefer_frust = true
 | `cache.ram` | `true`, `false` | `false` | `join`: RAM read cache; `.proj` `[cache] ram` and `--ram` override |
 | `cache.ram_max` | size such as `4G` | a quarter of available memory | `join`: its size; `.proj` `ram_max` and `--ram=SIZE` override |
 | `cache.size` | size, at least 256 MiB | smaller of 10 GiB and 20% of free space | `join`: blob cache limit; `--cache-size` overrides |
-| `mount.macos_backend` | `auto`, `fskit`, `kext` | `auto` | macOS `join`: `auto` tries FSKit, then the kernel extension; the others try only that backend |
+| `mount.macos_backend` | `auto`, `native`, `fskit` | `auto` | macOS `join`: `native` is proj's own FSKit module, `fskit` is macFUSE's FSKit backend. `auto` uses native when the module is installed and `fskit` only when it is not; the others try only that backend. A config file that still says `kext` is read as `auto` with a one-time warning |
 | `mount.allow_other` | `true`, `false` | `false` | `join`: same as `--allow-other` |
 | `network.all_interfaces` | `true`, `false` | `false` | `host` and `join`: same as `--all-interfaces` |
 | `ui.motion` | `full`, `reduced`, `off` | `full` | terminal interface animation |
@@ -317,7 +323,7 @@ An unknown key prints a warning once per run and is kept when proj rewrites the 
 | 0 | Success |
 | 1 | Failure not covered below (for example the listen port is in use) |
 | 2 | Usage: bad arguments, project root not a directory, `--connect` without `MOUNTPOINT`, several trusted hosts without `--host`, an invalid config file or value |
-| 3 | Environment: FUSE or mount point problems (on macOS, a missing or too old macFUSE), `join` on a system other than Linux or macOS, an unreadable or insecure identity or trust file, a failed `doctor` check |
+| 3 | Environment: FUSE or mount point problems (on macOS, no usable file system module: neither proj's own nor a working macFUSE), `join` on a system other than Linux or macOS, an unreadable or insecure identity or trust file, a failed `doctor` check |
 | 4 | Trust or pairing refused (host key mismatch, pairing declined or timed out, guest revoked), or another permission error |
 | 5 | `status` found no running session |
 | 6 | `forget`, `trust list`, `unlink` or `links` matched nothing |
@@ -503,7 +509,7 @@ To set up trust without pairing (for CI), run `proj key show` on each machine, t
 
 ## Doctor checks
 
-Checks run in this order. Linux-only checks are skipped on macOS and macOS-only checks on Linux. The macOS guest checks are written for the experimental macOS guest and have not been run against a real macFUSE install.
+Checks run in this order. Linux-only checks are skipped on macOS and macOS-only checks on Linux. The macFUSE checks have not been run against a real macFUSE install.
 
 | Check | Platform | Passes when |
 |---|---|---|
@@ -512,11 +518,11 @@ Checks run in this order. Linux-only checks are skipped on macOS and macOS-only 
 | `kernel` | Linux | 5.15 or later; reports whether FUSE passthrough (6.9 or later) is available |
 | `CAP_SYS_ADMIN` | Linux | Present (warning when absent: file data is served by proj instead of kernel passthrough) |
 | `fuse.conf` | Linux | `user_allow_other` is set in `/etc/fuse.conf`, or running as root; checked only with `--allow-other` |
-| `macFUSE` | macOS | `/Library/Filesystems/macfuse.fs` exists and its version, read from `Contents/Info.plist`, is 5.5 or later (warning below 5.5). A missing install is information only unless `--mount` is given, when it fails, because only `join` needs it |
+| `proj FSKit module` | macOS | The `ProjFS` extension in `Proj.app` is installed and enabled. Installed but not enabled is a warning (proj cannot mount until it is enabled, and does not fall back to macFUSE); enable it in System Settings > General > Login Items & Extensions > File System Extensions. Not installed is information when macFUSE works or without `--mount`, and a failure with `--mount` when macFUSE is not usable |
+| `macFUSE` | macOS | `/Library/Filesystems/macfuse.fs` exists and its version, read from `Contents/Info.plist`, is 5.5 or later (warning below 5.5). A missing install is information only unless `--mount` is given, when it fails, because only `join` needs it. A warning or failure becomes information (marked optional) when the proj module is enabled |
 | `libfuse3` | macOS | `/usr/local/lib/libfuse3.4.dylib` loads and provides what proj needs; on failure the message says what to install. Skipped when macFUSE is not installed |
-| `FSKit module` | macOS | `pluginkit -m -i io.macfuse.app.fsmodule.macfuse` lists the extension as enabled (warning otherwise: proj falls back to the kernel extension). Enable it in System Settings > General > Login Items & Extensions > File System Extensions. Skipped when macFUSE is not installed |
-| `kernel extension` | macOS | Information only: whether the macFUSE kernel extension is loaded, which matters only when the FSKit backend cannot mount. Skipped when macFUSE is not installed |
-| `macOS` | macOS | Darwin 24.4 (macOS 15.4) or later, which the FSKit backend needs (warning below) |
+| `FSKit module` | macOS | `pluginkit -m -i io.macfuse.app.fsmodule.macfuse` lists the extension as enabled (warning otherwise: proj cannot mount through macFUSE without its FSKit module). Enable it in System Settings > General > Login Items & Extensions > File System Extensions. Skipped when macFUSE is not installed |
+| `macOS` | macOS | Darwin 24.4 (macOS 15.4) or later, which macFUSE's FSKit backend needs (warning below) |
 | `mount point` | Linux, macOS | The `--mount` path is missing, or an empty directory you own, and not a stale mount. On macOS a lone `.DS_Store` is accepted and removed by `join` |
 | `stale mounts` | Linux, macOS | No proj mount on this machine is dead: `ENOTCONN` on Linux, `ENOTCONN` or `ENXIO` on macOS, where mounts are found from the output of `mount` |
 | `cache space` | all | At least 2 GiB free under the cache directory; also prints the default cache cap |
@@ -528,7 +534,7 @@ Checks run in this order. Linux-only checks are skipped on macOS and macOS-only 
 | `trust files` | all | The config directory and trust files are private to you |
 | `config file` | all | The central config file parses (fail when it does not, warning for unknown keys, information when it does not exist) |
 | `server` | all | Information: the cloud url in effect and whether it comes from env, config or the default (fail when the url is invalid) |
-| `macOS backend` | macOS | Information: `auto`, or the one backend `mount.macos_backend` forces |
+| `macOS backend` | macOS | Information: `auto`, or the one backend (`native` or `fskit`) `mount.macos_backend` forces |
 | `agent skill` | all | Information: whether the proj skill is installed for Claude Code and Codex (warning when outdated, with the fix `proj skills install`) |
 
 Each result is `pass`, `info`, `warn` or `fail`, followed by a suggested fix where there is one.

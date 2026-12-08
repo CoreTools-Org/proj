@@ -15,7 +15,7 @@ use crate::{
         ds,
         theme::{ERR, OK, Theme, WARN},
         views::View,
-        widgets::{Fill, bar, mid_trunc, put, put_right, spark, str_width, sweep},
+        widgets::{Fill, bar, ellipsize, mid_trunc, put, put_right, spark, str_width, sweep},
     },
 };
 use ratatui::{
@@ -55,16 +55,14 @@ const RUN_KEYS: [(&str, &str); 5] = [
     ("e", "first error"),
 ];
 
-// the task list's width for a page width
+// the most rows a cache notice takes above the task list
+const NOTICE_ROWS: usize = 3;
+
+// the task list's width for a page width: a share of it, within what a task row needs and what reads well
 fn list_width(page: u16) -> u16 {
-    let w = if page >= 116 {
-        44
-    } else if page >= 96 {
-        38
-    } else {
-        28
-    };
-    w.min(page / 2)
+    ((u32::from(page) * 38 / 100) as u16)
+        .clamp(28, 56)
+        .min(page / 2)
 }
 
 // "31s", "1m48s", "1h02m"
@@ -189,7 +187,14 @@ pub fn keymap() -> &'static [(&'static str, &'static str, &'static str)] {
 fn spans(buf: &mut Buffer, x: u16, y: u16, right: u16, parts: &[(String, Style)]) -> u16 {
     let mut cx = x;
     for (text, style) in parts {
-        cx = put(buf, cx, y, text, right, *style);
+        let room = usize::from(right.saturating_sub(cx));
+        if room == 0 {
+            break;
+        }
+        cx = put(buf, cx, y, &ellipsize(text, room), right, *style);
+        if str_width(text) > room {
+            break;
+        }
     }
     cx
 }
@@ -987,8 +992,21 @@ impl BuildsView {
         if let Some(n) = self.notices.first()
             && y < area.bottom()
         {
-            put(buf, x, y, &mid_trunc(n, w), right, t.warn);
-            y += 1;
+            let lines = wrap(n, w);
+            let left = usize::from(area.bottom() - y);
+            let take = lines
+                .len()
+                .min(NOTICE_ROWS)
+                .min(left.saturating_sub(3).max(1));
+            for (i, line) in lines.iter().take(take).enumerate() {
+                let line = if i + 1 == take && lines.len() > take {
+                    format!("{line}…")
+                } else {
+                    line.clone()
+                };
+                put(buf, x, y, &ellipsize(&line, w), right, t.warn);
+                y += 1;
+            }
         }
         if y < area.bottom() {
             y += 1;
@@ -2184,6 +2202,43 @@ mod tests {
         v.on_run_event(&RunEvent::CacheEnv(Err("plan".into())));
         assert_eq!(v.notices, vec!["build cache off: plan".to_owned()]);
         let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn a_long_cache_notice_wraps_in_the_list_and_never_cuts_in_the_middle() {
+        let f = Rig::new("notice-wrap");
+        let mut v = view_with(&f);
+        v.on_run_event(&RunEvent::CacheEnv(Err(
+            "not signed in; run `proj login`".into()
+        )));
+        let (rows, _) = render(&mut v, &f, 120, 34, true);
+        let list: Vec<String> = rows
+            .iter()
+            .map(|r| r.chars().take(46).collect::<String>())
+            .collect();
+        assert!(
+            list.iter()
+                .any(|r| r.contains("build cache off: not signed in;"))
+                && list.iter().any(|r| r.trim_end().ends_with("login`")),
+            "the whole sentence is on screen across rows: {list:?}"
+        );
+        assert!(
+            !list.iter().any(|r| r.contains('…')),
+            "no ellipsis when the text wraps: {list:?}"
+        );
+        let (rows, _) = render(&mut v, &f, 80, 24, true);
+        let all = rows.join("\n");
+        assert!(all.contains("build cache off: not"), "{all}");
+        assert!(rows.iter().any(|r| r.contains("login`")), "{all}");
+    }
+
+    #[test]
+    fn the_list_width_is_a_share_of_the_page_within_its_limits() {
+        assert_eq!(list_width(76), 28);
+        assert_eq!(list_width(116), 44);
+        assert_eq!(list_width(160), 56);
+        assert_eq!(list_width(400), 56);
+        assert_eq!(list_width(40), 20);
     }
 
     // the column a string starts at, in cells

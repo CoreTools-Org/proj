@@ -2,25 +2,26 @@
 use super::coherence::Ident;
 #[cfg(target_os = "macos")]
 use super::mount_mac;
-use super::tree::{Effect, GTree, NodeId, Synth, Vis};
+use super::tree::{Effect, GTree, NodeId, ROOT, Synth, Vis};
 use crate::proto::{Kind, Name};
 #[cfg(target_os = "macos")]
 use crossbeam_channel::RecvTimeoutError;
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select_biased};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use rustix::fs::{AtFlags, Mode, OFlags};
 use rustix::io::Errno;
 #[cfg(target_os = "macos")]
-use std::sync::atomic::{AtomicU8, AtomicU64};
+use std::sync::atomic::AtomicU8;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
 use std::{
+    collections::VecDeque,
     io,
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -32,6 +33,22 @@ pub static SIZES_FROM_ATTRS: AtomicBool = AtomicBool::new(false);
 pub const QUEUE_MAX: usize = 4_096;
 const BACK_MAX: usize = 1_024;
 const OFFER_WAIT: Duration = Duration::from_secs(1);
+
+// fskit takes about a millisecond per injected create, nearly all of it waiting, so independent creates run side by side
+#[cfg(target_os = "macos")]
+const LANES: usize = 8;
+// linux recognises the injector by its one thread id
+#[cfg(target_os = "linux")]
+const LANES: usize = 1;
+const BATCH_MAX: usize = 64;
+// fskit cannot drop the root's cached names, so only a create through the mount clears a negative entry there
+const FAST_ROOT: bool = cfg!(target_os = "macos");
+const FAST_MAX: usize = 1_024;
+// priority batches in a row before an older normal event is served
+const FAST_STREAK: usize = 4;
+
+// an event with its place in offer order
+type Queued = (u64, Synth);
 
 #[cfg(target_os = "linux")]
 const ROOT_FLAGS: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
@@ -77,6 +94,11 @@ struct Shared {
     #[cfg(target_os = "macos")]
     skipped: AtomicU64,
     queued: Mutex<FxHashSet<(bool, NodeId)>>,
+    // how many queued or running events name each entry; an event that no earlier one names may go first
+    named: Mutex<FxHashMap<(NodeId, Name), u32>>,
+    seq: AtomicU64,
+    // offer order of the priority events not yet taken by the worker, oldest first
+    fast_seqs: Mutex<VecDeque<u64>>,
 }
 
 impl Shared {
@@ -95,12 +117,52 @@ impl Shared {
             #[cfg(target_os = "macos")]
             skipped: AtomicU64::new(0),
             queued: Mutex::new(FxHashSet::default()),
+            named: Mutex::new(FxHashMap::default()),
+            seq: AtomicU64::new(0),
+            fast_seqs: Mutex::new(VecDeque::new()),
         }
     }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn names_of(s: &Synth) -> [Option<(NodeId, &Name)>; 2] {
+    match s {
+        Synth::Create { parent, name, .. } | Synth::Delete { parent, name, .. } => {
+            [Some((*parent, name)), None]
+        }
+        Synth::Move {
+            from_parent,
+            from,
+            to_parent,
+            to,
+        } => [Some((*from_parent, from)), Some((*to_parent, to))],
+        Synth::Modify { .. } | Synth::Attrib { .. } => [None, None],
+    }
+}
+
+impl Shared {
+    fn hold(&self, s: &Synth) {
+        let mut named = lock(&self.named);
+        for (p, n) in names_of(s).into_iter().flatten() {
+            *named.entry((p, n.clone())).or_default() += 1;
+        }
+    }
+
+    fn release(&self, s: &Synth) {
+        let mut named = lock(&self.named);
+        for (p, n) in names_of(s).into_iter().flatten() {
+            let key = (p, n.clone());
+            if let Some(c) = named.get_mut(&key) {
+                *c -= 1;
+                if *c == 0 {
+                    named.remove(&key);
+                }
+            }
+        }
+    }
 }
 
 // a name operation is keyed by parent inode and raw name bytes, an inode operation by its inode
@@ -166,8 +228,10 @@ impl<'a> Act<'a> {
 
 // a request is the injector's only while the very same operation is armed, so a user's is never mistaken for one
 pub struct Window {
-    on: AtomicBool,
-    held: Mutex<Vec<Held>>,
+    armed: AtomicUsize,
+    next: AtomicU64,
+    // each entry carries the tag of the guard that armed it, as parallel injections arm at once
+    held: Mutex<Vec<(u64, Held)>>,
 }
 
 impl Default for Window {
@@ -179,44 +243,45 @@ impl Default for Window {
 impl Window {
     pub const fn new() -> Self {
         Window {
-            on: AtomicBool::new(false),
+            armed: AtomicUsize::new(0),
+            next: AtomicU64::new(0),
             held: Mutex::new(Vec::new()),
         }
     }
 
     // armed until the returned guard drops, which is after the syscall has returned
     pub fn arm(&self, acts: &[Act<'_>]) -> Armed<'_> {
+        let tag = self.next.fetch_add(1, Ordering::Relaxed);
         let mut held = lock(&self.held);
-        held.clear();
         held.extend(
             acts.iter()
                 .filter_map(Act::key)
-                .map(|(c, a, n, b, m)| (c, a, n.to_vec(), b, m.to_vec())),
+                .map(|(c, a, n, b, m)| (tag, (c, a, n.to_vec(), b, m.to_vec()))),
         );
-        drop(held);
-        self.on.store(true, Ordering::Release);
-        Armed(self)
+        self.armed.fetch_add(1, Ordering::Release);
+        Armed(self, tag)
     }
 
     pub fn matches(&self, act: &Act<'_>) -> bool {
-        if !self.on.load(Ordering::Acquire) {
+        if self.armed.load(Ordering::Acquire) == 0 {
             return false;
         }
         let Some((c, a, n, b, m)) = act.key() else {
             return false;
         };
-        lock(&self.held)
-            .iter()
-            .any(|h| h.0 == c && h.1 == a && h.2.as_slice() == n && h.3 == b && h.4.as_slice() == m)
+        lock(&self.held).iter().any(|(_, h)| {
+            h.0 == c && h.1 == a && h.2.as_slice() == n && h.3 == b && h.4.as_slice() == m
+        })
     }
 }
 
-pub struct Armed<'a>(&'a Window);
+pub struct Armed<'a>(&'a Window, u64);
 
 impl Drop for Armed<'_> {
     fn drop(&mut self) {
-        self.0.on.store(false, Ordering::Release);
-        lock(&self.0.held).clear();
+        let mut held = lock(&self.0.held);
+        held.retain(|(tag, _)| *tag != self.1);
+        self.0.armed.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -306,8 +371,10 @@ impl Root {
 }
 
 pub struct Injector {
-    tx: Sender<Synth>,
+    tx: Sender<Queued>,
+    fast: Sender<Queued>,
     sh: Arc<Shared>,
+    tree: Arc<RwLock<GTree>>,
 }
 
 pub struct InjectorThread {
@@ -358,17 +425,19 @@ impl Injector {
         #[cfg(target_os = "macos")] boot: Boot,
     ) -> io::Result<(Arc<Injector>, InjectorThread, Receiver<Vec<Effect>>)> {
         let (tx, rx) = bounded(QUEUE_MAX);
+        let (fast_tx, fast_rx) = bounded(FAST_MAX);
         let (stop_tx, stop_rx) = bounded(1);
         let (back_tx, back_rx) = bounded(BACK_MAX);
         let sh = Arc::new(Shared::new());
         let w = Worker {
             rx,
+            fast: fast_rx,
             stop: stop_rx,
             sh: sh.clone(),
             mount: mount.to_path_buf(),
             #[cfg(target_os = "macos")]
             before,
-            tree,
+            tree: tree.clone(),
             back: back_tx,
         };
         #[cfg(target_os = "linux")]
@@ -379,7 +448,12 @@ impl Injector {
             .name("proj-inject".into())
             .spawn(job)?;
         Ok((
-            Arc::new(Injector { tx, sh }),
+            Arc::new(Injector {
+                tx,
+                fast: fast_tx,
+                sh,
+                tree,
+            }),
             InjectorThread {
                 stop: stop_tx,
                 join: Some(join),
@@ -404,25 +478,75 @@ impl Injector {
         {
             return true;
         }
-        let s = match self.tx.try_send(s) {
-            Ok(()) => return true,
-            Err(TrySendError::Full(s)) if !self.sh.stalled.load(Ordering::Acquire) => s,
-            Err(_) => return self.unqueue(key),
+        let first = FAST_ROOT && self.may_go_first(&s);
+        self.sh.hold(&s);
+        let q = (self.sh.seq.fetch_add(1, Ordering::Relaxed), s);
+        let q = if first {
+            let mut seqs = lock(&self.sh.fast_seqs);
+            seqs.push_back(q.0);
+            match self.fast.try_send(q) {
+                Ok(()) => return true,
+                Err(e) => {
+                    seqs.pop_back();
+                    e.into_inner()
+                }
+            }
+        } else {
+            q
         };
-        match self.tx.send_timeout(s, OFFER_WAIT) {
+        let q = match self.tx.try_send(q) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(q)) if !self.sh.stalled.load(Ordering::Acquire) => q,
+            Err(e) => return self.unqueue(key, &e.into_inner().1),
+        };
+        match self.tx.send_timeout(q, OFFER_WAIT) {
             Ok(()) => true,
-            Err(_) => {
+            Err(e) => {
                 self.sh.stalled.store(true, Ordering::Release);
-                self.unqueue(key)
+                self.unqueue(key, &e.into_inner().1)
             }
         }
     }
 
-    fn unqueue(&self, key: Option<(bool, NodeId)>) -> bool {
+    fn unqueue(&self, key: Option<(bool, NodeId)>, s: &Synth) -> bool {
         if let Some(k) = key {
             lock(&self.sh.queued).remove(&k);
         }
+        self.sh.release(s);
         false
+    }
+
+    // a create, a move into the root or a file delete there that no queued or running event names cannot depend on one
+    fn may_go_first(&self, s: &Synth) -> bool {
+        let free = |p: NodeId, n: &Name| !lock(&self.sh.named).contains_key(&(p, n.clone()));
+        match s {
+            Synth::Create { parent, name, .. } => *parent == ROOT && free(ROOT, name),
+            Synth::Delete {
+                parent,
+                name,
+                dir: false,
+            } => {
+                *parent == ROOT && free(ROOT, name) && {
+                    let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+                    let queued = lock(&self.sh.queued);
+                    t.child(ROOT, name.as_str()).is_some_and(|id| {
+                        !queued.contains(&(true, id)) && !queued.contains(&(false, id))
+                    })
+                }
+            }
+            Synth::Move {
+                from_parent,
+                from,
+                to_parent,
+                to,
+            } => {
+                *to_parent == ROOT && free(*from_parent, from) && free(ROOT, to) && {
+                    let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+                    t.visible_path_of(*from_parent, &mut String::new())
+                }
+            }
+            _ => false,
+        }
     }
 
     pub fn is_self(&self, req_pid: u32) -> bool {
@@ -461,8 +585,17 @@ impl Injector {
     }
 }
 
+// the heads already taken from each queue, and how many priority batches ran in a row
+#[derive(Default)]
+struct Turns {
+    fast: Option<Queued>,
+    normal: Option<Queued>,
+    streak: usize,
+}
+
 struct Worker {
-    rx: Receiver<Synth>,
+    rx: Receiver<Queued>,
+    fast: Receiver<Queued>,
     stop: Receiver<()>,
     sh: Arc<Shared>,
     mount: PathBuf,
@@ -532,24 +665,25 @@ impl Worker {
             self.sh.off.store(true, Ordering::Release);
         }
         let (mut a, mut b) = (String::new(), String::new());
+        let mut turns = Turns::default();
+        let mut batch = Vec::new();
         loop {
-            let next = select_biased! {
-                recv(self.stop) -> _ => None,
-                recv(self.rx) -> m => m.ok(),
-            };
-            let Some(s) = next else { break };
+            if !self.stop.is_empty() || !self.next_batch(&mut turns, &mut batch, &mut a) {
+                break;
+            }
             if self.sh.stalled.load(Ordering::Relaxed) && self.rx.len() < QUEUE_MAX / 2 {
                 self.sh.stalled.store(false, Ordering::Release);
             }
-            if let Synth::Modify { node } | Synth::Attrib { node } = &s {
-                lock(&self.sh.queued).remove(&(matches!(s, Synth::Modify { .. }), *node));
+            if let Synth::Modify { node } | Synth::Attrib { node } = &batch[0] {
+                let modify = matches!(batch[0], Synth::Modify { .. });
+                lock(&self.sh.queued).remove(&(modify, *node));
             }
             #[cfg(target_os = "linux")]
             if root.is_none() {
                 root = open_root(&self.mount);
             }
-            let begun = match &s {
-                Synth::Modify { node } => {
+            let begun = match &batch[..] {
+                [Synth::Modify { node }] => {
                     let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
                     t.get(*node).map(|n| (*node, n.size_gen))
                 }
@@ -566,11 +700,18 @@ impl Worker {
             };
             #[cfg(target_os = "macos")]
             if replay && target.is_none() {
-                self.sh.skipped.fetch_add(1, Ordering::Relaxed);
+                self.sh
+                    .skipped
+                    .fetch_add(batch.len() as u64, Ordering::Relaxed);
                 self.sh.fault.store(FAULT_ROOT, Ordering::Release);
             }
             if let Some(r) = target {
-                let _ = self.inject(r, &s, &mut a, &mut b);
+                match &batch[..] {
+                    [s] => {
+                        let _ = self.inject(r, s, &mut a, &mut b);
+                    }
+                    all => self.inject_parallel(r, all),
+                }
             }
             let mut fx = Vec::new();
             let mut t = self.tree.write().unwrap_or_else(|e| e.into_inner());
@@ -582,8 +723,13 @@ impl Worker {
             {
                 n.size_pending = false;
             }
-            t.settle(&s, &mut fx);
+            for s in &batch {
+                t.settle(s, &mut fx);
+            }
             drop(t);
+            for s in &batch {
+                self.sh.release(s);
+            }
             if !fx.is_empty() && self.back.send(fx).is_err() {
                 break;
             }
@@ -591,6 +737,131 @@ impl Worker {
         self.sh.tid.store(0, Ordering::Release);
         #[cfg(target_os = "macos")]
         self.sh.ident.store(0, Ordering::Release);
+    }
+
+    fn take_fast(&self) -> Option<Queued> {
+        let q = self.fast.try_recv().ok()?;
+        lock(&self.sh.fast_seqs).pop_front();
+        Some(q)
+    }
+
+    // fills batch with the next run of events; priority first, but after FAST_STREAK priority batches the older head goes
+    fn next_batch(&self, turns: &mut Turns, batch: &mut Vec<Synth>, path: &mut String) -> bool {
+        if turns.fast.is_none() {
+            turns.fast = self.take_fast();
+        }
+        if turns.normal.is_none() {
+            turns.normal = self.rx.try_recv().ok();
+        }
+        self.take_turn(turns, batch, path)
+    }
+
+    // picks the queue for this batch from the heads already read and fills batch from it
+    fn take_turn(&self, turns: &mut Turns, batch: &mut Vec<Synth>, path: &mut String) -> bool {
+        let mut first = match (&turns.fast, &turns.normal) {
+            (Some(f), Some(n)) => turns.streak < FAST_STREAK || f.0 < n.0,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => select_biased! {
+                recv(self.stop) -> _ => return false,
+                recv(self.fast) -> m => {
+                    let Ok(q) = m else { return false };
+                    lock(&self.sh.fast_seqs).pop_front();
+                    turns.fast = Some(q);
+                    true
+                }
+                recv(self.rx) -> m => {
+                    let Ok(q) = m else { return false };
+                    turns.normal = Some(q);
+                    false
+                }
+            },
+        };
+        // a priority event offered before this head can reach its queue after the head was read
+        if !first
+            && turns.fast.is_none()
+            && let Some((n, _)) = &turns.normal
+            && lock(&self.sh.fast_seqs).front().is_some_and(|f| f < n)
+        {
+            turns.fast = self.take_fast();
+            first = turns.fast.is_some();
+        }
+        turns.streak = if first { turns.streak + 1 } else { 0 };
+        batch.clear();
+        if first {
+            let Some((_, s)) = turns.fast.take() else {
+                return false;
+            };
+            batch.push(s);
+            turns.fast = self.gather(batch, path, || self.take_fast(), |_| true);
+        } else {
+            let Some((_, s)) = turns.normal.take() else {
+                return false;
+            };
+            batch.push(s);
+            // an event offered after a waiting priority one may depend on it
+            let held = turns.fast.as_ref().map(|f| f.0);
+            let before = |seq: u64| {
+                held.or_else(|| lock(&self.sh.fast_seqs).front().copied())
+                    .is_none_or(|f| seq < f)
+            };
+            turns.normal = self.gather(batch, path, || self.rx.try_recv().ok(), before);
+        }
+        true
+    }
+
+    // adds the creates that cannot depend on one another or on anything still queued; returns the event that ended the run
+    fn gather(
+        &self,
+        batch: &mut Vec<Synth>,
+        path: &mut String,
+        mut pull: impl FnMut() -> Option<Queued>,
+        mut may: impl FnMut(u64) -> bool,
+    ) -> Option<Queued> {
+        if LANES < 2 {
+            return None;
+        }
+        let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+        let mut names = FxHashSet::default();
+        let mut fits = |s: &Synth| match s {
+            Synth::Create { parent, name, .. } => {
+                t.visible_path_of(*parent, path) && names.insert((*parent, name.clone()))
+            }
+            _ => false,
+        };
+        if !fits(&batch[0]) {
+            return None;
+        }
+        while batch.len() < BATCH_MAX {
+            let q = pull()?;
+            if !may(q.0) || !fits(&q.1) {
+                return Some(q);
+            }
+            batch.push(q.1);
+        }
+        None
+    }
+
+    fn inject_parallel(&self, root: &OwnedFd, all: &[Synth]) {
+        let next = AtomicUsize::new(0);
+        let lane = || {
+            let (mut a, mut b) = (String::new(), String::new());
+            while let Some(s) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let _ = self.inject(root, s, &mut a, &mut b);
+            }
+        };
+        thread::scope(|sc| {
+            for _ in 1..LANES.min(all.len()) {
+                if thread::Builder::new()
+                    .name("proj-inject".into())
+                    .spawn_scoped(sc, lane)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            lane();
+        });
     }
 
     #[cfg(target_os = "macos")]
@@ -789,6 +1060,21 @@ mod tests {
     }
 
     #[test]
+    fn injections_armed_at_once_each_match_until_their_own_guard_drops() {
+        let w = Window::new();
+        let first = w.arm(&[Act::Lookup(5, b"a"), Act::Create(5, b"a")]);
+        let second = w.arm(&[Act::Lookup(5, b"b"), Act::Create(5, b"b")]);
+        assert!(w.matches(&Act::Create(5, b"a")));
+        assert!(w.matches(&Act::Create(5, b"b")));
+        drop(first);
+        assert!(!w.matches(&Act::Lookup(5, b"a")));
+        assert!(!w.matches(&Act::Create(5, b"a")));
+        assert!(w.matches(&Act::Lookup(5, b"b")));
+        drop(second);
+        assert!(!w.matches(&Act::Create(5, b"b")));
+    }
+
+    #[test]
     fn a_disarmed_window_matches_nothing() {
         let w = Window::new();
         let acts = [
@@ -857,13 +1143,217 @@ mod tests {
     #[cfg(target_os = "macos")]
     mod mac {
         use super::*;
+        use crate::guest::tree::{GDomain, ROOT, dir_meta};
+        use crate::proto::Meta;
 
         fn bare() -> Injector {
-            let (tx, _rx) = bounded(1);
-            Injector {
+            wired(GTree::new()).0
+        }
+
+        // an injector whose queues the test reads in place of the worker
+        fn wired(t: GTree) -> (Injector, Receiver<Queued>, Receiver<Queued>) {
+            let (tx, rx) = bounded(QUEUE_MAX);
+            let (fast, fast_rx) = bounded(FAST_MAX);
+            let inj = Injector {
                 tx,
+                fast,
                 sh: Arc::new(Shared::new()),
+                tree: Arc::new(RwLock::new(t)),
+            };
+            (inj, rx, fast_rx)
+        }
+
+        fn delete(parent: NodeId, name: &str, dir: bool) -> Synth {
+            Synth::Delete {
+                parent,
+                name: Name::new(name).unwrap(),
+                dir,
             }
+        }
+
+        fn mv(from_parent: NodeId, from: &str, to_parent: NodeId, to: &str) -> Synth {
+            Synth::Move {
+                from_parent,
+                from: Name::new(from).unwrap(),
+                to_parent,
+                to: Name::new(to).unwrap(),
+            }
+        }
+
+        fn live(t: &mut GTree, parent: NodeId, name: &str, dir: bool) -> NodeId {
+            let id = pending(t, parent, name, dir);
+            t.get_mut(id).unwrap().vis = Vis::Live;
+            id
+        }
+
+        fn drained(rx: &Receiver<Queued>) -> Vec<Synth> {
+            rx.try_iter().map(|q| q.1).collect()
+        }
+
+        // the senders a test feeds a worker through, in offer order
+        struct Feeds {
+            sh: Arc<Shared>,
+            normal: Sender<Queued>,
+            fast: Sender<Queued>,
+            _stop: Sender<()>,
+            _back: Receiver<Vec<Effect>>,
+        }
+
+        impl Feeds {
+            fn normal(&self, s: Synth) {
+                let seq = self.sh.seq.fetch_add(1, Ordering::Relaxed);
+                self.normal.send((seq, s)).unwrap();
+            }
+
+            fn stamp(&self, s: Synth) -> Queued {
+                (self.sh.seq.fetch_add(1, Ordering::Relaxed), s)
+            }
+
+            fn fast(&self, s: Synth) {
+                let seq = self.sh.seq.fetch_add(1, Ordering::Relaxed);
+                lock(&self.sh.fast_seqs).push_back(seq);
+                self.fast.send((seq, s)).unwrap();
+            }
+        }
+
+        fn worker_at(t: GTree, mount: PathBuf) -> (Worker, Feeds) {
+            let (normal, rx) = bounded(QUEUE_MAX);
+            let (fast, fast_rx) = bounded(FAST_MAX);
+            let (stop_tx, stop) = bounded(1);
+            let (back, back_rx) = bounded(BACK_MAX);
+            let sh = Arc::new(Shared::new());
+            let w = Worker {
+                rx,
+                fast: fast_rx,
+                stop,
+                sh: sh.clone(),
+                mount,
+                before: None,
+                tree: Arc::new(RwLock::new(t)),
+                back,
+            };
+            let feeds = Feeds {
+                sh,
+                normal,
+                fast,
+                _stop: stop_tx,
+                _back: back_rx,
+            };
+            (w, feeds)
+        }
+
+        fn worker(t: GTree) -> (Worker, Feeds) {
+            worker_at(t, PathBuf::new())
+        }
+
+        fn gather(w: &Worker, batch: &mut Vec<Synth>, path: &mut String) -> Option<Synth> {
+            w.gather(batch, path, || w.rx.try_recv().ok(), |_| true)
+                .map(|q| q.1)
+        }
+
+        // runs the worker's choice of next batch and says which queue it came from
+        fn turn(w: &Worker, turns: &mut Turns) -> (bool, Vec<Synth>) {
+            let mut batch = Vec::new();
+            assert!(w.next_batch(turns, &mut batch, &mut String::new()));
+            let first = turns.streak > 0;
+            (first, batch)
+        }
+
+        #[test]
+        fn a_root_create_no_queued_event_names_goes_ahead_of_the_backlog() {
+            let mut t = GTree::new();
+            let d = live(&mut t, ROOT, "d", true);
+            pending(&mut t, d, "x", false);
+            pending(&mut t, ROOT, "late", false);
+            let (inj, rx, fast) = wired(t);
+            assert!(inj.offer(create(d, "x", false)));
+            assert!(inj.offer(create(ROOT, "late", false)));
+            assert_eq!(drained(&rx), [create(d, "x", false)]);
+            assert_eq!(drained(&fast), [create(ROOT, "late", false)]);
+        }
+
+        #[test]
+        fn a_root_name_an_earlier_event_still_names_keeps_its_place() {
+            let mut t = GTree::new();
+            let old = live(&mut t, ROOT, "n", false);
+            let (inj, rx, fast) = wired(t);
+            // a modify queued for the old file keeps its delete in order, and the new file's create behind both
+            assert!(inj.offer(Synth::Modify { node: old }));
+            assert!(inj.offer(delete(ROOT, "n", false)));
+            assert!(inj.offer(create(ROOT, "n", false)));
+            assert_eq!(
+                drained(&rx),
+                [
+                    Synth::Modify { node: old },
+                    delete(ROOT, "n", false),
+                    create(ROOT, "n", false)
+                ]
+            );
+            assert!(drained(&fast).is_empty());
+            // once the worker has run them the name is free again
+            for s in [delete(ROOT, "n", false), create(ROOT, "n", false)] {
+                inj.sh.release(&s);
+            }
+            assert!(inj.offer(create(ROOT, "n", false)));
+            assert_eq!(drained(&fast), [create(ROOT, "n", false)]);
+        }
+
+        #[test]
+        fn a_delete_that_goes_first_still_precedes_a_create_of_the_same_name() {
+            let mut t = GTree::new();
+            live(&mut t, ROOT, "n", false);
+            let (inj, rx, fast) = wired(t);
+            assert!(inj.offer(delete(ROOT, "n", false)));
+            assert!(inj.offer(create(ROOT, "n", false)));
+            assert_eq!(drained(&fast), [delete(ROOT, "n", false)]);
+            assert_eq!(drained(&rx), [create(ROOT, "n", false)]);
+        }
+
+        #[test]
+        fn a_move_into_the_root_waits_for_events_naming_either_end() {
+            let mut t = GTree::new();
+            let src = live(&mut t, ROOT, "src", true);
+            live(&mut t, src, "ready", false);
+            pending(&mut t, src, "fresh", false);
+            let made = pending(&mut t, ROOT, "made", true);
+            pending(&mut t, made, "inner", false);
+            let (inj, rx, fast) = wired(t);
+            assert!(inj.offer(mv(src, "ready", ROOT, "ready")));
+            assert_eq!(drained(&fast), [mv(src, "ready", ROOT, "ready")]);
+            // its source is still to be created
+            assert!(inj.offer(create(src, "fresh", false)));
+            assert!(inj.offer(mv(src, "fresh", ROOT, "fresh")));
+            // its target is named by a queued delete
+            assert!(inj.offer(delete(ROOT, "busy", false)));
+            assert!(inj.offer(mv(src, "other", ROOT, "busy")));
+            // its source directory is not in the kernel yet
+            assert!(inj.offer(mv(made, "inner", ROOT, "inner")));
+            assert!(drained(&fast).is_empty());
+            assert_eq!(
+                drained(&rx),
+                [
+                    create(src, "fresh", false),
+                    mv(src, "fresh", ROOT, "fresh"),
+                    delete(ROOT, "busy", false),
+                    mv(src, "other", ROOT, "busy"),
+                    mv(made, "inner", ROOT, "inner"),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_root_directory_delete_stays_behind_its_children() {
+            let mut t = GTree::new();
+            let d = live(&mut t, ROOT, "d", true);
+            live(&mut t, d, "x", false);
+            let (inj, rx, fast) = wired(t);
+            assert!(inj.offer(delete(d, "x", false)));
+            assert!(inj.offer(delete(ROOT, "d", true)));
+            assert!(drained(&fast).is_empty());
+            assert_eq!(
+                drained(&rx),
+                [delete(d, "x", false), delete(ROOT, "d", true)]
+            );
         }
 
         fn scratch() -> (PathBuf, u64) {
@@ -1018,6 +1508,281 @@ mod tests {
             assert!(!inj.recognises(0, &act));
             let _g = inj.sh.window.arm(&[act]);
             assert!(!inj.recognises(0, &act));
+        }
+
+        fn create(parent: NodeId, name: &str, dir: bool) -> Synth {
+            Synth::Create {
+                parent,
+                name: Name::new(name).unwrap(),
+                dir,
+            }
+        }
+
+        fn pending(t: &mut GTree, parent: NodeId, name: &str, dir: bool) -> NodeId {
+            let meta = if dir {
+                dir_meta(0o755)
+            } else {
+                Meta {
+                    kind: Kind::File,
+                    ..dir_meta(0o644)
+                }
+            };
+            t.insert(
+                parent,
+                Name::new(name).unwrap(),
+                meta,
+                GDomain::Synced,
+                Vis::PendingCreate,
+            )
+        }
+
+        #[test]
+        fn queued_creates_the_kernel_can_take_together_form_one_batch() {
+            let mut t = GTree::new();
+            let seen = t.insert(
+                ROOT,
+                Name::new("seen").unwrap(),
+                dir_meta(0o755),
+                GDomain::Synced,
+                Vis::Live,
+            );
+            let new_dir = pending(&mut t, ROOT, "new", true);
+            for (p, n) in [(seen, "a"), (seen, "b"), (ROOT, "c"), (new_dir, "x")] {
+                pending(&mut t, p, n, false);
+            }
+            let (w, feeds) = worker(t);
+            for s in [
+                create(seen, "b", false),
+                create(ROOT, "c", false),
+                create(ROOT, "new", true),
+                create(new_dir, "x", false),
+                create(seen, "a", false),
+            ] {
+                feeds.normal(s);
+            }
+            let mut path = String::new();
+            let mut batch = vec![create(seen, "a", false)];
+            // a child of a directory still to be created waits for it
+            let carry = gather(&w, &mut batch, &mut path);
+            assert_eq!(
+                batch,
+                [
+                    create(seen, "a", false),
+                    create(seen, "b", false),
+                    create(ROOT, "c", false),
+                    create(ROOT, "new", true),
+                ]
+            );
+            assert_eq!(carry, Some(create(new_dir, "x", false)));
+            let mut batch = vec![create(new_dir, "x", false)];
+            assert_eq!(gather(&w, &mut batch, &mut path), None);
+            assert_eq!(batch.len(), 1);
+            // the same name twice is never injected side by side
+            let mut batch = vec![create(seen, "a", false)];
+            assert_eq!(
+                gather(&w, &mut batch, &mut path),
+                Some(create(seen, "a", false))
+            );
+            assert_eq!(batch.len(), 1);
+            w.tree.write().unwrap().get_mut(new_dir).unwrap().vis = Vis::Live;
+            feeds.normal(create(ROOT, "c", false));
+            let mut batch = vec![create(new_dir, "x", false)];
+            assert_eq!(gather(&w, &mut batch, &mut path), None);
+            assert_eq!(
+                batch,
+                [create(new_dir, "x", false), create(ROOT, "c", false)]
+            );
+            feeds.normal(Synth::Modify { node: seen });
+            let mut batch = vec![create(seen, "b", false)];
+            assert_eq!(
+                gather(&w, &mut batch, &mut path),
+                Some(Synth::Modify { node: seen })
+            );
+            assert_eq!(batch.len(), 1);
+        }
+
+        #[test]
+        fn priority_creates_are_batched_until_one_that_cannot_join() {
+            let mut t = GTree::new();
+            live(&mut t, ROOT, "old", false);
+            let (w, feeds) = worker(t);
+            for i in 0..3 {
+                feeds.fast(create(ROOT, &format!("a{i}"), false));
+            }
+            feeds.fast(delete(ROOT, "old", false));
+            feeds.fast(create(ROOT, "b", false));
+            let mut turns = Turns::default();
+            let names =
+                |n: &[&str]| -> Vec<Synth> { n.iter().map(|n| create(ROOT, n, false)).collect() };
+            assert_eq!(turn(&w, &mut turns), (true, names(&["a0", "a1", "a2"])));
+            assert_eq!(
+                turn(&w, &mut turns),
+                (true, vec![delete(ROOT, "old", false)])
+            );
+            assert_eq!(turn(&w, &mut turns), (true, names(&["b"])));
+        }
+
+        #[test]
+        fn a_stream_of_priority_batches_still_serves_an_older_queued_event() {
+            let mut t = GTree::new();
+            let seen = live(&mut t, ROOT, "seen", false);
+            let (w, feeds) = worker(t);
+            feeds.normal(Synth::Modify { node: seen });
+            for i in 0..(FAST_STREAK + 2) * BATCH_MAX {
+                feeds.fast(create(ROOT, &format!("r{i}"), false));
+            }
+            let mut turns = Turns::default();
+            for _ in 0..FAST_STREAK {
+                let (first, batch) = turn(&w, &mut turns);
+                assert!(first);
+                assert_eq!(batch.len(), BATCH_MAX);
+            }
+            assert_eq!(
+                turn(&w, &mut turns),
+                (false, vec![Synth::Modify { node: seen }])
+            );
+            assert!(turn(&w, &mut turns).0);
+        }
+
+        #[test]
+        fn a_queued_event_offered_after_a_waiting_priority_one_never_overtakes_it() {
+            let mut t = GTree::new();
+            let seen = live(&mut t, ROOT, "seen", true);
+            let (w, feeds) = worker(t);
+            feeds.normal(create(seen, "a", false));
+            feeds.fast(create(ROOT, "p", false));
+            feeds.normal(create(seen, "b", false));
+            let mut turns = Turns {
+                streak: FAST_STREAK,
+                ..Turns::default()
+            };
+            // the older queued create is served, but the one offered after the priority create waits for it
+            assert_eq!(
+                turn(&w, &mut turns),
+                (false, vec![create(seen, "a", false)])
+            );
+            assert_eq!(turn(&w, &mut turns), (true, vec![create(ROOT, "p", false)]));
+            assert_eq!(
+                turn(&w, &mut turns),
+                (false, vec![create(seen, "b", false)])
+            );
+        }
+
+        #[test]
+        fn a_queued_head_read_after_an_empty_priority_check_waits_for_an_older_priority_event() {
+            let mut t = GTree::new();
+            let sub = pending(&mut t, ROOT, "sub", true);
+            pending(&mut t, sub, "inner", false);
+            let (w, feeds) = worker(t);
+            // the worker found no priority event, then the directory went to priority and its child was read as the head
+            feeds.fast(create(ROOT, "sub", true));
+            let mut turns = Turns {
+                normal: Some(feeds.stamp(create(sub, "inner", false))),
+                ..Turns::default()
+            };
+            let mut batch = Vec::new();
+            assert!(w.take_turn(&mut turns, &mut batch, &mut String::new()));
+            assert_eq!(batch, [create(ROOT, "sub", true)]);
+            assert!(lock(&w.sh.fast_seqs).is_empty());
+            assert_eq!(
+                turns.normal.as_ref().map(|q| &q.1),
+                Some(&create(sub, "inner", false))
+            );
+        }
+
+        #[test]
+        fn a_parallel_batch_arms_every_lane_in_the_window_at_once() {
+            let (base, _) = scratch();
+            let dir = base.join(format!("proj-inject-lanes-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut t = GTree::new();
+            let mut all = Vec::new();
+            for i in 0..LANES {
+                let name = format!("p{i}");
+                let made = std::process::Command::new("mkfifo")
+                    .arg(dir.join(&name))
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+                all.push(Synth::Modify {
+                    node: live(&mut t, ROOT, &name, false),
+                });
+            }
+            let (w, _feeds) = worker_at(t, dir.clone());
+            let root = open_root(&dir).unwrap();
+            // each lane's open for writing blocks on its fifo until a reader comes, with its operation armed
+            let peak = thread::scope(|sc| {
+                let run = sc.spawn(|| w.inject_parallel(&root, &all));
+                let end = Instant::now() + Duration::from_secs(10);
+                let mut peak = 0;
+                while peak < LANES && Instant::now() < end {
+                    peak = peak.max(w.sh.window.armed.load(Ordering::Acquire));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let readers: Vec<OwnedFd> = (0..LANES)
+                    .filter_map(|i| {
+                        rustix::fs::open(
+                            dir.join(format!("p{i}")),
+                            OFlags::RDONLY | OFlags::NONBLOCK,
+                            Mode::empty(),
+                        )
+                        .ok()
+                    })
+                    .collect();
+                run.join().unwrap();
+                drop(readers);
+                peak
+            });
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(peak, LANES);
+            assert_eq!(w.sh.window.armed.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn a_burst_of_creates_is_replayed_in_full_with_children_after_their_directory() {
+            let (base, dev) = scratch();
+            let dir = base.join(format!("proj-inject-burst-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(dir.join("seen")).unwrap();
+            let mut t = GTree::new();
+            let seen = live(&mut t, ROOT, "seen", true);
+            let sub = pending(&mut t, ROOT, "sub", true);
+            let inner = pending(&mut t, sub, "inner", false);
+            let mut files: Vec<NodeId> = (0..64)
+                .map(|i| pending(&mut t, ROOT, &format!("f{i:02}"), false))
+                .collect();
+            files.extend((0..64).map(|i| pending(&mut t, seen, &format!("g{i:02}"), false)));
+            let tree = Arc::new(RwLock::new(t));
+            let (inj, thread, _back) =
+                Injector::start_probed(&dir, tree.clone(), Some(dev ^ 1), Box::new(|_| Ident::Pid))
+                    .unwrap();
+            assert!(inj.offer(create(ROOT, "sub", true)));
+            assert!(inj.offer(create(sub, "inner", false)));
+            for i in 0..64 {
+                assert!(inj.offer(create(ROOT, &format!("f{i:02}"), false)));
+                assert!(inj.offer(create(seen, &format!("g{i:02}"), false)));
+            }
+            let live = |id| {
+                tree.read()
+                    .unwrap()
+                    .get(id)
+                    .is_some_and(|n| n.vis == Vis::Live)
+            };
+            let end = Instant::now() + Duration::from_secs(10);
+            while !(live(inner) && files.iter().all(|&f| live(f))) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread.stop();
+            let made = dir.join("sub").join("inner").is_file()
+                && (0..64).all(|i| dir.join(format!("f{i:02}")).is_file())
+                && (0..64).all(|i| dir.join("seen").join(format!("g{i:02}")).is_file());
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(live(inner) && files.iter().all(|&f| live(f)));
+            assert!(
+                made,
+                "every create reached the directory, the child after its parent"
+            );
+            assert_eq!(inj.skipped(), 0);
         }
     }
 }

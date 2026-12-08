@@ -64,6 +64,12 @@ pub fn put(buf: &mut Buffer, x: u16, y: u16, s: &str, right: u16, style: Style) 
     buf.set_stringn(x, y, s, usize::from(right - x), style).0
 }
 
+// like `put`, but a string that does not fit before `right` ends in an ellipsis instead of being cut
+pub fn put_fit(buf: &mut Buffer, x: u16, y: u16, s: &str, right: u16, style: Style) -> u16 {
+    let room = usize::from(right.min(buf.area.right()).saturating_sub(x));
+    put(buf, x, y, &ellipsize(s, room), right, style)
+}
+
 pub fn put_right(buf: &mut Buffer, area: Rect, y: u16, s: &str, style: Style) -> u16 {
     let w = (str_width(s) as u16).min(area.width);
     let x = area.right() - w;
@@ -660,6 +666,18 @@ mod tests {
         assert_eq!(str_width(&mid_trunc("日本語日本語日本語", 7)), 7);
         assert_eq!(mid_trunc("abc", 0), "");
         assert_eq!(mid_trunc("abcdef", 1), "…");
+    }
+
+    #[test]
+    fn put_fit_ends_a_long_string_in_an_ellipsis_and_leaves_a_short_one_whole() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 2));
+        let end = put_fit(&mut buf, 2, 0, "projects and sharing", 12, Style::new());
+        assert_eq!(row(&buf, 0).trim_end(), "  projects …");
+        assert_eq!(end, 12);
+        let end = put_fit(&mut buf, 2, 1, "short", 12, Style::new());
+        assert_eq!(row(&buf, 1).trim_end(), "  short");
+        assert_eq!(end, 7);
+        assert_eq!(put_fit(&mut buf, 12, 1, "x", 12, Style::new()), 12);
     }
 
     #[test]

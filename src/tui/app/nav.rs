@@ -82,6 +82,19 @@ impl ListNav {
         self.glide_window(now, motion);
     }
 
+    // after the room for rows changed (a resize): the window stays inside the list and keeps the selection in view
+    pub fn refit(&mut self, len: usize, h: usize, now: Instant, motion: Motion) {
+        if h == 0 {
+            return;
+        }
+        let before = self.top;
+        self.top = self.top.min(len.saturating_sub(h));
+        self.fit(h);
+        if self.top != before {
+            self.glide_window(now, motion);
+        }
+    }
+
     // after the rows changed: stay on the row with the remembered key, else keep the index in range
     pub fn restore(&mut self, keys: &[String], h: usize, now: Instant, motion: Motion) {
         let at = self
@@ -190,6 +203,25 @@ mod tests {
         let mut off = ListNav::new(t);
         off.set(39, 40, 10, t, Motion::Off);
         assert_eq!(off.top_at(t), 30, "no motion lands at once");
+    }
+
+    #[test]
+    fn a_resize_keeps_the_selection_in_view_and_the_window_inside_the_list() {
+        let t = Instant::now();
+        let mut n = ListNav::new(t);
+        n.set(15, 20, 16, t, Motion::Off);
+        assert_eq!((n.sel, n.top), (15, 0));
+        n.refit(20, 6, t, Motion::Off);
+        assert_eq!(
+            (n.sel, n.top),
+            (15, 10),
+            "a shorter window follows the selection"
+        );
+        n.refit(20, 30, t, Motion::Off);
+        assert_eq!(n.top, 0, "a taller one shows the list from its start");
+        n.refit(20, 0, t, Motion::Off);
+        assert_eq!(n.top, 0, "no room leaves the window alone");
+        assert_eq!(n.top_at(t), 0);
     }
 
     #[test]

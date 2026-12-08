@@ -121,9 +121,98 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # signs and notarizes Proj.app; the signing secrets live in the macos-signing environment so required reviewers
+  # and a tag-only deployment rule can gate them. this workflow has no pull_request or pull_request_target trigger.
+  # set the repository variable MACOS_APP_RUNNER to the label of a self-hosted runner (for example the maintainer's
+  # Mac) when no hosted image has the macOS 27 SDK; keep that runner out of any runner group a fork can reach.
+  macos-app:
+    name: build Proj.app (macos)
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ vars.MACOS_APP_RUNNER || 'xcode-27' }}
+    timeout-minutes: 60
+    environment: macos-signing
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: select the newest xcode and require the macOS 27 sdk
+        shell: bash
+        run: |
+          set -euo pipefail
+          newest="$(find /Applications -maxdepth 1 -name 'Xcode*.app' -print 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$newest" ]; then
+            echo "DEVELOPER_DIR=$newest/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR="$newest/Contents/Developer"
+          fi
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "xcode: $(xcode-select -p) (macOS sdk $sdk)"
+          if [ "${sdk%%.*}" -lt 27 ]; then
+            echo "::error::the active Xcode ships the macOS $sdk SDK but Proj.app needs the macOS 27 SDK; use a runner image with Xcode for macOS 27 or set the MACOS_APP_RUNNER variable to a runner that has it"
+            exit 1
+          fi
+      - name: install xcodegen
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/xcodegen-2.46.0"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 \
+            -o "$dir/xcodegen.zip" \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.46.0/xcodegen.zip
+          echo "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806  $dir/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$dir/xcodegen.zip" -d "$dir"
+          echo "$dir/xcodegen/bin" >> "$GITHUB_PATH"
+          "$dir/xcodegen/bin/xcodegen" --version
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: cli
+          pattern: proj-*-apple-darwin
+          merge-multiple: true
+      - name: unpack the macos cli builds
+        shell: bash
+        working-directory: cli
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            shasum -a 256 -c "proj-$target.tar.gz.sha256"
+            mkdir "$target"
+            tar -xzf "proj-$target.tar.gz" -C "$target"
+          done
+      - name: build, sign and notarize
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          PROJ_FSKIT_PROVISIONING_PROFILE_B64: ${{ secrets.PROJ_FSKIT_PROVISIONING_PROFILE_B64 }}
+        run: |
+          scripts/macos-app.sh --release \
+            --cli-arm64 cli/aarch64-apple-darwin/proj \
+            --cli-x86_64 cli/x86_64-apple-darwin/proj
+      - if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/Proj-macos.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proj-macos-app
+          path: |
+            dist/Proj-macos.zip
+            dist/Proj-macos.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: publish release
-    needs: build
+    needs: [build, macos-app]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -138,7 +227,7 @@ jobs:
         working-directory: dist
         run: |
           sha256sum -c ./*.sha256
-          sha256sum proj-*.tar.gz > SHA256SUMS
+          sha256sum proj-*.tar.gz Proj-macos.zip > SHA256SUMS
           cat SHA256SUMS
       - name: create release
         env:

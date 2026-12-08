@@ -685,7 +685,7 @@ fn join_cloud(dirs: &Dirs, spec: &str, mount: Option<&Path>) -> Result<Started, 
         return Err("proj join mounts with FUSE and runs on Linux or macOS only".into());
     }
     #[cfg(target_os = "macos")]
-    crate::sys::macos::fuse3::probe()
+    crate::sys::macos::fskit::probe()
         .map_err(|e| with_help(e.to_string(), mount_help(dirs, mount)))?;
     let central = settings::load_default().map(|(s, _)| s).unwrap_or_default();
     let name = config::machine_name(None)?;

@@ -3,80 +3,243 @@ use crate::{
     settings::Motion,
     tui::{
         anim::{self, SPIN, SPINNER},
-        ds::{LogoSize, appear, logo, logo_size},
+        ds::{appear, mark_only, mark_size, wordmark},
         theme::Theme,
         view::{fmt_bytes, fmt_count},
         widgets::{Fill, bar, card, ellipsize, put, str_width, sweep},
     },
 };
-use ratatui::{Frame, buffer::Buffer, layout::Rect, style::Style};
+use ratatui::{
+    Frame,
+    buffer::Buffer,
+    layout::Rect,
+    style::{Modifier, Style},
+};
 use std::time::{Duration, Instant};
 
 // the splash never outlives this, whatever is still loading
-pub const SPLASH_MAX: Duration = Duration::from_millis(600);
-// a target that is ready sooner than this never shows the splash
-pub const SPLASH_AFTER: Duration = Duration::from_millis(150);
-const SHINE: Duration = Duration::from_millis(520);
+pub const SPLASH_MAX: Duration = Duration::from_millis(2500);
+// the wordmark decodes over this, then the shine takes over
+const DECODE: Duration = Duration::from_millis(700);
+const MARK_FADE: Duration = Duration::from_millis(500);
+const PERIOD: Duration = Duration::from_millis(1800);
+const SCRAMBLE_STEP_MS: u128 = 60;
+// how far ahead of its reveal a cell starts to flicker, and the shine band's half width, as shares of the art
+const LEAD: f32 = 0.3;
+const BAND: f32 = 0.18;
+const ASCII_SPIN: [&str; 4] = ["|", "/", "-", "\\"];
+
+// how long the splash plays at least
+pub const fn intro(motion: Motion) -> Duration {
+    match motion {
+        Motion::Full => Duration::from_millis(900),
+        Motion::Reduced => Duration::from_millis(300),
+        Motion::Off => Duration::ZERO,
+    }
+}
 
 pub struct Splash {
     pub start: Instant,
     pub version: &'static str,
     pub hint: Option<String>,
+    pub status: Option<String>,
+    pub motion: Motion,
+    // picks which look of the wordmark this launch shows
+    pub seed: u64,
 }
 
 impl Splash {
-    pub fn new(start: Instant, hint: Option<String>) -> Self {
+    pub fn new(start: Instant, hint: Option<String>, motion: Motion, seed: u64) -> Self {
         Self {
             start,
             version: env!("CARGO_PKG_VERSION"),
             hint,
+            status: None,
+            motion,
+            seed,
         }
     }
 
-    pub fn over(&self, now: Instant) -> bool {
-        now >= self.start + SPLASH_MAX
+    pub fn intro_over(&self, now: Instant) -> bool {
+        now >= self.start + intro(self.motion)
     }
 
-    // frames while the shine sweeps, then nothing
+    // frames while the art moves, then only the spinner; none at all without motion
     pub fn deadline(&self, now: Instant, focused: bool) -> Option<Instant> {
-        (focused && now < self.start + SHINE).then_some(now + anim::FRAME)
+        if !focused {
+            return None;
+        }
+        match self.motion {
+            Motion::Off => None,
+            Motion::Full => Some(now + anim::FRAME),
+            Motion::Reduced if !self.intro_over(now) => Some(now + anim::FRAME),
+            Motion::Reduced => Some(anim::next_spin(self.start, now, SPIN)),
+        }
     }
 
-    // the large logo fades in over the first half second, the version and any update hint centred under it
-    pub fn draw(&self, buf: &mut Buffer, area: Rect, t: &Theme, now: Instant) {
-        let r = area.right();
-        let ver = format!("proj {}", self.version);
-        let (lw, lh) = logo_size(LogoSize::Large, t.ascii);
-        let lines = 2 + u16::from(self.hint.is_some());
-        let fits = area.width >= lw + 4 && area.height >= lh + 1 + lines;
-        let hint_line = self.hint.as_ref().map(|h| format!("update available: {h}"));
-        if !fits {
-            let y = area.y + area.height / 2;
-            let x = area.x + area.width.saturating_sub(str_width(&ver) as u16) / 2;
-            put(
-                buf,
-                x,
-                y,
-                &ellipsize(&ver, usize::from(area.width)),
-                r,
-                t.bold,
-            );
-            return;
-        }
-        let total = lh + 1 + lines;
-        let y0 = area.y + area.height.saturating_sub(total) / 2;
-        let x0 = area.x + (area.width - lw) / 2;
-        logo(buf, x0, y0, r, LogoSize::Large, t);
-        let p = anim::ease_out(anim::progress(self.start, now, SHINE));
-        appear(buf, Rect::new(x0, y0, lw, lh), p, Motion::Reduced, t);
-        let centre = |buf: &mut Buffer, y: u16, s: &str, st: Style| {
-            let s = ellipsize(s, usize::from(area.width));
-            let x = area.x + area.width.saturating_sub(str_width(&s) as u16) / 2;
-            put(buf, x, y, &s, r, st);
+    fn fade(&self, now: Instant) -> f32 {
+        let dur = match self.motion {
+            Motion::Full => MARK_FADE,
+            Motion::Reduced => intro(Motion::Reduced),
+            Motion::Off => return 1.0,
         };
-        centre(buf, y0 + lh + 1, &ver, t.dim);
-        if let Some(h) = hint_line {
-            centre(buf, y0 + lh + 2, &h, t.warn);
+        anim::ease_out(anim::progress(self.start, now, dur))
+    }
+
+    fn spinner(&self, ascii: bool, now: Instant) -> &'static str {
+        let i = match self.motion {
+            Motion::Off => 0,
+            _ => anim::spin_index(self.start, now, SPIN),
+        };
+        if ascii {
+            ASCII_SPIN[i % ASCII_SPIN.len()]
+        } else {
+            SPINNER[i]
+        }
+    }
+
+    // the mark beside the tiered wordmark, the pair centred with the version, update hint and status under it
+    pub fn draw(&self, buf: &mut Buffer, area: Rect, t: &Theme, now: Instant) {
+        let hint = u16::from(self.hint.is_some());
+        let Some(art) = wordmark::pick(
+            area.width,
+            area.height.saturating_sub(hint),
+            t.ascii,
+            self.seed,
+        ) else {
+            let y = area.y + area.height / 2;
+            centre(buf, area, y, &format!("proj {}", self.version), t.bold);
+            return;
+        };
+        let right = area.right();
+        let (bw, bh) = art.band(t.ascii);
+        let (ww, wh) = art.size();
+        let size = wordmark::mark(art.tier);
+        let (mw, mh) = mark_size(size, t.ascii);
+        let x0 = area.x + (area.width - bw) / 2;
+        let y0 = area.y + (area.height - (bh + 1 + 2 + hint)) / 2;
+        let p = self.fade(now);
+
+        let my = y0 + (bh - mh) / 2;
+        mark_only(buf, x0, my, right, size, t);
+        appear(buf, Rect::new(x0, my, mw, mh), p, self.motion, t);
+
+        let ly = y0 + bh + 1;
+        self.lines(buf, area, ly, t, now);
+        appear(
+            buf,
+            Rect::new(area.x, ly, area.width, 2 + hint),
+            p,
+            self.motion,
+            t,
+        );
+
+        let look = Look {
+            t,
+            motion: self.motion,
+            elapsed: now.saturating_duration_since(self.start),
+            w: ww,
+            h: wh,
+            glyphs: art.glyphs(),
+        };
+        let wx = x0 + mw + wordmark::gap(art.tier);
+        wordmark::draw(buf, wx, y0 + (bh - wh) / 2, right, art, |x, y, c| {
+            look.cell(x, y, c)
+        });
+    }
+
+    fn lines(&self, buf: &mut Buffer, area: Rect, y: u16, t: &Theme, now: Instant) {
+        centre(buf, area, y, &format!("proj {}", self.version), t.dim);
+        let mut y = y + 1;
+        if let Some(h) = &self.hint {
+            centre(buf, area, y, &format!("update available: {h}"), t.warn);
+            y += 1;
+        }
+        let spin = self.spinner(t.ascii, now);
+        let what = self.status.as_deref().unwrap_or("starting");
+        let x = centre(buf, area, y, &format!("{spin} {what}"), t.dim);
+        put(buf, x, y, spin, area.right(), t.accent);
+    }
+}
+
+// draws `s` centred on the row, clipped to the area, and returns its first column
+pub(super) fn centre(buf: &mut Buffer, area: Rect, y: u16, s: &str, st: Style) -> u16 {
+    let s = ellipsize(s, usize::from(area.width));
+    let x = area.x + area.width.saturating_sub(str_width(&s) as u16) / 2;
+    put(buf, x, y, &s, area.right(), st);
+    x
+}
+
+// what the wordmark looks like at one instant: a pure function of time, so nothing is stored between frames
+struct Look<'a> {
+    t: &'a Theme,
+    motion: Motion,
+    elapsed: Duration,
+    w: u16,
+    h: u16,
+    glyphs: Vec<char>,
+}
+
+fn hash(x: u16, y: u16, salt: u32) -> u32 {
+    let mut h = u32::from(x).wrapping_mul(0x9E37_79B1)
+        ^ u32::from(y).wrapping_mul(0x85EB_CA6B)
+        ^ salt.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^ (h >> 12)
+}
+
+impl Look<'_> {
+    // where the cell lies on the diagonal from the top left to the bottom right, 0 to 1
+    fn diag(&self, x: u16, y: u16) -> f32 {
+        let span = u32::from(self.w.saturating_sub(1)) + 2 * u32::from(self.h.saturating_sub(1));
+        (u32::from(x) + 2 * u32::from(y)) as f32 / span.max(1) as f32
+    }
+
+    // the share of the decode at which this cell shows its real glyph
+    fn reveal(&self, x: u16, y: u16) -> f32 {
+        let jitter = (hash(x, y, 0) % 1000) as f32 / 1000.0;
+        self.diag(x, y) * 0.85 + jitter * 0.15
+    }
+
+    fn scramble(&self, x: u16, y: u16, fallback: char) -> char {
+        let tick = (self.elapsed.as_millis() / SCRAMBLE_STEP_MS) as u32;
+        let i = hash(x, y, tick + 1) as usize % self.glyphs.len().max(1);
+        self.glyphs.get(i).copied().unwrap_or(fallback)
+    }
+
+    fn cell(&self, x: u16, y: u16, ch: char) -> Option<(char, Style)> {
+        if self.motion == Motion::Full && self.elapsed < DECODE {
+            let p = self.elapsed.as_secs_f32() / DECODE.as_secs_f32();
+            let at = self.reveal(x, y);
+            if p < at {
+                return (p >= at - LEAD).then(|| (self.scramble(x, y, ch), self.t.dim));
+            }
+        }
+        Some((ch, self.style(self.diag(x, y))))
+    }
+
+    // a soft band sweeping down the diagonal once the decode is done
+    fn shine(&self, d: f32) -> f32 {
+        if self.motion != Motion::Full || self.elapsed < DECODE {
+            return 0.0;
+        }
+        let period = PERIOD.as_secs_f32();
+        let phase = ((self.elapsed - DECODE).as_secs_f32() % period) / period;
+        let pos = phase * (1.0 + 2.0 * BAND) - BAND;
+        anim::smooth(1.0 - (d - pos).abs() / BAND)
+    }
+
+    fn style(&self, d: f32) -> Style {
+        let k = self.shine(d);
+        if self.t.mono() {
+            return if k > 0.5 { self.t.bold } else { self.t.text };
+        }
+        let st = self.t.grad(d * 0.5 + k * 0.5);
+        if k > 0.5 {
+            st.add_modifier(Modifier::BOLD)
+        } else {
+            st
         }
     }
 }
@@ -87,6 +250,30 @@ pub enum StepState {
     Active,
     Todo,
     Failed,
+}
+
+// the glyph and style of a step in every step list; `spin` is what an active step shows
+pub fn step_mark(st: StepState, spin: &'static str, t: &Theme) -> (&'static str, Style) {
+    match st {
+        StepState::Done => (if t.ascii { "+" } else { "✓" }, t.ok),
+        StepState::Active => (spin, t.accent),
+        StepState::Todo => (if t.ascii { "o" } else { "○" }, t.faint),
+        StepState::Failed => (if t.ascii { "x" } else { "✗" }, t.err),
+    }
+}
+
+// the spinner frame for `now`: braille, or a plain ascii turn; still on the first frame when `turning` is off
+pub fn spin_glyph(ascii: bool, turning: bool, epoch: Instant, now: Instant) -> &'static str {
+    let i = if turning {
+        anim::spin_index(epoch, now, SPIN)
+    } else {
+        0
+    };
+    if ascii {
+        ASCII_SPIN[i % ASCII_SPIN.len()]
+    } else {
+        SPINNER[i]
+    }
 }
 
 pub struct LoadCard {
@@ -148,12 +335,7 @@ impl LoadCard {
         let spin = SPINNER[anim::spin_index(self.started, now, SPIN)];
         let mut x = inner.x;
         for (i, (name, st)) in self.steps.iter().enumerate() {
-            let (glyph, style) = match st {
-                StepState::Done => ("✓", t.ok),
-                StepState::Active => (spin, t.accent),
-                StepState::Todo => ("○", t.faint),
-                StepState::Failed => ("✗", t.err),
-            };
+            let (glyph, style) = step_mark(*st, spin, t);
             if i > 0 {
                 x += 3;
             }
@@ -226,18 +408,30 @@ mod tests {
             .collect()
     }
 
+    fn paint(s: &Splash, w: u16, h: u16, t: &Theme, now: Instant) -> Vec<String> {
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+        s.draw(&mut buf, Rect::new(0, 0, w, h), t, now);
+        rows(&buf)
+    }
+
+    // every row of the art sits in a screen row, one under the other, with the same cells between
+    fn has_art(screen: &[String], art: &[&str]) -> bool {
+        let Some(first) = screen.iter().position(|r| r.contains(art[0])) else {
+            return false;
+        };
+        art.iter()
+            .enumerate()
+            .all(|(i, row)| screen.get(first + i).is_some_and(|r| r.contains(row)))
+    }
+
     #[test]
-    fn the_splash_shows_the_wordmark_version_and_update_hint_and_ends_by_itself() {
+    fn the_splash_shows_the_mark_wordmark_version_hint_and_status_once_decoded() {
         let t0 = Instant::now();
-        let s = Splash::new(t0, Some("0.9.0 (proj update)".into()));
-        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
-        s.draw(
-            &mut buf,
-            Rect::new(0, 0, 80, 24),
-            &Theme::new(Depth::Mono),
-            t0 + Duration::from_millis(200),
-        );
-        let text = rows(&buf).join("\n");
+        let mut s = Splash::new(t0, Some("0.9.0 (proj update)".into()), Motion::Full, 0);
+        let t = Theme::new(Depth::Mono);
+        let at = t0 + intro(Motion::Full);
+        let screen = paint(&s, 120, 40, &t, at);
+        let text = screen.join("\n");
         assert!(
             text.contains(&format!("proj {}", env!("CARGO_PKG_VERSION"))),
             "{text}"
@@ -246,30 +440,171 @@ mod tests {
             text.contains("update available: 0.9.0 (proj update)"),
             "{text}"
         );
-        assert!(text.contains('█') || text.contains('▀'), "big letters");
-        assert!(!s.over(t0 + Duration::from_millis(599)));
-        assert!(s.over(t0 + SPLASH_MAX));
+        assert!(text.contains("starting"), "{text}");
+        assert!(has_art(
+            &screen,
+            wordmark::Art::new(wordmark::Tier::Xl, false, 0).rows
+        ));
+        assert!(text.contains('█') && text.contains('┌'), "the mark: {text}");
+        s.status = Some("loading overview".into());
+        let text = paint(&s, 120, 40, &t, at).join("\n");
+        assert!(text.contains("loading overview"), "{text}");
+        assert!(!text.contains("starting"));
     }
 
     #[test]
-    fn the_splash_asks_for_frames_only_while_the_shine_runs_and_focused() {
+    fn each_launch_seed_shows_its_own_orientation_of_the_large_art() {
         let t0 = Instant::now();
-        let s = Splash::new(t0, None);
-        assert!(s.deadline(t0, true).is_some());
-        assert!(s.deadline(t0, false).is_none());
-        assert!(s.deadline(t0 + SHINE, true).is_none());
+        let t = Theme::new(Depth::True);
+        let looks = wordmark::variants(wordmark::Tier::Xl, false);
+        for (seed, art) in looks.iter().enumerate() {
+            let s = Splash::new(t0, None, Motion::Off, seed as u64);
+            let screen = paint(&s, 120, 40, &t, t0);
+            assert!(has_art(&screen, art), "seed {seed}");
+            for other in looks.iter().filter(|o| *o != art) {
+                assert!(!has_art(&screen, other), "seed {seed} drew another look");
+            }
+        }
+    }
+
+    #[test]
+    fn the_wordmark_decodes_from_scrambled_glyphs_into_the_exact_art() {
+        let t0 = Instant::now();
+        let s = Splash::new(t0, None, Motion::Full, 0);
+        let t = Theme::new(Depth::True);
+        let art = wordmark::Art::new(wordmark::Tier::Xl, false, 0).rows;
+        let early = paint(&s, 120, 40, &t, t0 + Duration::from_millis(200));
+        assert!(!has_art(&early, art), "mid-decode is not the art yet");
+        assert!(
+            early.iter().any(|r| r.contains(['/', '\\', ':', '_', '|'])),
+            "scrambled glyphs are already showing: {early:?}"
+        );
+        let done = paint(&s, 120, 40, &t, t0 + DECODE);
+        assert!(has_art(&done, art), "{done:?}");
+        let later = paint(&s, 120, 40, &t, t0 + DECODE + Duration::from_millis(777));
+        assert!(has_art(&later, art), "the shine never changes a glyph");
+    }
+
+    #[test]
+    fn motion_off_draws_the_final_frame_at_once_and_reduced_never_scrambles() {
+        let t0 = Instant::now();
+        let t = Theme::new(Depth::True);
+        let art = wordmark::Art::new(wordmark::Tier::Xl, false, 0).rows;
+        for motion in [Motion::Off, Motion::Reduced] {
+            let s = Splash::new(t0, None, motion, 0);
+            assert!(has_art(&paint(&s, 120, 40, &t, t0), art), "{motion:?}");
+        }
+        assert_eq!(intro(Motion::Off), Duration::ZERO);
+        assert!(intro(Motion::Reduced) < intro(Motion::Full));
+    }
+
+    #[test]
+    fn the_ascii_splash_draws_only_ascii_down_to_the_plain_word() {
+        let t0 = Instant::now();
+        let t = Theme::new(Depth::True).with_ascii(true);
+        let s = Splash::new(t0, None, Motion::Full, 0);
+        for (w, h) in [(120, 40), (60, 16), (30, 9), (12, 7)] {
+            for ms in [0, 300, 900, 1500] {
+                let screen = paint(&s, w, h, &t, t0 + Duration::from_millis(ms));
+                assert!(
+                    screen.iter().all(|r| r.is_ascii()),
+                    "{w}x{h} at {ms} ms: {screen:?}"
+                );
+            }
+        }
+        let small = paint(&s, 30, 9, &t, t0 + intro(Motion::Full)).join("\n");
+        assert!(small.contains("proj"), "{small}");
+    }
+
+    #[test]
+    fn the_splash_asks_for_frames_only_while_something_moves_and_focused() {
+        let t0 = Instant::now();
+        let full = Splash::new(t0, None, Motion::Full, 0);
+        assert_eq!(full.deadline(t0, true), Some(t0 + anim::FRAME));
+        assert!(full.deadline(t0, false).is_none());
+        let shine = t0 + DECODE + Duration::from_millis(100);
+        assert!(
+            full.deadline(shine, true).is_some(),
+            "the shine keeps moving"
+        );
+        let off = Splash::new(t0, None, Motion::Off, 0);
+        assert!(off.deadline(t0, true).is_none());
+        let reduced = Splash::new(t0, None, Motion::Reduced, 0);
+        assert_eq!(reduced.deadline(t0, true), Some(t0 + anim::FRAME));
+        let after = t0 + intro(Motion::Reduced);
+        assert_eq!(
+            reduced.deadline(after, true),
+            Some(anim::next_spin(t0, after, SPIN)),
+            "only the spinner turns"
+        );
+        assert!(reduced.deadline(after, false).is_none());
+    }
+
+    #[test]
+    fn the_intro_ends_on_its_own_clock_and_the_splash_has_a_hard_cap() {
+        let t0 = Instant::now();
+        let s = Splash::new(t0, None, Motion::Full, 0);
+        assert!(!s.intro_over(t0 + Duration::from_millis(899)));
+        assert!(s.intro_over(t0 + Duration::from_millis(900)));
+        assert!(Splash::new(t0, None, Motion::Off, 0).intro_over(t0));
+        assert!(SPLASH_MAX > intro(Motion::Full));
+    }
+
+    #[test]
+    fn the_shine_sweeps_after_the_decode_and_only_with_full_motion() {
+        let t = Theme::new(Depth::True);
+        let look = |motion, ms| Look {
+            t: &t,
+            motion,
+            elapsed: Duration::from_millis(ms),
+            w: 55,
+            h: 11,
+            glyphs: Vec::new(),
+        };
+        let lit = |l: &Look| {
+            (0..=20)
+                .map(|i| l.shine(i as f32 / 20.0))
+                .collect::<Vec<_>>()
+        };
+        assert!(lit(&look(Motion::Full, 100)).iter().all(|k| *k == 0.0));
+        let mid = lit(&look(Motion::Full, 700 + 900));
+        assert!(
+            mid.iter().any(|k| *k > 0.5) && mid.contains(&0.0),
+            "{mid:?}"
+        );
+        let a = lit(&look(Motion::Full, 700 + 300));
+        let b = lit(&look(Motion::Full, 700 + 1100));
+        assert_ne!(a, b, "the band moves");
+        assert!(lit(&look(Motion::Reduced, 2000)).iter().all(|k| *k == 0.0));
+        assert!(lit(&look(Motion::Off, 2000)).iter().all(|k| *k == 0.0));
     }
 
     #[test]
     fn a_tiny_terminal_gets_a_one_line_splash() {
-        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 5));
-        Splash::new(Instant::now(), None).draw(
-            &mut buf,
-            Rect::new(0, 0, 20, 5),
-            &Theme::new(Depth::Mono),
-            Instant::now(),
-        );
-        assert!(rows(&buf).iter().any(|r| r.contains("proj ")));
+        let t0 = Instant::now();
+        let s = Splash::new(t0, None, Motion::Full, 0);
+        let screen = paint(&s, 20, 5, &Theme::new(Depth::Mono), t0);
+        assert!(screen.iter().any(|r| r.contains("proj ")));
+    }
+
+    #[test]
+    fn a_smaller_terminal_gets_a_smaller_wordmark_that_still_fits() {
+        let t0 = Instant::now();
+        let s = Splash::new(t0, Some("2.0.0".into()), Motion::Off, 0);
+        let t = Theme::new(Depth::Mono);
+        for (w, h, tier) in [
+            (120, 40, wordmark::Tier::Xl),
+            (60, 15, wordmark::Tier::L),
+            (30, 9, wordmark::Tier::M),
+            (14, 8, wordmark::Tier::S),
+        ] {
+            let screen = paint(&s, w, h, &t, t0);
+            assert!(
+                has_art(&screen, wordmark::Art::new(tier, false, 0).rows),
+                "{w}x{h} {tier:?}: {screen:?}"
+            );
+            assert!(screen.iter().any(|r| r.contains("update")), "{w}x{h}");
+        }
     }
 
     fn card_text(c: &LoadCard, w: u16, h: u16, now: Instant) -> Vec<String> {

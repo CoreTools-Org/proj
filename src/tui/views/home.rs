@@ -22,7 +22,9 @@ use crate::{
         ds::{self, LogoSize, logo, logo_size},
         theme::Theme,
         view::{clean, fmt_bytes},
-        widgets::{Col, Fill, KvRow, TableView, Txt, bar, card, ellipsize, put, str_width, table},
+        widgets::{
+            Col, Fill, KvRow, TableView, Txt, bar, card, ellipsize, put, put_fit, str_width, table,
+        },
     },
 };
 use ratatui::{
@@ -41,6 +43,9 @@ use std::{
 };
 
 const STALE_S: u64 = 60;
+// the `2 shows it, s there stops it` keys after the session line, and the least of its sentence kept beside them
+const SESSION_KEYS_W: usize = 31;
+const SESSION_TEXT_MIN: usize = 12;
 const MODES: [(&str, &str); 3] = [
     ("cloud", "stored on proj cloud, synced to every machine"),
     (
@@ -731,7 +736,7 @@ impl HomeView {
         let buf = f.buffer_mut();
         let r = inner.right();
         let label = |buf: &mut Buffer, s: &str| {
-            put(buf, inner.x, inner.y, s, r, t.dim);
+            put_fit(buf, inner.x, inner.y, s, r, t.dim);
         };
         match fl.step {
             Step::Folder | Step::Name => {
@@ -777,7 +782,7 @@ impl HomeView {
                     );
                 }
                 if !fl.signed_in {
-                    put(
+                    put_fit(
                         buf,
                         inner.x,
                         inner.y + 5,
@@ -790,7 +795,7 @@ impl HomeView {
             Step::Push if fl.mode == 1 => {
                 label(buf, "Host the folder now");
                 let on = if fl.host_now { "[x]" } else { "[ ]" };
-                put(
+                put_fit(
                     buf,
                     inner.x,
                     inner.y + 1,
@@ -798,7 +803,7 @@ impl HomeView {
                     r,
                     t.text,
                 );
-                put(
+                put_fit(
                     buf,
                     inner.x,
                     inner.y + 2,
@@ -810,7 +815,7 @@ impl HomeView {
             Step::Push => {
                 label(buf, "Upload the folder now");
                 let on = if fl.push { "[x]" } else { "[ ]" };
-                put(
+                put_fit(
                     buf,
                     inner.x,
                     inner.y + 1,
@@ -818,7 +823,7 @@ impl HomeView {
                     r,
                     t.text,
                 );
-                put(
+                put_fit(
                     buf,
                     inner.x,
                     inner.y + 2,
@@ -870,7 +875,7 @@ impl HomeView {
                 match fl.progress {
                     Some((done, tot, bytes)) if tot > 0 => {
                         bar(buf, track, done as f64 / tot as f64, t, &Fill::Gradient);
-                        put(
+                        put_fit(
                             buf,
                             inner.x,
                             inner.y + 3,
@@ -903,7 +908,7 @@ impl HomeView {
             Step::Folder => "enter next   esc cancel",
             _ => "enter next   esc back",
         };
-        put(
+        put_fit(
             buf,
             inner.x,
             inner.bottom().saturating_sub(1),
@@ -939,16 +944,23 @@ impl HomeView {
             clean(&o.label(), 40),
             st.detail(ui.wall_ms)
         );
-        let x = put(buf, x + 1, area.y, &text, right, t.text);
-        let x = put(buf, x + 3, area.y, "2", right, t.key);
-        put(
-            buf,
-            x + 1,
-            area.y,
-            "shows it, s there stops it",
-            right,
-            t.dim,
-        );
+        let room = usize::from(right.saturating_sub(x + 1));
+        // the keys go when the sentence would be cut for them
+        let keys =
+            room >= SESSION_KEYS_W + SESSION_TEXT_MIN || str_width(&text) + SESSION_KEYS_W <= room;
+        let text_room = if keys { room - SESSION_KEYS_W } else { room };
+        let x = put_fit(buf, x + 1, area.y, &text, x + 1 + text_room as u16, t.text);
+        if keys {
+            let x = put(buf, x + 3, area.y, "2", right, t.key);
+            put(
+                buf,
+                x + 1,
+                area.y,
+                "shows it, s there stops it",
+                right,
+                t.dim,
+            );
+        }
         Rect::new(area.x, area.y + 2, area.width, area.height - 2)
     }
 }
@@ -1926,6 +1938,27 @@ mod tests {
         assert!(v.flow.is_none());
         assert!(
             matches!(fx.list.pop(), Some(Effect::OpenProject(p)) if p.id.is_none() && p.name == want)
+        );
+    }
+
+    #[test]
+    fn the_new_project_card_ends_a_line_that_does_not_fit_in_an_ellipsis() {
+        let e = env();
+        let u = ui(&e, Rect::new(0, 0, 40, 14));
+        let mut v = HomeView::new(e.epoch);
+        let mut fx = Fx::new(1);
+        v.update(
+            &Msg::Data(Data::Cloud(1, CloudResp::NotSignedIn)),
+            &u,
+            &mut fx,
+        );
+        v.update(&key(KeyCode::Char('n')), &u, &mut fx);
+        v.flow.as_mut().unwrap().step = Step::Mode;
+        let s = screen(&mut v, &u, 40, 14);
+        assert!(
+            s.lines()
+                .any(|l| l.contains("sign in (l on the") && l.contains('…')),
+            "{s}"
         );
     }
 

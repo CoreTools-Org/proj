@@ -43,6 +43,16 @@ impl Route {
         }
     }
 
+    // the tab label when the full one does not fit
+    pub fn short(self) -> &'static str {
+        match self {
+            Route::Overview => "Over",
+            Route::Builds => "Build",
+            Route::Account => "Acct",
+            other => other.label(),
+        }
+    }
+
     pub fn digit(self) -> char {
         char::from_digit(self.index() as u32 + 1, 10).unwrap_or('1')
     }
@@ -79,6 +89,56 @@ impl Scope {
 
     pub fn name(&self) -> Option<&str> {
         self.project.as_ref().map(|p| p.name.as_str())
+    }
+}
+
+// a route as the console shows it: Overview is the dashboard (Home) outside a project and the project's own page inside one.
+// the view behind it, its tab label, its breadcrumb and its help section all come from here
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Overview,
+    Sync,
+    Git,
+    Builds,
+    Account,
+    Help,
+}
+
+impl Page {
+    pub fn of(route: Route, scope: &Scope) -> Page {
+        match route {
+            Route::Overview if scope.project.is_none() => Page::Home,
+            Route::Overview => Page::Overview,
+            Route::Sync => Page::Sync,
+            Route::Git => Page::Git,
+            Route::Builds => Page::Builds,
+            Route::Account => Page::Account,
+            Route::Help => Page::Help,
+        }
+    }
+
+    pub fn route(self) -> Route {
+        match self {
+            Page::Home | Page::Overview => Route::Overview,
+            Page::Sync => Route::Sync,
+            Page::Git => Route::Git,
+            Page::Builds => Route::Builds,
+            Page::Account => Route::Account,
+            Page::Help => Route::Help,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::Home => "Home",
+            other => other.route().label(),
+        }
+    }
+
+    // the tab labels in tab order for a scope
+    pub fn tab_labels(scope: &Scope) -> [&'static str; 6] {
+        Route::ALL.map(|r| Page::of(r, scope).label())
     }
 }
 
@@ -156,6 +216,35 @@ mod tests {
         assert_eq!(r.go(Route::Help), Some((Route::Git, Route::Help)));
         assert_eq!(Router::direction(Route::Git, Route::Help), Dir::Left);
         assert_eq!(Router::direction(Route::Help, Route::Sync), Dir::Right);
+    }
+
+    #[test]
+    fn overview_is_home_outside_a_project_and_every_page_names_itself_once() {
+        let outside = Scope::default();
+        let inside = Scope {
+            project: Some(ProjectRef {
+                id: None,
+                name: "site".into(),
+                root: None,
+                mode: None,
+            }),
+        };
+        assert_eq!(Page::of(Route::Overview, &outside), Page::Home);
+        assert_eq!(Page::of(Route::Overview, &inside), Page::Overview);
+        assert_eq!(
+            Page::tab_labels(&outside),
+            ["Home", "Sync", "Git", "Builds", "Account", "Help"]
+        );
+        assert_eq!(
+            Page::tab_labels(&inside),
+            ["Overview", "Sync", "Git", "Builds", "Account", "Help"]
+        );
+        for r in Route::ALL {
+            assert_eq!(Page::of(r, &inside).route(), r);
+            assert_eq!(Page::of(r, &outside).route(), r);
+        }
+        assert_eq!(Route::Overview.short(), "Over");
+        assert_eq!(Route::Git.short(), "Git");
     }
 
     #[test]

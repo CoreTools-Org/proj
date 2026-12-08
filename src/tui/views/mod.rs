@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub mod account;
 pub mod boot;
 pub mod builds;
+pub mod closing;
 pub mod common;
 pub mod dashboard;
 pub mod git;

@@ -15,6 +15,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # cargo-fuzz defaults to the target it was built for, and the prebuilt one is static musl, which the sanitizer rejects
+  FUZZ_TARGET: x86_64-unknown-linux-gnu
 
 jobs:
   fuzz:
@@ -34,7 +36,7 @@ jobs:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
           restore-keys: fuzz-corpus-
-      - run: cargo +nightly fuzz build
+      - run: cargo +nightly fuzz build --target "$FUZZ_TARGET"
       - name: run every target for 120 s
         shell: bash
         run: |
@@ -42,7 +44,7 @@ jobs:
           failed=""
           for t in $(cargo +nightly fuzz list); do
             echo "::group::$t"
-            cargo +nightly fuzz run "$t" -- -max_total_time=120 || failed="$failed $t"
+            cargo +nightly fuzz run --target "$FUZZ_TARGET" "$t" -- -max_total_time=120 || failed="$failed $t"
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then

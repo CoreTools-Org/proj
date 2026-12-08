@@ -114,6 +114,7 @@ mod tests {
             level,
             detail: detail.into(),
             fix: fix.map(Into::into),
+            run: None,
         }
     }
 

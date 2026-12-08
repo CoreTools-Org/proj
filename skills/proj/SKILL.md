@@ -5,7 +5,7 @@ description: Use when a task involves the `proj` command line tool or a project 
 
 # proj
 
-proj keeps a project directory in sync between machines. A host (macOS or Linux) serves the project; a guest (Linux, or macOS with macFUSE 5.5 or later) mounts it with FUSE and sees the files at once. The host directory is the source of truth. Guests read and write synced files through the mount; `.git` is read-only on a LAN guest, and files that `.gitignore` excludes stay on the machine that has them.
+proj keeps a project directory in sync between machines. A host (macOS or Linux) serves the project; a guest (Linux, or macOS with proj's FSKit module or macFUSE 5.5 or later) mounts it with FUSE and sees the files at once. The host directory is the source of truth. Guests read and write synced files through the mount; `.git` is read-only on a LAN guest, and files that `.gitignore` excludes stay on the machine that has them.
 
 proj Cloud adds hosted projects, relay hosting, sharing by email and a remote build cache. Every cloud feature needs `proj login` and a paid plan. Free LAN `host` and `join` never contact the cloud.
 
@@ -105,10 +105,10 @@ The central config file is `~/.config/proj/config.toml` (`$XDG_CONFIG_HOME/proj/
 proj config path | list | get KEY | set KEY VALUE | unset KEY | edit
 ```
 
-Keys: `server`, `cache.ram`, `cache.ram_max`, `cache.size`, `mount.macos_backend` (auto, fskit, kext), `mount.allow_other`, `network.all_interfaces`, `ui.motion` (full, reduced, off), `ui.theme` (auto, dark, light), `updates.check`, `build_cache.enabled`, `build_cache.tools`. `proj config list` shows each effective value and whether it comes from env, `.proj`, config or the default. Invalid values exit with code 2 and name the file and the key; unknown keys only warn.
+Keys: `server`, `cache.ram`, `cache.ram_max`, `cache.size`, `mount.macos_backend` (auto, native, fskit), `mount.allow_other`, `network.all_interfaces`, `ui.motion` (full, reduced, off), `ui.theme` (auto, dark, light), `updates.check`, `build_cache.enabled`, `build_cache.tools`. `proj config list` shows each effective value and whether it comes from env, `.proj`, config or the default. Invalid values exit with code 2 and name the file and the key; unknown keys only warn.
 
 ## Diagnosing problems
 
-Run `proj doctor` (add `--mount PATH` for a mount point, `--json` for scripts). Each check is pass, info, warn or fail with a suggested fix; any fail exits 3. It also reports the config file and its parse errors, the cloud URL in effect, the macOS backend in effect and whether this skill is installed. Typical fixes: install `fuse3` on Linux, install macFUSE 5.5 or later on macOS and enable its FSKit extension, free disk space for the cache, correct clock skew.
+Run `proj doctor` (add `--mount PATH` for a mount point, `--json` for scripts). Each check is pass, info, warn or fail with a suggested fix; any fail exits 3. It also reports the config file and its parse errors, the cloud URL in effect, the macOS backend in effect and whether this skill is installed. Typical fixes: install `fuse3` on Linux, on macOS enable proj's own FSKit module (Proj.app, macOS 27 or later) or install macFUSE 5.5 or later, free disk space for the cache, correct clock skew.
 
 `proj skills install` installs this skill for Claude Code (`~/.claude/skills/proj`) and Codex or other agents (`~/.agents/skills/proj`); `proj skills path` prints the locations.

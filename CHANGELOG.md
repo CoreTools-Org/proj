@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+* Proj.app, a native macOS app, ships with each release as `Proj-macos.zip` (universal, Developer ID signed, notarized;
+  macOS 27 or later) with the command line tool inside at `Contents/Helpers/proj`. On macOS 27 and later `install.sh`
+  installs it to `~/Applications/Proj.app` and links `proj` to the bundled tool (`PROJ_NO_APP=1` installs the bare
+  binary), and `proj update` run from the app replaces the whole app with the same checks plus the signature. The app
+  drives updates through `proj update --json`. A bare binary keeps updating itself, and `proj update --check` mentions
+  the app.
+* `proj update --json` prints one object: `{"current", "latest", "available", "target", "path"}` with `--check` (exit
+  code 10 still means an update is available) and `{"updated", "from", "to", "target", "path"}` otherwise.
+* A native FSKit backend for `proj join` on macOS: `mount.macos_backend = "native"` selects it, and `auto` uses
+  it alone whenever `Proj.app` is installed, never loading macFUSE then; macFUSE is optional.
+* On a macOS guest, a burst of host creates is replayed in parallel, so a 3000-file burst lists in full in about 1.1 s
+  instead of 3.7 s, and a new file in the project's top directory shows in about 0.05 s even during such a burst.
+* The first `proj join` right after installing or updating Proj.app waits for macOS to register the file system module
+  instead of failing with "File system named proj not found".
+* Kernel extension support is removed: macOS mounts only through FSKit, either proj's own module or macFUSE's FSKit
+  backend (libfuse is always asked for `backend=fskit`). `mount.macos_backend` takes `auto`, `native` or `fskit`; a
+  config that still says `kext` is read as `auto` with a one-time warning, and `proj doctor` no longer has a kernel
+  extension check.
+* An animated start-up screen, a closing screen that shows cleanup while a session shuts down, and fixes to the console
+  layout and pages.
+* Each launch opens on a randomly chosen look of the wordmark for the terminal's size: four orientations of the large
+  3D art, and several styles for the smaller sizes; the closing screen uses the same launch's look.
+
 ## 0.2.1
 
 * Repositories with submodules work in cloud projects. The git guard accepts `submodule.active` and the

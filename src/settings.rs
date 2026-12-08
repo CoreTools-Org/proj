@@ -39,7 +39,7 @@ const TEMPLATE: &str = "\
 # size = \"8G\"
 
 # [mount]
-# macos_backend = \"auto\"    # auto, fskit or kext
+# macos_backend = \"auto\"    # auto, native or fskit
 # allow_other = false
 
 # [network]
@@ -85,16 +85,16 @@ impl Source {
 pub enum MacBackend {
     #[default]
     Auto,
+    Native,
     FsKit,
-    Kext,
 }
 
 impl MacBackend {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "auto" => Some(Self::Auto),
+            "native" => Some(Self::Native),
             "fskit" => Some(Self::FsKit),
-            "kext" => Some(Self::Kext),
             _ => None,
         }
     }
@@ -102,8 +102,8 @@ impl MacBackend {
     pub fn word(self) -> &'static str {
         match self {
             Self::Auto => "auto",
+            Self::Native => "native",
             Self::FsKit => "fskit",
-            Self::Kext => "kext",
         }
     }
 }
@@ -168,7 +168,13 @@ pub struct Spec {
     pub help: &'static str,
 }
 
-const BACKENDS: &[&str] = &["auto", "fskit", "kext"];
+const BACKENDS: &[&str] = &["auto", "native", "fskit"];
+const BACKEND_KEY: &str = "mount.macos_backend";
+
+// a config written before kernel extension support was removed
+fn is_retired_backend(v: &Value) -> bool {
+    matches!(v, Value::String(s) if s.trim().eq_ignore_ascii_case("kext"))
+}
 const MOTIONS: &[&str] = &["full", "reduced", "off"];
 const THEMES: &[&str] = &["auto", "dark", "light"];
 
@@ -198,10 +204,10 @@ pub const SPECS: &[Spec] = &[
         help: "blob cache limit of `proj join`",
     },
     Spec {
-        key: "mount.macos_backend",
+        key: BACKEND_KEY,
         kind: Kind::Choice(BACKENDS),
         default: "auto",
-        help: "macFUSE backend: auto tries FSKit, then the kernel extension",
+        help: "macOS mount backend: auto uses proj's own module, or macFUSE's FSKit where it is not installed",
     },
     Spec {
         key: "mount.allow_other",
@@ -365,6 +371,7 @@ fn brief(e: &toml::de::Error) -> String {
 pub struct Settings {
     table: Table,
     unknown: Vec<String>,
+    retired_backend: bool,
 }
 
 pub struct Row {
@@ -380,6 +387,7 @@ impl Settings {
             toml::from_str(text).map_err(|e| format!("{}: {}", origin.display(), brief(&e)))?;
         let bad = |key: &str, m: &str| format!("{}: key '{key}': {m}", origin.display());
         let mut unknown = Vec::new();
+        let mut retired_backend = false;
         let tops: Vec<String> = table.keys().cloned().collect();
         for k in tops {
             if let Some(sp) = spec(&k) {
@@ -398,7 +406,11 @@ impl Settings {
                         unknown.push(dotted);
                         continue;
                     };
-                    if let Some(v) = sec.get(&n).cloned() {
+                    if let Some(mut v) = sec.get(&n).cloned() {
+                        if dotted == BACKEND_KEY && is_retired_backend(&v) {
+                            v = Value::String(MacBackend::Auto.word().to_owned());
+                            retired_backend = true;
+                        }
                         let nv = sp.kind.check(&v).map_err(|m| bad(&dotted, &m))?;
                         sec.insert(n, nv);
                     }
@@ -407,7 +419,11 @@ impl Settings {
                 unknown.push(k);
             }
         }
-        Ok(Self { table, unknown })
+        Ok(Self {
+            table,
+            unknown,
+            retired_backend,
+        })
     }
 
     // a missing file is empty settings
@@ -431,10 +447,18 @@ impl Settings {
     }
 
     pub fn warnings(&self, origin: &Path) -> Vec<String> {
-        self.unknown
+        let mut out: Vec<String> = self
+            .unknown
             .iter()
             .map(|k| format!("{}: unknown key '{k}' ignored", origin.display()))
-            .collect()
+            .collect();
+        if self.retired_backend {
+            out.push(format!(
+                "{}: {BACKEND_KEY} = \"kext\": kernel extension support was removed, using \"auto\"",
+                origin.display()
+            ));
+        }
+        out
     }
 
     pub fn is_empty(&self) -> bool {
@@ -534,7 +558,7 @@ impl Settings {
     }
 
     pub fn macos_backend(&self) -> MacBackend {
-        self.text_of("mount.macos_backend")
+        self.text_of(BACKEND_KEY)
             .and_then(MacBackend::parse)
             .unwrap_or_default()
     }
@@ -750,7 +774,7 @@ mod tests {
     fn a_full_file_parses_into_typed_values() {
         let s = parse(
             "server = \"http://localhost:3000/\"\n[cache]\nram = true\nram_max = \"4G\"\nsize = \"8G\"\n\
-             [mount]\nmacos_backend = \"KEXT\"\nallow_other = true\n[network]\nall_interfaces = true\n\
+             [mount]\nmacos_backend = \"FSKit\"\nallow_other = true\n[network]\nall_interfaces = true\n\
              [ui]\nmotion = \"reduced\"\ntheme = \"dark\"\n[updates]\ncheck = true\n\
              [build_cache]\nenabled = false\ntools = [\"go\", \"nx\", \"go\"]\n",
         )
@@ -759,13 +783,55 @@ mod tests {
         assert_eq!(s.cache_ram(), Some(true));
         assert_eq!(s.cache_ram_max(), Some(4 << 30));
         assert_eq!(s.cache_size(), Some(8 << 30));
-        assert_eq!(s.macos_backend(), MacBackend::Kext);
+        assert_eq!(s.macos_backend(), MacBackend::FsKit);
         assert!(s.allow_other() && s.all_interfaces() && s.updates_check());
         assert_eq!((s.motion(), s.theme()), (Motion::Reduced, Theme::Dark));
         let d = s.build_defaults();
         assert_eq!(d.enabled, Some(false));
         assert_eq!(d.tools, Some(vec![Tool::Go, Tool::Nx]));
         assert!(s.warnings(Path::new("/c")).is_empty());
+    }
+
+    #[test]
+    fn every_macos_backend_word_parses_and_round_trips() {
+        for (word, b) in [
+            ("auto", MacBackend::Auto),
+            ("native", MacBackend::Native),
+            ("fskit", MacBackend::FsKit),
+        ] {
+            assert_eq!(MacBackend::parse(word), Some(b));
+            assert_eq!(b.word(), word);
+            let s = parse(&format!("[mount]\nmacos_backend = \"{word}\"")).unwrap();
+            assert_eq!(s.macos_backend(), b);
+        }
+        assert_eq!(MacBackend::parse("macfuse"), None);
+        assert_eq!(MacBackend::parse("kext"), None);
+    }
+
+    #[test]
+    fn a_legacy_kext_backend_means_auto_and_warns_once_per_file() {
+        for word in ["kext", "KEXT", " Kext "] {
+            let s = parse(&format!("[mount]\nmacos_backend = \"{word}\"")).unwrap();
+            assert_eq!(s.macos_backend(), MacBackend::Auto);
+            assert_eq!(s.get(BACKEND_KEY).as_deref(), Some("auto"));
+            let w = s.warnings(Path::new("/c/config.toml"));
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(w[0].contains("/c/config.toml") && w[0].contains("kernel extension"));
+            assert!(w[0].contains("removed") && w[0].contains("auto"));
+        }
+        assert!(
+            parse("[mount]\nmacos_backend = \"fskit\"")
+                .unwrap()
+                .warnings(Path::new("/c"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn kext_is_not_accepted_when_setting_the_backend() {
+        let mut s = Settings::default();
+        let e = s.set(BACKEND_KEY, "kext").unwrap_err();
+        assert!(e.contains("auto, native, fskit"), "{e}");
     }
 
     #[test]

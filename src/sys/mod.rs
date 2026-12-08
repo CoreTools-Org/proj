@@ -27,6 +27,7 @@ pub use signal::signals;
 pub mod macos {
     pub mod dir;
     pub mod fsevents;
+    pub mod fskit;
     pub mod fuse3;
 }
 

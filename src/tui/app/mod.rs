@@ -1,6 +1,7 @@
 // `App` is a plain state machine (messages in, drawing and `Cmd`s out); `run` owns the terminal and threads
 pub mod attach;
 pub mod chrome;
+pub mod closing;
 pub mod cloud;
 pub mod folder;
 pub mod input;
@@ -15,11 +16,12 @@ pub mod settings;
 use self::{
     attach::{AttachReq, AttachResp, AttachWorker, LocalIndex, Recent},
     chrome::{HeaderData, HeaderStatus, ModalOut, Modals, TabBar, Toasts},
+    closing::{Advance, Closing, ENDED_BADLY, Plan, Report, Step},
     cloud::{CloudReq, CloudResp, CloudWorker},
     motion::Motion,
     msg::{Data, Effect, Fx, HitId, HitMap, Modal, Msg, Toast, Ui},
     reader::Reader,
-    route::{ProjectRef, Route, Router, Scope, StartFn, StartReq, Started},
+    route::{Page, ProjectRef, Route, Router, Scope, StartFn, StartReq, Started},
     session::{LanHost, Owner, Sessions},
     settings::Settings,
 };
@@ -30,10 +32,12 @@ use crate::{
         forge::{ForgeReq, ForgeResp, ForgeWorker},
     },
     links,
+    proto::hs::Role,
     run::{RunEvent, RunManager, RunReq},
     settings as central,
     tui::{
         Ends, Restore, UiBus, UiCmd, UiSnapshot, anim, bell, compose, dither,
+        ds::wordmark,
         feed::{Entry, FeedSlot},
         focus_on, forced, frame_gap, mouse_follow, on_signal, paste_on, prompt_appeared,
         theme::Theme,
@@ -41,9 +45,9 @@ use crate::{
         views::{
             View,
             account::AccountView,
-            boot::{SPLASH_AFTER, SPLASH_MAX, Splash},
+            boot::{SPLASH_MAX, Splash, intro},
             builds::BuildsView,
-            common,
+            closing as closing_screen, common,
             git::GitView,
             help::HelpView,
             home::HomeView,
@@ -170,6 +174,8 @@ pub enum Cmd {
     Remember(Recent),
     AttachIndex,
     Bell,
+    // the background steps of the closing phase; each reports as `Data::Closing`
+    Maintain,
     // leave now
     Exit,
     // leave now, with the error a forced stop carries
@@ -184,6 +190,8 @@ pub struct AppCfg {
     pub session: bool,
     pub splash: bool,
     pub update_hint: Option<String>,
+    // the proj directories exist, so quitting can prune the build cache and clear stale files
+    pub maintenance: bool,
 }
 
 struct Views {
@@ -258,39 +266,30 @@ pub fn detect_root(cwd: &Path) -> Option<PathBuf> {
     p.is_dir().then_some(p)
 }
 
-fn pick(v: &mut Views, r: Route, home: bool) -> &mut dyn View {
-    match r {
-        Route::Overview if home => &mut v.home,
-        Route::Overview => &mut v.overview,
-        Route::Sync => &mut v.sync,
-        Route::Git => &mut v.git,
-        Route::Builds => &mut v.builds,
-        Route::Account => &mut v.account,
-        Route::Help => &mut v.help,
+impl Views {
+    // the view behind a page: adding a page is one variant of `Page` and one arm in each of these
+    fn get(&mut self, page: Page) -> &mut dyn View {
+        match page {
+            Page::Home => &mut self.home,
+            Page::Overview => &mut self.overview,
+            Page::Sync => &mut self.sync,
+            Page::Git => &mut self.git,
+            Page::Builds => &mut self.builds,
+            Page::Account => &mut self.account,
+            Page::Help => &mut self.help,
+        }
     }
-}
 
-fn pick_ref(v: &Views, r: Route, home: bool) -> &dyn View {
-    match r {
-        Route::Overview if home => &v.home,
-        Route::Overview => &v.overview,
-        Route::Sync => &v.sync,
-        Route::Git => &v.git,
-        Route::Builds => &v.builds,
-        Route::Account => &v.account,
-        Route::Help => &v.help,
-    }
-}
-
-fn section_of(r: Route, home: bool) -> &'static str {
-    match r {
-        Route::Overview if home => "Home",
-        Route::Overview => "Overview",
-        Route::Sync => "Sync",
-        Route::Git => "Git",
-        Route::Builds => "Builds",
-        Route::Account => "Account",
-        Route::Help => "Help",
+    fn get_ref(&self, page: Page) -> &dyn View {
+        match page {
+            Page::Home => &self.home,
+            Page::Overview => &self.overview,
+            Page::Sync => &self.sync,
+            Page::Git => &self.git,
+            Page::Builds => &self.builds,
+            Page::Account => &self.account,
+            Page::Help => &self.help,
+        }
     }
 }
 
@@ -312,6 +311,11 @@ pub struct App {
     generation: u64,
     owners: VecDeque<(u64, Route)>,
     boot: Option<Boot>,
+    // which look of the wordmark this launch's splash and closing screen show
+    art_seed: u64,
+    // set from the moment the console starts to leave until it does
+    closing: Option<Closing>,
+    maintenance: bool,
     focused: bool,
     size: Rect,
     content: Rect,
@@ -335,7 +339,6 @@ pub struct App {
     epoch: Instant,
     wall_ms: u64,
     cmds: Vec<Cmd>,
-    exit_after: bool,
     logged_in: Option<bool>,
 }
 
@@ -353,9 +356,10 @@ impl App {
             help: HelpView::new(now),
         };
         views.sync.vs.theme = theme;
+        let art_seed = wordmark::launch_seed();
         let boot = (cfg.splash && !cfg.session).then(|| Boot {
             start: now,
-            splash: Splash::new(now, cfg.update_hint),
+            splash: Splash::new(now, cfg.update_hint, cfg.settings.motion, art_seed),
             ready: false,
             skipped: false,
             shown: false,
@@ -377,6 +381,9 @@ impl App {
             generation: 0,
             owners: VecDeque::new(),
             boot,
+            art_seed,
+            closing: None,
+            maintenance: cfg.maintenance,
             focused: true,
             size: Rect::default(),
             content: Rect::default(),
@@ -397,7 +404,6 @@ impl App {
             epoch: now,
             wall_ms: crate::tui::now_ms(),
             cmds: Vec::new(),
-            exit_after: false,
             logged_in: None,
         }
     }
@@ -416,6 +422,7 @@ impl App {
                     Cmd::Git(..) | Cmd::Forge(..) | Cmd::Cloud(..) | Cmd::Run(_)
                 )
             });
+            b.splash.status = (!b.ready).then(|| format!("loading {}", r.label().to_lowercase()));
         }
     }
 
@@ -468,8 +475,9 @@ impl App {
         &self.sess
     }
 
-    fn home(&self) -> bool {
-        self.router.scope.project.is_none()
+    // the page the console is on, which tells Home from a project's Overview
+    fn page(&self) -> Page {
+        Page::of(self.router.route, &self.router.scope)
     }
 
     // ---- messages to views ----
@@ -484,7 +492,7 @@ impl App {
         self.generation += 1;
         let generation = self.generation;
         let mut fx = Fx::new(generation);
-        let home = self.router.scope.project.is_none();
+        let page = Page::of(route, &self.router.scope);
         let Self {
             views,
             settings,
@@ -512,7 +520,7 @@ impl App {
             runs,
             area: *content,
         };
-        let r = f(pick(views, route, home), &ui, &mut fx);
+        let r = f(views.get(page), &ui, &mut fx);
         (r, fx.list, generation)
     }
 
@@ -556,12 +564,15 @@ impl App {
                 }
                 Effect::Run(r) => self.cmds.push(Cmd::Run(r)),
                 Effect::Ui(c) => {
-                    if matches!(c, UiCmd::Quit) {
+                    let quit = matches!(c, UiCmd::Quit);
+                    if quit {
                         self.sess.stop();
                         self.views.sync.set_quitting();
-                        self.exit_after = !self.launch_session;
                     }
                     self.cmds.push(Cmd::Ui(c));
+                    if quit {
+                        self.begin_closing(now);
+                    }
                 }
                 Effect::StopSession => self.stop_session(now),
                 Effect::OpenDiff(entry) => self.cmds.push(Cmd::OpenDiff(entry)),
@@ -598,7 +609,7 @@ impl App {
                 Effect::CloseModal => self.modals.close(),
                 Effect::Bell => self.cmds.push(Cmd::Bell),
                 Effect::Quit => self.quit_request(now),
-                Effect::Exit => self.cmds.push(Cmd::Exit),
+                Effect::Exit => self.begin_closing(now),
                 Effect::OpenUrl(u) => self.cmds.push(Cmd::OpenUrl(u)),
                 Effect::Clipboard(t) => {
                     self.toasts.push(
@@ -698,7 +709,7 @@ impl App {
             v.push(crate::tui::view::clean(n, 60));
         }
         if self.router.route != Route::Overview {
-            v.push(self.router.route.label().to_owned());
+            v.push(self.page().label().to_owned());
         }
         v
     }
@@ -724,13 +735,17 @@ impl App {
         }
     }
 
-    fn quit_request(&mut self, _now: Instant) {
+    fn quit_request(&mut self, now: Instant) {
+        if self.closing.is_some() {
+            return;
+        }
         if self.launch_session {
             if self.views.sync.quitting() {
                 self.cmds.push(Cmd::Force);
             } else {
                 self.views.sync.set_quitting();
                 self.cmds.push(Cmd::Ui(UiCmd::Quit));
+                self.begin_closing(now);
             }
             return;
         }
@@ -759,14 +774,105 @@ impl App {
             });
             return;
         }
-        self.cmds.push(Cmd::Exit);
+        self.begin_closing(now);
+    }
+
+    // ---- closing ----
+
+    // the console starts to leave: live tasks are asked to stop, and the steps that belong to this exit are planned
+    fn begin_closing(&mut self, now: Instant) {
+        if self.closing.is_some() {
+            return;
+        }
+        let plan = Plan {
+            tasks: self.runs.stop_all(),
+            session: self.sess.own_snap().map(|s| session_step(s.role)),
+            maintenance: self.maintenance,
+        };
+        match Closing::new(now, self.settings.motion, plan) {
+            Some(c) => {
+                self.closing = Some(c);
+                self.advance_closing(now);
+            }
+            None => self.cmds.push(Cmd::Exit),
+        }
+        self.dirty = true;
+    }
+
+    // moves the closing phase on after anything that could have finished a step or run out its time
+    fn advance_closing(&mut self, now: Instant) {
+        let Some(c) = self.closing.as_mut() else {
+            return;
+        };
+        if c.has(Step::Tasks) && self.runs.active() == 0 {
+            c.tasks_idle(now);
+        }
+        match c.advance(now) {
+            Advance::Wait => {}
+            Advance::Maintain => self.cmds.push(Cmd::Maintain),
+            Advance::Exit => self.cmds.push(Cmd::Exit),
+            Advance::Force => self.cmds.push(Cmd::Force),
+        }
+        self.dirty = true;
+    }
+
+    fn closing_report(&mut self, r: Report, now: Instant) {
+        if let Some(c) = self.closing.as_mut() {
+            c.finish(r.step, now, r.freed, r.count);
+        }
+        self.advance_closing(now);
+    }
+
+    // the session of this process is over; its step ends and the rest of the cleanup follows
+    fn session_over(&mut self, ok: bool, now: Instant) {
+        if let Some(c) = self.closing.as_mut() {
+            if ok {
+                c.finish(Step::Session, now, 0, 0);
+            } else {
+                c.fail(Step::Session, now, ENDED_BADLY);
+            }
+        }
+        self.advance_closing(now);
+    }
+
+    // a session launch ended, by its own end or because it was asked to stop; the cleanup that follows is the same
+    pub fn session_closed(&mut self, ok: bool, now: Instant) {
+        self.begin_closing(now);
+        self.session_over(ok, now);
+    }
+
+    // the session was asked to stop from outside, by a signal
+    pub fn session_stopping(&mut self, now: Instant) {
+        self.views.sync.set_quitting();
+        self.begin_closing(now);
+    }
+
+    // only quit keys act while closing: the first press already started it, a second one stops waiting
+    fn closing_key(&mut self, k: KeyEvent) {
+        let Some(c) = self.closing.as_ref() else {
+            return;
+        };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let quit = match k.code {
+            KeyCode::Char('c' | 'C') => ctrl,
+            KeyCode::Char('q' | 'Q') => !ctrl && !k.modifiers.contains(KeyModifiers::ALT),
+            _ => false,
+        };
+        if !quit || k.kind == KeyEventKind::Repeat {
+            return;
+        }
+        self.cmds.push(if c.session_pending() {
+            Cmd::Force
+        } else {
+            Cmd::Exit
+        });
     }
 
     // ---- input ----
 
     fn splash_visible(&self, now: Instant) -> bool {
         self.boot.as_ref().is_some_and(|b| {
-            !b.ready && !b.skipped && now >= b.start + SPLASH_AFTER && now < b.start + SPLASH_MAX
+            !b.skipped && now < b.start + SPLASH_MAX && !(b.ready && b.splash.intro_over(now))
         })
     }
 
@@ -796,6 +902,10 @@ impl App {
 
     pub fn key(&mut self, k: KeyEvent, now: Instant) {
         if k.kind == KeyEventKind::Release {
+            return;
+        }
+        if self.closing.is_some() {
+            self.closing_key(k);
             return;
         }
         if self.splash_visible(now) {
@@ -866,8 +976,7 @@ impl App {
             KeyCode::Char(']') => self.go(route.step(1), None, now),
             KeyCode::Char('[') => self.go(route.step(-1), None, now),
             KeyCode::Char('?') => {
-                let section = section_of(route, self.home());
-                self.views.help.expand(section);
+                self.views.help.expand(self.page().label());
                 self.go(Route::Help, None, now);
             }
             KeyCode::Char('q' | 'Q') => self.quit_request(now),
@@ -879,7 +988,11 @@ impl App {
     }
 
     pub fn mouse(&mut self, m: MouseEvent, now: Instant) {
-        if self.splash_visible(now) || self.modals.open() || self.prompt_open(now) {
+        if self.closing.is_some()
+            || self.splash_visible(now)
+            || self.modals.open()
+            || self.prompt_open(now)
+        {
             return;
         }
         let inside = |rc: &Rect| {
@@ -918,6 +1031,9 @@ impl App {
     }
 
     pub fn paste(&mut self, s: String, now: Instant) {
+        if self.closing.is_some() {
+            return;
+        }
         if self.modals.open() {
             self.dirty |= self.modals.paste(&s);
             return;
@@ -947,6 +1063,7 @@ impl App {
         self.toasts.expire(now);
         let route = self.router.route;
         self.send(route, Msg::Tick, now);
+        self.advance_closing(now);
         self.dirty = true;
     }
 
@@ -961,6 +1078,7 @@ impl App {
         {
             b.ready = true;
         }
+        let run = matches!(d, Data::Run(_) | Data::RunTick);
         match d {
             Data::Git(generation, resp) => {
                 match &resp {
@@ -989,10 +1107,14 @@ impl App {
                 self.send(Route::Builds, Msg::Data(Data::RunTick), now);
                 self.send(Route::Overview, Msg::Data(Data::RunTick), now);
             }
+            Data::Closing(r) => self.closing_report(r, now),
             other => {
                 let r = self.router.route;
                 self.send(r, Msg::Data(other), now);
             }
+        }
+        if run {
+            self.advance_closing(now);
         }
     }
 
@@ -1069,7 +1191,7 @@ impl App {
 
     // the activity feed moved
     pub fn feed_changed(&mut self, slot: &FeedSlot, now: Instant) {
-        if self.router.route == Route::Overview && !self.home() {
+        if self.page() == Page::Overview {
             let rows = slot.window(None, ACTIVITY_ROWS);
             self.views.overview.set_feed(rows);
         }
@@ -1101,7 +1223,12 @@ impl App {
     pub fn session_started(&mut self, fresh: UiSnapshot, now: Instant) {
         self.sess
             .started(fresh, Owner::of(self.router.scope.project.as_ref()), now);
-        self.exit_after = false;
+        if let Some(c) = self.closing.as_mut()
+            && let Some(s) = self.sess.own_snap()
+            && c.watch_session(session_step(s.role), now)
+        {
+            self.cmds.push(Cmd::Ui(UiCmd::Quit));
+        }
         self.send(Route::Sync, Msg::Data(Data::Snap), now);
         if self.sess.own_in(&self.router.scope).is_some() {
             self.go(Route::Sync, None, now);
@@ -1147,6 +1274,7 @@ impl App {
     }
 
     pub fn session_ended(&mut self, r: io::Result<()>, now: Instant) {
+        let ok = r.is_ok();
         self.sess.end(
             r.as_ref().err().map(ToString::to_string),
             crate::tui::now_ms(),
@@ -1159,9 +1287,7 @@ impl App {
             Ok(()) => self.toasts.push(Toast::Ok("session ended".into()), now),
             Err(e) => self.fail_card("Session ended", format!("session ended: {e}"), now),
         }
-        if self.exit_after {
-            self.cmds.push(Cmd::Exit);
-        }
+        self.session_over(ok, now);
         self.dirty = true;
     }
 
@@ -1339,7 +1465,11 @@ impl App {
     }
 
     pub fn wants_mouse(&mut self, now: Instant) -> bool {
-        if self.modals.open() || self.splash_visible(now) || self.prompt_open(now) {
+        if self.closing.is_some()
+            || self.modals.open()
+            || self.splash_visible(now)
+            || self.prompt_open(now)
+        {
             return false;
         }
         let route = self.router.route;
@@ -1360,10 +1490,16 @@ impl App {
 
     // the next instant anything on screen changes by itself; None means sleep until an event
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
-        if !self.focused {
-            return None;
+        let closing = self
+            .closing
+            .as_ref()
+            .and_then(|c| c.deadline(now, self.focused));
+        let on_screen = self.closing.as_ref().is_some_and(|c| c.screen_on(now));
+        if !self.focused || on_screen {
+            return closing;
         }
         let mut v: Vec<Instant> = Vec::new();
+        v.extend(closing);
         v.extend(self.motion.deadline(now, true));
         v.extend(self.toasts.deadline(now));
         if self.tabs.moving(now) {
@@ -1377,18 +1513,16 @@ impl App {
             v.push(now + anim::FRAME);
         }
         if let Some(b) = &self.boot {
-            if !b.ready && !b.skipped {
-                if now < b.start + SPLASH_AFTER {
-                    v.push(b.start + SPLASH_AFTER);
-                } else if now < b.start + SPLASH_MAX {
-                    v.extend(b.splash.deadline(now, true));
-                    v.push(b.start + SPLASH_MAX);
+            if self.splash_visible(now) {
+                v.extend(b.splash.deadline(now, true));
+                v.push(b.start + SPLASH_MAX);
+                if b.ready {
+                    v.push(b.start + intro(self.settings.motion));
                 }
             } else if b.shown {
                 v.push(now);
             }
         }
-        let home = self.router.scope.project.is_none();
         let ui = Ui {
             theme: self.theme,
             now,
@@ -1403,7 +1537,7 @@ impl App {
             runs: &self.runs,
             area: self.content,
         };
-        v.extend(pick_ref(&self.views, self.router.route, home).deadline(&ui));
+        v.extend(self.views.get_ref(self.page()).deadline(&ui));
         if self.sess.own().is_some() && self.router.route != Route::Sync {
             v.extend(self.views.sync.deadline(&ui));
         }
@@ -1420,11 +1554,7 @@ impl App {
     // ---- drawing ----
 
     fn finish_boot(&mut self, now: Instant) {
-        let done = self
-            .boot
-            .as_ref()
-            .is_some_and(|b| b.ready || b.skipped || now >= b.start + SPLASH_MAX);
-        if !done || self.splash_visible(now) {
+        if self.boot.is_none() || self.splash_visible(now) {
             return;
         }
         if let Some(b) = self.boot.take()
@@ -1455,7 +1585,9 @@ impl App {
             self.after_draw(f, now);
             return;
         }
-        let home = self.router.scope.project.is_none();
+        if self.draw_closing(f, now) {
+            return;
+        }
         let crumbs = self.crumbs();
         let Self {
             views,
@@ -1484,6 +1616,7 @@ impl App {
             ..
         } = self;
         let route = router.route;
+        let page = Page::of(route, &router.scope);
         let snap = sess.own_in(&router.scope);
         let Some(fr) = chrome::split(area) else {
             let ui = Ui {
@@ -1534,16 +1667,18 @@ impl App {
         if let (Some(slot), Some(s)) = (slot, snap) {
             views.sync.sync_feed(slot, s, fr.content);
         }
-        pick(views, route, home).prepare(fr.content, &ui);
+        views.get(page).prepare(fr.content, &ui);
         crumb_hits.clear();
         let mut status = if fr.header.is_some() {
-            pick_ref(views, route, home).status(&ui, views.sync.uptime(now))
+            views.get_ref(page).status(&ui, views.sync.uptime(now))
         } else {
             HeaderStatus::default()
         };
         // the session of this process shows in the header on every page that does not already describe it
-        let described = snap.is_some() && !home && matches!(route, Route::Sync | Route::Overview);
-        let named = home || sess.background(&router.scope).is_some() || !status.top.is_empty();
+        let at_home = page == Page::Home;
+        let described =
+            snap.is_some() && !at_home && matches!(route, Route::Sync | Route::Overview);
+        let named = at_home || sess.background(&router.scope).is_some() || !status.top.is_empty();
         if let Some(seg) = sess
             .own()
             .filter(|_| !described && named)
@@ -1568,34 +1703,31 @@ impl App {
                 theme,
             );
         }
-        let labels = ["Overview", "Sync", "Git", "Builds", "Account", "Help"];
-        let labels = [
-            if home { "Home" } else { labels[0] },
-            labels[1],
-            labels[2],
-            labels[3],
-            labels[4],
-            labels[5],
-        ];
         *tab_hits = tabs.draw(
             f.buffer_mut(),
             fr.tabs,
             fr.rule,
             route,
-            &labels,
+            &Page::tab_labels(&router.scope),
             now,
             settings.motion,
             theme,
         );
+        let tabs_end = tab_hits
+            .iter()
+            .map(|(r, _)| r.right())
+            .max()
+            .unwrap_or(fr.tabs.x);
         if fr.mark.is_some() {
-            let tabs_end = tab_hits
-                .iter()
-                .map(|(r, _)| r.right())
-                .max()
-                .unwrap_or(fr.tabs.x);
             chrome::draw_status_sub(f.buffer_mut(), fr.tabs, tabs_end, &status.sub, theme);
+        } else if let Some(name) = router.scope.name() {
+            // the compact bar has no breadcrumb row: the project stays visible, and clicking it climbs to its overview
+            let name = crate::tui::view::clean(name, 60);
+            if let Some(r) = chrome::draw_scope(f.buffer_mut(), fr.tabs, tabs_end, &name, theme) {
+                crumb_hits.push((r, 1));
+            }
         }
-        let map = pick(views, route, home).draw(f, fr.content, &ui);
+        let map = views.get(page).draw(f, fr.content, &ui);
         if motion.trans.is_some() {
             let mut cur = compose::extract(f.buffer_mut(), fr.content);
             if motion.apply_parts(&mut cur, &map.parts, now) {
@@ -1607,7 +1739,7 @@ impl App {
         let hint = if prompt {
             views.sync.hint(&ui)
         } else {
-            pick(views, route, home).hint(&ui)
+            views.get(page).hint(&ui)
         };
         // the view's most relevant keys first, then help pinned last
         let mut keys: Vec<(&str, &str)> = hint
@@ -1643,6 +1775,35 @@ impl App {
         self.after_draw(f, now);
     }
 
+    // the closing screen replaces the console once a step shows; false while the console is still the thing to draw
+    fn draw_closing(&mut self, f: &mut Frame, now: Instant) -> bool {
+        let area = f.area();
+        let Some(c) = self.closing.as_mut().filter(|c| c.screen_on(now)) else {
+            return false;
+        };
+        if c.mark_drawn() && self.settings.animated() && self.shown.area == area {
+            self.fade = Some((now, self.shown.clone()));
+        }
+        let lines = c.lines(now);
+        let summary = c.summary();
+        let screen = closing_screen::Screen {
+            title: c.title(),
+            lines: &lines,
+            summary: &summary,
+            fade: c.fade(now),
+            motion: self.settings.motion,
+            started: c.start(),
+            seed: self.art_seed,
+        };
+        closing_screen::draw(f, area, &screen, &self.theme, now);
+        self.cursor = None;
+        self.hits = HitMap::default();
+        self.tab_hits.clear();
+        self.crumb_hits.clear();
+        self.after_draw(f, now);
+        true
+    }
+
     // the dissolve for cards, the cursor, and the copy the next transition starts from
     fn after_draw(&mut self, f: &mut Frame, now: Instant) {
         let area = f.area();
@@ -1673,6 +1834,14 @@ impl App {
         self.redraws += 1;
         self.dirty = false;
         self.urgent = false;
+    }
+}
+
+// the closing step that stands for stopping a session of this role
+fn session_step(role: Role) -> &'static str {
+    match role {
+        Role::Host => "stop serving",
+        Role::Guest => "unmount",
     }
 }
 
@@ -1988,6 +2157,7 @@ impl<'a> Io<'a> {
                 }
             }
             Cmd::Bell => bell(),
+            Cmd::Maintain => closing::spawn_maintenance(self.dirs(), self.data_tx.clone()),
             Cmd::Exit => return Ok(Some(Stop::Exit)),
             Cmd::Force => return Ok(Some(Stop::Force)),
         }
@@ -2139,6 +2309,7 @@ pub fn run(l: Launch<'_, '_>) -> io::Result<io::Result<()>> {
     } else {
         dirs.as_ref().and_then(update::daily_hint)
     };
+    let maintenance = dirs.is_some();
     let _restore = Restore;
     let mut term = ratatui::try_init()?;
     focus_on()?;
@@ -2159,6 +2330,7 @@ pub fn run(l: Launch<'_, '_>) -> io::Result<io::Result<()>> {
         session,
         splash: true,
         update_hint,
+        maintenance,
     };
     let mut app = App::new(cfg, runs, now);
     let mut io = Io {
@@ -2185,6 +2357,8 @@ pub fn run(l: Launch<'_, '_>) -> io::Result<io::Result<()>> {
     app.begin(now);
     let mut input_open = true;
     let mut sig_open = true;
+    // what a session launch ended with, returned once the closing phase is over
+    let mut session_res: Option<io::Result<()>> = None;
     let mut feed_at = Instant::now() + FEED_POLL;
     let mut attach_at = Instant::now() + ATTACH_POLL;
     loop {
@@ -2196,7 +2370,7 @@ pub fn run(l: Launch<'_, '_>) -> io::Result<io::Result<()>> {
             }
             for c in cmds {
                 match io.exec(&mut app, &mut term, c, Instant::now())? {
-                    Some(Stop::Exit) => return Ok(Ok(())),
+                    Some(Stop::Exit) => return Ok(session_res.take().unwrap_or(Ok(()))),
                     Some(Stop::Force) => return Ok(Err(forced())),
                     None => {}
                 }
@@ -2363,23 +2537,23 @@ pub fn run(l: Launch<'_, '_>) -> io::Result<io::Result<()>> {
             },
             recv(done) -> r => {
                 let res = r.unwrap_or(Ok(()));
-                if session {
-                    return Ok(res);
-                }
                 io.link = None;
-                app.session_ended(res, Instant::now());
+                if session {
+                    let ok = res.is_ok();
+                    session_res = Some(res);
+                    app.session_closed(ok, Instant::now());
+                } else {
+                    app.session_ended(res, Instant::now());
+                }
             },
             recv(sigs) -> s => match s {
                 Ok(sig) => {
                     let n = Instant::now();
-                    if session {
-                        if let (Some(e), Some(l)) = (ends.as_mut(), io.link.as_ref())
-                            && on_signal(sig, e, &l.cmds)
-                        {
+                    if session && let (Some(e), Some(l)) = (ends.as_mut(), io.link.as_ref()) {
+                        if on_signal(sig, e, &l.cmds) {
                             return Ok(Err(forced()));
                         }
-                        app.sync_vs().quitting = true;
-                        app.resize();
+                        app.session_stopping(n);
                     } else {
                         app.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), n);
                     }

@@ -1166,17 +1166,21 @@ pub struct Local {
 
 impl Local {
     pub fn open(dir: PathBuf, max: u64) -> io::Result<Self> {
+        let l = Self::create(dir, max)?;
+        l.prune();
+        Ok(l)
+    }
+
+    fn create(dir: PathBuf, max: u64) -> io::Result<Self> {
         config::ensure_private_dir(&dir)?;
         fs::create_dir_all(dir.join("a"))?;
         fs::create_dir_all(dir.join("o"))?;
-        let l = Self {
+        Ok(Self {
             dir,
             max,
             puts: AtomicU32::new(0),
             tmp: AtomicU64::new(0),
-        };
-        l.prune();
-        Ok(l)
+        })
     }
 
     fn a(&self, h: &str) -> PathBuf {
@@ -1232,8 +1236,8 @@ impl Local {
         Ok(p)
     }
 
-    // oldest files go first until the dir is under 90% of its bound
-    pub fn prune(&self) {
+    // oldest files go first until the dir is under 90% of its bound; returns the bytes removed
+    pub fn prune(&self) -> u64 {
         let mut files: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
         for sub in ["a", "o"] {
             if let Ok(rd) = fs::read_dir(self.dir.join(sub)) {
@@ -1250,12 +1254,13 @@ impl Local {
                 }
             }
         }
-        let mut total: u64 = files.iter().map(|f| f.1).sum();
-        if total <= self.max {
-            return;
+        let before: u64 = files.iter().map(|f| f.1).sum();
+        if before <= self.max {
+            return 0;
         }
         files.sort();
         let target = self.max / 100 * PRUNE_TO_PCT;
+        let mut total = before;
         for (_, len, p) in files {
             if total <= target {
                 break;
@@ -1264,7 +1269,20 @@ impl Local {
                 total -= len;
             }
         }
+        before - total
     }
+}
+
+// the go build cache of this machine brought back under its bound; 0 when it was never created or is within it
+pub fn prune_gocache(dirs: &Dirs) -> u64 {
+    prune_dir(&state_dir(dirs).join("gocache"), GO_LOCAL_MAX)
+}
+
+fn prune_dir(dir: &Path, max: u64) -> u64 {
+    if !dir.is_dir() {
+        return 0;
+    }
+    Local::create(dir.to_path_buf(), max).map_or(0, |l| l.prune())
 }
 
 fn reply(out: &mut impl Write, r: &GoResponse) -> io::Result<()> {
@@ -2388,6 +2406,36 @@ mod tests {
         assert!(total <= 1000, "{total}");
         assert!(local.get("a07").is_some());
         assert!(local.get("a00").is_none());
+    }
+
+    #[test]
+    fn pruning_a_dir_reports_the_bytes_it_removed_and_leaves_a_missing_one_alone() {
+        let dir = scratch("go4");
+        assert_eq!(prune_dir(&dir.join("never"), 1000), 0);
+        assert!(
+            !dir.join("never").exists(),
+            "pruning never creates the cache"
+        );
+        let local = Local::open(dir.join("c"), 1 << 20).unwrap();
+        for i in 0..8u8 {
+            local
+                .put(&format!("a{i:02x}"), &format!("{i:02x}"), &[i; 300])
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let size = |d: &Path| -> u64 {
+            ["a", "o"]
+                .iter()
+                .flat_map(|s| fs::read_dir(d.join(s)).unwrap().flatten())
+                .map(|e| e.metadata().unwrap().len())
+                .sum()
+        };
+        let before = size(&dir.join("c"));
+        assert_eq!(prune_dir(&dir.join("c"), 1 << 20), 0, "within its bound");
+        let freed = prune_dir(&dir.join("c"), 1000);
+        assert!(freed > 0);
+        assert_eq!(size(&dir.join("c")), before - freed);
+        assert!(size(&dir.join("c")) <= 1000);
     }
 
     #[test]

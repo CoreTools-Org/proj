@@ -110,10 +110,23 @@ fn cols_for(w: u16) -> usize {
     }
 }
 
-// the rows of the grid: the four area sections first, the session's network and events while one runs, then activity
-fn rows_for(cols: usize, session: bool, peers: u16) -> Vec<Row<Tile>> {
+// the rows a section's header (title and rule) takes above its body
+const HEAD_ROWS: u16 = 2;
+// how many body lines a section may show, from all of them down to the first
+const LINE_CAPS: [usize; 3] = [usize::MAX, 2, 1];
+
+// the height of a stack of grid rows with the gaps between them
+fn stack_h(rows: &[Row<Tile>]) -> u16 {
+    let gaps = rows.len().saturating_sub(1) as u16 * ds::ROW_GAP;
+    rows.iter().map(|r| r.min).sum::<u16>() + gaps
+}
+
+// the rows of the grid: the four area sections first (each as tall as its content, `need` in `CARDS` order), the
+// session's network and events while one runs, then activity, which takes what is left
+fn rows_for(cols: usize, session: bool, peers: u16, need: [u16; 4]) -> Vec<Row<Tile>> {
     let r = |cells: Vec<(Tile, usize)>, min: u16, grow: u16| Row { cells, min, grow };
     let net_h = 2 + peers.max(1) + 1;
+    let [sync, git, builds, cloud] = need;
     let mut v = match cols {
         4 => vec![r(
             vec![
@@ -122,18 +135,22 @@ fn rows_for(cols: usize, session: bool, peers: u16) -> Vec<Row<Tile>> {
                 (Tile::Builds, 1),
                 (Tile::Cloud, 1),
             ],
-            6,
+            need.into_iter().max().unwrap_or(0),
             0,
         )],
         2 => vec![
-            r(vec![(Tile::Sync, 1), (Tile::Git, 1)], 6, 0),
-            r(vec![(Tile::Builds, 1), (Tile::Cloud, 1)], 6, 0),
+            r(vec![(Tile::Sync, 1), (Tile::Git, 1)], sync.max(git), 0),
+            r(
+                vec![(Tile::Builds, 1), (Tile::Cloud, 1)],
+                builds.max(cloud),
+                0,
+            ),
         ],
         _ => vec![
-            r(vec![(Tile::Sync, 1)], 6, 0),
-            r(vec![(Tile::Git, 1)], 5, 0),
-            r(vec![(Tile::Builds, 1)], 4, 0),
-            r(vec![(Tile::Cloud, 1)], 5, 0),
+            r(vec![(Tile::Sync, 1)], sync, 0),
+            r(vec![(Tile::Git, 1)], git, 0),
+            r(vec![(Tile::Builds, 1)], builds, 0),
+            r(vec![(Tile::Cloud, 1)], cloud, 0),
         ],
     };
     if session {
@@ -597,6 +614,21 @@ impl OverviewView {
         }
     }
 
+    // the height a section needs for its header and at most `cap` lines; the cloud section adds its usage gauges
+    fn card_need(&self, tile: Tile, ui: &Ui, cap: usize) -> u16 {
+        let lines = self.lines(tile, ui, &ui.theme).len().clamp(1, cap);
+        let gauges = if tile == Tile::Cloud && self.cloud.as_ref().is_some_and(|s| s.me.is_some()) {
+            match cap {
+                3.. => 4,
+                2 => 2,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        HEAD_ROWS + (lines + gauges) as u16
+    }
+
     fn meta(&self, tile: Tile, ui: &Ui) -> String {
         match tile {
             Tile::Git => self
@@ -975,7 +1007,16 @@ impl View for OverviewView {
         let peers = self.snap(ui).map_or(0, |s| s.peers.len() as u16);
         // lay out once to learn the height, then again at the width the scrollbar leaves
         let cols = cols_for(page.width);
-        let rows = rows_for(cols, session, peers);
+        // sections drop their later lines, tier by tier, until the grid fits; a page that scrolls anyway keeps them all
+        let rows_at = |cap: usize| {
+            let need = CARDS.map(|c| self.card_need(c, ui, cap));
+            rows_for(cols, session, peers, need)
+        };
+        let rows = LINE_CAPS
+            .iter()
+            .map(|&cap| rows_at(cap))
+            .find(|rows| stack_h(rows) <= page.height)
+            .unwrap_or_else(|| rows_at(LINE_CAPS[0]));
         let (mut placed, mut total) = place(page.x, 0, page.width, cols, &rows, page.height);
         let w = Scroll::inner_width(page, total);
         if w != page.width {
@@ -1603,10 +1644,16 @@ mod tests {
         assert_eq!(cols_for(60), 1);
         assert_eq!(cols_for(96), 2);
         assert_eq!(cols_for(156), 4);
-        let rows = rows_for(2, false, 0);
+        let need = [5, 5, 3, 7];
+        let rows = rows_for(2, false, 0, need);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows.last().map(|r| r.grow), Some(1));
-        let with = rows_for(4, true, 3);
+        assert_eq!(
+            rows.iter().map(|r| r.min).collect::<Vec<_>>(),
+            [5, 7, 5],
+            "a row is as tall as its tallest section, the activity keeps its least"
+        );
+        let with = rows_for(4, true, 3, need);
         assert!(
             with.iter()
                 .any(|r| r.cells.iter().any(|(t, _)| *t == Tile::Network))
@@ -1681,6 +1728,77 @@ mod tests {
         let u = ui(&e, None, Rect::new(0, 0, 100, 30));
         let mut v = OverviewView::new(e.epoch);
         assert!(screen(&mut v, &u, 100, 30).contains("nothing has changed yet"));
+    }
+
+    fn placed(v: &OverviewView, tile: Tile) -> Rect {
+        v.placed
+            .iter()
+            .find(|(t, _)| *t == tile)
+            .map(|(_, r)| *r)
+            .expect("the section is laid out")
+    }
+
+    #[test]
+    fn sections_are_as_tall_as_their_content_and_activity_fills_the_rest() {
+        let e = env();
+        for (w, h) in [(120u16, 34u16), (100, 30)] {
+            let u = ui(&e, None, Rect::new(0, 0, w, h));
+            let mut v = OverviewView::new(e.epoch);
+            let s = screen(&mut v, &u, w, h);
+            let cloud = placed(&v, Tile::Cloud);
+            let act = placed(&v, Tile::Activity);
+            assert_eq!(
+                act.y,
+                cloud.bottom() + ds::ROW_GAP,
+                "{w}x{h}: activity follows the cards with one gap:\n{s}"
+            );
+            assert_eq!(act.bottom(), h, "{w}x{h}: activity takes the rest:\n{s}");
+            assert_eq!(
+                cloud.height, 3,
+                "{w}x{h}: a one-line section has no filler rows"
+            );
+            let lines: Vec<&str> = s.lines().collect();
+            let line_of = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
+            assert_eq!(
+                line_of("Activity"),
+                line_of("asking proj cloud") + 2,
+                "{w}x{h}: no blank run between the last card and activity:\n{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn short_pages_drop_secondary_lines_before_they_would_scroll() {
+        let e = env();
+        let full = Rect::new(0, 0, 60, 40);
+        let mut loaded = OverviewView::new(e.epoch);
+        loaded.git = Some(Ok(status()));
+        loaded.pr = Some(Some(pr()));
+        let u = ui(&e, None, full);
+        let tall = screen(&mut loaded, &u, 60, 40);
+        assert!(
+            tall.contains("PR #42") && tall.contains("1 unstaged"),
+            "{tall}"
+        );
+        let mut v = OverviewView::new(e.epoch);
+        v.git = loaded.git.clone();
+        v.pr = loaded.pr.clone();
+        let u = ui(&e, None, Rect::new(0, 0, 60, 21));
+        let s = screen(&mut v, &u, 60, 21);
+        assert!(!v.page.overflows(), "the grid fits without scrolling:\n{s}");
+        assert!(
+            s.contains("main → origin/main"),
+            "the first line stays:\n{s}"
+        );
+        assert!(
+            !s.contains("PR #42"),
+            "the secondary lines went first:\n{s}"
+        );
+        assert!(
+            v.placed.iter().all(|(_, r)| r.bottom() <= 21),
+            "{:?}",
+            v.placed
+        );
     }
 
     #[test]

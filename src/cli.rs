@@ -312,7 +312,7 @@ pub enum Cmd {
     #[command(about = "Show the state of running proj sessions")]
     Status,
     #[command(
-        about = "Install the latest proj release over this binary (checked against the release's SHA-256)"
+        about = "Install the latest proj release over this binary, or over the whole Proj app when proj runs from it (checked against the release's SHA-256)"
     )]
     Update {
         #[arg(
@@ -725,6 +725,7 @@ fn supports_json(cmd: &Cmd) -> bool {
             | Cmd::Doctor { .. }
             | Cmd::Status
             | Cmd::Bench { .. }
+            | Cmd::Update { .. }
     )
 }
 
@@ -1388,7 +1389,7 @@ fn prepare_join(mut a: JoinArgs, quiet: bool) -> Result<Prepared, Coded> {
         ));
     }
     #[cfg(target_os = "macos")]
-    crate::sys::macos::fuse3::probe().map_err(|e| coded(EXIT_ENV, e.to_string()))?;
+    crate::sys::macos::fskit::probe().map_err(|e| coded(EXIT_ENV, e.to_string()))?;
     let name = config::machine_name(a.name.as_deref()).map_err(|m| coded(EXIT_USAGE, m))?;
     let addr = match &a.connect {
         Some(c) => Some(resolve_addr(c).map_err(|m| coded(EXIT_USAGE, m))?),
@@ -1953,7 +1954,7 @@ fn cmd_join_cloud(spec: &str, mut a: JoinArgs, headless: bool) -> Result<u8, Cod
         ));
     }
     #[cfg(target_os = "macos")]
-    crate::sys::macos::fuse3::probe().map_err(|e| coded(EXIT_ENV, e.to_string()))?;
+    crate::sys::macos::fskit::probe().map_err(|e| coded(EXIT_ENV, e.to_string()))?;
     let name = config::machine_name(a.name.as_deref()).map_err(|m| coded(EXIT_USAGE, m))?;
     let mount = match &a.mountpoint {
         Some(m) => Some(prepare_mount(m).map_err(Coded::from)?),
@@ -2768,8 +2769,13 @@ fn cmd_status(out: &Out) -> Result<u8, Coded> {
 
 // an install is update::run's, which prints its own progress lines
 fn cmd_update(out: &Out, check: bool, version: Option<String>) -> Result<u8, Coded> {
-    if !out.styled() || (!check && version.is_some()) {
-        return update::run(&update::Opts { check, version });
+    let json = out.json();
+    if json || !out.styled() || (!check && version.is_some()) {
+        return update::run(&update::Opts {
+            check,
+            version,
+            json,
+        });
     }
     let current_text = env!("CARGO_PKG_VERSION");
     let current = update::parse_version(current_text).ok_or_else(|| {
@@ -2782,6 +2788,9 @@ fn cmd_update(out: &Out, check: bool, version: Option<String>) -> Result<u8, Cod
     let newer = update::parse_version(&latest).is_some_and(|l| l > current);
     if check {
         out.block(&local_out::update_check(out, current_text, &latest, newer));
+        if let Some(hint) = update::app_hint() {
+            out.block(&format!("{hint}\n"));
+        }
         return Ok(if newer {
             EXIT_UPDATE_AVAILABLE
         } else {
@@ -2792,7 +2801,11 @@ fn cmd_update(out: &Out, check: bool, version: Option<String>) -> Result<u8, Cod
         out.block(&local_out::up_to_date(out, current_text));
         return Ok(EXIT_OK);
     }
-    update::run(&update::Opts { check, version })
+    update::run(&update::Opts {
+        check,
+        version,
+        json: false,
+    })
 }
 
 fn cmd_bench(path: Option<PathBuf>, quick: bool, json: bool) -> Result<u8, Coded> {
@@ -3339,6 +3352,8 @@ mod tests {
             &["doctor"],
             &["status"],
             &["bench"],
+            &["update"],
+            &["update", "--check"],
         ] {
             assert!(supports_json(&parse(args)), "{args:?}");
         }
@@ -3350,7 +3365,6 @@ mod tests {
             &["config", "get", "server"],
             &["key", "show"],
             &["env"],
-            &["update"],
             &["cloud", "create", "web"],
         ] {
             assert!(!supports_json(&parse(args)), "{args:?}");

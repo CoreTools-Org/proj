@@ -376,7 +376,7 @@ pub struct Request {
 }
 
 impl Request {
-    pub(super) fn new(uid: u32, gid: u32, pid: u32, umask: u32) -> Request {
+    pub(crate) fn new(uid: u32, gid: u32, pid: u32, umask: u32) -> Request {
         Request {
             uid,
             gid,
@@ -440,6 +440,23 @@ impl KernelConfig {
             max_readahead_limit: conn.max_readahead,
             max_background: conn.max_background,
         }
+    }
+
+    // a native session has no kernel connection to negotiate with: no capabilities, and writes up to max_write
+    pub fn native(max_write: u32) -> KernelConfig {
+        KernelConfig {
+            capable: InitFlags::empty(),
+            requested: InitFlags::empty(),
+            max_write,
+            max_write_limit: max_write,
+            max_readahead: max_write,
+            max_readahead_limit: max_write,
+            max_background: 12,
+        }
+    }
+
+    pub fn max_write(&self) -> u32 {
+        self.max_write
     }
 
     pub fn capabilities(&self) -> InitFlags {

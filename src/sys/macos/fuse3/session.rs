@@ -17,7 +17,10 @@ use super::{
         LockOwner, OpenFlags, Owner, RenameFlags, Request, TimeOrNow, WriteFlags,
     },
 };
-use crate::sys::lock;
+use crate::sys::{
+    lock,
+    macos::fskit::{self, Serving, Writer, wire},
+};
 use std::{
     ffi::{CStr, CString, OsStr, c_char, c_int, c_uint, c_void},
     fmt, io,
@@ -911,9 +914,16 @@ fn ops<F: Filesystem>() -> LowlevelOps {
 
 // kernel cache notifications, sent from any thread; they fail with enotconn once the session is gone
 #[derive(Clone)]
-pub struct Notifier {
-    lib: &'static Lib,
-    shared: Arc<Shared>,
+pub struct Notifier(Via);
+
+#[derive(Clone)]
+enum Via {
+    Fuse {
+        lib: &'static Lib,
+        shared: Arc<Shared>,
+    },
+    // frames on the module's socket, which applies them to the kernel through fskit's cache api
+    Native(Arc<Writer>),
 }
 
 impl fmt::Debug for Notifier {
@@ -923,36 +933,49 @@ impl fmt::Debug for Notifier {
 }
 
 impl Notifier {
-    fn call(&self, f: impl FnOnce(&Lib, RawSession) -> c_int) -> io::Result<()> {
-        let guard = self.shared.se.read().unwrap_or_else(|e| e.into_inner());
+    fn call(
+        &self,
+        frame: impl FnOnce(u32) -> Vec<u8>,
+        f: impl FnOnce(&Lib, RawSession) -> c_int,
+    ) -> io::Result<()> {
+        let (lib, shared) = match &self.0 {
+            Via::Native(w) => return w.notify(frame),
+            Via::Fuse { lib, shared } => (lib, shared),
+        };
+        let guard = shared.se.read().unwrap_or_else(|e| e.into_inner());
         let Some(se) = *guard else {
             return Err(io::Error::from_raw_os_error(libc::ENOTCONN));
         };
-        match f(self.lib, se.as_ptr()) {
+        match f(lib, se.as_ptr()) {
             0 => Ok(()),
             r => Err(io::Error::from_raw_os_error(r.saturating_abs())),
         }
     }
 
     pub fn inval_inode(&self, ino: INodeNo, offset: i64, len: i64) -> io::Result<()> {
-        // safety: the session is live while call holds its read guard and the arguments are plain integers.
-        self.call(|l, se| unsafe { (l.notify_inval_inode)(se, ino.0, offset, len) })
+        self.call(
+            |seq| wire::inval_inode_frame(seq, ino.0, offset, len),
+            // safety: the session is live while call holds its read guard and the arguments are plain integers.
+            |l, se| unsafe { (l.notify_inval_inode)(se, ino.0, offset, len) },
+        )
     }
 
     pub fn inval_entry(&self, parent: INodeNo, name: &OsStr) -> io::Result<()> {
         let n = name.as_bytes();
-        // safety: the session is live while call holds its read guard and n is a readable slice libfuse copies.
-        self.call(|l, se| unsafe {
-            (l.notify_inval_entry)(se, parent.0, n.as_ptr().cast(), n.len())
-        })
+        self.call(
+            |seq| wire::inval_entry_frame(seq, parent.0, n),
+            // safety: the session is live while call holds its read guard and n is a readable slice libfuse copies.
+            |l, se| unsafe { (l.notify_inval_entry)(se, parent.0, n.as_ptr().cast(), n.len()) },
+        )
     }
 
     pub fn delete(&self, parent: INodeNo, child: INodeNo, name: &OsStr) -> io::Result<()> {
         let n = name.as_bytes();
-        // safety: the session is live while call holds its read guard and n is a readable slice libfuse copies.
-        self.call(|l, se| unsafe {
-            (l.notify_delete)(se, parent.0, child.0, n.as_ptr().cast(), n.len())
-        })
+        self.call(
+            |seq| wire::delete_frame(seq, parent.0, child.0, n),
+            // safety: the session is live while call holds its read guard and n is a readable slice libfuse copies.
+            |l, se| unsafe { (l.notify_delete)(se, parent.0, child.0, n.as_ptr().cast(), n.len()) },
+        )
     }
 }
 
@@ -964,27 +987,54 @@ struct Live {
     mountpoint: PathBuf,
 }
 
+// a mount served by proj's own FSKit module, ended by unmounting it and letting the session see the socket close
+struct NativeLive {
+    serving: Serving,
+    mountpoint: PathBuf,
+}
+
 pub struct BackgroundSession {
-    lib: &'static Lib,
+    lib: Option<&'static Lib>,
+    channel: Option<Arc<Writer>>,
     shared: Arc<Shared>,
     backend: Backend,
     live: Option<Live>,
+    native: Option<NativeLive>,
 }
 
 impl fmt::Debug for BackgroundSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BackgroundSession")
             .field("backend", &self.backend)
-            .field("mounted", &self.live.is_some())
+            .field("mounted", &(self.live.is_some() || self.native.is_some()))
             .finish()
     }
 }
 
 impl BackgroundSession {
+    pub(crate) fn native(serving: Serving, mountpoint: PathBuf) -> BackgroundSession {
+        BackgroundSession {
+            lib: None,
+            channel: Some(serving.writer()),
+            shared: Arc::new(Shared::default()),
+            backend: Backend::Native,
+            live: None,
+            native: Some(NativeLive {
+                serving,
+                mountpoint,
+            }),
+        }
+    }
+
     pub fn notifier(&self) -> Notifier {
-        Notifier {
-            lib: self.lib,
-            shared: Arc::clone(&self.shared),
+        match self.lib {
+            Some(lib) => Notifier(Via::Fuse {
+                lib,
+                shared: Arc::clone(&self.shared),
+            }),
+            None => Notifier(Via::Native(
+                self.channel.clone().unwrap_or_else(Writer::closed),
+            )),
         }
     }
 
@@ -997,10 +1047,15 @@ impl BackgroundSession {
     }
 
     fn teardown(&mut self) -> io::Result<()> {
+        if let Some(n) = self.native.take() {
+            return teardown_native(n);
+        }
         let Some(live) = self.live.take() else {
             return Ok(());
         };
-        let lib = self.lib;
+        let Some(lib) = self.lib else {
+            return Ok(());
+        };
         let se = live.se.as_ptr();
         // safety: se is the live session this value owns; exit and unmount may run while the loop is blocked in a read.
         unsafe {
@@ -1044,13 +1099,43 @@ unsafe fn drop_ud<F>(p: *mut c_void) {
     drop(unsafe { Box::from_raw(p.cast::<Ud<F>>()) });
 }
 
+// unmounting makes the module close its socket, which ends the session; a mount that will not go is forced, and a session that will not end is cut off
+fn teardown_native(n: NativeLive) -> io::Result<()> {
+    let NativeLive {
+        serving,
+        mountpoint,
+    } = n;
+    if !run_tool("/sbin/umount", &[mountpoint.as_os_str()], DISKUTIL_DEADLINE) {
+        run_diskutil(&mountpoint);
+    }
+    let mut ended = serving.wait_done(JOIN_DEADLINE);
+    if !ended {
+        serving.stop();
+        ended = serving.wait_done(JOIN_DEADLINE);
+    }
+    if !ended {
+        // the session threads still use the filesystem, so it stays with them
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the proj session did not stop after unmounting",
+        ));
+    }
+    serving.join();
+    if still_mounted(&mountpoint) {
+        return Err(io::Error::other(
+            "the mount is still listed after its session ended",
+        ));
+    }
+    Ok(())
+}
+
 fn mount_failure(backend: Backend) -> io::Error {
     io::Error::other(match backend {
+        Backend::Native => {
+            "enable proj in System Settings > General > Login Items & Extensions > File System Extensions"
+        }
         Backend::FsKit => {
             "enable macFUSE in System Settings > General > Login Items & Extensions > File System Extensions"
-        }
-        Backend::Kext => {
-            "allow the macFUSE system extension in Privacy & Security (Apple silicon needs Reduced Security)"
         }
     })
 }
@@ -1122,6 +1207,9 @@ pub fn mount<F: Filesystem>(
     opts: &MountOpts,
     backend: Backend,
 ) -> io::Result<BackgroundSession> {
+    if backend == Backend::Native {
+        return fskit::mount(fs, at, opts);
+    }
     let lib = ffi::load()?;
     let mountpoint = std::fs::canonicalize(at)?;
     let c_mount = CString::new(mountpoint.as_os_str().as_bytes())
@@ -1132,7 +1220,7 @@ pub fn mount<F: Filesystem>(
         shared: Arc::clone(&shared),
     })))
     .cast::<c_void>();
-    let se = match create_session::<F>(lib, &mount_args(opts, backend), ud.as_ptr()) {
+    let se = match create_session::<F>(lib, &mount_args(opts), ud.as_ptr()) {
         Ok(se) => se,
         Err(e) => {
             // safety: ud is the Ud<F> leaked above and no session holds it.
@@ -1172,7 +1260,8 @@ pub fn mount<F: Filesystem>(
         }
     };
     Ok(BackgroundSession {
-        lib,
+        lib: Some(lib),
+        channel: None,
         shared,
         backend,
         live: Some(Live {
@@ -1182,6 +1271,7 @@ pub fn mount<F: Filesystem>(
             thread,
             mountpoint,
         }),
+        native: None,
     })
 }
 
@@ -1219,25 +1309,35 @@ fn force_unmount(path: &Path) {
 }
 
 fn run_diskutil(path: &Path) {
-    let spawned = Command::new("diskutil")
-        .args(["unmount", "force"])
-        .arg(path)
+    run_tool(
+        "diskutil",
+        &[OsStr::new("unmount"), OsStr::new("force"), path.as_os_str()],
+        DISKUTIL_DEADLINE,
+    );
+}
+
+// true when the program exits successfully before the deadline; one that runs past it is killed
+fn run_tool(program: &str, args: &[&OsStr], deadline: Duration) -> bool {
+    let spawned = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
     let Ok(mut child) = spawned else {
-        return;
+        return false;
     };
-    let end = Instant::now() + DISKUTIL_DEADLINE;
+    let end = Instant::now() + deadline;
     while Instant::now() < end {
         match child.try_wait() {
             Ok(None) => thread::sleep(Duration::from_millis(50)),
-            Ok(Some(_)) | Err(_) => return,
+            Ok(Some(status)) => return status.success(),
+            Err(_) => return false,
         }
     }
     let _ = child.kill();
     let _ = child.wait();
+    false
 }
 
 #[cfg(test)]
@@ -1312,16 +1412,89 @@ mod tests {
     }
 
     #[test]
+    fn a_native_notifier_sends_each_frame_and_returns_once_it_is_applied() {
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let w = Writer::new(a);
+        let module = {
+            let w = Arc::clone(&w);
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                for _ in 0..3 {
+                    let (id, kind, body) = wire::testkit::read_response(&mut b).unwrap().unwrap();
+                    let seq = wire::Reader::new(&body).u32().unwrap();
+                    seen.push((id, kind, body[4..].to_vec()));
+                    w.acked(seq, 0);
+                }
+                seen
+            })
+        };
+        let n = Notifier(Via::Native(w));
+        n.inval_inode(INodeNo(2), -1, 0).unwrap();
+        n.inval_entry(INodeNo(1), OsStr::new("x")).unwrap();
+        n.delete(INodeNo(1), INodeNo(2), OsStr::new("x")).unwrap();
+        let tail = |f: Vec<u8>| f[16..].to_vec();
+        assert_eq!(
+            module.join().unwrap(),
+            vec![
+                (
+                    0,
+                    wire::notify::INVAL_INODE,
+                    tail(wire::inval_inode_frame(0, 2, -1, 0))
+                ),
+                (
+                    0,
+                    wire::notify::INVAL_ENTRY,
+                    tail(wire::inval_entry_frame(0, 1, b"x"))
+                ),
+                (
+                    0,
+                    wire::notify::DELETE,
+                    tail(wire::delete_frame(0, 1, 2, b"x"))
+                ),
+            ]
+        );
+        let gone = Notifier(Via::Native(Writer::closed()));
+        let code = |r: io::Result<()>| r.unwrap_err().raw_os_error();
+        assert_eq!(
+            code(gone.inval_inode(INodeNo(2), 0, 0)),
+            Some(libc::ENOTCONN)
+        );
+        assert_eq!(
+            code(gone.inval_entry(INodeNo(1), OsStr::new("x"))),
+            Some(libc::ENOTCONN)
+        );
+        assert_eq!(
+            code(gone.delete(INodeNo(1), INodeNo(2), OsStr::new("x"))),
+            Some(libc::ENOTCONN)
+        );
+    }
+
+    #[test]
+    fn a_bounded_tool_reports_success_failure_and_the_deadline() {
+        let d = Duration::from_secs(10);
+        assert!(run_tool("true", &[], d));
+        assert!(!run_tool("false", &[], d));
+        assert!(!run_tool("proj-no-such-program", &[], d));
+        let started = Instant::now();
+        assert!(!run_tool(
+            "sleep",
+            &[OsStr::new("30")],
+            Duration::from_millis(100)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
     fn mount_failures_name_the_backend_specific_fix() {
         assert!(
-            mount_failure(Backend::FsKit)
+            mount_failure(Backend::Native)
                 .to_string()
                 .contains("File System Extensions")
         );
         assert!(
-            mount_failure(Backend::Kext)
+            mount_failure(Backend::FsKit)
                 .to_string()
-                .contains("Reduced Security")
+                .contains("File System Extensions")
         );
     }
 }

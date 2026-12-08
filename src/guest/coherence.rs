@@ -1,7 +1,7 @@
 // what a macfuse backend does with kernel cache notifications, measured once after the mount, and the cache policy that follows
 use super::{
     cache::{pread_full, pwrite_all},
-    fs::{Core, Inval, LOCAL_TTL, TTL},
+    fs::{Core, Inval, LOCAL_TTL},
     inject::SIZES_FROM_ATTRS,
     tree::{GDomain, ROOT},
 };
@@ -41,21 +41,22 @@ pub const SHORT_TTL: Duration = Duration::from_millis(SHORT_TTL_MS);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
     FsKit,
-    Kext,
+    // proj's own FSKit module: no pid at all, the caller's real uid and gid, notifications through its socket
+    Native,
 }
 
 impl BackendKind {
     pub fn name(self) -> &'static str {
         match self {
             BackendKind::FsKit => "fskit",
-            BackendKind::Kext => "kext",
+            BackendKind::Native => "native",
         }
     }
 
     fn code(self) -> u8 {
         match self {
             BackendKind::FsKit => 1,
-            BackendKind::Kext => 2,
+            BackendKind::Native => 3,
         }
     }
 }
@@ -64,8 +65,8 @@ impl BackendKind {
 impl From<super::fuse::Backend> for BackendKind {
     fn from(b: super::fuse::Backend) -> Self {
         match b {
+            super::fuse::Backend::Native => BackendKind::Native,
             super::fuse::Backend::FsKit => BackendKind::FsKit,
-            super::fuse::Backend::Kext => BackendKind::Kext,
         }
     }
 }
@@ -197,55 +198,47 @@ pub fn decide(obs: &ProbeObs, backend: BackendKind) -> Coherence {
     let proven = |s: Step| obs.timely && s.proven();
     let (attrs, entries, data) = (proven(obs.attrs), proven(obs.entries), proven(obs.data));
     let ident = match obs.req {
+        // the module never sends a pid, so its requests are only ever told apart by what is armed
+        Some(r) if backend == BackendKind::Native && r.pid == 0 => Ident::Window,
         Some(r) if r.is(obs.own) => Ident::Pid,
         Some(r) if r.pid != obs.own.pid && r.foreign(obs.own) => Ident::Window,
         _ => Ident::Claim,
-    };
-    // fskit ignores the entry lifetime a reply carries, so only the kext is trusted with the long one
-    let synced_ttl = if attrs && entries && data && backend == BackendKind::Kext {
-        TTL
-    } else {
-        SHORT_TTL
     };
     Coherence {
         attrs,
         entries,
         data,
         size_by_truncate: obs.timely && obs.truncate_sets_size,
-        synced_ttl,
+        // fskit ignores the entry lifetime a reply carries
+        synced_ttl: SHORT_TTL,
         ident,
     }
 }
 
 struct Live {
     ttl_ms: AtomicU64,
-    keep: AtomicBool,
     backend: AtomicU8,
     via: AtomicU8,
 }
 
 static LIVE: Live = Live {
     ttl_ms: AtomicU64::new(SHORT_TTL_MS),
-    keep: AtomicBool::new(false),
     backend: AtomicU8::new(0),
     via: AtomicU8::new(0),
 };
 
-// the policy in force until the self-test has spoken: short lifetimes, no kept page cache, truncate-driven sizes
+// the policy in force until the self-test has spoken: short lifetimes, truncate-driven sizes
 pub fn begin(backend: BackendKind) {
     LIVE.ttl_ms.store(SHORT_TTL_MS, Relaxed);
-    LIVE.keep.store(false, Relaxed);
     LIVE.via.store(0, Relaxed);
     LIVE.backend.store(backend.code(), Relaxed);
     SIZES_FROM_ATTRS.store(false, Relaxed);
 }
 
 pub fn apply(c: &Coherence, backend: BackendKind) {
-    let kext = backend == BackendKind::Kext;
     let ms = u64::try_from(c.synced_ttl.as_millis()).unwrap_or(u64::MAX);
     LIVE.ttl_ms.store(ms, Relaxed);
-    LIVE.keep.store(kext && c.data, Relaxed);
-    SIZES_FROM_ATTRS.store(kext && c.attrs, Relaxed);
+    SIZES_FROM_ATTRS.store(false, Relaxed);
     LIVE.backend.store(backend.code(), Relaxed);
     LIVE.via.store(c.via().code(), Relaxed);
 }
@@ -254,15 +247,11 @@ pub fn synced_ttl() -> Duration {
     Duration::from_millis(LIVE.ttl_ms.load(Relaxed))
 }
 
-pub fn keep_cache() -> bool {
-    LIVE.keep.load(Relaxed)
-}
-
 // the backend and how invalidation is done, as the status words; None before a mount
 pub fn status() -> Option<(&'static str, &'static str)> {
     let backend = match LIVE.backend.load(Relaxed) {
         1 => BackendKind::FsKit,
-        2 => BackendKind::Kext,
+        3 => BackendKind::Native,
         _ => return None,
     };
     let via = match LIVE.via.load(Relaxed) {
@@ -595,15 +584,6 @@ mod tests {
     }
 
     #[test]
-    fn a_kext_with_working_notifications_keeps_the_long_lifetime() {
-        let c = decide(&obs(), BackendKind::Kext);
-        assert!(c.attrs && c.entries && c.data && c.size_by_truncate);
-        assert_eq!(c.synced_ttl, TTL);
-        assert_eq!(c.ident, Ident::Pid);
-        assert_eq!(c.via(), Via::Native);
-    }
-
-    #[test]
     fn fskit_without_notifications_gets_short_lifetimes_and_injection() {
         let none = Step {
             held: true,
@@ -640,7 +620,7 @@ mod tests {
             },
             ..obs()
         };
-        let c = decide(&o, BackendKind::Kext);
+        let c = decide(&o, BackendKind::FsKit);
         assert!(!c.attrs && c.entries && c.data);
         assert_eq!(c.synced_ttl, SHORT_TTL);
         assert_eq!(c.via(), Via::Injected);
@@ -652,7 +632,7 @@ mod tests {
             timely: false,
             ..obs()
         };
-        let c = decide(&o, BackendKind::Kext);
+        let c = decide(&o, BackendKind::FsKit);
         assert!(!c.attrs && !c.entries && !c.data && !c.size_by_truncate);
         assert_eq!(c.synced_ttl, SHORT_TTL);
     }
@@ -663,7 +643,7 @@ mod tests {
             req: Some(Seen { pid: 1, ..OWN }),
             ..obs()
         };
-        let c = decide(&o, BackendKind::Kext);
+        let c = decide(&o, BackendKind::FsKit);
         assert_eq!(c.ident, Ident::Claim);
         assert_eq!(c.via(), Via::Off);
     }
@@ -697,6 +677,47 @@ mod tests {
     }
 
     #[test]
+    fn the_native_backend_is_told_apart_by_the_window_and_keeps_short_lifetimes() {
+        let none = Step {
+            held: true,
+            fresh: false,
+        };
+        let seen = Seen {
+            pid: 0,
+            uid: Some(0),
+            gid: Some(0),
+        };
+        let o = ProbeObs {
+            attrs: none,
+            entries: none,
+            data: none,
+            req: Some(seen),
+            ..obs()
+        };
+        let c = decide(&o, BackendKind::Native);
+        assert_eq!((c.ident, c.via()), (Ident::Window, Via::Injected));
+        assert_eq!(c.synced_ttl, SHORT_TTL);
+        let own = Seen { pid: 0, ..OWN };
+        let o = ProbeObs {
+            req: Some(own),
+            ..obs()
+        };
+        let c = decide(&o, BackendKind::Native);
+        assert_eq!((c.ident, c.via()), (Ident::Window, Via::Native));
+        assert_eq!(decide(&o, BackendKind::FsKit).ident, Ident::Claim);
+        let other = ProbeObs {
+            req: Some(Seen { pid: 7, ..OWN }),
+            ..obs()
+        };
+        assert_eq!(decide(&other, BackendKind::Native).ident, Ident::Claim);
+        assert_eq!(decide(&obs(), BackendKind::Native).synced_ttl, SHORT_TTL);
+        assert_eq!(
+            (BackendKind::Native.name(), BackendKind::Native.code()),
+            ("native", 3)
+        );
+    }
+
+    #[test]
     fn another_pid_with_our_own_uid_and_gid_is_still_not_identified() {
         let o = ProbeObs {
             req: Some(Seen { pid: 0, ..OWN }),
@@ -720,7 +741,7 @@ mod tests {
             }),
             ..obs()
         };
-        assert_eq!(decide(&o, BackendKind::Kext).ident, Ident::Claim);
+        assert_eq!(decide(&o, BackendKind::FsKit).ident, Ident::Claim);
     }
 
     #[test]
@@ -733,12 +754,12 @@ mod tests {
             }),
             ..obs()
         };
-        assert_eq!(decide(&o, BackendKind::Kext).ident, Ident::Pid);
+        assert_eq!(decide(&o, BackendKind::FsKit).ident, Ident::Pid);
     }
 
     #[test]
     fn a_probe_that_never_ran_is_unverified_everywhere() {
-        let c = decide(&ProbeObs::unverified(OWN), BackendKind::Kext);
+        let c = decide(&ProbeObs::unverified(OWN), BackendKind::FsKit);
         assert!(!c.attrs && !c.entries && !c.data && !c.size_by_truncate);
         assert_eq!(c.synced_ttl, SHORT_TTL);
         assert_eq!(c.ident, Ident::Claim);
@@ -782,17 +803,14 @@ mod tests {
         assert_eq!(summary().as_deref(), Some("fskit, inval probing"));
         assert_eq!(status(), Some(("fskit", "probing")));
         assert_eq!(synced_ttl(), SHORT_TTL);
-        assert!(!keep_cache());
-        apply(&decide(&obs(), BackendKind::Kext), BackendKind::Kext);
-        assert_eq!(summary().as_deref(), Some("kext, inval native"));
-        assert_eq!(synced_ttl(), TTL);
-        assert!(keep_cache());
-        assert!(SIZES_FROM_ATTRS.load(Relaxed));
+        apply(&decide(&obs(), BackendKind::FsKit), BackendKind::FsKit);
+        assert_eq!(summary().as_deref(), Some("fskit, inval native"));
+        assert_eq!(synced_ttl(), SHORT_TTL);
+        assert!(!SIZES_FROM_ATTRS.load(Relaxed));
         let unverified = decide(&ProbeObs::unverified(OWN), BackendKind::FsKit);
         apply(&unverified, BackendKind::FsKit);
         assert_eq!(summary().as_deref(), Some("fskit, inval off"));
         assert_eq!(synced_ttl(), SHORT_TTL);
-        assert!(!keep_cache());
         assert!(!SIZES_FROM_ATTRS.load(Relaxed));
         LIVE.backend.store(0, Relaxed);
         LIVE.via.store(0, Relaxed);

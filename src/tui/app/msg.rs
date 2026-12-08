@@ -1,4 +1,5 @@
 use super::{
+    closing::Report,
     cloud::{CloudReq, CloudResp},
     route::{ProjectRef, Route, Scope, StartReq},
     settings::Settings,
@@ -39,6 +40,8 @@ pub enum Data {
     Run(RunEvent),
     RunTick,
     Update(Option<String>),
+    // a cleanup step of the closing phase ended
+    Closing(Report),
 }
 
 pub enum Effect {
@@ -60,7 +63,7 @@ pub enum Effect {
     Bell,
     // may ask first, like `q`
     Quit,
-    // leaves now, for a confirm card that already asked
+    // leaves through the closing phase, for a confirm card that already asked
     Exit,
     OpenUrl(String),
     Clipboard(String),

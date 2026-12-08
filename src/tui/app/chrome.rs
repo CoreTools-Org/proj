@@ -31,6 +31,9 @@ pub const BAR_MIN_W: u16 = 60;
 const TOAST_HOLD: Duration = Duration::from_secs(4);
 const TOAST_FADE: Duration = Duration::from_millis(NOTICE_FADE_MS);
 const TAB_GAP: u16 = 3;
+const TAB_TIGHT: u16 = 2;
+// the least room worth drawing the project name in on the compact bar
+const SCOPE_MIN: usize = 6;
 // the page margin the mark starts at, and the gap between the mark and the wordmark
 const BAR_X: u16 = 1;
 const BAR_GAP: u16 = 2;
@@ -93,14 +96,37 @@ pub fn split(area: Rect) -> Option<Frames> {
     })
 }
 
-fn short(r: Route) -> &'static str {
-    match r {
-        Route::Overview => "Over",
-        Route::Builds => "Build",
-        Route::Account => "Acct",
-        other => other.label(),
-    }
+// the label of a tab when the full one does not fit; a page with its own name (Home) keeps it
+fn short_label(r: Route, label: &str) -> &str {
+    if label == r.label() { r.short() } else { label }
 }
+
+// one tab of the bar: its digit at `x`, then `text` after a space; `w` is the columns it takes
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tab {
+    pub route: Route,
+    pub x: u16,
+    pub w: u16,
+    pub text: String,
+}
+
+// what the tabs show as the row narrows, widest first: every label, short labels, then digits with only the current label
+#[derive(Clone, Copy)]
+enum Show {
+    Full,
+    Short,
+    Current { short: bool },
+    Digits,
+}
+
+const SHOWS: [(Show, u16); 6] = [
+    (Show::Full, TAB_GAP),
+    (Show::Short, TAB_GAP),
+    (Show::Short, TAB_TIGHT),
+    (Show::Current { short: false }, TAB_TIGHT),
+    (Show::Current { short: true }, TAB_TIGHT),
+    (Show::Digits, TAB_TIGHT),
+];
 
 pub struct TabBar {
     x: anim::Glide,
@@ -117,34 +143,41 @@ impl TabBar {
         }
     }
 
-    // (route, x, width) for every tab that fits in `width` columns starting at `x0`
-    pub fn layout(x0: u16, width: u16, labels: &[&str; 6]) -> Vec<(Route, u16, u16)> {
-        let build = |f: &dyn Fn(Route) -> String| {
-            let mut x = x0 + 1;
-            let mut out = Vec::new();
-            for r in Route::ALL {
-                let w = (2 + str_width(&f(r))) as u16;
-                out.push((r, x, w));
-                x += w + TAB_GAP;
+    // the tabs in the widest form that fits `width` columns starting at `x0`; `active` keeps its label to the end
+    pub fn layout(x0: u16, width: u16, labels: &[&str; 6], active: Route) -> Vec<Tab> {
+        let text = |show: Show, r: Route| -> String {
+            let full = labels[r.index()];
+            match show {
+                Show::Full => full.to_owned(),
+                Show::Short => short_label(r, full).to_owned(),
+                Show::Current { short: true } if r == active => short_label(r, full).to_owned(),
+                Show::Current { short: false } if r == active => full.to_owned(),
+                Show::Current { .. } | Show::Digits => String::new(),
             }
-            out
         };
-        let fits = |v: &[(Route, u16, u16)]| v.last().is_some_and(|(_, x, w)| x + w <= x0 + width);
-        let full = build(&|r| labels[r.index()].to_owned());
-        if fits(&full) {
-            return full;
-        }
-        let compact = build(&|r| {
-            if labels[r.index()] == "Home" {
-                "Home".to_owned()
-            } else {
-                short(r).to_owned()
-            }
-        });
-        if fits(&compact) {
-            return compact;
-        }
-        build(&|_| String::new())
+        let build = |show: Show, gap: u16| {
+            let mut x = x0 + 1;
+            Route::ALL
+                .iter()
+                .map(|&route| {
+                    let text = text(show, route);
+                    let w = 1 + if text.is_empty() {
+                        0
+                    } else {
+                        1 + str_width(&text) as u16
+                    };
+                    let tab = Tab { route, x, w, text };
+                    x += w + gap;
+                    tab
+                })
+                .collect::<Vec<_>>()
+        };
+        let fits = |v: &[Tab]| v.last().is_some_and(|t| t.x + t.w <= x0 + width);
+        SHOWS
+            .iter()
+            .map(|&(show, gap)| build(show, gap))
+            .find(|v| fits(v))
+            .unwrap_or_else(|| build(Show::Digits, TAB_TIGHT))
     }
 
     pub fn moving(&self, now: Instant) -> bool {
@@ -164,23 +197,30 @@ impl TabBar {
         motion: Motion,
         t: &Theme,
     ) -> Vec<(Rect, Route)> {
-        let lay = Self::layout(tabs.x, tabs.width, labels);
-        let narrow = lay.first().is_some_and(|(_, _, w)| *w == 2);
+        let lay = Self::layout(tabs.x, tabs.width, labels, active);
         let right = tabs.right();
         let mut hits = Vec::new();
         let mut target = (0.0, 0.0);
-        for (r, x, w) in &lay {
-            let on = *r == active;
+        for tab in &lay {
+            let on = tab.route == active;
             let ks = if on { t.key } else { t.dim };
             let ls = if on { t.bold } else { t.dim };
-            let nx = put(buf, *x, tabs.y, &r.digit().to_string(), right, ks);
-            if !narrow {
+            let nx = put(
+                buf,
+                tab.x,
+                tabs.y,
+                &tab.route.digit().to_string(),
+                right,
+                ks,
+            );
+            if !tab.text.is_empty() {
                 let nx = put(buf, nx, tabs.y, " ", right, Style::new());
-                put(buf, nx, tabs.y, labels_of(*r, *w, labels), right, ls);
+                put(buf, nx, tabs.y, &tab.text, right, ls);
             }
-            hits.push((Rect::new(*x, tabs.y, *w, 1), *r));
+            // a digit alone is still two columns to click
+            hits.push((Rect::new(tab.x, tabs.y, tab.w.max(2), 1), tab.route));
             if on {
-                target = (f32::from(*x), f32::from(*w));
+                target = (f32::from(tab.x), f32::from(tab.w));
             }
         }
         if !self.primed {
@@ -201,15 +241,6 @@ impl TabBar {
             }
         }
         hits
-    }
-}
-
-fn labels_of<'a>(r: Route, w: u16, labels: &'a [&'a str; 6]) -> &'a str {
-    let l = labels[r.index()];
-    if usize::from(w) >= 2 + str_width(l) {
-        l
-    } else {
-        short(r)
     }
 }
 
@@ -441,6 +472,20 @@ pub fn draw_status_sub(buf: &mut Buffer, row: Rect, from: u16, sub: &[String], t
         right,
         t.dim,
     );
+}
+
+// the compact bar has no header row, so the project in scope sits right-aligned on the tabs row; returns its rectangle
+pub fn draw_scope(buf: &mut Buffer, row: Rect, from: u16, name: &str, t: &Theme) -> Option<Rect> {
+    let right = row.right().saturating_sub(1);
+    let room = usize::from(right.saturating_sub(from + 2));
+    if room < SCOPE_MIN {
+        return None;
+    }
+    let text = ellipsize(name, room);
+    let w = str_width(&text) as u16;
+    let x = right - w;
+    put(buf, x, row.y, &text, right, t.soft);
+    Some(Rect::new(x, row.y, w, 1))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1081,16 +1126,90 @@ mod tests {
     #[test]
     fn tabs_shorten_then_collapse_to_digits_as_the_width_shrinks() {
         let labels = ["Overview", "Sync", "Git", "Builds", "Account", "Help"];
-        let full = TabBar::layout(0, 80, &labels);
+        let full = TabBar::layout(0, 80, &labels, Route::Git);
         assert_eq!(full.len(), 6);
-        assert!(full.windows(2).all(|w| w[0].1 + w[0].2 + TAB_GAP == w[1].1));
-        let mid = TabBar::layout(0, 50, &labels);
-        assert!(mid[0].2 < full[0].2);
-        let tiny = TabBar::layout(0, 36, &labels);
-        assert!(tiny.iter().all(|(_, _, w)| *w == 2) || tiny[0].2 < full[0].2);
+        assert!(full.windows(2).all(|w| w[0].x + w[0].w + TAB_GAP == w[1].x));
+        assert_eq!(full[0].text, "Overview");
+        let mid = TabBar::layout(0, 50, &labels, Route::Git);
+        assert_eq!(mid[0].text, "Over", "short labels before digits");
+        assert!(mid.iter().all(|t| !t.text.is_empty()));
+        let tiny = TabBar::layout(0, 36, &labels, Route::Git);
         for lay in [&full, &mid, &tiny] {
-            assert!(lay.iter().all(|(_, x, w)| *x + *w <= 80));
+            assert!(lay.iter().all(|t| t.x + t.w <= 80));
         }
+        assert!(
+            TabBar::layout(0, 36, &labels, Route::Git)
+                .iter()
+                .all(|t| t.x + t.w <= 36)
+        );
+    }
+
+    #[test]
+    fn narrow_tabs_keep_the_current_label_and_a_digit_for_the_rest_with_tight_gaps() {
+        let labels = ["Overview", "Sync", "Git", "Builds", "Account", "Help"];
+        for r in Route::ALL {
+            let lay = TabBar::layout(0, 43, &labels, r);
+            let shown: Vec<&str> = lay.iter().map(|t| t.text.as_str()).collect();
+            assert_eq!(
+                shown.iter().filter(|s| !s.is_empty()).count(),
+                1,
+                "{r:?}: one label: {shown:?}"
+            );
+            let cur = &lay[r.index()];
+            assert_eq!(
+                cur.text,
+                labels[r.index()],
+                "the current tab keeps its label"
+            );
+            assert!(lay.iter().all(|t| t.x + t.w <= 43));
+            assert!(
+                lay.windows(2)
+                    .all(|w| w[1].x == w[0].x + w[0].w + TAB_TIGHT),
+                "tight and even gaps: {lay:?}"
+            );
+        }
+        let lay = TabBar::layout(0, 36, &labels, Route::Account);
+        assert_eq!(lay[4].text, "Account");
+        assert!(lay.iter().all(|t| t.x + t.w <= 36), "{lay:?}");
+    }
+
+    #[test]
+    fn the_compact_bar_draws_the_current_label_and_the_project_after_the_tabs() {
+        let t = Theme::new(Depth::True);
+        let labels = ["Overview", "Sync", "Git", "Builds", "Account", "Help"];
+        let f = split(Rect::new(0, 0, 44, 12)).unwrap();
+        assert!(
+            f.header.is_none(),
+            "below the compact height there is no header row"
+        );
+        let mut buf = Buffer::empty(Rect::new(0, 0, 44, 1));
+        let mut tabs = TabBar::new(Instant::now());
+        let hits = tabs.draw(
+            &mut buf,
+            f.tabs,
+            f.rule,
+            Route::Builds,
+            &labels,
+            Instant::now(),
+            Motion::Off,
+            &t,
+        );
+        let end = hits.iter().map(|(r, _)| r.right()).max().unwrap();
+        let scope = draw_scope(&mut buf, f.tabs, end, "my-project", &t)
+            .expect("room for the project name beside the tabs");
+        let row = text(&buf, 0);
+        assert!(row.contains("4 Builds"), "{row:?}");
+        assert!(
+            ["1", "2", "3", "5", "6"].iter().all(|d| row.contains(d)),
+            "{row:?}"
+        );
+        assert!(!row.contains("Sync") && !row.contains("Git"), "{row:?}");
+        assert!(row.trim_end().ends_with("my-project"), "{row:?}");
+        assert!(scope.x >= end + 2, "clear of the tabs: {scope:?} {end}");
+        assert_eq!(hits.len(), 6, "every digit stays clickable");
+        let mut tiny = Buffer::empty(Rect::new(0, 0, 36, 1));
+        let end = Rect::new(0, 0, 36, 1).right() - 8;
+        assert!(draw_scope(&mut tiny, Rect::new(0, 0, 36, 1), end, "site", &t).is_none());
     }
 
     #[test]
@@ -1112,14 +1231,14 @@ mod tests {
             Motion::Full,
             &t,
         );
-        let lay = TabBar::layout(0, 80, &labels);
+        let lay = TabBar::layout(0, 80, &labels, Route::Overview);
         let heavy = |buf: &Buffer| {
             (0..80u16)
                 .filter(|x| buf[(*x, 2)].symbol() == "━")
                 .collect::<Vec<_>>()
         };
-        assert_eq!(heavy(&buf).first().copied(), Some(lay[0].1));
-        assert_eq!(heavy(&buf).len(), usize::from(lay[0].2));
+        assert_eq!(heavy(&buf).first().copied(), Some(lay[0].x));
+        assert_eq!(heavy(&buf).len(), usize::from(lay[0].w));
         assert_eq!(hits.len(), 6);
         bar.draw(
             &mut buf,
@@ -1144,7 +1263,7 @@ mod tests {
             &t,
         );
         let m = heavy(&mid).first().copied().unwrap();
-        assert!(m > lay[0].1 && m < lay[2].1, "{m}");
+        assert!(m > lay[0].x && m < lay[2].x, "{m}");
         let mut end = Buffer::empty(Rect::new(0, 0, 80, 3));
         bar.draw(
             &mut end,
@@ -1156,7 +1275,7 @@ mod tests {
             Motion::Full,
             &t,
         );
-        assert_eq!(heavy(&end).first().copied(), Some(lay[2].1));
+        assert_eq!(heavy(&end).first().copied(), Some(lay[2].x));
         assert!(!bar.moving(t0 + SLIDE * 2));
     }
 

@@ -1083,15 +1083,27 @@ impl RunManager {
         f(&lock(&self.shared).history)
     }
 
-    // terminates every live process group; used when the console exits
-    pub fn shutdown(&self) {
-        let live: Vec<RunHandle> = lock(&self.shared)
+    fn live_handles(&self) -> Vec<RunHandle> {
+        lock(&self.shared)
             .runs
             .iter()
             .filter(|e| e.summary.is_none())
             .filter_map(|e| e.handle.clone())
-            .collect();
-        for h in live {
+            .collect()
+    }
+
+    // asks every live run to stop the way `x` does: interrupt, then terminate, then kill; returns how many it asked
+    pub fn stop_all(&self) -> usize {
+        let live = self.live_handles();
+        for h in &live {
+            h.cancel();
+        }
+        live.len()
+    }
+
+    // terminates every live process group; used when the console exits
+    pub fn shutdown(&self) {
+        for h in self.live_handles() {
             h.signal(Signal::TERM);
         }
     }
@@ -1434,6 +1446,29 @@ mod tests {
                 .is_some_and(|e| e.contains("/no/such/tool"))
         );
         assert!(m.handle(RunReq::Rerun("unknown".into())).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_all_stops_every_live_run_and_counts_them() {
+        let (m, rx, _wake, dir) = manager("stop-all");
+        assert_eq!(m.stop_all(), 0, "nothing runs, nothing to stop");
+        for i in 0..2 {
+            m.handle(RunReq::Start {
+                task: format!("s{i}"),
+                argv: argv(&["sleep", "30"]),
+                cwd: dir.clone(),
+                env_cache: false,
+            })
+            .unwrap();
+        }
+        assert_eq!(m.stop_all(), 2);
+        for _ in 0..2 {
+            let (_, s) = next_finished(&rx);
+            assert!(!s.ok);
+        }
+        assert_eq!(m.active(), 0);
+        assert_eq!(m.stop_all(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

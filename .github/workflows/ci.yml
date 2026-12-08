@@ -186,8 +186,6 @@ jobs:
           ls -la /usr/local/lib | grep -i fuse || true
           echo "::endgroup::"
           echo "::group::pluginkit"; pluginkit -m -A -vvv 2>&1 | grep -i -B1 -A8 fuse || true; echo "::endgroup::"
-          echo "::group::kmutil"; kmutil showloaded 2>&1 | grep -i fuse || echo "no fuse kext loaded"; echo "::endgroup::"
-          echo "::group::systemextensionsctl"; systemextensionsctl list 2>&1 || true; echo "::endgroup::"
           echo "::group::doctor"; "$PROJ_BIN" doctor || true; echo "::endgroup::"
       # the Settings toggle writes enabledModules.plist through fskit_agent, and pluginkit holds the election; both are set,
       # then doctor must report the module enabled before the test runs

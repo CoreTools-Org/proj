@@ -25,9 +25,23 @@ const TAG_PREFIX: &str = "https://github.com/CoreTools-Org/proj/releases/tag/";
 const INSTALL_URL: &str = "https://proj.sh";
 // the three entries every release archive has, in byte order
 const ARCHIVE_ENTRIES: [&str; 3] = ["LICENSE", "README.md", "proj"];
+const APP_ZIP: &str = "Proj-macos.zip";
+const APP_DIR_NAME: &str = "Proj.app";
+const APP_TEAM: &str = "H2X57PJPJ6";
+const APP_ID: &str = "app.coretools.proj";
+const PLISTBUDDY: &str = "/usr/libexec/PlistBuddy";
+// the first Darwin major whose macOS ships the native app's minimum system version
+const APP_MIN_DARWIN: u32 = 27;
+const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+const PLUGINKIT: &str = "/usr/bin/pluginkit";
+const CODESIGN: &str = "/usr/bin/codesign";
+const DITTO: &str = "/usr/bin/ditto";
 const SMALL_TIMEOUT: Duration = Duration::from_secs(60);
 const ARCHIVE_TIMEOUT: Duration = Duration::from_secs(300);
 const TAR_TIMEOUT: Duration = Duration::from_secs(120);
+const DITTO_TIMEOUT: Duration = Duration::from_secs(300);
+const CODESIGN_TIMEOUT: Duration = Duration::from_secs(120);
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(30);
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const OUT_CAP: u64 = 1 << 20;
@@ -37,6 +51,30 @@ const CHECKSUM_CAP: u64 = 4096;
 pub struct Opts {
     pub check: bool,
     pub version: Option<String>,
+    pub json: bool,
+}
+
+// what proj update replaces: the whole native app or the bare binary
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    App,
+    Cli,
+}
+
+impl Kind {
+    fn word(self) -> &'static str {
+        match self {
+            Kind::App => "app",
+            Kind::Cli => "cli",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Install {
+    pub kind: Kind,
+    // the .app directory for an app, the binary for a cli
+    pub path: PathBuf,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +237,179 @@ pub fn archive_name(target: &str) -> String {
     format!("proj-{target}.tar.gz")
 }
 
+// the app zip is universal, so it has no target in its name
+pub fn asset_name(kind: Kind, target: &str) -> String {
+    match kind {
+        Kind::App => APP_ZIP.to_owned(),
+        Kind::Cli => archive_name(target),
+    }
+}
+
+// the .app directory when exe (already canonical) is <name>.app/Contents/Helpers/proj
+pub fn host_app(exe: &Path) -> Option<PathBuf> {
+    let helpers = exe.parent()?;
+    let contents = helpers.parent()?;
+    let app = contents.parent()?;
+    let hosted = exe.file_name()? == "proj"
+        && helpers.file_name()? == "Helpers"
+        && contents.file_name()? == "Contents"
+        && app.extension()? == "app";
+    hosted.then(|| app.to_path_buf())
+}
+
+// Proj.app is the only bundle whose helper may be replaced as an app; a bare binary inside any other
+// bundle is not ours to replace
+pub fn install_of_with(
+    exe: &Path,
+    identifier: &dyn Fn(&Path) -> Option<String>,
+) -> Result<Install, String> {
+    if let Some(path) = host_app(exe)
+        && identifier(&path).as_deref() == Some(APP_ID)
+    {
+        return Ok(Install {
+            kind: Kind::App,
+            path,
+        });
+    }
+    if let Some(bundle) = exe
+        .ancestors()
+        .skip(1)
+        .find(|a| a.extension().is_some_and(|e| e == "app"))
+    {
+        return Err(format!(
+            "this proj lives inside {}, which is not {APP_DIR_NAME}; update it with that app or install proj on its own",
+            bundle.display()
+        ));
+    }
+    Ok(Install {
+        kind: Kind::Cli,
+        path: exe.to_path_buf(),
+    })
+}
+
+pub fn install_of(exe: &Path) -> Result<Install, String> {
+    install_of_with(exe, &bundle_identifier)
+}
+
+// the CFBundleIdentifier line of `PlistBuddy -c "Print :CFBundleIdentifier"` output
+pub fn parse_bundle_identifier(output: &str) -> Option<String> {
+    let id = output.trim();
+    let ok = !id.is_empty()
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'));
+    ok.then(|| id.to_owned())
+}
+
+fn bundle_identifier(app: &Path) -> Option<String> {
+    let run = run_bounded(
+        Command::new(PLISTBUDDY)
+            .args(["-c", "Print :CFBundleIdentifier"])
+            .arg(app.join("Contents/Info.plist")),
+        VERIFY_TIMEOUT,
+        ERR_CAP,
+    )
+    .ok()
+    .filter(|r| r.ok)?;
+    parse_bundle_identifier(&String::from_utf8_lossy(&run.stdout))
+}
+
+// the requirement that ties a bundle to an Apple-issued Developer ID of our team
+pub fn app_requirement() -> String {
+    format!(
+        "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"{APP_TEAM}\""
+    )
+}
+
+// the leading number of a Darwin release such as 27.2.0
+pub fn darwin_major(release: &str) -> Option<u32> {
+    number(release.trim().split('.').next()?)?.try_into().ok()
+}
+
+pub fn app_available(os: &str, darwin_release: &str) -> bool {
+    os == "macos" && darwin_major(darwin_release).is_some_and(|m| m >= APP_MIN_DARWIN)
+}
+
+fn app_hint_for(inst: &Install, os: &str, darwin_release: &str) -> Option<&'static str> {
+    (inst.kind == Kind::Cli && app_available(os, darwin_release))
+        .then_some("the native Proj app is available on this Mac; install it with: curl -fsSL https://proj.sh | sh")
+}
+
+// shown by update --check on a bare cli where the app could be installed
+pub fn app_hint() -> Option<&'static str> {
+    let (_, inst) = running().ok()?;
+    app_hint_for(&inst, env::consts::OS, &darwin_release()?)
+}
+
+fn darwin_release() -> Option<String> {
+    let run = run_bounded(
+        Command::new("/usr/bin/uname").arg("-r"),
+        PROBE_TIMEOUT,
+        ERR_CAP,
+    )
+    .ok()
+    .filter(|r| r.ok)?;
+    Some(String::from_utf8_lossy(&run.stdout).trim().to_owned())
+}
+
+// the TeamIdentifier line of `codesign -dv` output
+pub fn team_identifier(output: &str) -> Option<&str> {
+    output
+        .lines()
+        .find_map(|l| l.strip_prefix("TeamIdentifier="))
+        .map(str::trim)
+}
+
+pub fn check_team(output: &str) -> Result<(), String> {
+    match team_identifier(output) {
+        Some(APP_TEAM) => Ok(()),
+        Some(other) => Err(format!(
+            "the app is signed by team '{other}', expected {APP_TEAM}"
+        )),
+        None => Err("the app carries no team identifier".to_owned()),
+    }
+}
+
+pub fn check_identifier(found: Option<&str>) -> Result<(), String> {
+    match found {
+        Some(APP_ID) => Ok(()),
+        Some(other) => Err(format!(
+            "the app's bundle identifier is '{other}', expected {APP_ID}"
+        )),
+        None => Err("cannot read the app's bundle identifier".to_owned()),
+    }
+}
+
+pub fn app_helper(app: &Path) -> PathBuf {
+    app.join("Contents/Helpers/proj")
+}
+
+pub fn appex_path(app: &Path) -> PathBuf {
+    app.join("Contents/Extensions/ProjFS.appex")
+}
+
+pub fn check_json(current: &str, latest: &str, available: bool, inst: &Install) -> String {
+    serde_json::json!({
+        "current": current,
+        "latest": latest,
+        "available": available,
+        "target": inst.kind.word(),
+        "path": inst.path.to_string_lossy(),
+    })
+    .to_string()
+}
+
+pub fn updated_json(updated: bool, from: &str, to: &str, inst: &Install) -> String {
+    serde_json::json!({
+        "updated": updated,
+        "from": from,
+        "to": to,
+        "target": inst.kind.word(),
+        "path": inst.path.to_string_lossy(),
+    })
+    .to_string()
+}
+
 // the first line of a .sha256 file: a lowercase sha-256 hex digest, optionally followed by the archive name
 pub fn parse_checksum(text: &str, archive: &str) -> Result<String, String> {
     let malformed = || "malformed checksum file".to_owned();
@@ -254,6 +465,28 @@ pub fn check_extracted(dir: &Path) -> Result<(), String> {
     match fs::symlink_metadata(dir.join("proj")) {
         Ok(m) if m.file_type().is_file() => Ok(()),
         _ => Err("archive proj is not a regular file".to_owned()),
+    }
+}
+
+// what ditto left in the extraction directory: one real Proj.app directory holding a regular helper binary
+pub fn check_extracted_app(dir: &Path) -> Result<(), String> {
+    let mut names = Vec::new();
+    for e in fs::read_dir(dir).map_err(|e| format!("cannot read the extracted files: {e}"))? {
+        let e = e.map_err(|e| format!("cannot read the extracted files: {e}"))?;
+        names.push(e.file_name().to_string_lossy().into_owned());
+    }
+    if names != [APP_DIR_NAME] {
+        names.sort_unstable();
+        return Err(format!("unexpected extracted files: {}", names.join(" ")));
+    }
+    let app = dir.join(APP_DIR_NAME);
+    match fs::symlink_metadata(&app) {
+        Ok(m) if m.file_type().is_dir() => {}
+        _ => return Err(format!("archive {APP_DIR_NAME} is not a directory")),
+    }
+    match fs::symlink_metadata(app_helper(&app)) {
+        Ok(m) if m.file_type().is_file() => Ok(()),
+        _ => Err("the app's helper proj is not a regular file".to_owned()),
     }
 }
 
@@ -603,10 +836,129 @@ fn tar(args: &[&OsStr]) -> Result<Run, Coded> {
     }
 }
 
-fn install(release: &Release, current: &str) -> Result<u8, Coded> {
-    let translated = env::consts::OS == "macos" && env::consts::ARCH == "x86_64" && rosetta();
-    let target = release_target(env::consts::OS, env::consts::ARCH, translated)
-        .map_err(|e| fail(EXIT_ENV, e))?;
+// a staged app directory beside its target, removed unless the rename succeeded
+struct StagedApp {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for StagedApp {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn ditto(args: &[&OsStr], what: &str) -> Result<(), Coded> {
+    let run = run_bounded(Command::new(DITTO).args(args), DITTO_TIMEOUT, OUT_CAP)
+        .map_err(|e| tool_error("ditto", e))?;
+    if run.ok {
+        Ok(())
+    } else {
+        Err(fail(EXIT_FAIL, format!("{what}: {}", run.stderr.trim())))
+    }
+}
+
+fn codesign(args: &[&OsStr]) -> Result<Run, String> {
+    let run = run_bounded(Command::new(CODESIGN).args(args), CODESIGN_TIMEOUT, OUT_CAP)
+        .map_err(|e| format!("cannot run codesign: {e}"))?;
+    if run.ok {
+        Ok(run)
+    } else {
+        Err(format!(
+            "the app's signature does not verify: {}",
+            run.stderr.trim()
+        ))
+    }
+}
+
+// signature intact and anchored to our team's Apple certificate, our bundle identifier, and a helper that reports the release version
+fn verify_app(app: &Path, version: &str) -> Result<(), String> {
+    let requirement = format!("-R={}", app_requirement());
+    codesign(&[
+        OsStr::new("--verify"),
+        OsStr::new("--deep"),
+        OsStr::new("--strict"),
+        OsStr::new(&requirement),
+        app.as_os_str(),
+    ])?;
+    let details = codesign(&[OsStr::new("-dv"), app.as_os_str()])?;
+    check_team(&details.stderr)?;
+    check_identifier(bundle_identifier(app).as_deref())?;
+    verify_new_binary(&app_helper(app), version)
+}
+
+// renames the old app aside, the staged one in, and drops the old; the old comes back if the swap fails
+fn swap_in(staged: &mut StagedApp, target: &Path, dir: &Path) -> Result<(), Coded> {
+    let tag = random_hex().map_err(|e| fail(EXIT_FAIL, e.to_string()))?;
+    let aside = dir.join(format!(".proj-old-{tag}.app"));
+    let had_old = fs::symlink_metadata(target).is_ok();
+    if had_old {
+        fs::rename(target, &aside)
+            .map_err(|e| dest_error(dir, "cannot move the old app aside", e))?;
+    }
+    if let Err(e) = fs::rename(&staged.path, target) {
+        let mut err = dest_error(dir, "cannot move the new app into place", e);
+        if had_old && let Err(restore) = fs::rename(&aside, target) {
+            err.msg = format!(
+                "{}; the previous app could not be restored ({restore}) and is at {}",
+                err.msg,
+                aside.display()
+            );
+        }
+        return Err(err);
+    }
+    staged.armed = false;
+    if had_old {
+        let _ = fs::remove_dir_all(&aside);
+    }
+    let _ = fsync_dir(dir);
+    Ok(())
+}
+
+// copies src beside target, lets verify check the copy, then swaps it in for target
+pub fn replace_app(
+    target: &Path,
+    src: &Path,
+    verify: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<(), Coded> {
+    let dir = target
+        .parent()
+        .ok_or_else(|| fail(EXIT_FAIL, format!("{} has no directory", target.display())))?;
+    let path = dir.join(format!(
+        ".proj-update-{}.app",
+        random_hex().map_err(|e| fail(EXIT_FAIL, e.to_string()))?
+    ));
+    let mut staged = StagedApp { path, armed: true };
+    ditto(
+        &[src.as_os_str(), staged.path.as_os_str()],
+        "cannot stage the new app",
+    )?;
+    verify(&staged.path).map_err(|m| fail(EXIT_FAIL, m))?;
+    swap_in(&mut staged, target, dir)
+}
+
+// failures here leave a working install, so they warn instead of failing the update
+fn register_app(app: &Path) {
+    let appex = appex_path(app);
+    let mut steps = vec![(
+        LSREGISTER,
+        vec![OsStr::new("-f"), OsStr::new("-R"), app.as_os_str()],
+    )];
+    if appex.is_dir() {
+        steps.push((PLUGINKIT, vec![OsStr::new("-a"), appex.as_os_str()]));
+    }
+    for (tool, args) in steps {
+        let ok = run_bounded(Command::new(tool).args(&args), REGISTER_TIMEOUT, ERR_CAP)
+            .is_ok_and(|r| r.ok);
+        if !ok {
+            eprintln!("proj: warning: {tool} failed; open the app once to register it");
+        }
+    }
+}
+
+fn running() -> Result<(PathBuf, Install), Coded> {
     let exe = env::current_exe()
         .and_then(|p| p.canonicalize())
         .map_err(|e| {
@@ -615,37 +967,29 @@ fn install(release: &Release, current: &str) -> Result<u8, Coded> {
                 format!("cannot locate the running proj binary: {e}"),
             )
         })?;
-    let dir = exe
-        .parent()
-        .ok_or_else(|| fail(EXIT_FAIL, format!("{} has no directory", exe.display())))?;
-    check_destination(&exe, dir)?;
+    let inst = install_of(&exe).map_err(|m| fail(EXIT_ENV, m))?;
+    Ok((exe, inst))
+}
 
-    let archive = archive_name(&target);
-    let base = format!("{RELEASES}/download/{}", release.tag);
-    let scratch = Scratch::create(&env::temp_dir()).map_err(|e| {
+// downloads the asset and its .sha256 and returns the verified file's path
+fn download_verified(base: &str, asset: &str, scratch: &Path) -> Result<PathBuf, Coded> {
+    let asset_path = scratch.join(asset);
+    let sum_path = scratch.join(format!("{asset}.sha256"));
+
+    fetch(&format!("{base}/{asset}"), &asset_path, ARCHIVE_TIMEOUT).map_err(|e| {
         fail(
-            EXIT_ENV,
-            format!("cannot create a temporary directory: {e}"),
+            e.code,
+            format!("{}; no release asset named {asset}?", e.msg),
         )
     })?;
-    let archive_path = scratch.0.join(&archive);
-    let sum_path = scratch.0.join(format!("{archive}.sha256"));
-
-    eprintln!("proj: downloading {archive} ({})", release.tag);
-    fetch(&format!("{base}/{archive}"), &archive_path, ARCHIVE_TIMEOUT)
-        .map_err(|e| fail(e.code, format!("{}; no release asset for {target}?", e.msg)))?;
-    fetch(
-        &format!("{base}/{archive}.sha256"),
-        &sum_path,
-        SMALL_TIMEOUT,
-    )?;
+    fetch(&format!("{base}/{asset}.sha256"), &sum_path, SMALL_TIMEOUT)?;
 
     let mut text = String::new();
     File::open(&sum_path)
         .and_then(|f| f.take(CHECKSUM_CAP).read_to_string(&mut text))
         .map_err(|_| fail(EXIT_FAIL, "malformed checksum file"))?;
-    let expected = parse_checksum(&text, &archive).map_err(|m| fail(EXIT_FAIL, m))?;
-    let actual = sha256_file(&archive_path)
+    let expected = parse_checksum(&text, asset).map_err(|m| fail(EXIT_FAIL, m))?;
+    let actual = sha256_file(&asset_path)
         .map_err(|e| fail(EXIT_FAIL, format!("cannot hash the download: {e}")))?;
     if expected != actual {
         return Err(fail(
@@ -653,20 +997,83 @@ fn install(release: &Release, current: &str) -> Result<u8, Coded> {
             format!("checksum mismatch (expected {expected}, got {actual})"),
         ));
     }
+    Ok(asset_path)
+}
+
+fn private_dir(path: &Path) -> Result<(), Coded> {
+    DirBuilder::new().mode(0o700).create(path).map_err(|e| {
+        fail(
+            EXIT_FAIL,
+            format!("cannot create a temporary directory: {e}"),
+        )
+    })
+}
+
+fn install_app(release: &Release, base: &str, inst: &Install) -> Result<(), Coded> {
+    let scratch = Scratch::create(&env::temp_dir()).map_err(|e| {
+        fail(
+            EXIT_ENV,
+            format!("cannot create a temporary directory: {e}"),
+        )
+    })?;
+    eprintln!("proj: downloading {APP_ZIP} ({})", release.tag);
+    let zip = download_verified(base, APP_ZIP, &scratch.0)?;
+    let unpacked = scratch.0.join("x");
+    private_dir(&unpacked)?;
+    ditto(
+        &[
+            OsStr::new("-x"),
+            OsStr::new("-k"),
+            zip.as_os_str(),
+            unpacked.as_os_str(),
+        ],
+        "cannot unpack the archive",
+    )?;
+    check_extracted_app(&unpacked).map_err(|m| fail(EXIT_FAIL, m))?;
+    replace_app(&inst.path, &unpacked.join(APP_DIR_NAME), &|p| {
+        verify_app(p, &release.text)
+    })?;
+    register_app(&inst.path);
+    Ok(())
+}
+
+fn install(
+    release: &Release,
+    current: &str,
+    json: bool,
+    exe: &Path,
+    inst: &Install,
+) -> Result<u8, Coded> {
+    let dir = match inst.kind {
+        Kind::App => inst.path.parent(),
+        Kind::Cli => exe.parent(),
+    }
+    .ok_or_else(|| fail(EXIT_FAIL, format!("{} has no directory", exe.display())))?;
+    check_destination(exe, dir)?;
+    let base = format!("{RELEASES}/download/{}", release.tag);
+    if inst.kind == Kind::App {
+        install_app(release, &base, inst)?;
+        return Ok(finish(release, current, json, inst));
+    }
+
+    let translated = env::consts::OS == "macos" && env::consts::ARCH == "x86_64" && rosetta();
+    let target = release_target(env::consts::OS, env::consts::ARCH, translated)
+        .map_err(|e| fail(EXIT_ENV, e))?;
+    let archive = asset_name(Kind::Cli, &target);
+    let scratch = Scratch::create(&env::temp_dir()).map_err(|e| {
+        fail(
+            EXIT_ENV,
+            format!("cannot create a temporary directory: {e}"),
+        )
+    })?;
+    eprintln!("proj: downloading {archive} ({})", release.tag);
+    let archive_path = download_verified(&base, &archive, &scratch.0)?;
 
     let listing = tar(&[OsStr::new("-tzf"), archive_path.as_os_str()])?;
     check_listing(&String::from_utf8_lossy(&listing.stdout)).map_err(|m| fail(EXIT_FAIL, m))?;
 
     let unpacked = scratch.0.join("x");
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&unpacked)
-        .map_err(|e| {
-            fail(
-                EXIT_FAIL,
-                format!("cannot create a temporary directory: {e}"),
-            )
-        })?;
+    private_dir(&unpacked)?;
     tar(&[
         OsStr::new("-xzf"),
         archive_path.as_os_str(),
@@ -675,14 +1082,25 @@ fn install(release: &Release, current: &str) -> Result<u8, Coded> {
     ])?;
     check_extracted(&unpacked).map_err(|m| fail(EXIT_FAIL, m))?;
 
-    replace_binary(&exe, &unpacked.join("proj"), &|p| {
+    replace_binary(exe, &unpacked.join("proj"), &|p| {
         verify_new_binary(p, &release.text)
     })?;
-    println!(
+    Ok(finish(release, current, json, inst))
+}
+
+// the human line goes to stderr under --json so stdout carries only the result object
+fn finish(release: &Release, current: &str, json: bool, inst: &Install) -> u8 {
+    let line = format!(
         "proj updated: {current} -> {}; restart any running host or join sessions to use it",
         release.text
     );
-    Ok(EXIT_OK)
+    if json {
+        eprintln!("{line}");
+        println!("{}", updated_json(true, current, &release.text, inst));
+    } else {
+        println!("{line}");
+    }
+    EXIT_OK
 }
 
 pub fn run(opts: &Opts) -> Result<u8, Coded> {
@@ -705,18 +1123,44 @@ pub fn run(opts: &Opts) -> Result<u8, Coded> {
     };
     let order = release.version.cmp(&current);
 
+    let located = running();
+
     if opts.check {
+        let available = order == Ordering::Greater;
+        let code = if available {
+            EXIT_UPDATE_AVAILABLE
+        } else {
+            EXIT_OK
+        };
+        if opts.json {
+            let (_, inst) = located?;
+            println!(
+                "{}",
+                check_json(current_text, &release.text, available, &inst)
+            );
+            return Ok(code);
+        }
         println!("current: {current_text}");
         println!("latest: {}", release.text);
-        if order == Ordering::Greater {
+        if available {
             println!("update available; run `proj update`");
-            return Ok(EXIT_UPDATE_AVAILABLE);
+        } else {
+            println!("proj {current_text} is up to date");
         }
-        println!("proj {current_text} is up to date");
-        return Ok(EXIT_OK);
+        if let Some(hint) = located.ok().and_then(|(_, inst)| {
+            darwin_release().and_then(|r| app_hint_for(&inst, env::consts::OS, &r))
+        }) {
+            println!("{hint}");
+        }
+        return Ok(code);
     }
     if pinned.is_none() && order != Ordering::Greater {
-        println!("proj {current_text} is up to date");
+        if opts.json {
+            let (_, inst) = located?;
+            println!("{}", updated_json(false, current_text, current_text, &inst));
+        } else {
+            println!("proj {current_text} is up to date");
+        }
         return Ok(EXIT_OK);
     }
     if pinned.is_some() {
@@ -729,7 +1173,8 @@ pub fn run(opts: &Opts) -> Result<u8, Coded> {
             Ordering::Greater => {}
         }
     }
-    install(&release, current_text)
+    let (exe, inst) = located?;
+    install(&release, current_text, opts.json, &exe, &inst)
 }
 
 const HINT_FILE: &str = "update-check";
@@ -1157,6 +1602,317 @@ mod tests {
 
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert_eq!(names(&dir.0), ["link", "proj"]);
+    }
+
+    fn inst(kind: Kind, path: &str) -> Install {
+        Install {
+            kind,
+            path: PathBuf::from(path),
+        }
+    }
+
+    #[test]
+    fn detects_an_app_hosted_binary() {
+        let app = Path::new("/Users/me/Applications/Proj.app");
+        assert_eq!(
+            host_app(Path::new(
+                "/Users/me/Applications/Proj.app/Contents/Helpers/proj"
+            )),
+            Some(app.to_path_buf())
+        );
+        for no in [
+            "/Users/me/.local/bin/proj",
+            "/Applications/Proj.app/Contents/MacOS/Proj",
+            "/Applications/Proj.app/Contents/Helpers/other",
+            "/Applications/Proj.app/Contents/Resources/proj",
+            "/Applications/Proj/Contents/Helpers/proj",
+            "/Helpers/proj",
+            "proj",
+            "/",
+        ] {
+            assert_eq!(host_app(Path::new(no)), None, "{no}");
+        }
+    }
+
+    #[test]
+    fn a_symlink_to_the_app_helper_resolves_to_the_app() {
+        let dir = Scratch::create(&env::temp_dir()).unwrap();
+        let root = dir.0.canonicalize().unwrap();
+        let helpers = root.join("Apps/Proj.app/Contents/Helpers");
+        fs::create_dir_all(&helpers).unwrap();
+        fs::write(helpers.join("proj"), b"x").unwrap();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        std::os::unix::fs::symlink(helpers.join("proj"), root.join("bin/proj")).unwrap();
+
+        let via_link = root.join("bin/proj");
+        assert_eq!(host_app(&via_link), None);
+        let resolved = via_link.canonicalize().unwrap();
+        let ours = |_: &Path| Some(APP_ID.to_owned());
+        assert_eq!(
+            install_of_with(&resolved, &ours),
+            Ok(Install {
+                kind: Kind::App,
+                path: root.join("Apps/Proj.app"),
+            })
+        );
+
+        fs::remove_file(root.join("bin/proj")).unwrap();
+        fs::write(root.join("bin/proj"), b"x").unwrap();
+        let plain = root.join("bin/proj").canonicalize().unwrap();
+        let plain_install = install_of_with(&plain, &ours).unwrap();
+        assert_eq!(plain_install.kind, Kind::Cli);
+        assert_eq!(plain_install.path, plain);
+    }
+
+    #[test]
+    fn a_foreign_app_helper_is_never_replaced_as_proj() {
+        let helper = Path::new("/Applications/Other.app/Contents/Helpers/proj");
+        let foreign = |_: &Path| Some("com.example.other".to_owned());
+        let err = install_of_with(helper, &foreign).unwrap_err();
+        assert!(err.contains("/Applications/Other.app"), "{err}");
+        let unreadable = |_: &Path| None;
+        assert!(install_of_with(helper, &unreadable).is_err());
+
+        let inside = Path::new("/Applications/Other.app/Contents/MacOS/proj");
+        let ours = |_: &Path| Some(APP_ID.to_owned());
+        assert!(install_of_with(inside, &ours).is_err());
+
+        let bare = Path::new("/Users/me/.local/bin/proj");
+        assert_eq!(install_of_with(bare, &foreign).unwrap().kind, Kind::Cli);
+    }
+
+    #[test]
+    fn parses_and_checks_the_bundle_identifier() {
+        assert_eq!(
+            parse_bundle_identifier("app.coretools.proj\n").as_deref(),
+            Some(APP_ID)
+        );
+        for bad in ["", "\n", "a b", "app;id", "Print: no such key"] {
+            assert_eq!(parse_bundle_identifier(bad), None, "{bad:?}");
+        }
+        assert_eq!(check_identifier(Some(APP_ID)), Ok(()));
+        let err = check_identifier(Some("com.example.other")).unwrap_err();
+        assert!(
+            err.contains("com.example.other") && err.contains(APP_ID),
+            "{err}"
+        );
+        assert!(check_identifier(None).is_err());
+    }
+
+    #[test]
+    fn the_signature_requirement_is_anchored_to_apple_and_our_team() {
+        assert_eq!(
+            app_requirement(),
+            "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"H2X57PJPJ6\""
+        );
+    }
+
+    #[test]
+    fn reads_the_darwin_major_and_gates_the_app() {
+        assert_eq!(darwin_major("27.2.0\n"), Some(27));
+        assert_eq!(darwin_major("24.6.0"), Some(24));
+        assert_eq!(darwin_major("27"), Some(27));
+        for bad in ["", "x.1", ".5", "-1.0"] {
+            assert_eq!(darwin_major(bad), None, "{bad:?}");
+        }
+        assert!(app_available("macos", "27.0.0"));
+        assert!(app_available("macos", "28.1.0"));
+        assert!(!app_available("macos", "26.9.0"));
+        assert!(!app_available("macos", "garbage"));
+        assert!(!app_available("linux", "27.0.0"));
+    }
+
+    #[test]
+    fn a_bare_cli_on_a_new_mac_gets_the_app_hint_and_an_app_does_not() {
+        let cli = inst(Kind::Cli, "/Users/me/.local/bin/proj");
+        let app = inst(Kind::App, "/Applications/Proj.app");
+        assert!(app_hint_for(&cli, "macos", "27.2.0").is_some());
+        assert!(app_hint_for(&app, "macos", "27.2.0").is_none());
+        assert!(app_hint_for(&cli, "macos", "26.0.0").is_none());
+        assert!(app_hint_for(&cli, "linux", "27.2.0").is_none());
+    }
+
+    #[test]
+    fn parses_the_team_identifier_from_codesign_output() {
+        let out = "Executable=/x/Proj.app/Contents/MacOS/Proj\nIdentifier=sh.proj.app\n\
+                   Authority=Developer ID Application: Example (H2X57PJPJ6)\n\
+                   TeamIdentifier=H2X57PJPJ6\nSealed Resources version=2 rules=13 files=9\n";
+        assert_eq!(team_identifier(out), Some("H2X57PJPJ6"));
+        assert_eq!(check_team(out), Ok(()));
+        let other = "Identifier=x\nTeamIdentifier=ABCDE12345\n";
+        let err = check_team(other).unwrap_err();
+        assert!(
+            err.contains("ABCDE12345") && err.contains(APP_TEAM),
+            "{err}"
+        );
+        let adhoc = "Identifier=x\nTeamIdentifier=not set\n";
+        assert!(check_team(adhoc).is_err());
+        assert!(check_team("Identifier=x\n").is_err());
+        assert!(check_team("").is_err());
+        let spoof = "Authority=TeamIdentifier=H2X57PJPJ6\nIdentifier=x\n";
+        assert!(check_team(spoof).is_err());
+        assert!(check_team(" TeamIdentifier=H2X57PJPJ6\n").is_err());
+    }
+
+    #[test]
+    fn names_the_release_asset_per_kind() {
+        assert_eq!(
+            asset_name(Kind::App, "aarch64-apple-darwin"),
+            "Proj-macos.zip"
+        );
+        assert_eq!(
+            asset_name(Kind::App, "x86_64-apple-darwin"),
+            "Proj-macos.zip"
+        );
+        assert_eq!(
+            asset_name(Kind::Cli, "aarch64-apple-darwin"),
+            "proj-aarch64-apple-darwin.tar.gz"
+        );
+        let line = format!("{HASH}  Proj-macos.zip\n");
+        assert_eq!(parse_checksum(&line, APP_ZIP).as_deref(), Ok(HASH));
+        assert!(parse_checksum(&line, ARCHIVE).is_err());
+    }
+
+    #[test]
+    fn locates_bundle_parts() {
+        let app = Path::new("/Applications/Proj.app");
+        assert_eq!(
+            app_helper(app),
+            Path::new("/Applications/Proj.app/Contents/Helpers/proj")
+        );
+        assert_eq!(
+            appex_path(app),
+            Path::new("/Applications/Proj.app/Contents/Extensions/ProjFS.appex")
+        );
+    }
+
+    #[test]
+    fn json_shapes_carry_target_and_path() {
+        let app = inst(Kind::App, "/Applications/Proj.app");
+        let v: serde_json::Value =
+            serde_json::from_str(&check_json("0.2.1", "0.3.0", true, &app)).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "current": "0.2.1",
+                "latest": "0.3.0",
+                "available": true,
+                "target": "app",
+                "path": "/Applications/Proj.app",
+            })
+        );
+        let cli = inst(Kind::Cli, "/home/me/.local/bin/proj");
+        let v: serde_json::Value =
+            serde_json::from_str(&check_json("0.3.0", "0.3.0", false, &cli)).unwrap();
+        assert_eq!(v["available"], false);
+        assert_eq!(v["target"], "cli");
+        assert_eq!(v["path"], "/home/me/.local/bin/proj");
+        let v: serde_json::Value =
+            serde_json::from_str(&updated_json(true, "0.2.1", "0.3.0", &app)).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "updated": true,
+                "from": "0.2.1",
+                "to": "0.3.0",
+                "target": "app",
+                "path": "/Applications/Proj.app",
+            })
+        );
+        assert!(!updated_json(false, "0.3.0", "0.3.0", &cli).contains('\n'));
+    }
+
+    fn make_app(dir: &Path, with_helper: bool) {
+        let helpers = dir.join("Proj.app/Contents/Helpers");
+        fs::create_dir_all(&helpers).unwrap();
+        if with_helper {
+            fs::write(helpers.join("proj"), b"x").unwrap();
+        }
+    }
+
+    #[test]
+    fn checks_the_extracted_app() {
+        let dir = Scratch::create(&env::temp_dir()).unwrap();
+        make_app(&dir.0, true);
+        assert_eq!(check_extracted_app(&dir.0), Ok(()));
+        fs::write(dir.0.join("extra"), b"x").unwrap();
+        let err = check_extracted_app(&dir.0).unwrap_err();
+        assert!(err.starts_with("unexpected extracted files"), "{err}");
+        fs::remove_file(dir.0.join("extra")).unwrap();
+
+        let empty = Scratch::create(&env::temp_dir()).unwrap();
+        assert!(check_extracted_app(&empty.0).is_err());
+
+        let nohelper = Scratch::create(&env::temp_dir()).unwrap();
+        make_app(&nohelper.0, false);
+        let err = check_extracted_app(&nohelper.0).unwrap_err();
+        assert!(err.contains("regular file"), "{err}");
+
+        let linked = Scratch::create(&env::temp_dir()).unwrap();
+        std::os::unix::fs::symlink("/Applications", linked.0.join("Proj.app")).unwrap();
+        let err = check_extracted_app(&linked.0).unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+
+        let helperlink = Scratch::create(&env::temp_dir()).unwrap();
+        make_app(&helperlink.0, false);
+        std::os::unix::fs::symlink(
+            "/bin/sh",
+            helperlink.0.join("Proj.app/Contents/Helpers/proj"),
+        )
+        .unwrap();
+        assert!(check_extracted_app(&helperlink.0).is_err());
+    }
+
+    #[test]
+    fn swapping_in_an_app_replaces_the_old_one_and_leaves_nothing_behind() {
+        let dir = Scratch::create(&env::temp_dir()).unwrap();
+        let target = dir.0.join("Proj.app");
+        fs::create_dir_all(target.join("Contents")).unwrap();
+        fs::write(target.join("Contents/old"), b"old").unwrap();
+        let path = dir.0.join(".proj-update-stage.app");
+        fs::create_dir_all(path.join("Contents")).unwrap();
+        fs::write(path.join("Contents/new"), b"new").unwrap();
+        let mut staged = StagedApp { path, armed: true };
+
+        swap_in(&mut staged, &target, &dir.0).unwrap();
+        drop(staged);
+        assert!(target.join("Contents/new").exists());
+        assert!(!target.join("Contents/old").exists());
+        assert_eq!(names(&dir.0), ["Proj.app"]);
+    }
+
+    #[test]
+    fn swapping_in_an_app_works_without_an_old_copy_and_a_dropped_stage_is_removed() {
+        let dir = Scratch::create(&env::temp_dir()).unwrap();
+        let target = dir.0.join("Proj.app");
+        let path = dir.0.join(".proj-update-stage.app");
+        fs::create_dir_all(&path).unwrap();
+        let mut staged = StagedApp { path, armed: true };
+        swap_in(&mut staged, &target, &dir.0).unwrap();
+        assert_eq!(names(&dir.0), ["Proj.app"]);
+
+        let path = dir.0.join(".proj-update-unused.app");
+        fs::create_dir_all(&path).unwrap();
+        drop(StagedApp {
+            path: path.clone(),
+            armed: true,
+        });
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_failed_swap_puts_the_old_app_back() {
+        let dir = Scratch::create(&env::temp_dir()).unwrap();
+        let target = dir.0.join("Proj.app");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("old"), b"old").unwrap();
+        let mut staged = StagedApp {
+            path: dir.0.join("missing-stage.app"),
+            armed: false,
+        };
+        assert!(swap_in(&mut staged, &target, &dir.0).is_err());
+        assert_eq!(fs::read(target.join("old")).unwrap(), b"old");
+        assert_eq!(names(&dir.0), ["Proj.app"]);
     }
 
     #[test]

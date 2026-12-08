@@ -57,6 +57,9 @@ const PARTS: usize = 4;
 const METRIC_W: u16 = 15;
 // columns from the peers label to the first peer
 const PEERS_LABEL_W: u16 = 9;
+// the `o open it   s stop it` keys after the background session line, and the least of its sentence kept beside them
+const BG_KEYS_W: usize = 24;
+const BG_TEXT_MIN: usize = 12;
 
 pub fn keymap() -> &'static [(&'static str, &'static str, &'static str)] {
     &[
@@ -831,7 +834,18 @@ impl SyncView {
         let mut canvas = Buffer::empty(Rect::new(page.x, 0, w.max(1), total.max(1)));
         let right = page.x + w;
         let x = put(&mut canvas, page.x, 0, g.on, right, hosted.tone().style(&t));
-        put(&mut canvas, x + 1, 0, &hosted.title(), right, t.bold);
+        put(
+            &mut canvas,
+            x + 1,
+            0,
+            &ds::fit(
+                &t,
+                &hosted.title(),
+                usize::from(right.saturating_sub(x + 1)),
+            ),
+            right,
+            t.bold,
+        );
         put(
             &mut canvas,
             page.x + 2,
@@ -853,11 +867,24 @@ impl SyncView {
                 clean(&o.label(), 40),
                 st.detail(ui.wall_ms)
             );
-            let x = put(&mut canvas, x + 1, y, &text, right, t.text);
-            let x = put(&mut canvas, x + 3, y, "o", right, t.key);
-            let x = put(&mut canvas, x + 1, y, "open it", right, t.dim);
-            let x = put(&mut canvas, x + 3, y, "s", right, t.key);
-            put(&mut canvas, x + 1, y, "stop it", right, t.dim);
+            let room = usize::from(right.saturating_sub(x + 1));
+            // the keys go when the sentence would be cut for them
+            let with_keys = room >= BG_KEYS_W + BG_TEXT_MIN || str_width(&text) + BG_KEYS_W <= room;
+            let text_room = if with_keys { room - BG_KEYS_W } else { room };
+            let x = put(
+                &mut canvas,
+                x + 1,
+                y,
+                &ds::fit(&t, &text, text_room),
+                right,
+                t.text,
+            );
+            if with_keys {
+                let x = put(&mut canvas, x + 3, y, "o", right, t.key);
+                let x = put(&mut canvas, x + 1, y, "open it", right, t.dim);
+                let x = put(&mut canvas, x + 3, y, "s", right, t.key);
+                put(&mut canvas, x + 1, y, "stop it", right, t.dim);
+            }
             y += 1;
         }
         if let Some(e) = &ended {
@@ -886,12 +913,13 @@ impl SyncView {
         for (i, (k, v, why)) in keys.iter().enumerate() {
             let y = body.y + i as u16;
             let on = why.is_none();
+            let label_room = usize::from(body.width.saturating_sub(3)).saturating_sub(str_width(k));
             let end = ds::button(
                 &mut canvas,
                 body.x + 1,
                 y,
                 k,
-                v,
+                &ds::fit(&t, v, label_room),
                 i == 0 && on,
                 body.right(),
                 &t,
@@ -901,7 +929,10 @@ impl SyncView {
                     canvas[(cx, y)].set_style(t.faint);
                 }
             }
-            if let Some(why) = why {
+            // the note shows whole or not at all
+            if let Some(why) = why
+                && end + 2 + str_width(why) as u16 <= body.right()
+            {
                 put(&mut canvas, end + 2, y, why, body.right(), t.faint);
             }
         }
@@ -2166,6 +2197,37 @@ mod tests {
             );
         }
         assert!(!text.contains('╭'), "open sections, no boxes: {text}");
+    }
+
+    #[test]
+    fn narrow_start_rows_drop_a_note_that_does_not_fit_and_ellipsize_a_long_label() {
+        let e = env(scope_with_root());
+        for w in [36u16, 44, 60] {
+            let u = ui(&e, None, Rect::new(0, 0, w, 20));
+            let mut v = SyncView::new(Depth::True, e.epoch);
+            let text = draw(&mut v, &u, w, 20);
+            for line in text.lines() {
+                assert!(
+                    !line.contains("not a cloud") || line.contains("not a cloud project"),
+                    "{w}: a note is whole or gone: {line:?}"
+                );
+                assert!(
+                    !line.contains("mount from") || line.contains("mount from proj cloud"),
+                    "{w}: {line:?}"
+                );
+            }
+        }
+        let u = ui(&e, None, Rect::new(0, 0, 30, 20));
+        let mut v = SyncView::new(Depth::True, e.epoch);
+        let text = draw(&mut v, &u, 30, 20);
+        let join = text
+            .lines()
+            .find(|l| l.contains("join a host"))
+            .expect("the join row");
+        assert!(
+            join.ends_with('…'),
+            "a label that cannot fit ends in an ellipsis: {join:?}"
+        );
     }
 
     #[test]

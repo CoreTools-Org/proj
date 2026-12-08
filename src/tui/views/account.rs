@@ -13,7 +13,7 @@ use crate::{
         anim::{FOCUS, FRAME, Glide, SPIN, next_spin},
         app::{
             attach::{CloudStart, LocalIndex},
-            chrome::{HeaderStatus, Seg, Tone},
+            chrome::{HeaderStatus, Seg, Tone, wrap},
             cloud::{CacheUsage, CloudReq, CloudResp, Snapshot},
             folder::Purpose,
             msg::{Data, Effect, Fx, Hint, HitId, HitMap, Modal, Msg, Toast, Ui},
@@ -24,7 +24,7 @@ use crate::{
         ds::{Section, empty, list_edges},
         theme::Theme,
         view::{clean, fmt_bytes},
-        widgets::{Col, KvRow, TableView, Txt, ellipsize, gauge, kv, put, table},
+        widgets::{Col, KvRow, TableView, Txt, card, ellipsize, gauge, kv, put, table},
     },
 };
 use ratatui::{
@@ -37,6 +37,12 @@ use std::time::{Duration, Instant};
 
 const STALE_S: u64 = 60;
 const NAV_W: u16 = 24;
+// the columns a card spends on its border and padding
+const CARD_CHROME: u16 = 6;
+const ERROR_ROWS: usize = 3;
+const SIGN_IN_WHY: &str = "projects, sharing and the build cache need an account";
+const SIGN_IN_KEYS: &str = "L sign in   or run  proj login";
+const SIGN_IN_KEYS_SPLIT: [&str; 2] = ["L sign in", "or run  proj login"];
 
 // an open section with its body inset a column; the focused one's hairline carries the accent
 fn sect(f: &mut Frame, r: Rect, title: &str, meta: &str, ring: f32, t: &Theme) -> Rect {
@@ -231,6 +237,22 @@ impl AccountView {
 
     fn rows_h(ui: &Ui) -> usize {
         usize::from(ui.area.height.saturating_sub(4)).max(1)
+    }
+
+    // a resize changes how many rows show: every list keeps its selection in view
+    fn refit_lists(&mut self, ui: &Ui) {
+        let (h, now, motion) = (Self::rows_h(ui), ui.now, ui.motion);
+        for i in 0..self.lists.len() {
+            let len = self.list_len(i);
+            self.lists[i].refit(len, h, now, motion);
+        }
+        let ns = self.usage.as_ref().map_or(0, |u| u.namespaces.len());
+        self.ns.refit(ns, h, now, motion);
+        let tok = self.tokens.as_ref().map_or(0, Vec::len);
+        self.tok.refit(tok, h, now, motion);
+        if let Some(s) = self.sharing.as_mut() {
+            s.nav.refit(s.members.len(), h, now, motion);
+        }
     }
 
     fn goto(&mut self, section: usize, ui: &Ui, fx: &mut Fx) {
@@ -499,6 +521,49 @@ impl AccountView {
     }
 
     // ---- drawing ----
+
+    // the sign-in card: its height follows the wrapped text, and what cannot fit on a short screen goes before the key line
+    fn draw_signed_out(&self, f: &mut Frame, area: Rect, t: &Theme) {
+        let w = area.width.saturating_sub(4).clamp(30, 56).min(area.width);
+        let text_w = usize::from(w.saturating_sub(CARD_CHROME)).max(1);
+        let mut body = wrap(SIGN_IN_WHY, text_w);
+        let mut errors = self.login.error.as_deref().map_or_else(Vec::new, |e| {
+            wrap(&clean(e, 200), text_w)
+                .into_iter()
+                .take(ERROR_ROWS)
+                .collect()
+        });
+        let keys: Vec<&str> = if SIGN_IN_KEYS.chars().count() <= text_w {
+            vec![SIGN_IN_KEYS]
+        } else {
+            SIGN_IN_KEYS_SPLIT.to_vec()
+        };
+        let fixed = 1 + 1 + keys.len();
+        let room = usize::from(area.height.saturating_sub(2)).saturating_sub(fixed);
+        let have = body.len() + errors.len();
+        if have > room {
+            let err_keep = errors.len().min(room);
+            errors.truncate(err_keep);
+            let body_keep = room - err_keep;
+            if body.len() > body_keep {
+                body.truncate(body_keep);
+                if let Some(last) = body.last_mut() {
+                    *last = ellipsize(&format!("{last}…"), text_w);
+                }
+            }
+        }
+        let h = (2 + fixed + body.len() + errors.len()) as u16;
+        let inner = card(f, area, w, h, "Account", t);
+        let mut rows = vec![("Sign in to proj cloud", t.bold)];
+        rows.extend(body.iter().map(|l| (l.as_str(), t.dim)));
+        rows.extend(errors.iter().map(|l| (l.as_str(), t.err)));
+        rows.push(("", t.text));
+        rows.extend(keys.iter().map(|k| (*k, t.key)));
+        let buf = f.buffer_mut();
+        for (i, (s, st)) in rows.into_iter().take(usize::from(inner.height)).enumerate() {
+            put(buf, inner.x, inner.y + i as u16, s, inner.right(), st);
+        }
+    }
 
     fn draw_nav(&self, f: &mut Frame, r: Rect, ui: &Ui, map: &mut HitMap) {
         let t = &ui.theme;
@@ -1408,52 +1473,9 @@ impl View for AccountView {
                 c.unit = "request in flight";
                 c.draw(f, area, t, ui.now);
             }
-            Some(false) => {
-                let inner = crate::tui::widgets::card(
-                    f,
-                    area,
-                    area.width.saturating_sub(4).clamp(30, 56),
-                    7.min(area.height),
-                    "Account",
-                    t,
-                );
-                let buf = f.buffer_mut();
-                put(
-                    buf,
-                    inner.x,
-                    inner.y,
-                    "Sign in to proj cloud",
-                    inner.right(),
-                    t.bold,
-                );
-                put(
-                    buf,
-                    inner.x,
-                    inner.y + 1,
-                    "projects, sharing and the build cache need an account",
-                    inner.right(),
-                    t.dim,
-                );
-                if let Some(e) = &self.login.error {
-                    put(
-                        buf,
-                        inner.x,
-                        inner.y + 2,
-                        &ellipsize(e, usize::from(inner.width)),
-                        inner.right(),
-                        t.err,
-                    );
-                }
-                put(
-                    buf,
-                    inner.x,
-                    inner.bottom().saturating_sub(1),
-                    "L sign in   or run  proj login",
-                    inner.right(),
-                    t.key,
-                );
-            }
+            Some(false) => self.draw_signed_out(f, area, t),
             Some(true) => {
+                self.refit_lists(ui);
                 let wide = area.width >= 64;
                 let m = crate::tui::ds::MARGIN.min(area.width / 8);
                 let page = Rect::new(area.x + m, area.y, area.width - 2 * m, area.height);
@@ -1933,6 +1955,86 @@ mod tests {
                 .iter()
                 .any(|x| matches!(x, Effect::Cloud(CloudReq::Overview))),
             "sign in triggers a fresh fetch"
+        );
+    }
+
+    #[test]
+    fn a_shorter_window_keeps_the_selected_project_in_view() {
+        let e = env();
+        let (mut v, _) = loaded(&e, 100, 40);
+        let proto = v.snap.as_ref().unwrap().projects[0].clone();
+        if let Some(s) = v.snap.as_mut() {
+            s.projects = (0..30)
+                .map(|i| ProjectSummary {
+                    id: format!("p{i}"),
+                    name: format!("proj-{i:02}"),
+                    ..proto.clone()
+                })
+                .collect();
+        }
+        let tall = ui(&e, Rect::new(0, 0, 100, 40));
+        v.lists[0].set(25, 30, AccountView::rows_h(&tall), tall.now, Motion::Off);
+        let mut short = ui(&e, Rect::new(0, 0, 100, 12));
+        short.motion = Motion::Off;
+        let s = screen(&mut v, &short, 100, 12);
+        assert!(s.contains("proj-25"), "the selection stays on screen:\n{s}");
+    }
+
+    #[test]
+    fn the_sign_in_card_wraps_its_text_sizes_to_it_and_sits_in_the_middle() {
+        let e = env();
+        for (w, h) in [(120u16, 34u16), (80, 24), (44, 12), (36, 6)] {
+            let u = ui(&e, Rect::new(0, 0, w, h));
+            let mut v = AccountView::new(e.epoch);
+            let mut fx = Fx::new(1);
+            v.update(
+                &Msg::Data(Data::Cloud(1, CloudResp::NotSignedIn)),
+                &u,
+                &mut fx,
+            );
+            let s = screen(&mut v, &u, w, h);
+            let rows: Vec<&str> = s.lines().collect();
+            let flat = rows.join(" ");
+            if h >= 12 {
+                for word in ["projects,", "sharing", "build", "cache", "need", "account"] {
+                    assert!(flat.contains(word), "{w}x{h} lost {word}:\n{s}");
+                }
+                assert_eq!(
+                    flat.matches("acco").count(),
+                    flat.matches("account").count(),
+                    "{w}x{h} no word is cut:\n{s}"
+                );
+            }
+            assert!(flat.contains("L sign in"), "{w}x{h}:\n{s}");
+            let top = rows.iter().position(|r| r.contains('╭')).unwrap();
+            let bottom = rows.iter().position(|r| r.contains('╰')).unwrap();
+            let (above, below) = (top, rows.len() - 1 - bottom);
+            assert!(above.abs_diff(below) <= 1, "{w}x{h} centred:\n{s}");
+            let inside = &rows[top + 1..bottom];
+            let gaps = inside
+                .iter()
+                .filter(|r| r.trim_matches(['│', ' ']).is_empty())
+                .count();
+            assert!(gaps <= 1, "{w}x{h} one gap before the key line:\n{s}");
+            assert!(
+                inside
+                    .last()
+                    .is_some_and(|r| r.contains("proj login") || r.contains("L sign in")),
+                "{w}x{h} the key line closes the card:\n{s}"
+            );
+        }
+        let u = ui(&e, Rect::new(0, 0, 44, 12));
+        let mut v = AccountView::new(e.epoch);
+        let mut fx = Fx::new(1);
+        v.update(
+            &Msg::Data(Data::Cloud(1, CloudResp::NotSignedIn)),
+            &u,
+            &mut fx,
+        );
+        let s = screen(&mut v, &u, 44, 12);
+        assert!(
+            s.contains("projects, sharing and the build") && s.contains("cache need an account"),
+            "the sentence wraps whole at 44 columns:\n{s}"
         );
     }
 

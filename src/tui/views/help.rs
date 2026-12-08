@@ -31,7 +31,7 @@ use std::{sync::LazyLock, time::Instant};
 const CHOICES: &[(&str, &[&str])] = &[
     ("ui.motion", &["full", "reduced", "off"]),
     ("ui.theme", &["auto", "dark", "light"]),
-    ("mount.macos_backend", &["auto", "fskit", "kext"]),
+    ("mount.macos_backend", &["auto", "native", "fskit"]),
 ];
 
 // the sidebar entry after the key tables

@@ -54,6 +54,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "linux")]
 pub(super) const TTL: Duration = Duration::from_secs(86_400);
 // overlay files can change size behind a passthrough handle, so their attributes are kept short
 pub(super) const LOCAL_TTL: Duration = Duration::from_secs(1);
@@ -1925,11 +1926,10 @@ fn fopen(io: &Io) -> FopenFlags {
     }
 }
 
-// a page cache is only kept across opens where the backend is known to drop it on invalidation
+// fskit does not drop a kept page cache on invalidation, so it is never kept across opens
 #[cfg(target_os = "macos")]
 fn fopen(io: &Io) -> FopenFlags {
     match io {
-        Io::Cached if coherence::keep_cache() => FopenFlags::FOPEN_KEEP_CACHE,
         Io::Direct => FopenFlags::FOPEN_DIRECT_IO,
         Io::Cached | Io::Fresh | Io::None | Io::Pass(_) => FopenFlags::empty(),
     }

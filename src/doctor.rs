@@ -20,8 +20,6 @@ const FSKIT_DARWIN_MIN: (u32, u32) = (24, 4);
 #[cfg(target_os = "macos")]
 const FSKIT_MODULE_ID: &str = "io.macfuse.app.fsmodule.macfuse";
 #[cfg(target_os = "macos")]
-const KEXT_ID: &str = "io.macfuse.filesystems.macfuse";
-#[cfg(target_os = "macos")]
 const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const FINDER_LITTER: &str = ".DS_Store";
 const KERNEL_MIN: (u32, u32) = (5, 15);
@@ -57,6 +55,8 @@ pub struct Check {
     pub level: Level,
     pub detail: String,
     pub fix: Option<String>,
+    // the fix as an exact command a front end can run: "proj" for this cli, otherwise an absolute tool path
+    pub run: Option<Vec<String>>,
 }
 
 fn check(
@@ -70,6 +70,14 @@ fn check(
         level,
         detail: detail.into(),
         fix,
+        run: None,
+    }
+}
+
+impl Check {
+    fn runnable(mut self, argv: &[&str]) -> Self {
+        self.run = Some(argv.iter().map(|a| (*a).to_owned()).collect());
+        self
     }
 }
 
@@ -145,7 +153,7 @@ pub const GROUPS: [&str; 5] = ["Mounting", "Storage", "Tools", "proj", "Other"];
 pub fn group(name: &str) -> &'static str {
     match name {
         "/dev/fuse" | "fusermount3" | "kernel" | "CAP_SYS_ADMIN" | "fuse.conf" | "macFUSE"
-        | "libfuse3" | "FSKit module" | "kernel extension" | "macOS" | "macOS backend"
+        | "libfuse3" | "FSKit module" | "proj FSKit module" | "macOS" | "macOS backend"
         | "mount point" | "stale mounts" => "Mounting",
         "cache space" | "reflink" | "clonefile" | "max_user_watches" | "project volume" => {
             "Storage"
@@ -194,7 +202,7 @@ fn config_file() -> Check {
                     N,
                     Level::Warn,
                     warnings.join("; "),
-                    Some("remove the unknown keys with `proj config edit`".into()),
+                    Some("fix them with `proj config edit`".into()),
                 )
             }
         }
@@ -228,7 +236,8 @@ fn macos_backend() -> Check {
     let b = crate::settings::macos_backend();
     let detail = match b {
         crate::settings::MacBackend::Auto => {
-            "auto: FSKit first, then the kernel extension".to_owned()
+            "auto: proj's own module, or macFUSE's FSKit where the module is not installed"
+                .to_owned()
         }
         other => format!(
             "{} only (mount.macos_backend in the config file)",
@@ -239,25 +248,38 @@ fn macos_backend() -> Check {
 }
 
 fn skills_installed() -> Check {
-    use crate::skills::{self, State};
+    use crate::skills;
     const N: &str = "agent skill";
     let Ok(home) = config::home() else {
         return check(N, Level::Info, "HOME is not set", None);
     };
-    let all = skills::status(&home);
+    skills_report(&skills::status(&home))
+}
+
+fn skills_report(all: &[crate::skills::Status]) -> Check {
+    use crate::skills::State;
+    const N: &str = "agent skill";
     let detail: Vec<String> = all
         .iter()
         .map(|s| format!("{}: {}", s.label, s.state.word()))
         .collect();
     let detail = detail.join(", ");
-    let fix = Some("proj skills install".to_owned());
+    let install = |detail: String| {
+        check(
+            N,
+            Level::Info,
+            detail,
+            Some("proj skills install".to_owned()),
+        )
+        .runnable(&["proj", "skills", "install"])
+    };
     if all.iter().any(|s| s.state == State::Outdated) {
-        return check(N, Level::Warn, detail, fix);
+        return install(detail);
     }
     if all.iter().any(|s| s.state == State::Current) {
         return check(N, Level::Pass, detail, None);
     }
-    check(N, Level::Info, detail, fix)
+    install(detail)
 }
 
 // the toolchains the build cache would wire in the current directory, and which of them are not installed
@@ -366,6 +388,20 @@ pub fn render_json(checks: &[Check]) -> String {
         s.push_str(",\"fix\":");
         match &c.fix {
             Some(f) => json_str(&mut s, f),
+            None => s.push_str("null"),
+        }
+        s.push_str(",\"run\":");
+        match &c.run {
+            Some(argv) => {
+                s.push('[');
+                for (j, a) in argv.iter().enumerate() {
+                    if j > 0 {
+                        s.push(',');
+                    }
+                    json_str(&mut s, a);
+                }
+                s.push(']');
+            }
             None => s.push_str("null"),
         }
         s.push('}');
@@ -725,7 +761,8 @@ pub fn proj_mounts_bsd(listing: &str) -> Vec<PathBuf> {
         .filter_map(|l| {
             let (source, rest) = l.split_once(" on ")?;
             let at = rest.rfind(" (")?;
-            let named = source == "proj" || source.starts_with("proj@");
+            let named =
+                source == "proj" || source.starts_with("proj@") || source.starts_with("proj://");
             named.then(|| PathBuf::from(&rest[..at]))
         })
         .collect()
@@ -837,16 +874,105 @@ pub fn pluginkit_enabled(listing: &str, id: &str) -> bool {
 
 #[cfg(target_os = "macos")]
 fn macos_guest(o: &Opts) -> Vec<Check> {
-    let mut out = Vec::with_capacity(5);
+    let mut out = Vec::with_capacity(6);
     let installed = Path::new(MACFUSE_BUNDLE).is_dir();
-    out.push(macfuse(installed, o.mount.is_some()));
-    if installed {
-        out.push(libfuse3());
-        out.push(fskit_module());
-        out.push(kernel_extension());
+    let module = crate::sys::macos::fskit::status();
+    if module == crate::sys::macos::fskit::Status::Enabled {
+        out.push(proj_module(module, false, o.mount.is_some()));
+        out.push(macfuse_not_needed(installed));
+    } else {
+        let macfuse_works = installed && crate::sys::macos::fuse3::probe().is_ok();
+        out.push(proj_module(module, macfuse_works, o.mount.is_some()));
+        out.push(macfuse(installed, o.mount.is_some()));
+        if installed {
+            out.push(libfuse3());
+            out.push(fskit_module());
+        }
     }
     out.push(macos_version());
     out
+}
+
+// with the native module enabled macFUSE is never loaded or queried; only its bundle plist is read
+#[cfg(target_os = "macos")]
+fn macfuse_not_needed(installed: bool) -> Check {
+    let note = match installed.then(macfuse_version).flatten() {
+        Some(v) => format!(" (macFUSE {v} is installed)"),
+        None => String::new(),
+    };
+    check(
+        "macFUSE",
+        Level::Info,
+        format!("not needed: proj's own FSKit module is enabled{note}"),
+        None,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn macfuse_version() -> Option<String> {
+    let plist = read_small(&Path::new(MACFUSE_BUNDLE).join("Contents/Info.plist")).ok()?;
+    plist_string(&plist, "CFBundleShortVersionString")
+}
+
+// the exact command that opens the module's app, or the settings app when it cannot be found
+#[cfg(target_os = "macos")]
+fn open_module_argv(app: Option<&Path>) -> Vec<String> {
+    match app {
+        Some(p) => vec!["/usr/bin/open".to_owned(), p.display().to_string()],
+        None => ["/usr/bin/open", "-b", "com.apple.systempreferences"]
+            .map(str::to_owned)
+            .to_vec(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MODULE_SETTINGS: &str = "enable \"proj\" in System Settings > General > Login Items & Extensions > File System Extensions (or run `open ~/Applications/Proj.app`)";
+
+// proj's own FSKit module is the backend wherever it is installed; macFUSE only has to work where it is missing
+#[cfg(target_os = "macos")]
+fn proj_module(
+    status: crate::sys::macos::fskit::Status,
+    macfuse_works: bool,
+    wanted: bool,
+) -> Check {
+    use crate::sys::macos::fskit::Status;
+    const N: &str = "proj FSKit module";
+    const INSTALL: &str = "install Proj.app with scripts/macos-app.sh --install";
+    match status {
+        Status::Enabled => check(N, Level::Pass, "installed and enabled", None),
+        Status::Disabled => {
+            let mut c = check(
+                N,
+                Level::Warn,
+                "installed but not enabled: proj cannot mount until it is enabled",
+                Some(MODULE_SETTINGS.into()),
+            );
+            c.run = Some(open_module_argv(
+                crate::sys::macos::fskit::app_path().as_deref(),
+            ));
+            c
+        }
+        Status::Missing if macfuse_works => check(
+            N,
+            Level::Info,
+            "not installed: proj mounts through macFUSE",
+            Some(INSTALL.into()),
+        ),
+        Status::Missing if !wanted => check(
+            N,
+            Level::Info,
+            "not installed (only proj join needs a file system module)",
+            Some(INSTALL.into()),
+        ),
+        Status::Missing => check(
+            N,
+            Level::Fail,
+            "not installed and macFUSE is not usable: proj cannot mount",
+            Some(format!(
+                "{INSTALL}, or install macFUSE 5.5 or later from https://macfuse.github.io"
+            )),
+        ),
+    }
 }
 
 // without --mount a missing macfuse is only informational: a mac that just runs proj host does not need it
@@ -862,11 +988,7 @@ fn macfuse(installed: bool, wanted: bool) -> Check {
         };
         return check(N, level, detail, Some(GET.into()));
     }
-    let plist = read_small(&Path::new(MACFUSE_BUNDLE).join("Contents/Info.plist")).ok();
-    let version = plist
-        .as_deref()
-        .and_then(|p| plist_string(p, "CFBundleShortVersionString"));
-    match version {
+    match macfuse_version() {
         None => check(
             N,
             Level::Warn,
@@ -906,34 +1028,9 @@ fn fskit_module() -> Check {
         Some(_) => check(
             N,
             Level::Warn,
-            "not enabled: proj falls back to the kernel extension",
+            "not enabled: proj cannot mount through macFUSE without its FSKit module",
             Some("enable it in System Settings > General > Login Items & Extensions > File System Extensions".into()),
         ),
-    }
-}
-
-// informational because the FSKit backend is tried first
-#[cfg(target_os = "macos")]
-fn kernel_extension() -> Check {
-    const N: &str = "kernel extension";
-    match run_timeout(
-        "/usr/bin/kmutil",
-        &["showloaded", "--bundle-identifier", KEXT_ID],
-        TOOL_TIMEOUT,
-    ) {
-        Some((true, listing)) if listing.contains(KEXT_ID) => check(
-            N,
-            Level::Info,
-            "loaded: used when the FSKit backend cannot mount",
-            None,
-        ),
-        Some((true, _)) => check(
-            N,
-            Level::Info,
-            "not loaded: only needed without FSKit (allow it in System Settings > Privacy & Security, with Reduced Security on Apple silicon)",
-            None,
-        ),
-        _ => check(N, Level::Info, "cannot query kmutil", None),
     }
 }
 
@@ -949,10 +1046,10 @@ fn macos_version() -> Check {
             N,
             Level::Warn,
             format!(
-                "Darwin {}.{}: the FSKit backend needs macOS 15.4 or later, so proj uses the kernel extension",
+                "Darwin {}.{}: mounting needs FSKit, which needs macOS 15.4 or later",
                 v.0, v.1
             ),
-            Some("upgrade to macOS 15.4 or later, or allow the macFUSE kernel extension".into()),
+            Some("upgrade to macOS 15.4 or later".into()),
         ),
         Some(v) => check(N, Level::Pass, format!("Darwin {}.{}", v.0, v.1), None),
     }
@@ -1331,6 +1428,93 @@ mod tests {
     }
 
     #[test]
+    fn the_native_module_mount_is_a_proj_mount() {
+        let out = "proj://mach/H2X57PJPJ6.app.coretools.proj.mabc?v=p on /Users/u/work (proj, nodev)\n\
+                   other://mach/x on /Volumes/o (proj, nodev)\n";
+        assert_eq!(proj_mounts_bsd(out), vec![PathBuf::from("/Users/u/work")]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_proj_module_check_reports_each_state() {
+        use crate::sys::macos::fskit::Status;
+        let c = proj_module(Status::Enabled, false, true);
+        assert_eq!((c.name, c.level), ("proj FSKit module", Level::Pass));
+        let c = proj_module(Status::Disabled, true, true);
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.fix.unwrap().contains("File System Extensions"));
+        assert!(c.detail.contains("cannot mount until it is enabled"));
+        assert!(
+            proj_module(Status::Disabled, false, false)
+                .detail
+                .contains("cannot mount")
+        );
+        let c = proj_module(Status::Missing, true, true);
+        assert_eq!(c.level, Level::Info);
+        assert!(c.fix.unwrap().contains("scripts/macos-app.sh --install"));
+        assert_eq!(
+            proj_module(Status::Missing, false, false).level,
+            Level::Info
+        );
+        let c = proj_module(Status::Missing, false, true);
+        assert_eq!(c.level, Level::Fail);
+        assert!(c.fix.unwrap().contains("scripts/macos-app.sh --install"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macfuse_is_one_info_line_once_the_module_is_enabled() {
+        assert_eq!(macfuse(false, true).level, Level::Fail);
+        let c = macfuse_not_needed(false);
+        assert_eq!((c.name, c.level), ("macFUSE", Level::Info));
+        assert_eq!(c.detail, "not needed: proj's own FSKit module is enabled");
+        assert!(c.fix.is_none() && c.run.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_disabled_module_opens_its_app_and_an_unfound_app_opens_settings() {
+        let app = Path::new("/Users/u/Applications/Proj.app");
+        assert_eq!(
+            open_module_argv(Some(app)),
+            ["/usr/bin/open", "/Users/u/Applications/Proj.app"]
+        );
+        assert_eq!(
+            open_module_argv(None),
+            ["/usr/bin/open", "-b", "com.apple.systempreferences"]
+        );
+        use crate::sys::macos::fskit::Status;
+        assert!(proj_module(Status::Enabled, false, true).run.is_none());
+        assert!(proj_module(Status::Missing, false, true).run.is_none());
+        let c = proj_module(Status::Disabled, true, true);
+        assert_eq!(c.run.unwrap()[0], "/usr/bin/open");
+    }
+
+    fn skill(state: crate::skills::State) -> crate::skills::Status {
+        crate::skills::Status {
+            label: "Claude Code",
+            path: PathBuf::from("/h/.claude/skills/proj"),
+            state,
+            via: None,
+        }
+    }
+
+    #[test]
+    fn a_missing_or_outdated_skill_is_information_with_a_runnable_install() {
+        use crate::skills::State;
+        let install = ["proj", "skills", "install"];
+        for state in [State::Missing, State::Outdated] {
+            let c = skills_report(&[skill(state)]);
+            assert_eq!((c.name, c.level), ("agent skill", Level::Info));
+            assert_eq!(c.fix.as_deref(), Some("proj skills install"));
+            assert_eq!(c.run.as_deref(), Some(&install.map(str::to_owned)[..]));
+        }
+        let c = skills_report(&[skill(State::Current)]);
+        assert_eq!(c.level, Level::Pass);
+        assert!(c.fix.is_none() && c.run.is_none());
+    }
+
+    #[test]
     fn a_lone_ds_store_is_not_a_reason_to_refuse_a_mount_point() {
         let names = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
         assert!(only_finder_litter(&names(&[".DS_Store"])));
@@ -1397,7 +1581,7 @@ mod tests {
             "macFUSE",
             "libfuse3",
             "FSKit module",
-            "kernel extension",
+            "proj FSKit module",
             "macOS",
             "macOS backend",
             "mount point",
@@ -1427,7 +1611,19 @@ mod tests {
         let c = vec![check("a", Level::Warn, "x\"y", None)];
         assert_eq!(
             render_json(&c),
-            "[{\"check\":\"a\",\"level\":\"warn\",\"detail\":\"x\\\"y\",\"fix\":null}]"
+            "[{\"check\":\"a\",\"level\":\"warn\",\"detail\":\"x\\\"y\",\"fix\":null,\"run\":null}]"
+        );
+    }
+
+    #[test]
+    fn json_output_lists_a_runnable_fix_as_an_argv_array() {
+        let c = vec![
+            check("a", Level::Info, "d", Some("proj skills install".into()))
+                .runnable(&["proj", "skills", "install"]),
+        ];
+        assert_eq!(
+            render_json(&c),
+            "[{\"check\":\"a\",\"level\":\"info\",\"detail\":\"d\",\"fix\":\"proj skills install\",\"run\":[\"proj\",\"skills\",\"install\"]}]"
         );
     }
 }

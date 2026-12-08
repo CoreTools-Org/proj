@@ -48,6 +48,10 @@ The script downloads the latest release for your machine, checks its SHA-256 and
 (`PROJ_INSTALL_DIR` changes that, `PROJ_VERSION` pins a release). Prebuilt binaries cover macOS (Apple silicon and
 Intel) and Linux (x86_64 and arm64, static).
 
+On macOS 27 and later the script installs the native app, `~/Applications/Proj.app`, and links `proj` to the command
+line tool inside it; enable "proj" once under System Settings > General > Login Items & Extensions > File System
+Extensions. `PROJ_NO_APP=1` installs only the bare binary there.
+
 **Update**
 
 ```sh
@@ -57,7 +61,9 @@ proj update
 This installs the latest release over the running binary with the same checks as the install script: HTTPS from the
 GitHub release only, the archive verified against its published SHA-256, and the new binary run once before it replaces
 the old one. `proj update --check` prints the current and latest versions and exits with 10 when an update is
-available; `proj update --version X` installs a specific release, older ones included. It needs `curl` and `tar`.
+available; `proj update --version X` installs a specific release, older ones included; `--json` prints the result as
+JSON. It needs `curl` and `tar`. When `proj` runs from `Proj.app`, `proj update` replaces the whole app (it needs
+`ditto` and `codesign`, which macOS has) with the same checks plus the Developer ID signature.
 Running host and join sessions keep the old version until you restart them. A binary that a package manager owns, or
 in a directory you cannot write, is left alone with a message.
 
@@ -69,12 +75,15 @@ cargo install --git https://github.com/CoreTools-Org/proj
 
 A Linux guest needs `fuse3` (`fusermount3`). On Debian or Ubuntu: `sudo apt install fuse3`.
 
-A macOS guest is experimental and has not been verified against a real macFUSE mount yet. It needs macFUSE 5.5 or
-later (https://macfuse.github.io) and one of two backends, tried in this order: the FSKit extension, which needs macOS
-15.4 or later and must be enabled in System Settings > General > Login Items & Extensions > File System Extensions, or
-the kernel extension, which must be allowed in System Settings > Privacy & Security (Reduced Security on Apple
-silicon). `mount.macos_backend` in the config file forces one of them. A Mac that only runs `proj host` needs none of
-this.
+A macOS guest is experimental. On macOS 27 or later it mounts through proj's own FSKit module, `ProjFS`, a user-space
+app extension inside `Proj.app` (the install script puts the app in `~/Applications`). It needs no macFUSE; enable it
+once in System Settings > General > Login Items & Extensions > File System Extensions (the app's Health screen has a
+button for it). The native backend has been verified on real mounts on macOS 27.2.
+
+Otherwise a macOS guest needs macFUSE 5.5 or later (https://macfuse.github.io), which has not been verified against a
+real mount yet. It mounts with macFUSE's FSKit backend (macOS 15.4 or later, with its extension enabled in the same
+System Settings pane). `auto` uses the native module whenever `Proj.app` is installed and never touches macFUSE then; it uses macFUSE FSKit only without the app;
+`mount.macos_backend` in the config file forces one. A Mac that only runs `proj host` needs none of this.
 
 Run `proj doctor` on each machine to check the setup; it prints a fix for anything missing.
 
@@ -260,9 +269,9 @@ threat model are in [SECURITY.md](SECURITY.md). Report problems privately throug
 
 ## Limits
 
-- The guest runs on Linux, and experimentally on macOS through macFUSE 5.5 or later; the macOS guest has not been
-  verified against a real mount, and everything measured here is from a Linux guest. A Linux host works, mainly so the
-  tests can run host and guest on one machine.
+- The guest runs on Linux, and experimentally on macOS through proj's own FSKit module (macOS 27 or later) or macFUSE
+  5.5 or later; only the native module has been verified on real mounts, and the performance numbers here are from a
+  Linux guest. A Linux host works, mainly so the tests can run host and guest on one machine.
 - One project per `proj host` process.
 - Paths deeper than 128 directories, and symlinks that would point outside the project root, are refused.
 - Kernel passthrough, used for ignored files and for synced files while a guest writes them, needs `CAP_SYS_ADMIN`

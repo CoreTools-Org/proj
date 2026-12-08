@@ -37,6 +37,7 @@ struct Opts {
     splash: bool,
     root: Option<PathBuf>,
     start: Route,
+    maintenance: bool,
 }
 
 impl Default for Opts {
@@ -49,6 +50,7 @@ impl Default for Opts {
             splash: false,
             root: None,
             start: Route::Overview,
+            maintenance: false,
         }
     }
 }
@@ -64,6 +66,7 @@ fn make(o: Opts, t0: Instant) -> App {
         session: o.session,
         splash: o.splash,
         update_hint: None,
+        maintenance: o.maintenance,
     };
     App::new(cfg, runs, t0)
 }
@@ -569,11 +572,417 @@ fn a_console_with_its_own_session_asks_before_quitting() {
         cmds.iter().any(|c| matches!(c, Cmd::Ui(UiCmd::Quit))),
         "y stops the session"
     );
-    assert!(app.exit_after);
+    assert!(
+        app.closing.is_some(),
+        "the console is closing, waiting on the session"
+    );
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Cmd::Exit)),
+        "it does not leave before the session ended"
+    );
     app.session_ended(Ok(()), t0);
     assert!(
         drain(&mut app).iter().any(|c| matches!(c, Cmd::Exit)),
         "the console leaves once it ended"
+    );
+}
+
+fn has_exit(cmds: &[Cmd]) -> bool {
+    cmds.iter().any(|c| matches!(c, Cmd::Exit))
+}
+
+fn has_force(cmds: &[Cmd]) -> bool {
+    cmds.iter().any(|c| matches!(c, Cmd::Force))
+}
+
+fn has_maintain(cmds: &[Cmd]) -> bool {
+    cmds.iter().any(|c| matches!(c, Cmd::Maintain))
+}
+
+fn report(app: &mut App, step: Step, freed: u64, count: usize, now: Instant) {
+    app.data(Data::Closing(Report { step, freed, count }), now);
+}
+
+fn screen_text(app: &mut App, w: u16, h: u16, now: Instant) -> String {
+    let mut t = term(w, h);
+    paint(app, &mut t, now);
+    rows(&t).join("\n")
+}
+
+// a console that quit while a task that ignores interrupts runs; the task ends when `flag` exists
+fn closing_on_a_task(tag: &str, level: Level, t0: Instant) -> (App, PathBuf) {
+    let dir = tmp(tag);
+    let flag = dir.join("release");
+    let _ = std::fs::remove_file(&flag);
+    let mut app = make(
+        Opts {
+            level,
+            root: Some(dir.clone()),
+            ..Opts::default()
+        },
+        t0,
+    );
+    app.begin(t0);
+    let script = format!(
+        "trap '' INT TERM; while [ ! -e '{}' ]; do sleep 0.05; done",
+        flag.display()
+    );
+    app.runs
+        .handle(RunReq::Start {
+            task: "t".into(),
+            argv: vec!["sh".into(), "-c".into(), script],
+            cwd: dir,
+            env_cache: false,
+        })
+        .unwrap();
+    drain(&mut app);
+    app.key(ctrl('c'), t0);
+    assert!(app.modals.open(), "stopping tasks asks first");
+    app.key(key('y'), t0);
+    (app, flag)
+}
+
+fn release(app: &App, flag: &Path) {
+    std::fs::write(flag, b"go").unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.runs.active() > 0 {
+        assert!(Instant::now() < until, "the task never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn console_closing_with_maintenance(level: Level, t0: Instant) -> App {
+    let mut app = make(
+        Opts {
+            level,
+            root: Some(tmp("closing-maintenance")),
+            maintenance: true,
+            ..Opts::default()
+        },
+        t0,
+    );
+    app.begin(t0);
+    drain(&mut app);
+    app.key(ctrl('c'), t0);
+    assert!(
+        has_maintain(&drain(&mut app)),
+        "with nothing else to stop the background steps start at once"
+    );
+    app
+}
+
+#[test]
+fn with_nothing_to_clean_quitting_issues_exit_at_once_and_never_closes() {
+    let t0 = Instant::now();
+    let mut app = make(Opts::default(), t0);
+    app.begin(t0);
+    drain(&mut app);
+    app.key(ctrl('c'), t0);
+    assert!(has_exit(&drain(&mut app)));
+    assert!(app.closing.is_none(), "no pointless screen");
+}
+
+#[test]
+fn quitting_with_a_running_task_closes_through_a_stop_step_and_leaves_after_it() {
+    let t0 = Instant::now();
+    let (mut app, flag) = closing_on_a_task("closing-task", Level::Off, t0);
+    let cmds = drain(&mut app);
+    assert!(!has_exit(&cmds), "it waits for the task");
+    assert!(app.closing.is_some());
+    let s = screen_text(&mut app, 80, 24, t0);
+    assert!(
+        s.contains("Closing proj") && s.contains("stop tasks"),
+        "{s}"
+    );
+    release(&app, &flag);
+    app.data(Data::RunTick, Instant::now());
+    assert!(
+        has_exit(&drain(&mut app)),
+        "the stop step completed, so the console leaves"
+    );
+    let _ = std::fs::remove_file(&flag);
+}
+
+#[test]
+fn the_stop_step_reports_how_many_tasks_it_stopped_before_the_farewell_ends() {
+    let t0 = Instant::now();
+    let (mut app, flag) = closing_on_a_task("closing-count", Level::Full, t0);
+    release(&app, &flag);
+    let done = Instant::now();
+    app.data(Data::RunTick, done);
+    assert!(!has_exit(&drain(&mut app)), "full motion holds a farewell");
+    let s = screen_text(&mut app, 80, 24, done);
+    assert!(s.contains("Closed") && s.contains("1 stopped"), "{s}");
+    assert!(s.contains("1 task stopped"), "{s}");
+    let end = done.max(t0 + Duration::from_millis(900)) + Duration::from_millis(300);
+    app.tick(end - Duration::from_millis(1));
+    assert!(
+        !has_exit(&drain(&mut app)),
+        "the card stays readable before it fades"
+    );
+    app.tick(end);
+    assert!(has_exit(&drain(&mut app)));
+    let _ = std::fs::remove_file(&flag);
+}
+
+#[test]
+fn only_quit_keys_act_while_closing_and_a_held_one_does_not() {
+    let t0 = Instant::now();
+    let (mut app, flag) = closing_on_a_task("closing-keys", Level::Off, t0);
+    drain(&mut app);
+    let route = app.route();
+    for k in [key('2'), key('r'), code(KeyCode::Enter), code(KeyCode::Esc)] {
+        app.key(k, t0);
+    }
+    app.paste("text".into(), t0);
+    app.key(
+        KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key('q')
+        },
+        t0,
+    );
+    assert!(drain(&mut app).is_empty());
+    assert_eq!(app.route(), route);
+    release(&app, &flag);
+    let _ = std::fs::remove_file(&flag);
+}
+
+#[test]
+fn a_second_ctrl_c_forces_while_a_session_stops() {
+    let t0 = Instant::now();
+    let mut app = make(
+        Opts {
+            session: true,
+            start: Route::Sync,
+            root: Some(tmp("closing-force")),
+            ..Opts::default()
+        },
+        t0,
+    );
+    seed(&mut app, host_snap(false), t0);
+    app.begin(t0);
+    drain(&mut app);
+    app.key(ctrl('c'), t0);
+    let first = drain(&mut app);
+    assert!(first.iter().any(|c| matches!(c, Cmd::Ui(UiCmd::Quit))));
+    assert!(!has_force(&first) && !has_exit(&first));
+    app.key(ctrl('c'), t0);
+    let second = drain(&mut app);
+    assert!(has_force(&second), "the second press stops waiting");
+}
+
+#[test]
+fn a_second_q_with_only_tasks_left_leaves_without_the_forced_error() {
+    let t0 = Instant::now();
+    let (mut app, flag) = closing_on_a_task("closing-second-q", Level::Off, t0);
+    drain(&mut app);
+    app.key(key('q'), t0);
+    let cmds = drain(&mut app);
+    assert!(has_exit(&cmds) && !has_force(&cmds));
+    release(&app, &flag);
+    let _ = std::fs::remove_file(&flag);
+}
+
+#[test]
+fn a_session_is_stopped_before_the_background_steps_start() {
+    let t0 = Instant::now();
+    let mut app = make(
+        Opts {
+            root: Some(tmp("closing-order")),
+            start: Route::Sync,
+            maintenance: true,
+            ..Opts::default()
+        },
+        t0,
+    );
+    app.begin(t0);
+    app.session_started(host_snap(false), t0);
+    drain(&mut app);
+    app.key(key('q'), t0);
+    app.key(key('y'), t0);
+    let cmds = drain(&mut app);
+    assert!(cmds.iter().any(|c| matches!(c, Cmd::Ui(UiCmd::Quit))));
+    assert!(
+        !has_maintain(&cmds) && !has_exit(&cmds),
+        "the session goes first"
+    );
+    let s = screen_text(&mut app, 80, 24, t0);
+    assert!(s.contains("stop serving"), "{s}");
+    app.session_ended(Ok(()), t0);
+    assert!(
+        has_maintain(&drain(&mut app)),
+        "then the cache and stale files"
+    );
+    report(&mut app, Step::Cache, 0, 0, t0);
+    report(&mut app, Step::Tidy, 0, 0, t0);
+    assert!(has_exit(&drain(&mut app)));
+}
+
+#[test]
+fn a_session_launch_that_ends_closes_the_same_way_and_a_guest_unmounts() {
+    let t0 = Instant::now();
+    let mut guest = host_snap(false);
+    guest.role = Role::Guest;
+    let mut app = make(
+        Opts {
+            session: true,
+            start: Route::Sync,
+            root: Some(tmp("closing-launch")),
+            maintenance: true,
+            ..Opts::default()
+        },
+        t0,
+    );
+    seed(&mut app, guest, t0);
+    app.begin(t0);
+    drain(&mut app);
+    app.key(key('q'), t0);
+    let s = screen_text(&mut app, 80, 24, t0);
+    assert!(s.contains("unmount"), "{s}");
+    assert!(!has_exit(&drain(&mut app)));
+    app.session_closed(true, t0);
+    assert!(has_maintain(&drain(&mut app)));
+    report(&mut app, Step::Cache, 0, 0, t0);
+    report(&mut app, Step::Tidy, 0, 0, t0);
+    assert!(has_exit(&drain(&mut app)));
+}
+
+#[test]
+fn a_session_that_ends_on_its_own_still_runs_the_closing_steps() {
+    let t0 = Instant::now();
+    let mut app = make(
+        Opts {
+            session: true,
+            start: Route::Sync,
+            root: Some(tmp("closing-own-end")),
+            ..Opts::default()
+        },
+        t0,
+    );
+    seed(&mut app, host_snap(false), t0);
+    app.begin(t0);
+    drain(&mut app);
+    app.session_closed(false, t0);
+    let cmds = drain(&mut app);
+    assert!(
+        has_exit(&cmds) && !has_force(&cmds),
+        "it ended, so nothing is left to wait for"
+    );
+}
+
+#[test]
+fn motion_off_skips_the_farewell_and_full_and_reduced_hold_it() {
+    let t0 = Instant::now();
+    let mut off = console_closing_with_maintenance(Level::Off, t0);
+    report(&mut off, Step::Cache, 182 << 20, 0, t0);
+    report(&mut off, Step::Tidy, 0, 2, t0);
+    assert!(
+        has_exit(&drain(&mut off)),
+        "off leaves as the last step ends"
+    );
+
+    let mut full = console_closing_with_maintenance(Level::Full, t0);
+    report(&mut full, Step::Cache, 182 << 20, 0, t0);
+    report(&mut full, Step::Tidy, 0, 2, t0);
+    assert!(!has_exit(&drain(&mut full)));
+    let s = screen_text(&mut full, 80, 24, t0);
+    assert!(s.contains("Closed") && s.contains("182 MiB freed"), "{s}");
+    assert!(s.contains("freed 182 MiB · 2 stale files removed"), "{s}");
+    full.tick(t0 + Duration::from_millis(1199));
+    assert!(!has_exit(&drain(&mut full)));
+    full.tick(t0 + Duration::from_millis(1200));
+    assert!(has_exit(&drain(&mut full)));
+
+    let mut reduced = console_closing_with_maintenance(Level::Reduced, t0);
+    report(&mut reduced, Step::Cache, 1 << 20, 0, t0);
+    report(&mut reduced, Step::Tidy, 0, 0, t0);
+    reduced.tick(t0 + Duration::from_millis(819));
+    assert!(!has_exit(&drain(&mut reduced)));
+    reduced.tick(t0 + Duration::from_millis(820));
+    assert!(
+        has_exit(&drain(&mut reduced)),
+        "reduced is shorter than full"
+    );
+}
+
+#[test]
+fn steps_that_find_nothing_never_show_a_screen_and_slow_ones_do() {
+    let t0 = Instant::now();
+    let mut quick = console_closing_with_maintenance(Level::Full, t0);
+    let soon = t0 + Duration::from_millis(10);
+    let before = screen_text(&mut quick, 80, 24, soon);
+    assert!(!before.contains("Closing proj"), "{before}");
+    report(&mut quick, Step::Cache, 0, 0, soon);
+    report(&mut quick, Step::Tidy, 0, 0, soon);
+    assert!(
+        has_exit(&drain(&mut quick)),
+        "nothing to do, nothing to show"
+    );
+
+    let mut slow = console_closing_with_maintenance(Level::Full, t0);
+    let late = t0 + closing::GRACE;
+    let s = screen_text(&mut slow, 80, 24, late);
+    assert!(
+        s.contains("Closing proj") && s.contains("prune build cache"),
+        "{s}"
+    );
+    assert!(
+        slow.deadline(late).is_some_and(|d| d <= late + anim::SPIN),
+        "the spinner keeps the screen animating"
+    );
+    assert!(!has_exit(&drain(&mut slow)));
+}
+
+#[test]
+fn the_phase_cap_exits_anyway_and_names_what_did_not_finish() {
+    let t0 = Instant::now();
+    let mut off = console_closing_with_maintenance(Level::Off, t0);
+    off.tick(t0 + closing::CAP - Duration::from_millis(1));
+    assert!(!has_exit(&drain(&mut off)));
+    off.tick(t0 + closing::CAP);
+    let cmds = drain(&mut off);
+    assert!(has_exit(&cmds) && !has_force(&cmds));
+
+    let mut full = console_closing_with_maintenance(Level::Full, t0);
+    let at = t0 + closing::CAP;
+    full.tick(at);
+    assert!(
+        !has_exit(&drain(&mut full)),
+        "the farewell says what was left"
+    );
+    let s = screen_text(&mut full, 80, 24, at);
+    assert!(s.contains("not finished"), "{s}");
+    assert!(
+        s.contains("unfinished: prune build cache, clear stale fi…"),
+        "{s}"
+    );
+    assert!(
+        s.contains("clear stale files") && s.contains("skipped"),
+        "{s}"
+    );
+    full.tick(at + Duration::from_millis(1199));
+    assert!(!has_exit(&drain(&mut full)));
+    full.tick(at + Duration::from_millis(1200));
+    assert!(has_exit(&drain(&mut full)));
+
+    let mut session = make(
+        Opts {
+            session: true,
+            start: Route::Sync,
+            root: Some(tmp("closing-cap-session")),
+            ..Opts::default()
+        },
+        t0,
+    );
+    seed(&mut session, host_snap(false), t0);
+    session.begin(t0);
+    session.key(ctrl('c'), t0);
+    drain(&mut session);
+    session.tick(t0 + closing::CAP);
+    assert!(
+        has_force(&drain(&mut session)),
+        "a session that never finished stopping is a forced exit"
     );
 }
 
@@ -1093,7 +1502,7 @@ fn a_resize_during_a_slide_drops_the_transition_instead_of_leaving_stale_cells()
 }
 
 #[test]
-fn the_splash_shows_only_when_the_target_is_slow_and_any_key_skips_it() {
+fn the_splash_shows_at_once_until_the_target_is_ready_and_any_key_skips_it() {
     let t0 = Instant::now();
     let mut app = make(
         Opts {
@@ -1104,23 +1513,26 @@ fn the_splash_shows_only_when_the_target_is_slow_and_any_key_skips_it() {
         t0,
     );
     app.begin(t0);
-    assert!(
-        !app.splash_visible(t0 + Duration::from_millis(100)),
-        "not before 150 ms"
-    );
+    assert!(app.splash_visible(t0), "no delay before it shows");
     assert!(app.splash_visible(t0 + Duration::from_millis(200)));
     assert!(
-        !app.splash_visible(t0 + Duration::from_millis(601)),
-        "never past 600 ms"
+        app.splash_visible(t0 + Duration::from_millis(2400)),
+        "a slow target keeps it up"
+    );
+    assert!(
+        !app.splash_visible(t0 + Duration::from_millis(2501)),
+        "never past 2.5 s"
     );
     let mut t = term(100, 30);
     let at = t0 + Duration::from_millis(200);
+    assert!(app.deadline(at).is_some(), "the animation asks for frames");
     paint(&mut app, &mut t, at);
     let text = rows(&t).join("\n");
     assert!(
         text.contains(&format!("proj {}", env!("CARGO_PKG_VERSION"))),
         "{text}"
     );
+    assert!(text.contains("loading overview"), "{text}");
     assert!(!text.contains("1 Home"), "no chrome under the splash");
     app.key(key('x'), at);
     assert!(!app.splash_visible(at));
@@ -1133,7 +1545,7 @@ fn the_splash_shows_only_when_the_target_is_slow_and_any_key_skips_it() {
 }
 
 #[test]
-fn a_target_that_is_ready_in_time_never_shows_the_splash() {
+fn a_target_that_is_ready_in_time_with_motion_off_never_holds_the_splash() {
     let t0 = Instant::now();
     let mut app = make(
         Opts {
@@ -1155,18 +1567,51 @@ fn a_target_that_is_ready_in_time_never_shows_the_splash() {
 }
 
 #[test]
-fn a_target_with_nothing_to_load_skips_the_splash_too() {
+fn a_ready_target_still_plays_the_whole_intro_before_the_first_view() {
     let t0 = Instant::now();
     let mut app = make(
         Opts {
             splash: true,
-            start: Route::Help,
+            level: Level::Full,
             ..Opts::default()
         },
         t0,
     );
     app.begin(t0);
-    assert!(!app.splash_visible(t0 + Duration::from_millis(200)));
+    app.data(
+        Data::Cloud(1, CloudResp::NotSignedIn),
+        t0 + Duration::from_millis(40),
+    );
+    assert!(app.splash_visible(t0 + Duration::from_millis(200)));
+    assert!(app.splash_visible(t0 + Duration::from_millis(899)));
+    assert!(!app.splash_visible(t0 + Duration::from_millis(900)));
+    let mut t = term(100, 30);
+    paint(&mut app, &mut t, t0 + Duration::from_millis(200));
+    paint(&mut app, &mut t, t0 + Duration::from_millis(901));
+    assert!(app.fade.is_some(), "leaving the splash dissolves");
+}
+
+#[test]
+fn a_target_with_nothing_to_load_skips_the_splash_with_motion_off_and_plays_the_intro_otherwise() {
+    let t0 = Instant::now();
+    let make_help = |level| {
+        make(
+            Opts {
+                splash: true,
+                start: Route::Help,
+                level,
+                ..Opts::default()
+            },
+            t0,
+        )
+    };
+    let mut off = make_help(Level::Off);
+    off.begin(t0);
+    assert!(!off.splash_visible(t0 + Duration::from_millis(200)));
+    let mut full = make_help(Level::Full);
+    full.begin(t0);
+    assert!(full.splash_visible(t0 + Duration::from_millis(200)));
+    assert!(!full.splash_visible(t0 + Duration::from_millis(900)));
 }
 
 #[test]
@@ -1536,18 +1981,21 @@ fn the_mounting_checks_that_fail_become_lines_with_their_fix() {
             level: Lv::Fail,
             detail: "not enabled".into(),
             fix: Some("System Settings > General > Login Items".into()),
+            run: None,
         },
         Check {
-            name: "kernel extension",
+            name: "libfuse3",
             level: Lv::Pass,
-            detail: "loaded".into(),
+            detail: "loads".into(),
             fix: None,
+            run: None,
         },
         Check {
             name: "git",
             level: Lv::Fail,
             detail: "missing".into(),
             fix: Some("install git".into()),
+            run: None,
         },
     ];
     let lines = attach::mount_lines(&checks);
@@ -1854,7 +2302,7 @@ fn s_stops_a_background_session_without_leaving_the_console_and_o_goes_back_to_i
         "the session is told to stop"
     );
     assert!(
-        !cmds.iter().any(|c| matches!(c, Cmd::Exit)) && !app.exit_after,
+        !cmds.iter().any(|c| matches!(c, Cmd::Exit)) && app.closing.is_none(),
         "the console stays"
     );
     assert!(
@@ -2150,5 +2598,93 @@ fn a_paired_lan_host_is_named_from_the_trust_store_not_the_advert() {
     assert!(
         s.contains("Hosted by 07070707 (lan)") && !s.contains("payroll-server"),
         "a nameless entry shows the short fingerprint: {s}"
+    );
+}
+
+#[test]
+fn switching_tabs_and_resizing_keep_each_views_own_state() {
+    let t0 = Instant::now();
+    let mut app = make(
+        Opts {
+            root: Some(tmp("state")),
+            ..Opts::default()
+        },
+        t0,
+    );
+    app.begin(t0);
+    drain(&mut app);
+    assert_eq!(app.page(), Page::Overview);
+    let mut t = term(100, 30);
+    paint(&mut app, &mut t, t0);
+    app.key(code(KeyCode::Tab), t0);
+    for r in [Route::Builds, Route::Help, Route::Sync] {
+        app.go(r, None, t0);
+    }
+    t.backend_mut().resize(80, 24);
+    app.resize();
+    paint(&mut app, &mut t, t0);
+    app.go(Route::Overview, None, t0);
+    paint(&mut app, &mut t, t0);
+    app.key(code(KeyCode::Enter), t0);
+    assert_eq!(
+        app.route(),
+        Route::Git,
+        "the section focused before leaving is still the focused one"
+    );
+}
+
+#[test]
+fn the_overview_tab_and_crumbs_read_home_outside_a_project_and_overview_inside_one() {
+    let t0 = Instant::now();
+    let mut app = make(Opts::default(), t0);
+    app.begin(t0);
+    let mut t = term(100, 30);
+    paint(&mut app, &mut t, t0);
+    assert!(rows(&t)[1].contains("1 Home"), "{:?}", rows(&t)[1]);
+    assert_eq!(app.crumbs(), ["Home"]);
+    open_site(&mut app, t0);
+    paint(&mut app, &mut t, t0);
+    assert!(rows(&t)[1].contains("1 Overview"), "{:?}", rows(&t)[1]);
+    assert_eq!(app.crumbs(), ["Home", "site"]);
+    app.go(Route::Account, None, t0);
+    assert_eq!(app.crumbs(), ["Home", "site", "Account"]);
+    assert_eq!(app.page().label(), "Account");
+}
+
+#[test]
+fn the_compact_bar_keeps_the_current_tab_and_the_project_and_the_project_climbs_on_a_click() {
+    let t0 = Instant::now();
+    let mut app = make(
+        Opts {
+            start: Route::Account,
+            ..Opts::default()
+        },
+        t0,
+    );
+    app.begin(t0);
+    open_site(&mut app, t0);
+    app.go(Route::Builds, None, t0);
+    let mut t = term(44, 12);
+    paint(&mut app, &mut t, t0);
+    let top = rows(&t)[0].clone();
+    assert!(top.contains("4 Builds"), "{top:?}");
+    assert!(top.trim_end().ends_with("site"), "{top:?}");
+    let (r, depth) = app
+        .crumb_hits
+        .first()
+        .copied()
+        .expect("the project is clickable");
+    assert_eq!(depth, 1);
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: r.x,
+        row: r.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.mouse(click, t0);
+    assert_eq!(
+        (app.route(), app.scope().name()),
+        (Route::Overview, Some("site")),
+        "the project segment climbs to the project's overview"
     );
 }

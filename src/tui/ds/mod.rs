@@ -8,6 +8,7 @@ pub mod motion;
 pub mod parts;
 pub mod scroll;
 pub mod tokens;
+pub mod wordmark;
 
 pub use super::{
     anim::{FOCUS, FRAME, GLIDE, Glide, SLIDE, TRANSITION, TWEEN, Tween},

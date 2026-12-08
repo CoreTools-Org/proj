@@ -4,8 +4,10 @@ use std::ffi::CString;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
+    // proj's own FSKit module; never reaches libfuse
+    Native,
+    // macFUSE's FSKit backend
     FsKit,
-    Kext,
 }
 
 #[derive(Clone, Debug)]
@@ -33,7 +35,8 @@ fn clean_volname(name: &str) -> String {
     }
 }
 
-pub(super) fn mount_args(opts: &MountOpts, backend: Backend) -> Vec<CString> {
+// libfuse always gets backend=fskit: macFUSE picks its kernel extension when no backend is named
+pub(super) fn mount_args(opts: &MountOpts) -> Vec<CString> {
     let mut options = format!(
         "fsname=proj,volname={},default_permissions,nodev,nosuid,noatime,noappledouble,noapplexattr,nobrowse,iosize={},daemon_timeout={}",
         clean_volname(&opts.volname),
@@ -43,14 +46,13 @@ pub(super) fn mount_args(opts: &MountOpts, backend: Backend) -> Vec<CString> {
     if opts.allow_other {
         options.push_str(",allow_other");
     }
-    let mut args = vec![c_arg("proj")];
-    if backend == Backend::FsKit {
-        args.push(c_arg("-o"));
-        args.push(c_arg("backend=fskit"));
-    }
-    args.push(c_arg("-o"));
-    args.push(c_arg(&options));
-    args
+    vec![
+        c_arg("proj"),
+        c_arg("-o"),
+        c_arg("backend=fskit"),
+        c_arg("-o"),
+        c_arg(&options),
+    ]
 }
 
 #[cfg(test)]
@@ -75,17 +77,9 @@ mod tests {
     const BASE: &str = "fsname=proj,volname=proj,default_permissions,nodev,nosuid,noatime,noappledouble,noapplexattr,nobrowse,iosize=1048576,daemon_timeout=60";
 
     #[test]
-    fn kext_args_carry_only_the_option_string() {
+    fn args_always_select_the_fskit_backend_first() {
         assert_eq!(
-            strings(&mount_args(&opts(), Backend::Kext)),
-            ["proj", "-o", BASE]
-        );
-    }
-
-    #[test]
-    fn fskit_args_select_the_backend_first() {
-        assert_eq!(
-            strings(&mount_args(&opts(), Backend::FsKit)),
+            strings(&mount_args(&opts())),
             ["proj", "-o", "backend=fskit", "-o", BASE]
         );
     }
@@ -96,16 +90,14 @@ mod tests {
             allow_other: true,
             ..opts()
         };
-        let args = strings(&mount_args(&o, Backend::Kext));
-        assert_eq!(args[2], format!("{BASE},allow_other"));
+        let args = strings(&mount_args(&o));
+        assert_eq!(args[4], format!("{BASE},allow_other"));
     }
 
     #[test]
     fn the_data_cache_option_is_never_requested() {
-        for backend in [Backend::Kext, Backend::FsKit] {
-            let joined = strings(&mount_args(&opts(), backend)).join(" ");
-            assert!(!joined.contains("auto_cache"));
-        }
+        let joined = strings(&mount_args(&opts())).join(" ");
+        assert!(!joined.contains("auto_cache"));
     }
 
     #[test]
@@ -114,8 +106,8 @@ mod tests {
             volname: "a,b\0c".to_owned(),
             ..opts()
         };
-        let args = strings(&mount_args(&o, Backend::Kext));
-        assert!(args[2].starts_with("fsname=proj,volname=a_b_c,default_permissions,"));
+        let args = strings(&mount_args(&o));
+        assert!(args[4].starts_with("fsname=proj,volname=a_b_c,default_permissions,"));
     }
 
     #[test]
@@ -124,8 +116,8 @@ mod tests {
             volname: String::new(),
             ..opts()
         };
-        let args = strings(&mount_args(&o, Backend::Kext));
-        assert!(args[2].starts_with("fsname=proj,volname=proj,default_permissions,"));
+        let args = strings(&mount_args(&o));
+        assert!(args[4].starts_with("fsname=proj,volname=proj,default_permissions,"));
     }
 
     #[test]
@@ -135,7 +127,7 @@ mod tests {
             iosize: 65_536,
             ..opts()
         };
-        let args = strings(&mount_args(&o, Backend::Kext));
-        assert!(args[2].ends_with("iosize=65536,daemon_timeout=7"));
+        let args = strings(&mount_args(&o));
+        assert!(args[4].ends_with("iosize=65536,daemon_timeout=7"));
     }
 }

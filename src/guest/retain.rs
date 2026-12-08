@@ -66,10 +66,18 @@ pub fn sweep(dirs: &Dirs, now: u64) -> Swept {
     Swept {
         hosts: stale_hosts(dirs, HOST_AGE),
         projects: stale_projects(dirs, PROJECT_AGE, &live),
+        links: links::prune_missing(dirs, now, LINK_AGE_S).unwrap_or(0),
+        ..tidy(dirs)
+    }
+}
+
+// the quick part of the sweep, safe at any moment: sockets whose process is gone and scratch left by one that died
+pub fn tidy(dirs: &Dirs) -> Swept {
+    Swept {
         sockets: dead_sockets(dirs.ctl_sockets(), SOCKET_AGE),
         scratch: leftovers(&dirs.cache, PROBE_PREFIX, SCRATCH_AGE)
             + leftovers(&std::env::temp_dir(), UPDATE_PREFIX, SCRATCH_AGE),
-        links: links::prune_missing(dirs, now, LINK_AGE_S).unwrap_or(0),
+        ..Swept::default()
     }
 }
 
@@ -475,6 +483,31 @@ mod tests {
         }
         assert_eq!(removed, 1);
         assert!(live_path.exists() && !dead_path.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn tidy_removes_only_dead_sockets_and_old_scratch_and_nothing_else() {
+        let base = scratch("tidy");
+        let dirs = dirs_under(&base);
+        let dead = dirs.ctl_socket("host", "tidy").unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+        backdate_secs(&dead, 7_200);
+        let old = dirs.cache.join(".doctor-1-a");
+        fs::write(&old, b"x").unwrap();
+        backdate(&old, 3);
+        let host = host_dir(&dirs.cache, "0011223344556677", 40);
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let mut done = tidy(&dirs);
+        while dead.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+            let more = tidy(&dirs);
+            done.sockets += more.sockets;
+        }
+        assert!(done.sockets >= 1 && done.scratch >= 1, "{done:?}");
+        assert!(!dead.exists() && !old.exists());
+        assert!(host.exists(), "tidy never touches host caches");
+        assert_eq!((done.hosts, done.projects, done.links), (0, 0, 0));
         fs::remove_dir_all(&base).unwrap();
     }
 
