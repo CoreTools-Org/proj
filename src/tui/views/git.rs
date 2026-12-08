@@ -3,6 +3,7 @@ mod draw;
 mod edit;
 mod hub;
 mod hubdraw;
+mod layout;
 mod rail;
 #[cfg(test)]
 mod tests;
@@ -44,8 +45,6 @@ const DETAIL_DELAY: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_secs(15);
 const STALE_PR: Duration = Duration::from_secs(60);
 const GLIDE: Duration = Duration::from_millis(120);
-const FOCUS: Duration = Duration::from_millis(160);
-const SLIDE: Duration = Duration::from_millis(240);
 const LOG_PAGE: usize = 200;
 const LOG_PREFETCH: usize = 20;
 const DISP_MAX: usize = 5_000;
@@ -140,21 +139,6 @@ impl Tab {
         }
     }
 
-    // the key that jumps here; the slim rail shows it in place of the name
-    pub fn key(self) -> &'static str {
-        match self {
-            Tab::Status => "S",
-            Tab::Log => "L",
-            Tab::Branches => "B",
-            Tab::Stash => "T",
-            Tab::Prs => "#",
-            Tab::Issues => "I",
-            Tab::Actions => "W",
-            Tab::Releases => "E",
-            Tab::Review => "V",
-        }
-    }
-
     // position in `EVERY`, which is what `Hit::Tab` carries
     pub fn index(self) -> usize {
         Self::EVERY.iter().position(|t| *t == self).unwrap_or(0)
@@ -174,15 +158,6 @@ pub enum Pane {
 }
 
 impl Pane {
-    // where the focus glide rests for this pane
-    fn at(self) -> f32 {
-        match self {
-            Pane::Rail => 0.0,
-            Pane::List => 1.0,
-            Pane::Detail => 2.0,
-        }
-    }
-
     fn next(self, back: bool) -> Self {
         match (self, back) {
             (Pane::Rail, false) | (Pane::Detail, true) => Pane::List,
@@ -652,8 +627,6 @@ pub struct GitView {
     side_key: Option<SideKey>,
     // a side request waiting for the selection to rest
     side_at: Option<(Instant, SideKey)>,
-    // how far the detail has slid over the list in a single-pane layout
-    side_open: Ease,
     branches: Vec<Branch>,
     br_rows: Vec<Option<usize>>,
     br_nav: Nav,
@@ -670,7 +643,6 @@ pub struct GitView {
     fpending: Vec<&'static str>,
     overlay: Option<Overlay>,
     draft: Draft,
-    focus: Ease,
     refresh_at: Option<Instant>,
     poll_at: Option<Instant>,
     view_h: usize,
@@ -870,7 +842,6 @@ impl GitView {
             side_loading: false,
             side_key: None,
             side_at: None,
-            side_open: Ease::new(0.0, now),
             branches: Vec::new(),
             br_rows: Vec::new(),
             br_nav: Nav::new(now),
@@ -897,7 +868,6 @@ impl GitView {
             fpending: Vec::new(),
             overlay: None,
             draft: Draft::default(),
-            focus: Ease::new(Pane::List.at(), now),
             refresh_at: None,
             poll_at: None,
             view_h: 10,
@@ -935,8 +905,6 @@ impl GitView {
 
     fn animating(&self, now: Instant) -> bool {
         self.hub.animating(now)
-            || self.focus.moving(now)
-            || self.side_open.moving(now)
             || self.nav.bar.moving(now)
             || self.log.nav.bar.moving(now)
             || self.br_nav.bar.moving(now)
@@ -1213,7 +1181,7 @@ impl GitView {
             return;
         }
         self.tab = tab;
-        self.set_pane(pane, cx);
+        self.pane = pane;
         self.lines = None;
         self.load_tab(cx, out);
         if tab == Tab::Status {
@@ -2174,7 +2142,7 @@ impl GitView {
             Tab::Prs => self.key_prs(&k, c, cx, out),
             Tab::Issues => self.key_issues(&k, c, cx, out),
             Tab::Actions => self.key_actions(&k, c, cx, out),
-            Tab::Releases => self.key_releases(&k, c, cx, out),
+            Tab::Releases => self.key_releases(&k, c, out),
             Tab::Review => self.key_review(&k, c, cx, out),
         }
     }
@@ -2212,7 +2180,7 @@ impl GitView {
             (KeyCode::PageUp | KeyCode::Home, _) => -n,
             (KeyCode::PageDown | KeyCode::End, _) => n,
             (KeyCode::Enter | KeyCode::Right, _) => {
-                self.set_pane(Pane::List, cx);
+                self.pane = Pane::List;
                 return Some(true);
             }
             _ => return None,
@@ -2230,16 +2198,6 @@ impl GitView {
             Tab::Prs if self.prs.patch => self.side.scroll_by(delta, h),
             Tab::Prs => self.prs.dscroll = self.prs.dscroll.saturating_add_signed(delta),
         }
-    }
-
-    fn set_pane(&mut self, pane: Pane, cx: &Ctx) {
-        self.pane = pane;
-        self.focus.set(pane.at(), cx.now, cx.dur(FOCUS));
-        self.side_open.set(
-            if pane == Pane::Detail { 1.0 } else { 0.0 },
-            cx.now,
-            cx.dur(SLIDE),
-        );
     }
 
     // keys every sub view shares; None when the key is not one of them
@@ -2283,8 +2241,7 @@ impl GitView {
             return Some(true);
         }
         if matches!(k.code, KeyCode::Tab | KeyCode::BackTab) {
-            let to = self.pane.next(k.code == KeyCode::BackTab);
-            self.set_pane(to, cx);
+            self.pane = self.pane.next(k.code == KeyCode::BackTab);
             return Some(true);
         }
         match c {
@@ -2365,7 +2322,7 @@ impl GitView {
                 (_, Some('v')) => return self.start_lines(),
                 (_, Some('d')) => return self.discard_hunk(cx, out),
                 (KeyCode::Esc, _) => {
-                    self.set_pane(Pane::List, cx);
+                    self.pane = Pane::List;
                     return true;
                 }
                 _ => {}
@@ -2373,7 +2330,7 @@ impl GitView {
         }
         match (k.code, c) {
             (KeyCode::Enter, _) => {
-                self.set_pane(Pane::Detail, cx);
+                self.pane = Pane::Detail;
                 true
             }
             (_, Some(' ')) => self.toggle_selected(cx, out),
@@ -2727,7 +2684,7 @@ impl GitView {
                 true
             }
             (KeyCode::Esc, _) if self.pane == Pane::Detail => {
-                self.set_pane(Pane::List, cx);
+                self.pane = Pane::List;
                 true
             }
             (_, Some('y')) => {
@@ -2744,7 +2701,7 @@ impl GitView {
 
     // focuses the detail and asks for the selection's side content without waiting
     fn open_detail(&mut self, cx: &Ctx, out: &mut Vec<Act>) {
-        self.set_pane(Pane::Detail, cx);
+        self.pane = Pane::Detail;
         self.want_side(true, cx, out);
     }
 
@@ -2758,7 +2715,7 @@ impl GitView {
         let cur = self.sel_branch().cloned();
         match (k.code, c) {
             (KeyCode::Esc, _) if self.pane == Pane::Detail => {
-                self.set_pane(Pane::List, cx);
+                self.pane = Pane::List;
                 true
             }
             (KeyCode::Enter, _) => {
@@ -2966,7 +2923,7 @@ impl GitView {
                 true
             }
             (KeyCode::Esc, _) if self.pane == Pane::Detail => {
-                self.set_pane(Pane::List, cx);
+                self.pane = Pane::List;
                 true
             }
             (_, Some('n')) => {
@@ -3029,7 +2986,7 @@ impl GitView {
                     return false;
                 };
                 if self.pane == Pane::List {
-                    self.set_pane(Pane::Detail, cx);
+                    self.pane = Pane::Detail;
                     if self.prs.detail.as_ref().map(|d| d.summary.number) != Some(n) {
                         self.forge_req(cx, out, ForgeReq::Detail(n));
                     }
@@ -3042,7 +2999,7 @@ impl GitView {
                 if self.prs.patch {
                     self.prs.patch = false;
                 } else if self.pane == Pane::Detail {
-                    self.set_pane(Pane::List, cx);
+                    self.pane = Pane::List;
                 } else {
                     return false;
                 }
@@ -3442,7 +3399,7 @@ impl GitView {
             Hit::Tab(i) => {
                 if let Some(t) = Tab::EVERY.get(i) {
                     if *t == self.tab {
-                        self.set_pane(Pane::List, cx);
+                        self.pane = Pane::List;
                     } else {
                         self.set_tab(*t, cx, out);
                     }
@@ -3451,21 +3408,21 @@ impl GitView {
             }
             Hit::Row(i) => {
                 if self.selectable().contains(&i) {
-                    self.set_pane(Pane::List, cx);
+                    self.pane = Pane::List;
                     self.set_sel(i, cx, out);
                 }
                 true
             }
             Hit::Rail => {
-                self.set_pane(Pane::Rail, cx);
+                self.pane = Pane::Rail;
                 true
             }
             Hit::List => {
-                self.set_pane(Pane::List, cx);
+                self.pane = Pane::List;
                 true
             }
             Hit::Detail => {
-                self.set_pane(Pane::Detail, cx);
+                self.pane = Pane::Detail;
                 true
             }
         }
@@ -3611,28 +3568,33 @@ impl View for GitView {
             s.left = Some((text, Tone::Dim));
         }
         let claim = ui.snap.and_then(|sn| match (sn.role, &sn.git) {
-            (Role::Guest, GitUi::Held) => Some(Seg::dot(Tone::Ok, "claim held")),
-            (Role::Guest, GitUi::Free) => Some(Seg::dot(Tone::Accent, "claim free")),
-            (Role::Guest, GitUi::Busy(name)) => Some(Seg::dot(
+            (Role::Guest, GitUi::Held) => Some(Seg::kv("claim", Tone::Ok, "held")),
+            (Role::Guest, GitUi::Free) => Some(Seg::kv("claim", Tone::Accent, "free")),
+            (Role::Guest, GitUi::Busy(name)) => Some(Seg::kv(
+                "claim",
                 Tone::Err,
-                format!("claim held by {}", clean(name, 24)),
+                format!("held by {}", clean(name, 24)),
             )),
-            (Role::Host, _) => sn
-                .claim_by
-                .as_ref()
-                .map(|name| Seg::dot(Tone::Accent, format!("claim held by {}", clean(name, 24)))),
+            (Role::Host, _) => sn.claim_by.as_ref().map(|name| {
+                Seg::kv(
+                    "claim",
+                    Tone::Accent,
+                    format!("held by {}", clean(name, 24)),
+                )
+            }),
             (Role::Guest, GitUi::Off) => None,
         });
         s.top.extend(claim);
         if let Some(pr) = &self.current_pr {
             let c = pr.checks;
             let counted = c.passed + c.failed + c.pending;
-            let mut text = format!("pr #{}", pr.number);
+            let mut text = format!("#{}", pr.number);
             if counted > 0 {
                 text.push_str(&format!(" checks {}/{counted}", c.passed));
             }
-            s.top.push(Seg::text(
-                if c.failed > 0 { Tone::Err } else { Tone::Dim },
+            s.top.push(Seg::kv(
+                "pr",
+                if c.failed > 0 { Tone::Err } else { Tone::Text },
                 text,
             ));
         }
@@ -3640,6 +3602,7 @@ impl View for GitView {
             && let Some(r) = crate::git::forge::parse_remote(url)
         {
             s.sub.push(clean(&r.host, 40));
+            s.sub_key = Some("remote");
         }
         s
     }

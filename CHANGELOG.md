@@ -20,8 +20,11 @@
   backend (libfuse is always asked for `backend=fskit`). `mount.macos_backend` takes `auto`, `native` or `fskit`; a
   config that still says `kext` is read as `auto` with a one-time warning, and `proj doctor` no longer has a kernel
   extension check.
-* An animated start-up screen, a closing screen that shows cleanup while a session shuts down, and fixes to the console
-  layout and pages.
+* An animated start-up screen, and a closing screen that shows cleanup while a session shuts down.
+* The console is redesigned: every page is built from titled boxes that tile the whole terminal, with a compact layout
+  under 110 columns, two columns up to 160, and a full layout above that. The header shows key and value status on the
+  right and the footer names the layout in use. Home gives Machines and Invites a real share of the screen, Builds shows
+  the selected task's details and log beside the task list, and Sync shows peers and transfers.
 * Each launch opens on a randomly chosen look of the wordmark for the terminal's size: four orientations of the large
   3D art, and several styles for the smaller sizes; the closing screen uses the same launch's look.
 

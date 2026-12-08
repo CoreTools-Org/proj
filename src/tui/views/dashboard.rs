@@ -16,10 +16,11 @@ use crate::{
             route::ProjectRef,
         },
         ds::{
-            self, Col, Enter, FocusLine, GUTTER, HERO_ROWS, INSET, ITEM_GAP, KvRow, LogoSize,
-            MARGIN, METER_ROWS, Meter, Page, ROW_GAP, Row, TableView, Txt, blocks, caps_rule,
-            caps_section, empty, fit, glyphs, hero_text, hero_width, mark_only, mark_size, meter4,
-            place, put, rows_table, str_width,
+            self, Breakpoint, Col, Enter, GUTTER, HERO_ROWS, INSET, KvRow, LogoSize, METER_ROWS,
+            Meter, Panel, ROW_GAP, TableView, Txt, blocks, empty, fit, glyphs, hero_text,
+            hero_width, mark_only, mark_size, meter4,
+            panel::{cols as split_cols, rows as split_rows},
+            put, rows_table, str_width, word_style,
         },
         theme::Theme,
         view::{clean, fmt_bytes},
@@ -32,6 +33,7 @@ use ratatui::{
         KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     layout::Rect,
+    style::Style,
 };
 use std::{collections::HashMap, path::PathBuf, time::Instant};
 
@@ -41,18 +43,18 @@ const TILE_ID: u8 = 40;
 const LIST_ID: u8 = 40;
 const BUTTON_ID: u8 = 40;
 const BIG_HERO_MIN_H: u16 = 26;
-// the compact hero: the logo and greeting, the sentence, the meters on one line
-const SMALL_HERO: u16 = 3;
 // between the mark, the name and the meters of the hero
 const HERO_GAP: u16 = 2 * GUTTER;
 const METER_MIN: u16 = 16;
 const METER_MAX: u16 = 24;
 // blocks of a meter that shares one line with others
 const LINE_BLOCKS: u16 = 6;
-// the least rows a list section takes: its label, its rule and three rows
-const LIST_MIN: u16 = 5;
-// side by side needs at least this many terminal columns
-const WIDE_MIN: u16 = 100;
+// the least a panel takes: its border and three rows, or two rows for the strips under them
+const TOP_MIN: u16 = 5;
+const BOTTOM_MIN: u16 = 4;
+// the compact column's activity panel, and the most invites it shows before they scroll
+const COMPACT_ACTIVITY: u16 = 5;
+const INVITES_SHOWN: usize = 3;
 const SYNCING_SHOWN: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -115,19 +117,17 @@ pub enum Out {
 pub enum Hero {
     // the large mark and the name in the hero face; `side` puts the meters beside the name, else on a line under it
     Big { side: bool },
-    Small,
+    // the name, plan and usage on one line
+    Line,
 }
 
 pub struct Layout {
     pub hero: Rect,
     pub kind: Hero,
-    // projects and activity side by side, machines and invites under them
-    pub wide: bool,
-    // where the sections show on screen
-    pub view: Rect,
-    // sections in canvas coordinates: x as on screen, y from the top of the deck
+    pub bp: Breakpoint,
+    // what is left under the hero; the panels tile it exactly
+    pub body: Rect,
     pub tiles: Vec<(Tile, Rect)>,
-    pub total: u16,
     name_x: u16,
     // x of the first meter and the width of each, when they sit beside the name
     meters: Option<(u16, u16)>,
@@ -152,28 +152,28 @@ fn short_age(then: u64, now: u64) -> String {
     }
 }
 
-// items laid along lines from the text inset: each one's (x offset, line), and how many lines they take
-fn flow(widths: &[u16], width: u16) -> (Vec<(u16, u16)>, u16) {
-    let room = width.saturating_sub(INSET).max(1);
-    let (mut x, mut line) = (0u16, 0u16);
-    let mut out = Vec::with_capacity(widths.len());
-    for &w in widths {
-        if x > 0 && x + w > room {
-            x = 0;
-            line += 1;
-        }
-        out.push((x, line));
-        x += w + ITEM_GAP;
-    }
-    (out, line + 1)
-}
-
 fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {
         format!("{n} {many}")
     }
+}
+
+// the selection mark of a row in a strip list: the highlight across it and the bar in the accent while the list has focus
+fn mark_selected(buf: &mut Buffer, row: Rect, focused: bool, t: &Theme) {
+    for x in row.x..row.right() {
+        buf[(x, row.y)].set_style(t.sel);
+    }
+    let bar = if focused { t.accent } else { t.dim };
+    put(
+        buf,
+        row.x,
+        row.y,
+        glyphs(t).bar_lead,
+        row.right(),
+        t.sel.patch(bar),
+    );
 }
 
 pub struct Dashboard {
@@ -187,12 +187,9 @@ pub struct Dashboard {
     storage: Tween,
     cache: Tween,
     enter: Enter,
-    line: FocusLine,
-    page: Page,
-    follow: bool,
     // the machine whose detail card is open
     detail: Option<String>,
-    // sections as last drawn, in canvas coordinates, for spatial moves
+    // panels as last drawn, for spatial moves
     placed: Vec<(Tile, Rect)>,
     list_rows: [usize; 4],
     // wall-clock seconds of the frame, for "last seen" and "online"
@@ -219,9 +216,6 @@ impl Dashboard {
             storage: Tween::new(0.0, now),
             cache: Tween::new(0.0, now),
             enter: Enter::default(),
-            line: FocusLine::new(now),
-            page: Page::new(now),
-            follow: false,
             detail: None,
             placed: Vec::new(),
             list_rows: [8; 4],
@@ -241,6 +235,13 @@ impl Dashboard {
 
     fn is_live(&self, p: &ProjectSummary) -> bool {
         p.host_online || self.local.live.contains(&p.name)
+    }
+
+    // how many projects are syncing now
+    pub fn syncing(&self) -> usize {
+        self.snap
+            .as_ref()
+            .map_or(0, |s| s.projects.iter().filter(|p| self.is_live(p)).count())
     }
 
     // indices of the projects the filter lets through
@@ -357,13 +358,10 @@ impl Dashboard {
     }
 
     fn set_focus(&mut self, t: Tile) {
-        if self.focus != t {
-            self.focus = t;
-            self.follow = true;
-        }
+        self.focus = t;
     }
 
-    // the nearest section in a direction from the focused one, by the last drawn layout
+    // the nearest panel in a direction from the focused one, by the last drawn layout
     fn neighbour(&self, dx: i32, dy: i32) -> Option<Tile> {
         let cur = self
             .placed
@@ -397,9 +395,17 @@ impl Dashboard {
             .map(|(t, _)| *t)
     }
 
+    // the next panel in `d` direction that is on screen; the compact column leaves out empty invites
     fn cycle(&mut self, d: isize) {
-        let i = FOCUS.iter().position(|t| *t == self.focus).unwrap_or(0) as isize;
-        self.set_focus(FOCUS[(i + d).rem_euclid(FOCUS.len() as isize) as usize]);
+        let n = FOCUS.len() as isize;
+        let from = FOCUS.iter().position(|t| *t == self.focus).unwrap_or(0) as isize;
+        for step in 1..=n {
+            let t = FOCUS[(from + d * step).rem_euclid(n) as usize];
+            if self.placed.is_empty() || self.placed.iter().any(|(p, _)| *p == t) {
+                self.set_focus(t);
+                return;
+            }
+        }
     }
 
     fn step(&mut self, l: usize, d: isize, ui: &Ui) {
@@ -696,19 +702,14 @@ impl Dashboard {
                     }
                     _ => None,
                 };
-                match tile.and_then(Tile::list) {
-                    // a long list scrolls its window under the pointer; a strip moves its selection
-                    Some(l @ (0 | 3)) => {
-                        let (len, h) = (self.len(l), self.list_rows[l].max(1));
-                        self.navs[l].scroll(if down { 3 } else { -3 }, len, h, ui.now, ui.motion);
-                        let keys = self.keys(l);
-                        self.navs[l].remember(&keys);
-                    }
-                    Some(l) => self.step(l, if down { 1 } else { -1 }, ui),
-                    None => {
-                        self.page.wheel(m.kind, ui.now, ui.motion);
-                    }
-                }
+                // a wheel moves the list's window under the pointer
+                let Some(l) = tile.and_then(Tile::list) else {
+                    return Out::Ignored;
+                };
+                let (len, h) = (self.len(l), self.list_rows[l].max(1));
+                self.navs[l].scroll(if down { 3 } else { -3 }, len, h, ui.now, ui.motion);
+                let keys = self.keys(l);
+                self.navs[l].remember(&keys);
                 Out::Handled
             }
             _ => Out::Ignored,
@@ -762,8 +763,6 @@ impl Dashboard {
         let moving = self.enter.moving(FOCUS.len() + 1, now, ui.motion)
             || self.storage.moving(now)
             || self.cache.moving(now)
-            || self.line.moving(now)
-            || self.page.moving(now)
             || self.navs.iter().any(|n| n.moving(now));
         moving.then_some(now + FRAME)
     }
@@ -800,90 +799,91 @@ impl Dashboard {
             .collect()
     }
 
-    fn machine_widths(&self) -> Vec<u16> {
-        self.machine_items()
-            .iter()
-            .map(|(n, w, _)| (2 + str_width(n) + 2 + str_width(w)) as u16)
+    // the panels tiling `body`: nothing is left over and nothing overlaps
+    fn tiles(&self, bp: Breakpoint, body: Rect) -> Vec<(Tile, Rect)> {
+        let tiles = match bp {
+            Breakpoint::Full => {
+                let c = split_cols(body, &[(0, 12), (0, 10), (0, 8)]);
+                let r = split_rows(c[2], &[(BOTTOM_MIN, 1), (BOTTOM_MIN, 1)]);
+                vec![
+                    (Tile::Projects, c[0]),
+                    (Tile::Activity, c[1]),
+                    (Tile::Machines, r[0]),
+                    (Tile::Invites, r[1]),
+                ]
+            }
+            Breakpoint::Two => {
+                let r = split_rows(body, &[(TOP_MIN, 3), (BOTTOM_MIN, 2)]);
+                let top = split_cols(r[0], &[(0, 3), (0, 2)]);
+                let bottom = split_cols(r[1], &[(0, 3), (0, 2)]);
+                vec![
+                    (Tile::Projects, top[0]),
+                    (Tile::Activity, top[1]),
+                    (Tile::Machines, bottom[0]),
+                    (Tile::Invites, bottom[1]),
+                ]
+            }
+            Breakpoint::Compact => {
+                let waiting = self.snap.as_ref().map_or(0, |s| s.invites.len());
+                let mut parts = vec![(TOP_MIN, 1), (COMPACT_ACTIVITY, 0), (BOTTOM_MIN, 0)];
+                if waiting > 0 {
+                    parts.push((2 + waiting.min(INVITES_SHOWN) as u16, 0));
+                }
+                let r = split_rows(body, &parts);
+                let mut v = vec![
+                    (Tile::Projects, r[0]),
+                    (Tile::Activity, r[1]),
+                    (Tile::Machines, r[2]),
+                ];
+                if let Some(i) = r.get(3) {
+                    v.push((Tile::Invites, *i));
+                }
+                v
+            }
+        };
+        tiles
+            .into_iter()
+            .filter(|(_, r)| Panel::inner(*r).height > 0)
             .collect()
     }
 
-    fn deck(&self, view: Rect, wide: bool, width: u16) -> (Vec<(Tile, Rect)>, u16) {
-        let cols = if wide { 3 } else { 1 };
-        let colw = ds::columns(view.x, width, cols, GUTTER);
-        let strip_w = if wide {
-            ds::span(&colw, 0, 2, 0, 1).width
-        } else {
-            width
-        };
-        let machines = 2 + if self.machine_widths().is_empty() {
-            1
-        } else {
-            flow(&self.machine_widths(), strip_w).1
-        };
-        let invites = 2 + self.snap.as_ref().map_or(0, |s| s.invites.len()).max(1) as u16;
-        let r = |cells: Vec<(Tile, usize)>, min: u16, grow: u16| Row { cells, min, grow };
-        let rows = if wide {
-            vec![
-                r(vec![(Tile::Projects, 2), (Tile::Activity, 1)], LIST_MIN, 1),
-                r(
-                    vec![(Tile::Machines, 2), (Tile::Invites, 1)],
-                    machines.max(invites),
-                    0,
-                ),
-            ]
-        } else {
-            vec![
-                r(vec![(Tile::Projects, 1)], LIST_MIN, 2),
-                r(vec![(Tile::Activity, 1)], LIST_MIN, 1),
-                r(vec![(Tile::Machines, 1)], machines, 0),
-                r(vec![(Tile::Invites, 1)], invites, 0),
-            ]
-        };
-        let (placed, total) = place(view.x, 0, width, cols, &rows, view.height);
-        (
-            placed.into_iter().map(|p| (p.tile, p.rect)).collect(),
-            total,
-        )
-    }
-
-    pub fn layout(&self, area: Rect, ascii: bool) -> Layout {
-        let m = MARGIN.min(area.width / 8);
+    // `area` is what the page gives the dashboard, `term` the terminal, which picks the breakpoint
+    pub fn layout(&self, area: Rect, term: Rect, ascii: bool) -> Layout {
+        let bp = Breakpoint::of(term.width, term.height);
         let page = Rect::new(
-            area.x + m,
+            area.x + INSET.min(area.width / 2),
             area.y,
-            area.width.saturating_sub(2 * m),
+            area.width.saturating_sub(2 * INSET),
             area.height,
         );
-        let air = u16::from(area.height >= 30) * ROW_GAP;
         let word = self.hero_word();
         let (mw, mh) = mark_size(LogoSize::Large, ascii);
-        let name_x = page.x + INSET + mw + HERO_GAP;
+        let name_x = page.x + mw + HERO_GAP;
         let name_w = hero_width(&word).unwrap_or(0);
-        let big = area.height >= BIG_HERO_MIN_H && name_w > 0 && name_x + name_w <= page.right();
+        let big = bp != Breakpoint::Compact
+            && area.height >= BIG_HERO_MIN_H
+            && name_w > 0
+            && name_x + name_w <= page.right();
         let each = (page.width / 6).clamp(METER_MIN, METER_MAX);
         let zone = 3 * each + 2 * GUTTER;
         let side = big && name_x + name_w + GUTTER + zone <= page.right();
-        let kind = if big { Hero::Big { side } } else { Hero::Small };
+        let kind = if big { Hero::Big { side } } else { Hero::Line };
         let hh = match kind {
             Hero::Big { side: true } => mh.max(2 + HERO_ROWS),
             Hero::Big { side: false } => 3 + HERO_ROWS,
-            Hero::Small => SMALL_HERO,
+            Hero::Line => 1,
         };
+        let air = u16::from(big) * ROW_GAP;
         let hero = Rect::new(page.x, page.y + air, page.width, hh).intersection(page);
-        let top = (hero.bottom() + ROW_GAP + air).min(page.bottom());
-        let view = Rect::new(page.x, top, page.width, page.bottom() - top);
-        let wide = area.width >= WIDE_MIN;
-        let (mut tiles, mut total) = self.deck(view, wide, view.width);
-        if total > view.height {
-            (tiles, total) = self.deck(view, wide, Page::inner_width(view, total));
-        }
+        let gap = if area.height >= 12 { ROW_GAP } else { 0 };
+        let top = (hero.bottom() + gap).min(area.bottom());
+        let body = Rect::new(area.x, top, area.width, area.bottom() - top);
         Layout {
             hero,
             kind,
-            wide,
-            view,
-            tiles,
-            total,
+            bp,
+            body,
+            tiles: self.tiles(bp, body),
             name_x,
             meters: side.then(|| (page.right() - zone, each)),
         }
@@ -896,73 +896,37 @@ impl Dashboard {
         let t = ui.theme;
         let (now, motion) = (ui.now, ui.motion);
         self.clock = ui.wall_ms / 1000;
-        let lay = self.layout(area, t.ascii);
+        let lay = self.layout(area, f.area(), t.ascii);
         self.placed.clone_from(&lay.tiles);
-        let mut canvas = Buffer::empty(Rect::new(
-            lay.view.x,
-            0,
-            lay.view.width.max(1),
-            lay.total.max(1),
-        ));
         let last = self.last_change();
         let mut cursor = None;
         let mut targets: Vec<(Rect, HitId)> = Vec::new();
+        let buf = f.buffer_mut();
         for (tile, r) in &lay.tiles {
             let focused = *tile == self.focus;
             match tile {
                 Tile::Projects => {
-                    cursor =
-                        self.draw_projects(&mut canvas, *r, &s, &last, focused, ui, &mut targets)
+                    cursor = self.draw_projects(buf, *r, &s, &last, focused, ui, &mut targets)
                 }
-                Tile::Activity => {
-                    self.draw_activity(&mut canvas, *r, &s, focused, ui, &mut targets)
-                }
-                Tile::Machines => {
-                    self.draw_machines(&mut canvas, *r, &s, focused, &t, &mut targets)
-                }
-                Tile::Invites => self.draw_invites(&mut canvas, *r, &s, focused, &t, &mut targets),
+                Tile::Activity => self.draw_activity(buf, *r, &s, focused, ui, &mut targets),
+                Tile::Machines => self.draw_machines(buf, *r, &s, focused, ui, &mut targets),
+                Tile::Invites => self.draw_invites(buf, *r, &s, focused, ui, &mut targets),
                 Tile::Account | Tile::Usage => {}
             }
         }
-        self.page.measure(lay.view.height, lay.total, now);
-        if self.follow {
-            if let Some((_, r)) = lay.tiles.iter().find(|(tl, _)| *tl == self.focus) {
-                self.page.follow(r.y, r.bottom(), now, motion);
-            }
-            self.follow = false;
-        }
-        self.draw_hero(f.buffer_mut(), &lay, &s, ui, map);
+        self.draw_hero(buf, &lay, &s, ui, map);
         map.part(lay.hero);
-        let buf = f.buffer_mut();
-        self.page.blit(buf, lay.view, &canvas, now, &t);
         for (tile, r) in &lay.tiles {
-            if let Some(sr) = self.page.on_screen(*r, lay.view, now) {
-                map.part(sr);
-                map.push(sr, HitId::Scroll(TILE_ID + tile.index() as u8));
-            }
+            map.part(*r);
+            map.push(*r, HitId::Scroll(TILE_ID + tile.index() as u8));
         }
         for (r, id) in targets {
-            if let Some(sr) = self.page.on_screen(r, lay.view, now) {
-                map.push(sr, id);
-            }
+            map.push(r, id);
         }
-        if let Some((cx, cy)) = cursor {
-            map.cursor = self
-                .page
-                .on_screen(Rect::new(cx, cy, 1, 1), lay.view, now)
-                .map(|r| (r.x, r.y));
-        }
-        if let Some((_, r)) = lay.tiles.iter().find(|(tl, _)| *tl == self.focus)
-            && let Some(sr) = self.page.on_screen(caps_rule(*r), lay.view, now)
-        {
-            self.line.to(sr, now, motion);
-        }
-        self.line.draw(buf, lay.view, now, &t);
+        map.cursor = cursor;
         ds::appear(buf, lay.hero, self.enter.at(0, now, motion), motion, &t);
         for (k, (_, r)) in lay.tiles.iter().enumerate() {
-            if let Some(sr) = self.page.on_screen(*r, lay.view, now) {
-                ds::appear(buf, sr, self.enter.at(k + 1, now, motion), motion, &t);
-            }
+            ds::appear(buf, *r, self.enter.at(k + 1, now, motion), motion, &t);
         }
         if self.detail.is_some() {
             self.draw_detail(f, area, ui);
@@ -994,7 +958,7 @@ impl Dashboard {
         } else {
             format!("{on} of {n} machines online")
         });
-        let syncing = s.projects.iter().filter(|p| self.is_live(p)).count();
+        let syncing = self.syncing();
         v.push(if syncing == 0 {
             "nothing syncing".to_owned()
         } else {
@@ -1009,9 +973,17 @@ impl Dashboard {
         v.join(glyphs(t).sep)
     }
 
-    // the plan after the greeting, and a read-only notice in the warning colour
-    fn put_plan(&self, buf: &mut Buffer, x: u16, y: u16, right: u16, s: &Snapshot, t: &Theme) {
-        let Some(me) = &s.me else { return };
+    // the plan after the greeting, and a read-only notice in the warning colour; returns the column after them
+    fn put_plan(
+        &self,
+        buf: &mut Buffer,
+        x: u16,
+        y: u16,
+        right: u16,
+        s: &Snapshot,
+        t: &Theme,
+    ) -> u16 {
+        let Some(me) = &s.me else { return x };
         let sep = glyphs(t).sep;
         let plan = me.plan.name.clone().map_or_else(
             || "no plan".to_owned(),
@@ -1026,25 +998,26 @@ impl Dashboard {
                 .and_then(|u| u.get(..10))
                 .map(|d| format!("read-only until {}", short_date(d)))
                 .unwrap_or_else(|| "read-only".into());
-            put(buf, x, y, &format!("{sep}{until}"), right, t.warn);
+            return put(buf, x, y, &format!("{sep}{until}"), right, t.warn);
         }
+        x
     }
 
     fn draw_hero(&self, buf: &mut Buffer, lay: &Layout, s: &Snapshot, ui: &Ui, map: &mut HitMap) {
         let t = ui.theme;
         let r = lay.hero;
-        if r.height == 0 || r.width <= INSET {
+        if r.height == 0 || r.width == 0 {
             return;
         }
         let right = r.right();
-        let sentence = self.sentence(s, &t);
-        let full =
-            s.me.as_ref()
-                .map(|m| clean(&m.user.name, 60))
-                .filter(|n| !n.trim().is_empty());
         match lay.kind {
             Hero::Big { .. } => {
-                mark_only(buf, r.x + INSET, r.y, right, LogoSize::Large, &t);
+                let sentence = self.sentence(s, &t);
+                let full =
+                    s.me.as_ref()
+                        .map(|m| clean(&m.user.name, 60))
+                        .filter(|n| !n.trim().is_empty());
+                mark_only(buf, r.x, r.y, right, LogoSize::Large, &t);
                 let nx = lay.name_x;
                 let limit = lay
                     .meters
@@ -1093,43 +1066,42 @@ impl Dashboard {
                     None => {}
                 }
             }
-            Hero::Small => {
-                let x = ds::logo(buf, r.x + INSET, r.y, right, LogoSize::Compact, &t) + 2;
-                let greet = match full
-                    .as_deref()
-                    .map(|n| n.split_whitespace().next().unwrap_or(n).to_owned())
-                {
-                    Some(n) => format!("Welcome back, {n}"),
-                    None => "Welcome back".to_owned(),
-                };
-                let gx = put(
-                    buf,
-                    x,
-                    r.y,
-                    &fit(&t, &greet, usize::from(right.saturating_sub(x))),
-                    right,
-                    t.bold,
-                );
-                self.put_plan(buf, gx, r.y, right, s, &t);
-                map.push(
-                    Rect::new(x, r.y, gx.saturating_sub(x), 1),
-                    HitId::Button(BUTTON_ID + 1),
-                );
-                let sx = r.x + INSET;
-                if r.height > 1 {
-                    put(
-                        buf,
-                        sx,
-                        r.y + 1,
-                        &fit(&t, &sentence, usize::from(right - sx)),
-                        right,
-                        t.dim,
-                    );
-                }
-                if r.height > 2 {
-                    self.meter_line(buf, Rect::new(sx, r.y + 2, right - sx, 1), s, ui, map);
-                }
-            }
+            Hero::Line => self.hero_line(buf, r, s, ui, map),
+        }
+    }
+
+    // the collapsed hero: the name in the banner colour, then the plan and the usage as dim text
+    fn hero_line(&self, buf: &mut Buffer, r: Rect, s: &Snapshot, ui: &Ui, map: &mut HitMap) {
+        let t = ui.theme;
+        let right = r.right();
+        let word = fit(&t, &self.hero_word(), usize::from(r.width));
+        let x = put(buf, r.x, r.y, &word, right, word_style(&t));
+        map.push(
+            Rect::new(r.x, r.y, x - r.x, 1),
+            HitId::Button(BUTTON_ID + 1),
+        );
+        let mut x = self.put_plan(buf, x, r.y, right, s, &t);
+        let start = x;
+        for (label, used, quota, _) in self.usage(s, ui.now) {
+            let part = if quota > 0 {
+                format!("{label} {} of {}", fmt_bytes(used), fmt_bytes(quota))
+            } else {
+                format!("{label} {}", fmt_bytes(used))
+            };
+            x = put(
+                buf,
+                x,
+                r.y,
+                &format!("{}{part}", glyphs(&t).sep),
+                right,
+                t.dim,
+            );
+        }
+        if x > start {
+            map.push(
+                Rect::new(start, r.y, x - start, 1),
+                HitId::Button(BUTTON_ID),
+            );
         }
     }
 
@@ -1277,7 +1249,7 @@ impl Dashboard {
             map.push(Rect::new(x0, r.y, x - x0, 1), HitId::Button(BUTTON_ID));
             x += GUTTER;
         }
-        let n = s.projects.iter().filter(|p| self.is_live(p)).count();
+        let n = self.syncing();
         let value = if n == 0 {
             "nothing".to_owned()
         } else {
@@ -1329,12 +1301,7 @@ impl Dashboard {
         }
     }
 
-    fn inset(r: Rect) -> Rect {
-        let d = INSET.min(r.width);
-        Rect::new(r.x + d, r.y, r.width - d, r.height)
-    }
-
-    // returns where the terminal cursor goes while the filter is typed, in canvas coordinates
+    // returns where the terminal cursor goes while the filter is typed
     #[allow(clippy::too_many_arguments)]
     fn draw_projects(
         &mut self,
@@ -1354,21 +1321,23 @@ impl Dashboard {
         } else {
             format!("{} of {}", idx.len(), s.projects.len())
         };
-        let body = caps_section(
-            buf,
-            r,
-            "Projects",
-            &count,
-            if editing { "" } else { "/ filter" },
-            &t,
-        );
+        let body = Panel::new("Projects")
+            .count(count)
+            .meta(if editing { "" } else { "/ filter" })
+            .focused(focused)
+            .draw(buf, r, &t);
         let mut cursor = None;
         if editing && r.width > 30 {
             let fw = (r.width / 3).clamp(14, 30);
-            let fx = put(buf, r.right() - fw, r.y, "/ ", r.right(), t.key);
+            let x0 = r.right() - 2 - fw;
+            let end = r.right() - 1;
+            for x in x0..end {
+                put(buf, x, r.y, " ", end, t.faint);
+            }
+            let fx = put(buf, x0 + 1, r.y, "/ ", end, t.key);
             cursor = self.filter.draw(
                 buf,
-                Rect::new(fx, r.y, r.right() - fx, 1),
+                Rect::new(fx, r.y, end - fx, 1),
                 &t,
                 self.filtering,
                 "filter",
@@ -1381,7 +1350,7 @@ impl Dashboard {
         if s.projects.is_empty() {
             empty(
                 buf,
-                Self::inset(body),
+                body,
                 "No projects yet",
                 "n creates one from a folder",
                 &t,
@@ -1389,13 +1358,7 @@ impl Dashboard {
             return cursor;
         }
         if idx.is_empty() {
-            empty(
-                buf,
-                Self::inset(body),
-                "No project matches",
-                "esc clears the filter",
-                &t,
-            );
+            empty(buf, body, "No project matches", "esc clears the filter", &t);
             return cursor;
         }
         let g = glyphs(&t);
@@ -1462,19 +1425,22 @@ impl Dashboard {
                 )
             },
         );
-        let body = caps_section(buf, r, "Activity", "", &meta, &t);
+        let body = Panel::new("Activity")
+            .meta(&meta)
+            .focused(focused)
+            .draw(buf, r, &t);
         self.list_rows[3] = usize::from(body.height).max(1);
         let Some(a) = &self.activity else {
             let (msg, hint) = match &self.activity_note {
                 Some(e) => ("Activity is not available", e.as_str()),
                 None => ("Loading activity", ""),
             };
-            return empty(buf, Self::inset(body), msg, hint, &t);
+            return empty(buf, body, msg, hint, &t);
         };
         if a.recent.is_empty() {
             return empty(
                 buf,
-                Self::inset(body),
+                body,
                 &format!("No activity in the last {ACTIVITY_DAYS} days"),
                 "edits to any of your projects show up here",
                 &t,
@@ -1515,99 +1481,99 @@ impl Dashboard {
         self.list(buf, body, &cols, &rows, 3, focused, ui, targets);
     }
 
-    // the selection mark of a strip: the bar before the item, in the accent while the strip has focus
-    fn strip_bar(buf: &mut Buffer, x: u16, y: u16, focused: bool, t: &Theme) {
-        if x >= 2 {
-            put(
-                buf,
-                x - 2,
-                y,
-                glyphs(t).bar_lead,
-                x,
-                if focused { t.accent } else { t.dim },
-            );
-        }
-    }
-
     fn draw_machines(
         &mut self,
         buf: &mut Buffer,
         r: Rect,
         s: &Snapshot,
         focused: bool,
-        t: &Theme,
+        ui: &Ui,
         targets: &mut Vec<(Rect, HitId)>,
     ) {
+        let t = ui.theme;
         let on = s
             .machines
             .iter()
             .filter(|m| online(m.last_seen_at.as_deref(), self.clock))
             .count();
-        let body = caps_section(
-            buf,
-            r,
-            "Machines",
-            &s.machines.len().to_string(),
-            &format!("{on} online"),
-            t,
-        );
-        self.list_rows[1] = s.machines.len().max(1);
+        let meta = format!("{on} online");
+        let body = Panel::new("Machines")
+            .count(s.machines.len())
+            .meta(&meta)
+            .focused(focused)
+            .draw(buf, r, &t);
+        self.list_rows[1] = usize::from(body.height).max(1);
         if body.height == 0 {
             return;
         }
         if s.machines.is_empty() {
             return empty(
                 buf,
-                Self::inset(body),
+                body,
                 "No machines yet",
                 "proj login on a machine adds it here",
-                t,
+                &t,
             );
         }
-        let g = glyphs(t);
+        let g = glyphs(&t);
         let items = self.machine_items();
-        let widths = self.machine_widths();
-        let (pos, _) = flow(&widths, body.width);
+        let nav = &self.navs[1];
+        let top = nav.top_at(ui.now).min(items.len().saturating_sub(1));
+        let name_w = items
+            .iter()
+            .map(|(n, _, _)| str_width(n))
+            .max()
+            .unwrap_or(0)
+            .min(usize::from(body.width / 2));
         let right = body.right();
-        for (i, (((name, what, live), (dx, line)), w)) in
-            items.iter().zip(pos).zip(widths).enumerate()
+        for (k, (name, what, live)) in items
+            .iter()
+            .enumerate()
+            .skip(top)
+            .take(usize::from(body.height))
         {
-            let (x, y) = (body.x + INSET + dx, body.y + line);
-            if y >= body.bottom() {
-                break;
-            }
-            let sel = i == self.navs[1].sel;
+            let row = Rect::new(body.x, body.y + (k - top) as u16, body.width, 1);
+            let sel = k == nav.sel;
             if sel {
-                Self::strip_bar(buf, x, y, focused, t);
+                mark_selected(buf, row, focused, &t);
             }
-            let cx = put(
+            let pick = |st: Style| if sel { t.sel.patch(st) } else { st };
+            let x = put(
                 buf,
-                x,
-                y,
+                row.x + 2,
+                row.y,
                 if *live { g.on } else { g.off },
                 right,
-                if *live { t.ok } else { t.faint },
+                pick(if *live { t.ok } else { t.faint }),
             );
-            let cx = put(
+            let name_style = if sel && focused {
+                t.bold
+            } else if *live {
+                t.text
+            } else {
+                t.dim
+            };
+            put(
                 buf,
-                cx + 1,
-                y,
-                name,
+                x + 1,
+                row.y,
+                &ds::pad_to(name, name_w),
                 right,
-                if sel && focused {
-                    t.bold
-                } else if *live {
-                    t.text
-                } else {
-                    t.dim
-                },
+                pick(name_style),
             );
-            put(buf, cx + 2, y, what, right, t.dim);
+            put(
+                buf,
+                x + 1 + name_w as u16 + 2,
+                row.y,
+                what,
+                right,
+                pick(t.dim),
+            );
             targets.push((
-                Rect::new(x, y, w.min(right.saturating_sub(x)), 1),
+                row,
                 HitId::Row {
                     list: LIST_ID + 1,
-                    index: i,
+                    index: k,
                 },
             ));
         }
@@ -1619,42 +1585,48 @@ impl Dashboard {
         r: Rect,
         s: &Snapshot,
         focused: bool,
-        t: &Theme,
+        ui: &Ui,
         targets: &mut Vec<(Rect, HitId)>,
     ) {
-        let count = if s.invites.is_empty() {
-            String::new()
-        } else {
-            s.invites.len().to_string()
-        };
-        let body = caps_section(buf, r, "Invites", &count, "", t);
-        self.list_rows[2] = s.invites.len().max(1);
+        let t = ui.theme;
+        let mut panel = Panel::new("Invites").focused(focused);
+        if !s.invites.is_empty() {
+            panel = panel.count(s.invites.len());
+        }
+        let body = panel.draw(buf, r, &t);
+        self.list_rows[2] = usize::from(body.height).max(1);
         if body.height == 0 {
             return;
         }
         if s.invites.is_empty() {
             return empty(
                 buf,
-                Self::inset(body),
+                body,
                 "No invites waiting",
                 "projects shared with you show up here",
-                t,
+                &t,
             );
         }
+        let nav = &self.navs[2];
+        let top = nav.top_at(ui.now).min(s.invites.len().saturating_sub(1));
         let right = body.right();
-        let x = body.x + INSET;
         let arrow = if t.ascii { "->" } else { "→" };
-        for (i, v) in s.invites.iter().enumerate() {
-            let y = body.y + i as u16;
-            if y >= body.bottom() {
-                break;
-            }
-            let sel = i == self.navs[2].sel;
+        let keys = "a accept";
+        let kw = str_width(keys) as u16;
+        for (k, v) in s
+            .invites
+            .iter()
+            .enumerate()
+            .skip(top)
+            .take(usize::from(body.height))
+        {
+            let row = Rect::new(body.x, body.y + (k - top) as u16, body.width, 1);
+            let sel = k == nav.sel;
             if sel {
-                Self::strip_bar(buf, x, y, focused, t);
+                mark_selected(buf, row, focused, &t);
             }
-            let keys = "a accept";
-            let kw = str_width(keys) as u16;
+            let pick = |st: Style| if sel { t.sel.patch(st) } else { st };
+            let x = row.x + 2;
             let limit = right.saturating_sub(kw + 2);
             let text = format!(
                 "{} {arrow} {} ({})",
@@ -1665,20 +1637,20 @@ impl Dashboard {
             put(
                 buf,
                 x,
-                y,
-                &fit(t, &text, usize::from(limit.saturating_sub(x))),
+                row.y,
+                &fit(&t, &text, usize::from(limit.saturating_sub(x))),
                 limit,
-                if sel && focused { t.bold } else { t.text },
+                pick(if sel && focused { t.bold } else { t.text }),
             );
             if right >= x + kw {
-                let kx = put(buf, right - kw, y, "a", right, t.key);
-                put(buf, kx, y, " accept", right, t.dim);
+                let kx = put(buf, right - kw, row.y, "a", right, pick(t.key));
+                put(buf, kx, row.y, " accept", right, pick(t.dim));
             }
             targets.push((
-                Rect::new(body.x, y, body.width, 1),
+                row,
                 HitId::Row {
                     list: LIST_ID + 2,
-                    index: i,
+                    index: k,
                 },
             ));
         }
@@ -1781,17 +1753,5 @@ mod tests {
         assert_eq!(short_age(0, 2 * 86_400), "2d");
         assert_eq!(short_age(0, 8 * 86_400), "1w");
         assert_eq!(short_age(0, 40 * 86_400), "1mo");
-    }
-
-    #[test]
-    fn strip_items_wrap_onto_new_lines_from_the_inset() {
-        let (pos, lines) = flow(&[10, 10, 10], 2 + 10 + ITEM_GAP + 10);
-        assert_eq!(pos, [(0, 0), (10 + ITEM_GAP, 0), (0, 1)]);
-        assert_eq!(lines, 2);
-        assert_eq!(
-            flow(&[], 40).1,
-            1,
-            "an empty strip still keeps a line for its message"
-        );
     }
 }

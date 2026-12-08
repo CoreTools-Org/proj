@@ -720,7 +720,10 @@ fn the_backend_is_kept_for_the_ui_and_named_in_panel_titles() {
     assert_eq!(h.v.backend().unwrap().label(), "gh 2.40.1");
     h.key('I');
     let t = text_of(&render(&mut h, 100, 30, Depth::True, 2_000).0);
-    assert!(t.contains("Issues  open · gh 2.40.1"), "{t}");
+    assert!(
+        t.contains("╭─ Issues") && t.contains("open · gh 2.40.1 ─╮"),
+        "the filter and the backend sit in the list's border: {t}"
+    );
 }
 
 #[test]
@@ -1035,27 +1038,28 @@ fn rows_of(buf: &Buffer) -> Vec<String> {
 }
 
 #[test]
-fn issues_at_80x24_show_the_list_and_the_detail_beside_it() {
+fn issues_at_135x30_show_the_list_and_the_detail_beside_it() {
     let mut h = hub_full();
     h.key('I');
-    let (buf, hits) = render(&mut h, 80, 24, Depth::True, 2_000);
+    let (buf, hits) = render(&mut h, 135, 30, Depth::True, 2_000);
     let rows = rows_of(&buf);
     assert!(
-        rows[0].starts_with("   S  7  Issues  open · gh 2.40.1"),
-        "the slim rail, then the list: {}",
+        rows[0].starts_with("╭─ Git") && col(&rows[0], "╭─ Issues 2") == Some(20),
+        "the Git box, then the list with its count: {}",
         rows[0]
     );
     assert!(
-        rows.iter().any(|r| r.starts_with("  ▌I  2")),
-        "the open entry with its count: {rows:#?}"
+        rows[0].contains("open · gh 2.40.1 ─╮"),
+        "the filter and the backend in the list's border: {}",
+        rows[0]
+    );
+    assert!(
+        rows.iter().any(|r| r.starts_with("│ ▌ Issues")),
+        "the open entry in the rail: {rows:#?}"
     );
     assert!(
         rows.iter().any(|r| r.contains("▌ #1 Crash 1 [bug]")),
         "the selected issue: {rows:#?}"
-    );
-    assert!(
-        !rows.iter().any(|r| r.contains('╭')),
-        "open sections, no boxes: {rows:#?}"
     );
     let t = text_of(&buf);
     assert!(
@@ -1070,18 +1074,47 @@ fn issues_at_80x24_show_the_list_and_the_detail_beside_it() {
         9
     );
     for (r, _) in &hits {
-        assert!(r.right() <= 80 && r.bottom() <= 24, "{r:?}");
+        assert!(r.right() <= 135 && r.bottom() <= 30, "{r:?}");
     }
 }
 
 #[test]
-fn actions_at_100x30_show_runs_jobs_steps_and_the_watch_note() {
+fn issues_on_a_compact_screen_stack_the_detail_under_the_list() {
+    let mut h = hub_full();
+    h.key('I');
+    let (buf, hits) = render(&mut h, 80, 40, Depth::True, 2_000);
+    let rows = rows_of(&buf);
+    assert!(
+        rows[0].contains("Issues") && rows[0].contains("Releases"),
+        "the switcher shows the GitHub group: {}",
+        rows[0]
+    );
+    let list = rows.iter().position(|r| r.starts_with("╭─ Issues 2"));
+    let detail = rows.iter().position(|r| r.starts_with("╭─ #1"));
+    assert!(
+        list == Some(1) && detail.is_some_and(|d| d > 1),
+        "the list, then its detail: {rows:#?}"
+    );
+    assert!(text_of(&buf).contains("same here"));
+    assert_eq!(
+        hits.iter()
+            .filter(|(_, h)| matches!(h, Hit::Tab(_)))
+            .count(),
+        5
+    );
+}
+
+#[test]
+fn actions_at_135x30_show_runs_jobs_steps_and_the_watch_note() {
     let mut h = hub_full();
     h.key('W');
     h.v.hub.actions.watching = Some(900);
-    let (buf, _) = render(&mut h, 100, 30, Depth::True, 2_000);
+    let (buf, _) = render(&mut h, 135, 30, Depth::True, 2_000);
     let t = text_of(&buf);
-    assert!(t.contains("Actions  this branch · gh 2.40.1"), "{t}");
+    assert!(
+        t.contains("╭─ Actions 2") && t.contains("this branch · gh 2.40.1 ─╮"),
+        "{t}"
+    );
     assert!(
         t.contains("#12 CI") && t.contains("Fix dial") && t.contains("watching"),
         "{t}"
@@ -1120,7 +1153,10 @@ fn releases_and_review_at_120x40_show_notes_threads_and_the_suggested_change() {
         t.contains("- added b") && t.contains("+ let cfg = tuned(cfg);"),
         "{t}"
     );
-    assert!(t.contains("Review  #1"));
+    assert!(
+        t.contains("╭─ Review 2") && t.contains("#1 · gh 2.40.1 ─╮"),
+        "the thread count and the pull request in the list's border: {t}"
+    );
 }
 
 #[test]
@@ -1133,19 +1169,16 @@ fn the_rail_holds_every_sub_view_and_the_narrow_switcher_one_group() {
             .filter(|(_, x)| matches!(x, Hit::Tab(_)))
             .count()
     };
-    assert_eq!(count(&mut h, 80, 24), 9);
+    assert_eq!(count(&mut h, 80, 24), 4);
     assert_eq!(count(&mut h, 120, 40), 9);
     assert_eq!(count(&mut h, 60, 20), 4);
     h.key('I');
     assert_eq!(count(&mut h, 60, 20), 5);
     assert_eq!(count(&mut h, 200, 50), 9);
     let t = text_of(&render(&mut h, 120, 40, Depth::True, 2_000).0);
+    assert!(t.contains("Issues       2"), "issue count in the rail: {t}");
     assert!(
-        t.contains("Issues         2"),
-        "issue count in the rail: {t}"
-    );
-    assert!(
-        t.contains("Releases       2") && t.contains("Threads        1"),
+        t.contains("Releases     2") && t.contains("Threads      1"),
         "{t}"
     );
 }

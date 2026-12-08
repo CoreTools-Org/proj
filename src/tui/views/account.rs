@@ -10,7 +10,7 @@ use crate::cloud::api::ProjectMode;
 use crate::{
     cloud::api::{CacheToken, Member},
     tui::{
-        anim::{FOCUS, FRAME, Glide, SPIN, next_spin},
+        anim::{FRAME, SPIN, next_spin},
         app::{
             attach::{CloudStart, LocalIndex},
             chrome::{HeaderStatus, Seg, Tone, wrap},
@@ -21,7 +21,7 @@ use crate::{
             route::ProjectRef,
         },
         dash::SessionRow,
-        ds::{Section, empty, list_edges},
+        ds::{Panel, empty, list_edges, panel::rows as split_rows},
         theme::Theme,
         view::{clean, fmt_bytes},
         widgets::{Col, KvRow, TableView, Txt, card, ellipsize, gauge, kv, put, table},
@@ -31,12 +31,20 @@ use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind},
     layout::Rect,
-    text::Span,
 };
 use std::time::{Duration, Instant};
 
 const STALE_S: u64 = 60;
-const NAV_W: u16 = 24;
+// the left column: the identity box over the section list
+const NAV_W: u16 = 30;
+// the identity box: its border, the email and the plan, and a spare row
+const IDENTITY_H: u16 = 6;
+const SECTIONS_MIN: u16 = 4;
+// a sharing page: the members box over the live sessions box
+const MEMBERS_MIN: u16 = 5;
+const SESSIONS_MIN: u16 = 4;
+// below this the section list goes and the open section takes the page
+const SPLIT_MIN_W: u16 = 64;
 // the columns a card spends on its border and padding
 const CARD_CHROME: u16 = 6;
 const ERROR_ROWS: usize = 3;
@@ -44,17 +52,12 @@ const SIGN_IN_WHY: &str = "projects, sharing and the build cache need an account
 const SIGN_IN_KEYS: &str = "L sign in   or run  proj login";
 const SIGN_IN_KEYS_SPLIT: [&str; 2] = ["L sign in", "or run  proj login"];
 
-// an open section with its body inset a column; the focused one's hairline carries the accent
-fn sect(f: &mut Frame, r: Rect, title: &str, meta: &str, ring: f32, t: &Theme) -> Rect {
-    let mut s = Section::new(Span::styled(title.to_owned(), t.bold), t)
-        .inset(1)
-        .focus(if ring > 0.5 { t.accent } else { t.faint });
-    if !meta.is_empty() {
-        s = s.meta(Span::styled(meta.to_owned(), t.dim));
-    }
-    let inner = s.inner(r);
-    f.render_widget(s, r);
-    inner
+// a box with its title and meta in the top border; the focused one's border takes the accent. returns the inside
+fn sect(f: &mut Frame, r: Rect, title: &str, meta: &str, focused: bool, t: &Theme) -> Rect {
+    Panel::new(title)
+        .meta(meta)
+        .focused(focused)
+        .draw(f.buffer_mut(), r, t)
 }
 
 pub fn start_for(
@@ -152,7 +155,6 @@ pub struct AccountView {
     section: usize,
     nav: ListNav,
     focus: Focus,
-    ring: [Glide; 2],
     lists: [ListNav; 3],
     ns: ListNav,
     tok: ListNav,
@@ -177,7 +179,6 @@ impl AccountView {
             section: 0,
             nav: ListNav::new(now),
             focus: Focus::Nav,
-            ring: [Glide::new(1.0, now), Glide::new(0.0, now)],
             lists: [ListNav::new(now), ListNav::new(now), ListNav::new(now)],
             ns: ListNav::new(now),
             tok: ListNav::new(now),
@@ -235,8 +236,9 @@ impl AccountView {
         })
     }
 
+    // the rows a list has inside its box: the border and the table header take three
     fn rows_h(ui: &Ui) -> usize {
-        usize::from(ui.area.height.saturating_sub(4)).max(1)
+        usize::from(ui.area.height.saturating_sub(3)).max(1)
     }
 
     // a resize changes how many rows show: every list keeps its selection in view
@@ -272,15 +274,8 @@ impl AccountView {
         }
     }
 
-    fn set_focus(&mut self, f: Focus, ui: &Ui) {
+    fn set_focus(&mut self, f: Focus) {
         self.focus = f;
-        let (a, b) = if f == Focus::Nav {
-            (1.0, 0.0)
-        } else {
-            (0.0, 1.0)
-        };
-        self.ring[0].set_for(a, ui.now, FOCUS, ui.motion);
-        self.ring[1].set_for(b, ui.now, FOCUS, ui.motion);
     }
 
     fn cur(&mut self) -> &mut ListNav {
@@ -565,41 +560,61 @@ impl AccountView {
         }
     }
 
-    fn draw_nav(&self, f: &mut Frame, r: Rect, ui: &Ui, map: &mut HitMap) {
+    // who is signed in, and the plan with its state
+    fn draw_identity(&self, f: &mut Frame, r: Rect, ui: &Ui, map: &mut HitMap) {
         let t = &ui.theme;
-        let inner = sect(f, r, "Account", "", self.ring[0].value(ui.now), t);
+        let inner = sect(f, r, "Account", "", false, t);
+        map.part(r);
+        let Some(s) = self.snap.as_ref().filter(|_| inner.height > 0) else {
+            return;
+        };
+        let buf = f.buffer_mut();
+        let rr = inner.right();
+        put(
+            buf,
+            inner.x,
+            inner.y,
+            &ellipsize(&clean(&s.who.email, 60), usize::from(inner.width)),
+            rr,
+            t.bold,
+        );
+        if let Some(me) = s.me.as_ref().filter(|_| inner.height > 1) {
+            let plan = me.plan.name.clone().unwrap_or_else(|| "no plan".into());
+            let state = match me.plan.state.as_str() {
+                "active" => t.ok,
+                "read_only" => t.warn,
+                _ => t.dim,
+            };
+            let x = put(
+                buf,
+                inner.x,
+                inner.y + 1,
+                &ellipsize(&format!("{plan} · "), usize::from(inner.width)),
+                rr,
+                t.dim,
+            );
+            put(
+                buf,
+                x,
+                inner.y + 1,
+                &ellipsize(&me.plan.state, usize::from(rr.saturating_sub(x))),
+                rr,
+                state,
+            );
+        }
+    }
+
+    // the section list, which is the focused box until a section is entered
+    fn draw_sections(&self, f: &mut Frame, r: Rect, ui: &Ui, map: &mut HitMap) {
+        let t = &ui.theme;
+        let inner = sect(f, r, "Sections", "", self.focus == Focus::Nav, t);
         map.part(r);
         map.push(r, HitId::Scroll(0));
         let buf = f.buffer_mut();
         let rr = inner.right();
-        if let Some(s) = &self.snap {
-            put(
-                buf,
-                inner.x,
-                inner.y,
-                &ellipsize(&clean(&s.who.email, 60), usize::from(inner.width)),
-                rr,
-                t.bold,
-            );
-            if let Some(me) = &s.me {
-                let plan = me.plan.name.clone().unwrap_or_else(|| "no plan".into());
-                put(
-                    buf,
-                    inner.x,
-                    inner.y + 1,
-                    &ellipsize(
-                        &format!("{plan} · {}", me.plan.state),
-                        usize::from(inner.width),
-                    ),
-                    rr,
-                    t.dim,
-                );
-            }
-        }
         let counts = [self.list_len(0), self.list_len(1), self.list_len(2)];
-        let top = inner.y + 3;
         for (i, name) in SECTIONS.iter().enumerate() {
-            let y = top + i as u16;
+            let y = inner.y + i as u16;
             if y >= inner.bottom() {
                 break;
             }
@@ -610,7 +625,7 @@ impl AccountView {
                 }
                 put(
                     buf,
-                    inner.x.saturating_sub(1),
+                    inner.x,
                     y,
                     "▌",
                     rr,
@@ -622,7 +637,7 @@ impl AccountView {
                 );
             }
             let st = if on { t.sel.patch(t.bold) } else { t.text };
-            put(buf, inner.x + 1, y, name, rr, st);
+            put(buf, inner.x + 2, y, name, rr, st);
             if i < 3 && self.snap.is_some() {
                 let c = counts[i].to_string();
                 put(
@@ -649,7 +664,7 @@ impl AccountView {
             r,
             "Projects",
             &format!("{} · c host · m mount", s.projects.len()),
-            self.ring[1].value(ui.now),
+            self.focus == Focus::Content,
             t,
         );
         map.part(r);
@@ -736,14 +751,18 @@ impl AccountView {
         let t = &ui.theme;
         let Some(sh) = &self.sharing else { return };
         let title = format!("Sharing · {}", clean(&sh.name, 40));
-        let half = (r.height * 3 / 5).max(5).min(r.height);
-        let top = Rect::new(r.x, r.y, r.width, half.saturating_sub(1));
+        let split = split_rows(r, &[(MEMBERS_MIN, 3), (SESSIONS_MIN, 2)]);
+        let (top, bot) = if r.height >= MEMBERS_MIN + SESSIONS_MIN {
+            (split[0], Some(split[1]))
+        } else {
+            (r, None)
+        };
         let inner = sect(
             f,
             top,
             &title,
             &format!("{} members", sh.members.len()),
-            self.ring[1].value(ui.now),
+            self.focus == Focus::Content,
             t,
         );
         map.part(top);
@@ -790,14 +809,13 @@ impl AccountView {
                 },
             );
         }
-        if r.height > half + 3 {
-            let bot = Rect::new(r.x, r.y + half, r.width, r.height - half);
+        if let Some(bot) = bot {
             let inner = sect(
                 f,
                 bot,
                 "Live sessions",
                 &format!("{} connected", sh.sessions.len()),
-                0.0,
+                false,
                 t,
             );
             map.part(bot);
@@ -869,7 +887,7 @@ impl AccountView {
             r,
             "Machines",
             &format!("{up} of {} online", s.machines.len()),
-            self.ring[1].value(ui.now),
+            self.focus == Focus::Content,
             t,
         );
         map.part(r);
@@ -925,7 +943,7 @@ impl AccountView {
     fn draw_invites(&self, f: &mut Frame, r: Rect, ui: &Ui, map: &mut HitMap) {
         let t = &ui.theme;
         let Some(s) = &self.snap else { return };
-        let inner = sect(f, r, "Invites", "", self.ring[1].value(ui.now), t);
+        let inner = sect(f, r, "Invites", "", self.focus == Focus::Content, t);
         map.part(r);
         map.push(r, HitId::Scroll(1));
         if s.invites.is_empty() {
@@ -979,7 +997,7 @@ impl AccountView {
 
     fn draw_cache(&self, f: &mut Frame, r: Rect, ui: &Ui, map: &mut HitMap) {
         let t = &ui.theme;
-        let inner = sect(f, r, "Build cache", "", self.ring[1].value(ui.now), t);
+        let inner = sect(f, r, "Build cache", "", self.focus == Focus::Content, t);
         map.part(r);
         map.push(r, HitId::Scroll(1));
         let right = inner.right();
@@ -1105,7 +1123,7 @@ impl AccountView {
         let Some(me) = self.snap.as_ref().and_then(|s| s.me.as_ref()) else {
             return;
         };
-        let inner = sect(f, r, "Plan & usage", "", self.ring[1].value(ui.now), t);
+        let inner = sect(f, r, "Plan & usage", "", self.focus == Focus::Content, t);
         map.part(r);
         map.push(r, HitId::Scroll(1));
         let buf = f.buffer_mut();
@@ -1218,23 +1236,20 @@ impl View for AccountView {
                 // a click selects without opening; opening needs enter or a double click
                 match (m.kind, *id) {
                     (MouseEventKind::Down(MouseButton::Left), Some(HitId::Button(i))) => {
-                        self.set_focus(Focus::Nav, ui);
+                        self.set_focus(Focus::Nav);
                         self.goto(usize::from(i), ui, fx);
                         true
                     }
                     (MouseEventKind::Down(MouseButton::Left), Some(HitId::Scroll(pane))) => {
-                        self.set_focus(
-                            if pane == 0 {
-                                Focus::Nav
-                            } else {
-                                Focus::Content
-                            },
-                            ui,
-                        );
+                        self.set_focus(if pane == 0 {
+                            Focus::Nav
+                        } else {
+                            Focus::Content
+                        });
                         true
                     }
                     (MouseEventKind::Down(MouseButton::Left), Some(HitId::Row { list, index })) => {
-                        self.set_focus(Focus::Content, ui);
+                        self.set_focus(Focus::Content);
                         if list == 3 {
                             let (len, h) = (self.cur_len(), Self::rows_h(ui));
                             self.cur().set(index, len, h, ui.now, ui.motion);
@@ -1320,20 +1335,17 @@ impl View for AccountView {
                             self.tokens_focus = true;
                         } else {
                             self.tokens_focus = false;
-                            self.set_focus(
-                                if self.focus == Focus::Nav {
-                                    Focus::Content
-                                } else {
-                                    Focus::Nav
-                                },
-                                ui,
-                            );
+                            self.set_focus(if self.focus == Focus::Nav {
+                                Focus::Content
+                            } else {
+                                Focus::Nav
+                            });
                         }
                     }
-                    KeyCode::Right if nav => self.set_focus(Focus::Content, ui),
+                    KeyCode::Right if nav => self.set_focus(Focus::Content),
                     KeyCode::Left | KeyCode::Esc if self.sharing.is_some() => self.sharing = None,
                     KeyCode::Left | KeyCode::Esc if self.focus == Focus::Content => {
-                        self.set_focus(Focus::Nav, ui)
+                        self.set_focus(Focus::Nav)
                     }
                     KeyCode::Enter => match self.section {
                         0 if self.sharing.is_none() && self.focus == Focus::Content => {
@@ -1349,10 +1361,10 @@ impl View for AccountView {
                             };
                             fx.push(Effect::Cloud(CloudReq::AcceptInvite(v.id.clone())));
                         }
-                        _ => self.set_focus(Focus::Content, ui),
+                        _ => self.set_focus(Focus::Content),
                     },
                     KeyCode::Char('s') if self.section == 0 && self.sharing.is_none() => {
-                        self.set_focus(Focus::Content, ui);
+                        self.set_focus(Focus::Content);
                         return self.open_sharing(ui, fx);
                     }
                     KeyCode::Char('a') if self.sharing.is_some() => {
@@ -1476,25 +1488,18 @@ impl View for AccountView {
             Some(false) => self.draw_signed_out(f, area, t),
             Some(true) => {
                 self.refit_lists(ui);
-                let wide = area.width >= 64;
-                let m = crate::tui::ds::MARGIN.min(area.width / 8);
-                let page = Rect::new(area.x + m, area.y, area.width - 2 * m, area.height);
-                let gap = crate::tui::ds::GUTTER;
-                let (nav, body) = if wide {
+                let (nav, body) = if area.width >= SPLIT_MIN_W {
                     (
-                        Some(Rect::new(page.x, page.y, NAV_W, page.height)),
-                        Rect::new(
-                            page.x + NAV_W + gap,
-                            page.y,
-                            page.width.saturating_sub(NAV_W + gap),
-                            page.height,
-                        ),
+                        Some(Rect::new(area.x, area.y, NAV_W, area.height)),
+                        Rect::new(area.x + NAV_W, area.y, area.width - NAV_W, area.height),
                     )
                 } else {
-                    (None, page)
+                    (None, area)
                 };
                 if let Some(n) = nav {
-                    self.draw_nav(f, n, ui, &mut map);
+                    let col = split_rows(n, &[(IDENTITY_H, 0), (SECTIONS_MIN, 1)]);
+                    self.draw_identity(f, col[0], ui, &mut map);
+                    self.draw_sections(f, col[1], ui, &mut map);
                 }
                 if self.sharing.is_some() {
                     self.draw_sharing(f, body, ui, &mut map);
@@ -1519,7 +1524,6 @@ impl View for AccountView {
         let now = ui.now;
         let mut v = Vec::new();
         let moving = self.nav.moving(now)
-            || self.ring.iter().any(|g| g.moving(now))
             || self.lists.iter().any(|l| l.moving(now))
             || self.ns.moving(now)
             || self.tok.moving(now)
@@ -1580,16 +1584,22 @@ impl View for AccountView {
             return s;
         };
         if let Some(me) = &snap.me {
-            let plan = me.plan.name.as_deref().map_or_else(
-                || "no plan".to_owned(),
-                |n| format!("{} plan", clean(n, 20)),
-            );
+            let plan = me
+                .plan
+                .name
+                .as_deref()
+                .map_or_else(|| "none".to_owned(), |n| clean(n, 20));
             s.top.push(match me.plan.state.as_str() {
-                "active" => Seg::dot(Tone::Ok, plan),
-                "read_only" => Seg::dot(Tone::Err, format!("{plan}, read only")),
-                other => Seg::dot(Tone::Accent, format!("{plan}, {}", clean(other, 20))),
+                "active" => Seg::kv("plan", Tone::Ok, plan),
+                "read_only" => Seg::kv("plan", Tone::Err, format!("{plan}, read only")),
+                other => Seg::kv(
+                    "plan",
+                    Tone::Accent,
+                    format!("{plan}, {}", clean(other, 20)),
+                ),
             });
         }
+        s.sub_key = Some("account");
         if !snap.who.email.is_empty() {
             s.sub.push(clean(&snap.who.email, 60));
         }
@@ -1899,9 +1909,73 @@ mod tests {
         );
         let s = screen(&mut v, &u, 120, 30);
         assert!(
-            s.contains("Projects") && s.contains("c host") && !s.contains('╭'),
+            s.contains("Projects") && s.contains("c host") && s.contains('╭'),
             "open sections: {s}"
         );
+    }
+
+    #[test]
+    fn the_left_column_stacks_the_identity_over_the_focused_sections_and_the_open_section_fills_the_rest()
+     {
+        let e = env();
+        let (mut v, mut fx) = loaded(&e, 135, 30);
+        let u = ui(&e, Rect::new(0, 0, 135, 30));
+        let paint = |v: &mut AccountView| {
+            let mut term = Terminal::new(TestBackend::new(135, 30)).unwrap();
+            term.draw(|f| {
+                v.draw(f, f.area(), &u);
+            })
+            .unwrap();
+            term.backend().buffer().clone()
+        };
+        let b = paint(&mut v);
+        let row = |y: u16| (0..135).map(|x| b[(x, y)].symbol()).collect::<String>();
+        let t = &u.theme;
+        assert!(row(0).starts_with("╭─ Account "), "{}", row(0));
+        assert_eq!(
+            b[(30, 0)].symbol(),
+            "╭",
+            "the open section starts after 30 columns"
+        );
+        assert!(row(0).contains("Projects") && row(0).contains("1 · c host · m mount"));
+        assert!(row(6).starts_with("╭─ Sections "), "{}", row(6));
+        assert!(row(1).contains("zak@example.com") && row(2).contains("pro · active"));
+        assert_eq!(
+            b[(29, 29)].symbol(),
+            "╯",
+            "the left column reaches the foot"
+        );
+        assert_eq!(
+            b[(134, 29)].symbol(),
+            "╯",
+            "and the open section the far corner"
+        );
+        assert_eq!(
+            b[(0, 6)].fg,
+            t.accent.fg.unwrap(),
+            "the section list holds focus"
+        );
+        assert_eq!(b[(30, 0)].fg, t.faint.fg.unwrap());
+        assert_eq!(b[(0, 0)].fg, t.faint.fg.unwrap());
+        v.update(&key(KeyCode::Tab), &u, &mut fx);
+        let b = paint(&mut v);
+        assert_eq!(
+            b[(30, 0)].fg,
+            t.accent.fg.unwrap(),
+            "tab hands the focus to the section"
+        );
+        assert_eq!(b[(0, 6)].fg, t.faint.fg.unwrap());
+    }
+
+    #[test]
+    fn the_header_status_names_the_plan_and_the_account_as_key_value_pairs() {
+        let e = env();
+        let (v, _) = loaded(&e, 120, 30);
+        let u = ui(&e, Rect::new(0, 0, 120, 30));
+        let s = v.status(&u, None);
+        assert_eq!(s.top, vec![Seg::kv("plan", Tone::Ok, "pro")]);
+        assert_eq!(s.sub_key, Some("account"));
+        assert_eq!(s.sub, ["zak@example.com"]);
     }
 
     fn screen(v: &mut AccountView, u: &Ui, w: u16, h: u16) -> String {

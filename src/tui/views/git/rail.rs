@@ -1,4 +1,4 @@
-use super::draw::{PANE_GAP, ago, edge, spinner, verb};
+use super::draw::{ago, panel, spinner, verb};
 use super::hubdraw::outcome_glyph;
 use super::*;
 use crate::git::forge::CheckState;
@@ -12,36 +12,15 @@ use ratatui::{
     text::{Line, Span},
 };
 
-// the full rail from this width, the slim one (keys and counts) from RAIL_SLIM_W, a switcher row below it
-pub(super) const RAIL_FULL_W: u16 = 110;
-pub(super) const RAIL_SLIM_W: u16 = 64;
-pub(super) const RAIL_W: u16 = 20;
-pub(super) const RAIL_SLIM: u16 = 7;
-// the remote strip needs this many rows on screen
-pub(super) const REMOTE_MIN_H: u16 = 12;
 const MAX_DOTS: usize = 8;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RailMode {
-    Full,
-    Slim,
-    Strip,
-}
-
-pub(super) fn rail_mode(width: u16) -> RailMode {
-    if width >= RAIL_FULL_W {
-        RailMode::Full
-    } else if width >= RAIL_SLIM_W {
-        RailMode::Slim
-    } else {
-        RailMode::Strip
-    }
-}
+// between the segments of a remote row
+const SEG_GAP: &str = "  ";
+// the Git box shows its group labels and the gap between the groups from this many text rows
+const GROUPS_H: u16 = 12;
 
 #[derive(Clone, Copy)]
 enum RailRow {
     Label(&'static str),
-    Rule,
     Gap,
     Entry(Tab),
 }
@@ -104,36 +83,30 @@ impl GitView {
         }
     }
 
-    // the left rail: the local and github groups, the open entry on the selection surface
+    // the Git box: the local and github groups, the open entry on the selection surface
     pub(super) fn draw_rail(
         &self,
         buf: &mut Buffer,
-        r: Rect,
-        slim: bool,
+        area: Rect,
         cx: &Ctx,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
         let t = &cx.theme;
-        hits.push((r, Hit::Rail));
-        let w = r.width.saturating_sub(PANE_GAP);
-        if w < 3 || r.height == 0 {
+        hits.push((area, Hit::Rail));
+        let focused = self.pane == Pane::Rail;
+        let r = panel("Git", None, "").focused(focused).draw(buf, area, t);
+        if r.width < 3 || r.height == 0 {
             return;
         }
         let mut rows: Vec<RailRow> = Vec::new();
-        // group labels and the space between the groups need this many rows
-        let need: u16 = if slim { 10 } else { 12 };
-        let roomy = r.height >= need;
-        if roomy && !slim {
+        let roomy = r.height >= GROUPS_H;
+        if roomy {
             rows.push(RailRow::Label("LOCAL"));
         }
         rows.extend(Tab::LOCAL.iter().map(|t| RailRow::Entry(*t)));
         if roomy {
-            if slim {
-                rows.push(RailRow::Rule);
-            } else {
-                rows.push(RailRow::Gap);
-                rows.push(RailRow::Label("GITHUB"));
-            }
+            rows.push(RailRow::Gap);
+            rows.push(RailRow::Label("GITHUB"));
         }
         rows.extend(Tab::GITHUB.iter().map(|t| RailRow::Entry(*t)));
         // a short rail scrolls so the open entry stays on screen
@@ -143,66 +116,40 @@ impl GitView {
             .position(|row| matches!(row, RailRow::Entry(x) if *x == self.tab))
             .unwrap_or(0);
         let top = (at + 1).saturating_sub(h);
-        let focus = self.pane_focus(Pane::Rail, cx);
         let g = glyphs(t);
-        let right = r.x + w;
+        let right = r.right();
         for (k, row) in rows.iter().skip(top).take(h).enumerate() {
             let y = r.y + k as u16;
             match *row {
                 RailRow::Label(text) => {
-                    put(
-                        buf,
-                        r.x + 2,
-                        y,
-                        text,
-                        right,
-                        t.dim.add_modifier(Modifier::BOLD),
-                    );
-                }
-                RailRow::Rule => {
-                    for x in r.x..right {
-                        put(buf, x, y, g.rule, right, t.faint);
-                    }
+                    put(buf, r.x, y, text, right, t.dim);
                 }
                 RailRow::Gap => {}
                 RailRow::Entry(tab) => {
                     let sel = tab == self.tab;
                     if sel {
-                        buf.set_style(Rect::new(r.x, y, w, 1), t.sel);
-                        let marker = if self.pane == Pane::Rail {
-                            edge(t, focus.max(0.5))
-                        } else {
-                            t.dim
-                        };
+                        buf.set_style(Rect::new(r.x, y, r.width, 1), t.sel);
+                        let marker = if focused { t.accent } else { t.dim };
                         put(buf, r.x, y, g.bar_lead, right, marker);
                     }
                     let style = if sel { t.bold } else { t.soft };
-                    let (label, lx) = if slim {
-                        (tab.key(), r.x + 1)
-                    } else {
-                        (tab.rail_label(), r.x + 2)
-                    };
+                    let label = tab.rail_label();
+                    let lx = r.x + 2;
                     put(buf, lx, y, label, right, style);
                     if let Some((text, cs)) = self.rail_count(tab, cx) {
-                        // the slim rail has two columns for the count
-                        let text = if slim && str_width(&text) > 2 {
-                            "+".to_owned()
-                        } else {
-                            text
-                        };
                         let cw = str_width(&text) as u16;
                         let cx0 = right.saturating_sub(cw);
                         if cx0 > lx + str_width(label) as u16 {
                             put(buf, cx0, y, &text, right, cs);
                         }
                     }
-                    hits.push((Rect::new(r.x, y, w, 1), Hit::Tab(tab.index())));
+                    hits.push((Rect::new(r.x, y, r.width, 1), Hit::Tab(tab.index())));
                 }
             }
         }
     }
 
-    // below RAIL_SLIM_W the rail becomes one row of sub view names, one group at a time
+    // on a compact screen the rail is one row of sub view names, one group at a time
     pub(super) fn draw_switcher(
         &self,
         buf: &mut Buffer,
@@ -287,17 +234,25 @@ impl GitView {
         out
     }
 
-    // the least useful parts drop out first when the row is short
-    pub(super) fn draw_remote(&self, buf: &mut Buffer, r: Rect, cx: &Ctx) {
+    // the remote box: the branch and where it stands against its upstream, with the last fetch in the border;
+    // the pull request goes on a second row when the box has one
+    pub(super) fn draw_remote(&self, buf: &mut Buffer, area: Rect, cx: &Ctx) {
         let t = &cx.theme;
+        let now = (cx.wall_ms / 1000) as i64;
+        let fetch = self
+            .status
+            .as_ref()
+            .map(|st| match st.fetched.map(|at| ago(at, now)) {
+                Some(a) if a == "now" => "fetched just now".to_owned(),
+                Some(a) if !a.is_empty() => format!("last fetch {a} ago"),
+                _ => "never fetched".to_owned(),
+            })
+            .unwrap_or_default();
+        let r = panel("Remote", None, &fetch).draw(buf, area, t);
         if r.width == 0 || r.height == 0 {
             return;
         }
-        let now = (cx.wall_ms / 1000) as i64;
-        let mut segs: Vec<(u8, Vec<Span<'static>>)> = vec![(
-            9,
-            vec![Span::styled("REMOTE", t.dim.add_modifier(Modifier::BOLD))],
-        )];
+        let mut segs: Vec<(u8, Vec<Span<'static>>)> = Vec::new();
         if let Some(st) = &self.status {
             let name = st
                 .branch
@@ -327,25 +282,24 @@ impl GitView {
                 }
                 None if st.branch.is_some() => segs.push((
                     6,
-                    vec![Span::styled("not on the remote yet · P pushes it", t.dim)],
+                    vec![
+                        Span::styled("not on the remote yet · ", t.dim),
+                        Span::styled("P", t.key),
+                        Span::styled(" pushes it", t.dim),
+                    ],
                 )),
                 None => {}
             }
-            let fetch = match st.fetched.map(|at| ago(at, now)) {
-                Some(a) if a == "now" => "fetched just now".to_owned(),
-                Some(a) if !a.is_empty() => format!("last fetch {a} ago"),
-                _ => "never fetched".to_owned(),
-            };
-            segs.push((3, vec![Span::styled(fetch, t.dim)]));
         }
+        let mut pr: Vec<(u8, Vec<Span<'static>>)> = Vec::new();
         if let Some(p) = &self.current_pr {
-            segs.push((6, vec![Span::styled(format!("PR #{}", p.number), t.text)]));
-            segs.push((1, vec![Span::styled(clean(&p.title, 60), t.dim)]));
+            pr.push((6, vec![Span::styled(format!("PR #{}", p.number), t.text)]));
+            pr.push((1, vec![Span::styled(clean(&p.title, 60), t.dim)]));
             let dots = self.check_dots(p, cx);
             if !dots.is_empty() {
                 let mut s = vec![Span::styled("checks ", t.dim)];
                 s.extend(dots);
-                segs.push((5, s));
+                pr.push((5, s));
             }
         }
         let busy: Vec<Span<'static>> = if self.busy() {
@@ -366,26 +320,38 @@ impl GitView {
         };
         let bw = spans_width(&busy);
         let avail = usize::from(r.width).saturating_sub(if bw > 0 { bw + 2 } else { 0 });
-        let total = |segs: &[(u8, Vec<Span<'static>>)]| {
-            segs.iter().map(|(_, s)| spans_width(s)).sum::<usize>()
-                + 3 * segs.len().saturating_sub(1)
-        };
-        while total(segs.as_slice()) > avail && segs.len() > 1 {
-            let low = segs.iter().map(|(p, _)| *p).min().unwrap_or(0);
-            if let Some(i) = segs.iter().rposition(|(p, _)| *p == low) {
-                segs.remove(i);
-            }
+        let two_rows = r.height >= 2;
+        if !two_rows {
+            segs.append(&mut pr);
         }
-        let mut line: Vec<Span<'static>> = Vec::new();
-        for (i, (_, s)) in segs.into_iter().enumerate() {
-            if i > 0 {
-                line.push(Span::raw("   "));
-            }
-            line.extend(s);
+        buf.set_line(r.x, r.y, &fit_segs(segs, avail), r.width);
+        if two_rows {
+            buf.set_line(r.x, r.y + 1, &fit_segs(pr, usize::from(r.width)), r.width);
         }
-        buf.set_line(r.x, r.y, &Line::from(line), r.width);
         if bw > 0 && usize::from(r.width) > bw {
             buf.set_line(r.right() - bw as u16, r.y, &Line::from(busy), bw as u16);
         }
     }
+}
+
+// the segments that fit `avail` columns, the lowest priority going first, joined by gaps
+fn fit_segs(mut segs: Vec<(u8, Vec<Span<'static>>)>, avail: usize) -> Line<'static> {
+    let total = |segs: &[(u8, Vec<Span<'static>>)]| {
+        segs.iter().map(|(_, s)| spans_width(s)).sum::<usize>()
+            + SEG_GAP.len() * segs.len().saturating_sub(1)
+    };
+    while total(segs.as_slice()) > avail && segs.len() > 1 {
+        let low = segs.iter().map(|(p, _)| *p).min().unwrap_or(0);
+        if let Some(i) = segs.iter().rposition(|(p, _)| *p == low) {
+            segs.remove(i);
+        }
+    }
+    let mut line: Vec<Span<'static>> = Vec::new();
+    for (i, (_, s)) in segs.into_iter().enumerate() {
+        if i > 0 {
+            line.push(Span::raw(SEG_GAP));
+        }
+        line.extend(s);
+    }
+    Line::from(line)
 }

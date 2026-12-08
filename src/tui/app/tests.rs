@@ -233,11 +233,41 @@ fn the_chrome_at_80x24_is_header_tabs_rule_content_and_footer() {
         r[1]
     );
     assert!(r[2].contains('━') && r[2].contains('─'), "{:?}", r[2]);
-    assert!(r[23].ends_with("? help"), "{:?}", r[23]);
+    assert!(
+        r[23]
+            .trim_end_matches("compact")
+            .trim_end()
+            .ends_with("? help"),
+        "{:?}",
+        r[23]
+    );
+    assert!(
+        r[23].ends_with("compact"),
+        "the footer names the layout at the right: {:?}",
+        r[23]
+    );
     assert!(
         r[3..23].iter().any(|l| !l.is_empty()),
         "the content area has the loading card"
     );
+}
+
+#[test]
+fn the_footer_names_the_layout_the_terminal_size_picks() {
+    let t0 = Instant::now();
+    for (w, h, name) in [
+        (100, 30, "compact"),
+        (135, 40, "two-column"),
+        (180, 50, "full"),
+        (180, 30, "two-column"),
+    ] {
+        let mut app = make(Opts::default(), t0);
+        app.begin(t0);
+        let mut t = term(w, h);
+        paint(&mut app, &mut t, t0);
+        let foot = rows(&t)[usize::from(h) - 1].clone();
+        assert!(foot.ends_with(name), "{w}x{h}: {foot:?}");
+    }
 }
 
 #[test]
@@ -1340,8 +1370,9 @@ fn every_footer_fits_80_columns_and_ends_on_help() {
         app.go(route, None, t0);
         let mut t = term(80, 24);
         paint(&mut app, &mut t, t0);
-        let foot = rows(&t)[23].clone();
-        assert!(foot.ends_with("? help"), "{route:?}: {foot:?}");
+        let line = rows(&t)[23].clone();
+        let foot = line.trim_end_matches("compact").trim_end().to_owned();
+        assert!(foot.ends_with("? help"), "{route:?}: {line:?}");
         assert!(crate::tui::widgets::str_width(&foot) <= 80);
         let pairs = foot.split("   ").filter(|s| !s.trim().is_empty()).count();
         assert!(
@@ -1743,11 +1774,7 @@ fn the_screen_copies_only_the_rows_the_panel_shows() {
     let mut t = term(80, 24);
     t.draw(|f| app.draw(f, t0, Some(bus.feed()))).unwrap();
     let snap = host_snap(false);
-    let want = view::body_feed_rows(
-        &snap,
-        &app.views.sync.vs,
-        SyncView::session_rect(app.content),
-    );
+    let want = view::body_feed_rows(&snap, SyncView::session_rect(app.content));
     assert!(want > 0 && want < 100, "{want}");
     assert_eq!(app.views.sync.vs.feed.rows.len(), want);
     assert_eq!(app.views.sync.vs.feed.len, 100);

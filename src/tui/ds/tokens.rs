@@ -1,22 +1,9 @@
 use crate::tui::theme::{self, Rgb, Theme};
 use ratatui::style::{Color, Modifier, Style};
 
-pub const PAD: u16 = 1;
 pub const GUTTER: u16 = 3;
 pub const ROW_GAP: u16 = 1;
 pub const MARGIN: u16 = 2;
-// grids are never capped
-pub const MEASURE: u16 = 96;
-
-// (at least this wide, columns)
-pub const BREAKPOINTS: [(u16, usize); 3] = [(200, 4), (160, 3), (100, 2)];
-
-pub fn columns_for(width: u16) -> usize {
-    BREAKPOINTS
-        .iter()
-        .find(|(w, _)| width >= *w)
-        .map_or(1, |(_, c)| *c)
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -159,17 +146,6 @@ pub fn reversed(s: Style) -> Style {
 mod tests {
     use super::*;
     use crate::tui::theme::Depth;
-
-    #[test]
-    fn breakpoints_give_one_to_four_columns() {
-        assert_eq!(columns_for(80), 1);
-        assert_eq!(columns_for(99), 1);
-        assert_eq!(columns_for(100), 2);
-        assert_eq!(columns_for(120), 2);
-        assert_eq!(columns_for(160), 3);
-        assert_eq!(columns_for(199), 3);
-        assert_eq!(columns_for(220), 4);
-    }
 
     #[test]
     fn surfaces_need_colour_depth_and_glyphs_have_an_ascii_set() {

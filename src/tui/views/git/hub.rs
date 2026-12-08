@@ -918,14 +918,14 @@ impl GitView {
                 let Some(i) = sel else {
                     return false;
                 };
-                self.set_pane(Pane::Detail, cx);
+                self.pane = Pane::Detail;
                 if self.hub.issues.detail.as_ref().map(|d| d.summary.number) != Some(i.number) {
                     self.forge_req(cx, out, hub_req(HubReq::Issue(i.number)));
                 }
                 true
             }
             (KeyCode::Esc, _) if self.pane == Pane::Detail => {
-                self.set_pane(Pane::List, cx);
+                self.pane = Pane::List;
                 true
             }
             (_, Some('n')) => {
@@ -1068,7 +1068,7 @@ impl GitView {
                 let Some(r) = sel else {
                     return false;
                 };
-                self.set_pane(Pane::Detail, cx);
+                self.pane = Pane::Detail;
                 if self.hub.actions.detail.as_ref().map(|d| d.run.id) != Some(r.id) {
                     self.forge_req(cx, out, hub_req(HubReq::Run(r.id)));
                     if self.hub.actions.detail_at.is_some_and(|(_, n)| n == r.id) {
@@ -1086,7 +1086,7 @@ impl GitView {
                 if logging {
                     self.hub.actions.log = None;
                 } else if self.pane == Pane::Detail {
-                    self.set_pane(Pane::List, cx);
+                    self.pane = Pane::List;
                 } else {
                     return false;
                 }
@@ -1219,7 +1219,6 @@ impl GitView {
         &mut self,
         k: &KeyEvent,
         c: Option<char>,
-        cx: &Ctx,
         out: &mut Vec<Act>,
     ) -> bool {
         if self.hub_off() {
@@ -1236,11 +1235,11 @@ impl GitView {
                 if sel.is_none() {
                     return false;
                 }
-                self.set_pane(Pane::Detail, cx);
+                self.pane = Pane::Detail;
                 true
             }
             (KeyCode::Esc, _) if self.pane == Pane::Detail => {
-                self.set_pane(Pane::List, cx);
+                self.pane = Pane::List;
                 true
             }
             (_, Some('n')) => self.open_release_form(out),
@@ -1318,11 +1317,11 @@ impl GitView {
                 if sel.is_none() {
                     return false;
                 }
-                self.set_pane(Pane::Detail, cx);
+                self.pane = Pane::Detail;
                 true
             }
             (KeyCode::Esc, _) if self.pane == Pane::Detail => {
-                self.set_pane(Pane::List, cx);
+                self.pane = Pane::List;
                 true
             }
             (_, Some('c')) => {

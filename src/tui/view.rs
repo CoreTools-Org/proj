@@ -3,6 +3,7 @@ use super::anim::{
     breathe, next_spin, progress, spin_index,
 };
 use super::diff::{DiffView, Kind};
+use super::ds::Panel;
 use super::feed::{self, By, Entry, FEED_MAX, What};
 use super::theme::{self, Depth, Rgb, Theme};
 use super::widgets::{
@@ -15,7 +16,6 @@ use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
-    text::{Line, Span},
     widgets::{Block, BorderType, Padding},
 };
 use std::time::{Duration, Instant};
@@ -892,7 +892,7 @@ fn guest_areas(area: Rect, s: &UiSnapshot) -> [Rect; 4] {
 }
 
 // how many feed rows the activity panel shows at this size, so the window is fetched for exactly that
-pub fn feed_rows(s: &UiSnapshot, vs: &ViewState, area: Rect) -> usize {
+pub fn feed_rows(s: &UiSnapshot, area: Rect) -> usize {
     if area.width < TINY_W || area.height < TINY_H {
         return 0;
     }
@@ -900,7 +900,7 @@ pub fn feed_rows(s: &UiSnapshot, vs: &ViewState, area: Rect) -> usize {
         Role::Host => host_areas(area, s)[2],
         Role::Guest => guest_areas(area, s)[2],
     };
-    let inner = panel("Activity", &vs.theme).inner(act);
+    let inner = Panel::inner(act);
     if inner.width == 0 || inner.height == 0 {
         return 0;
     }
@@ -995,12 +995,12 @@ pub fn body_scene(s: &UiSnapshot, vs: &ViewState) -> Scene {
 }
 
 // how many feed rows the activity panel shows in `body`
-pub fn body_feed_rows(s: &UiSnapshot, vs: &ViewState, body: Rect) -> usize {
+pub fn body_feed_rows(s: &UiSnapshot, body: Rect) -> usize {
     let act = match s.role {
         Role::Host => host_body_areas(body, s)[1],
         Role::Guest => guest_body_areas(body, s)[1],
     };
-    let inner = panel("Activity", &vs.theme).inner(act);
+    let inner = Panel::inner(act);
     if inner.width == 0 || inner.height == 0 {
         return 0;
     }
@@ -1241,9 +1241,21 @@ fn header_compact(buf: &mut Buffer, area: Rect, s: &UiSnapshot, vs: &ViewState) 
     draw_badge(buf, bx.max(x), area.y, right, &b, t);
 }
 
-// takes the rows a bordered box did, so the row counts above hold
-fn panel<'a>(title: &'a str, t: &Theme) -> super::ds::Section<'a> {
-    super::ds::Section::new(Span::styled(title, t.bold), t).inset(1)
+// a rounded box with its title, count and meta set into the top border; returns the text area inside it
+fn boxed(
+    buf: &mut Buffer,
+    area: Rect,
+    title: &str,
+    count: Option<usize>,
+    meta: &str,
+    focused: bool,
+    t: &Theme,
+) -> Rect {
+    let mut panel = Panel::new(title).meta(meta).focused(focused);
+    if let Some(n) = count {
+        panel = panel.count(n);
+    }
+    panel.draw(buf, area, t)
 }
 
 pub(crate) fn keys(buf: &mut Buffer, area: Rect, items: &[(&str, &str)], t: &Theme) {
@@ -1355,11 +1367,8 @@ pub(crate) fn path_word(p: Option<&super::PeerPath>, t: &Theme) -> (&'static str
 
 fn guests(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     let t = &vs.theme;
-    let count = format!(" {} ", s.peers.len());
-    let block = panel("Guests", t).meta(Span::styled(count, t.dim));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
     let buf = f.buffer_mut();
+    let inner = boxed(buf, area, "Guests", Some(s.peers.len()), "", false, t);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
@@ -1665,32 +1674,35 @@ fn activity_split(s: &UiSnapshot, inner: Rect) -> Split {
     }
 }
 
-fn activity_tail(vs: &ViewState, live: bool) -> Line<'static> {
-    let t = &vs.theme;
-    let mut spans = Vec::new();
+fn activity_meta(vs: &ViewState, live: bool) -> String {
+    let mut parts = Vec::new();
     if live && !vs.feed.follow {
-        spans.push(Span::styled(" paused", t.warn));
+        parts.push("paused".to_owned());
     }
     if vs.feed.on && vs.feed.len > 0 {
-        spans.push(Span::styled(format!(" {}/{FEED_MAX}", vs.feed.len), t.dim));
+        parts.push(format!("{}/{FEED_MAX}", vs.feed.len));
     }
-    spans.push(Span::styled(" utc ", t.faint));
-    Line::from(spans).right_aligned()
+    parts.push("utc".to_owned());
+    parts.join(" · ")
 }
 
 fn activity(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState, live: bool) -> Hits {
     let t = &vs.theme;
-    let mut block = panel("Activity", t).meta(activity_tail(vs, live));
-    if live && feed_focused(s, vs) {
-        block = block.focus(t.accent);
-    }
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let buf = f.buffer_mut();
+    let focused = live && feed_focused(s, vs);
+    let inner = boxed(
+        buf,
+        area,
+        "Activity",
+        None,
+        &activity_meta(vs, live),
+        focused,
+        t,
+    );
     let mut hits = Hits::default();
     if inner.height == 0 || inner.width == 0 {
         return hits;
     }
-    let buf = f.buffer_mut();
     let r = inner.right();
     let sp = activity_split(s, inner);
     let list: Vec<FeedRow> = if vs.feed.on {
@@ -2077,10 +2089,8 @@ fn host_modal(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
 
 fn hosts(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     let t = &vs.theme;
-    let block = panel("Hosts on this network", t);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
     let buf = f.buffer_mut();
+    let inner = boxed(buf, area, "Hosts on this network", None, "", false, t);
     if s.discovering {
         let right = area.right().saturating_sub(2);
         let b = Badge {
@@ -2236,13 +2246,11 @@ fn stepper(buf: &mut Buffer, area: Rect, cur: usize, vs: &ViewState) {
 fn setup(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     let t = &vs.theme;
     let ph = phase(s);
-    let block = panel("Joining", t);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let buf = f.buffer_mut();
+    let inner = boxed(buf, area, "Joining", None, "", false, t);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
-    let buf = f.buffer_mut();
     let r = inner.right();
     stepper(
         buf,
@@ -2632,10 +2640,8 @@ fn live_row(buf: &mut Buffer, area: Rect, row: Row, s: &UiSnapshot, vs: &ViewSta
 
 fn live(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     let t = &vs.theme;
-    let block = panel("Session", t);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
     let buf = f.buffer_mut();
+    let inner = boxed(buf, area, "Session", None, "", false, t);
     let two = inner.width >= 100;
     let lines = usize::from(inner.height);
     let (rows, more) = fit_rows(live_rows(s), if two { lines * 2 } else { lines });
@@ -2801,22 +2807,6 @@ fn diff_lines(buf: &mut Buffer, inner: Rect, d: &OpenDiff, v: &DiffView, t: &The
     }
 }
 
-fn diff_title(path: &str, v: Option<&DiffView>, width: u16, t: &Theme) -> Line<'static> {
-    let room = usize::from(width).saturating_sub(28).max(8);
-    let mut spans = vec![Span::raw(" "), Span::styled(mid_trunc(path, room), t.bold)];
-    if let Some(v) = v {
-        if !v.label.is_empty() {
-            spans.push(Span::styled(format!("  {}", v.label), t.dim));
-        }
-        if v.unavailable.is_none() {
-            spans.push(Span::styled(format!("  +{}", v.added), t.ok));
-            spans.push(Span::styled(format!(" -{}", v.removed), t.err));
-        }
-    }
-    spans.push(Span::raw(" "));
-    Line::from(spans)
-}
-
 fn draw_diff(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits {
     let head_h = if area.height < COMPACT_H { 1 } else { 4 };
     let [head, body, key] = Layout::vertical([
@@ -2863,20 +2853,30 @@ fn diff_body(f: &mut Frame, body: Rect, vs: &ViewState) -> Hits {
     } else {
         clean_path(d.entry.path.as_str())
     };
-    let mut block = super::ds::Section::new(diff_title(&path, ready, body.width, t), t).inset(1);
-    let inner = block.inner(body);
+    let inner = Panel::inner(body);
+    let mut meta = ready.map_or("", |v| v.label).to_owned();
     if let Some(v) = ready.filter(|v| v.unavailable.is_none() && diff_total(v) > 0) {
         let total = diff_total(v);
         let top = d
             .scroll
             .min(total.saturating_sub(usize::from(inner.height)));
         let last = (top + usize::from(inner.height)).min(total);
-        block = block.meta(Span::styled(format!("{}-{last}/{total}", top + 1), t.faint));
+        let range = format!("{}-{last}/{total}", top + 1);
+        meta = if meta.is_empty() {
+            range
+        } else {
+            format!("{meta} · {range}")
+        };
     }
-    f.render_widget(block, body);
+    let title = mid_trunc(&path, usize::from(body.width).saturating_sub(28).max(8));
+    let mut panel = Panel::new(&title).meta(&meta);
+    if let Some(v) = ready.filter(|v| v.unavailable.is_none()) {
+        panel = panel.count(format!("+{} -{}", v.added, v.removed));
+    }
+    let buf = f.buffer_mut();
+    panel.draw(buf, body, t);
     if inner.width > 0 && inner.height > 0 {
         hits.diff = Some(inner);
-        let buf = f.buffer_mut();
         match ready {
             None => {
                 put(
@@ -3892,10 +3892,10 @@ mod tests {
         for (w, h) in [(100, 30), (80, 24), (60, 12), (120, 50)] {
             let area = Rect::new(0, 0, w, h);
             let (_, hits) = render_hits(&s, &mut vs, w, h);
-            assert_eq!(hits.ids.len(), feed_rows(&s, &vs, area), "{w}x{h}");
+            assert_eq!(hits.ids.len(), feed_rows(&s, area), "{w}x{h}");
             assert!(!hits.ids.is_empty(), "{w}x{h}");
         }
-        assert_eq!(feed_rows(&s, &vs, Rect::new(0, 0, 10, 4)), 0);
+        assert_eq!(feed_rows(&s, Rect::new(0, 0, 10, 4)), 0);
     }
 
     #[test]

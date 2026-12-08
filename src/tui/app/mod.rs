@@ -1719,7 +1719,7 @@ impl App {
             .max()
             .unwrap_or(fr.tabs.x);
         if fr.mark.is_some() {
-            chrome::draw_status_sub(f.buffer_mut(), fr.tabs, tabs_end, &status.sub, theme);
+            chrome::draw_status_sub(f.buffer_mut(), fr.tabs, tabs_end, &status, theme);
         } else if let Some(name) = router.scope.name() {
             // the compact bar has no breadcrumb row: the project stays visible, and clicking it climbs to its overview
             let name = crate::tui::view::clean(name, 60);

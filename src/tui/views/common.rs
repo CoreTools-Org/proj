@@ -84,6 +84,7 @@ pub fn status_of(st: &State, s: &UiSnapshot, up: Option<Duration>) -> HeaderStat
         left: None,
         top,
         sub,
+        sub_key: None,
     }
 }
 

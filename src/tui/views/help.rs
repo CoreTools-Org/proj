@@ -10,10 +10,12 @@ use crate::{
             nav::ListNav,
         },
         ds::{
-            Col, FocusLine, GUTTER, INSET, MARGIN, Page, TableView, Txt, columns, ellipsize,
+            Breakpoint, Col, GUTTER, INSET, Page, Panel, TableView, Txt, columns, ellipsize,
             glyphs,
             keycap::{self, CAP_GAP, CAP_ROWS, PRESS},
-            list_edges, put, put_right, rule_of, section, str_width, table,
+            list_edges,
+            panel::cols,
+            put, put_right, str_width, table,
         },
     },
 };
@@ -64,6 +66,11 @@ const MOVES: &[&str] = &[
     ">",
 ];
 const MOUSE: &[&str] = &["click", "wheel"];
+// the sidebar box's width: compact pages give it less
+const SIDE_W: u16 = 24;
+const SIDE_W_COMPACT: u16 = 18;
+// rows of the settings page that are not setting rows: the box border, the table header and the help line with its gap
+const SETTINGS_CHROME: u16 = 5;
 
 // section, key, action rows, the shape every view's keymap has
 pub type Table = &'static [(&'static str, &'static str, &'static str)];
@@ -326,7 +333,6 @@ pub struct HelpView {
     layout: Option<SheetLayout>,
     canvas: Buffer,
     lit: Option<Lit>,
-    line: FocusLine,
     note: Option<String>,
     path: Option<std::path::PathBuf>,
 }
@@ -345,7 +351,6 @@ impl HelpView {
             layout: None,
             canvas: Buffer::default(),
             lit: None,
-            line: FocusLine::new(now),
             note: None,
             path: None,
         };
@@ -435,7 +440,7 @@ impl HelpView {
     }
 
     fn settings_h(ui: &Ui) -> usize {
-        usize::from(ui.area.height.saturating_sub(6)).max(1)
+        usize::from(ui.area.height.saturating_sub(SETTINGS_CHROME)).max(1)
     }
 
     fn settings_by(&mut self, d: isize, ui: &Ui) {
@@ -640,7 +645,9 @@ impl HelpView {
         let t = &ui.theme;
         let names = entries();
         let secs = sections();
-        let body = section(buf, r, "Help", "", t);
+        let body = Panel::new("Help")
+            .focused(self.focus == Focus::Side)
+            .draw(buf, r, t);
         map.part(r);
         map.push(r, HitId::Scroll(0));
         if !self.side_primed {
@@ -698,13 +705,11 @@ impl HelpView {
         let Some((name, rows)) = sections().get(self.side).copied() else {
             return;
         };
-        let body = section(
-            buf,
-            r,
-            name,
-            &format!("{} keys{}press one to see it", rows.len(), glyphs(t).sep),
-            t,
-        );
+        let meta = format!("{} keys{}press one to see it", rows.len(), glyphs(t).sep);
+        let body = Panel::new(name)
+            .meta(&meta)
+            .focused(self.focus == Focus::Main)
+            .draw(buf, r, t);
         map.part(r);
         map.push(r, HitId::Scroll(1));
         if body.width == 0 || body.height == 0 {
@@ -770,13 +775,11 @@ impl HelpView {
     fn draw_settings(&mut self, buf: &mut Buffer, r: Rect, ui: &Ui, map: &mut HitMap) {
         let t = &ui.theme;
         let set = self.values.iter().filter(|v| v.2).count();
-        let inner = section(
-            buf,
-            r,
-            SETTINGS,
-            &format!("{set} set in the config file"),
-            t,
-        );
+        let meta = format!("{set} set in the config file");
+        let inner = Panel::new(SETTINGS)
+            .meta(&meta)
+            .focused(self.focus == Focus::Main)
+            .draw(buf, r, t);
         map.part(r);
         map.push(r, HitId::Scroll(1));
         let foot = u16::from(inner.height > 4) * 2;
@@ -849,17 +852,6 @@ impl HelpView {
     }
 }
 
-// the sidebar's width for a page width
-fn side_width(w: u16) -> u16 {
-    if w >= 100 {
-        20
-    } else if w >= 60 {
-        16
-    } else {
-        (w / 3).max(10)
-    }
-}
-
 impl View for HelpView {
     fn update(&mut self, msg: &Msg, ui: &Ui, fx: &mut Fx) -> bool {
         match msg {
@@ -886,37 +878,21 @@ impl View for HelpView {
     }
 
     fn draw(&mut self, f: &mut Frame, area: Rect, ui: &Ui) -> HitMap {
-        let t = &ui.theme;
         let mut map = HitMap::default();
-        let m = MARGIN.min(area.width / 8);
-        let lift = u16::from(area.height >= 30);
-        let page = Rect::new(
-            area.x + m,
-            area.y + lift,
-            area.width.saturating_sub(2 * m),
-            area.height.saturating_sub(lift),
-        );
-        let sw = side_width(page.width).min(page.width);
-        let side = Rect::new(page.x, page.y, sw, page.height);
-        let main = Rect::new(
-            page.x + sw + GUTTER,
-            page.y,
-            page.width.saturating_sub(sw + GUTTER),
-            page.height,
-        );
+        let term = f.area();
+        let sw = if Breakpoint::of(term.width, term.height) == Breakpoint::Compact {
+            SIDE_W_COMPACT
+        } else {
+            SIDE_W
+        };
+        let parts = cols(area, &[(sw.min(area.width / 3), 0), (0, 1)]);
+        let (side, main) = (parts[0], parts[1]);
         self.draw_side(f.buffer_mut(), side, ui, &mut map);
         if self.on_settings() {
             self.draw_settings(f.buffer_mut(), main, ui, &mut map);
         } else {
             self.draw_sheet(f.buffer_mut(), main, ui, &mut map);
         }
-        let focus = if self.focus == Focus::Main && main.width > 0 {
-            main
-        } else {
-            side
-        };
-        self.line.to(rule_of(focus), ui.now, ui.motion);
-        self.line.draw(f.buffer_mut(), page, ui.now, t);
         map
     }
 
@@ -926,11 +902,8 @@ impl View for HelpView {
             return None;
         }
         let now = ui.now;
-        let easing = (self.nav.moving(now)
-            || self.sheet.moving(now)
-            || self.line.moving(now)
-            || self.side_bar.moving(now))
-        .then_some(now + FRAME);
+        let easing = (self.nav.moving(now) || self.sheet.moving(now) || self.side_bar.moving(now))
+            .then_some(now + FRAME);
         let out = self
             .lit
             .as_ref()
@@ -1113,8 +1086,8 @@ mod tests {
         let u = ui(&e, Rect::new(0, 0, 120, 40));
         let mut v = HelpView::new(e.epoch);
         let s = screen(&mut v, &u, 120, 40);
-        // the sidebar column: the margin and its 20 columns
-        let side: Vec<String> = s.lines().map(|l| l.chars().take(22).collect()).collect();
+        // the sidebar box's columns
+        let side: Vec<String> = s.lines().map(|l| l.chars().take(24).collect()).collect();
         let mut last = 0;
         for want in [
             "Global", "Overview", "Home", "Sync", "Git", "Builds", "Account", "Settings",
@@ -1132,6 +1105,32 @@ mod tests {
             last = row.unwrap();
         }
         assert_eq!(entries().len(), sections().len() + 1);
+    }
+
+    #[test]
+    fn the_sidebar_and_sheet_boxes_tile_the_page_exactly_at_every_breakpoint() {
+        let e = env();
+        for (w, h, side) in [(100u16, 24u16, 18u16), (135, 30, 24), (180, 45, 24)] {
+            let u = ui(&e, Rect::new(0, 0, w, h));
+            for page in [0, page_of(SETTINGS)] {
+                let mut v = HelpView::new(e.epoch);
+                v.side = page;
+                let b = buffer(&mut v, &u, w, h);
+                for y in 0..h {
+                    for x in [0, side - 1, side, w - 1] {
+                        assert!(
+                            "╭╮╰╯│".contains(b[(x, y)].symbol()),
+                            "{w}x{h} page {page}: no box edge at {x},{y}:\n{}",
+                            text(&b)
+                        );
+                    }
+                }
+                let corners = [(0, 0, "╭"), (w - 1, h - 1, "╯"), (side, 0, "╭")];
+                for (x, y, glyph) in corners {
+                    assert_eq!(b[(x, y)].symbol(), glyph, "{w}x{h} page {page}");
+                }
+            }
+        }
     }
 
     #[test]

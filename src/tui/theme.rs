@@ -365,20 +365,6 @@ impl Theme {
         self.fg(self.grad_at(t))
     }
 
-    // border colour between idle and focused, p in 0..1
-    pub fn ring(&self, p: f32) -> Style {
-        if self.mono() {
-            return if p >= 0.5 { self.bold } else { self.border };
-        }
-        if p <= 0.0 {
-            self.border
-        } else if p >= 1.0 {
-            self.accent
-        } else {
-            Style::new().fg(self.color(self.tone_rgb(FAINT).mix(self.tone_rgb(ACCENT), p)))
-        }
-    }
-
     // track colour for bars: a background in rich modes, a glyph in poor ones
     pub fn track(&self) -> Option<Color> {
         matches!(self.depth, Depth::True | Depth::Ansi256).then(|| self.color(TRACK))
@@ -511,19 +497,12 @@ mod tests {
     }
 
     #[test]
-    fn tone_follows_colorfgbg_and_the_ring_runs_from_border_to_accent() {
+    fn tone_follows_colorfgbg() {
         assert_eq!(Tone::from_colorfgbg(Some("0;15")), Tone::Light);
         assert_eq!(Tone::from_colorfgbg(Some("15;0")), Tone::Dark);
         assert_eq!(Tone::from_colorfgbg(Some("0;default;7")), Tone::Light);
         assert_eq!(Tone::from_colorfgbg(Some("garbage")), Tone::Dark);
         assert_eq!(Tone::from_colorfgbg(None), Tone::Dark);
-        let t = Theme::new(Depth::True);
-        assert_eq!(t.ring(0.0), t.border);
-        assert_eq!(t.ring(1.0), t.accent);
-        assert_ne!(t.ring(0.5), t.border);
-        let m = Theme::new(Depth::Mono);
-        assert_eq!(m.ring(0.0), m.border);
-        assert_eq!(m.ring(1.0), m.bold);
     }
 
     #[test]
@@ -556,11 +535,6 @@ mod tests {
         assert_eq!(rgb(dark.dim.fg), Rgb(0x8a, 0x8a, 0x90));
         assert_eq!(dark.fg_rgb(), Rgb(0xf1, 0xf0, 0xed));
         assert_eq!(dark.bg_rgb(), Rgb(0x08, 0x09, 0x0a));
-        assert_eq!(
-            dark.ring(1.0),
-            dark.accent,
-            "the focus ring ends on the accent"
-        );
         let light = Theme::with_tone(Depth::True, Tone::Light);
         assert_eq!(rgb(light.accent.fg), Rgb(0xc2, 0x41, 0x0c));
         assert_eq!(rgb(light.ok.fg), Rgb(0x15, 0x80, 0x3d));

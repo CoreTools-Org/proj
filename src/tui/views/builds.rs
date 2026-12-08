@@ -12,7 +12,10 @@ use crate::{
             chrome::{HeaderStatus, Seg, Tone},
             msg::{Data, Effect, Fx, Hint, HitId, HitMap, Msg, Toast, Ui},
         },
-        ds,
+        ds::{
+            self, Breakpoint, Panel,
+            panel::{cols, rows},
+        },
         theme::{ERR, OK, Theme, WARN},
         views::View,
         widgets::{Fill, bar, ellipsize, mid_trunc, put, put_right, spark, str_width, sweep},
@@ -32,8 +35,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const NARROW: u16 = 60;
-const WIDE: u16 = 100;
 const TINY_W: u16 = 36;
 const TINY_H: u16 = 8;
 const SNIPPET_CTX: u32 = 2;
@@ -44,9 +45,21 @@ const SPARK_RUNS: u16 = 4;
 const SPARK_W: u16 = 36;
 // a task row shows its error count from this width
 const ERRORS_W: u16 = 40;
-// the run pane keeps its key line from this height
-const KEYS_H: u16 = 16;
-// the keys the run pane lists under its log; each is in the keymap
+// the detail box keeps its key line from this many text rows
+const KEYS_H: u16 = 7;
+// the task list's width beside the detail: wide screens give it more
+const TASKS_W: u16 = 46;
+const TASKS_W_FULL: u16 = 56;
+// the detail box's height, and the shorter one a short column gets
+const DETAIL_H: u16 = 9;
+const DETAIL_SHORT_H: u16 = 7;
+const DETAIL_TALL: u16 = 24;
+// the log box never gets less than this, and the problems box never more
+const LOG_MIN_H: u16 = 5;
+const PROBLEMS_MAX_H: u16 = 7;
+// the label column of the detail rows: `command   fcargo build`
+const LABEL_W: u16 = 10;
+// the keys the detail box lists under its rows; each is in the keymap
 const RUN_KEYS: [(&str, &str); 5] = [
     ("enter", "run"),
     ("x", "cancel"),
@@ -57,13 +70,6 @@ const RUN_KEYS: [(&str, &str); 5] = [
 
 // the most rows a cache notice takes above the task list
 const NOTICE_ROWS: usize = 3;
-
-// the task list's width for a page width: a share of it, within what a task row needs and what reads well
-fn list_width(page: u16) -> u16 {
-    ((u32::from(page) * 38 / 100) as u16)
-        .clamp(28, 56)
-        .min(page / 2)
-}
 
 // "31s", "1m48s", "1h02m"
 fn short(d: Duration) -> String {
@@ -217,10 +223,6 @@ struct Pen<'b> {
 }
 
 impl Pen<'_> {
-    fn left(&self) -> u16 {
-        self.bottom.saturating_sub(self.y)
-    }
-
     fn width(&self) -> usize {
         usize::from(self.right.saturating_sub(self.x))
     }
@@ -240,31 +242,14 @@ impl Pen<'_> {
         self.row(&[(clipped, style)])
     }
 
-    // a muted label with muted text on the right: `LOG ............ following`
-    fn head(&mut self, label: &str, tail: &str, t: &Theme) -> Option<u16> {
+    // a muted label, then the value in its own column: `command   fcargo build`
+    fn field(&mut self, label: &str, parts: &[(String, Style)], t: &Theme) -> Option<u16> {
         if self.y >= self.bottom {
             return None;
         }
         let y = self.y;
-        let tw = str_width(tail);
-        let room = self.width().saturating_sub(if tw > 0 { tw + 2 } else { 0 });
-        put(
-            self.buf,
-            self.x,
-            y,
-            &mid_trunc(label, room),
-            self.right,
-            t.dim,
-        );
-        if tw > 0 && tw + 2 < self.width() {
-            put_right(
-                self.buf,
-                Rect::new(self.x, y, self.right - self.x, 1),
-                y,
-                tail,
-                t.dim,
-            );
-        }
+        put(self.buf, self.x, y, label, self.right, t.dim);
+        spans(self.buf, self.x + LABEL_W, y, self.right, parts);
         self.y += 1;
         Some(y)
     }
@@ -964,36 +949,28 @@ impl BuildsView {
         hits: &mut Vec<(Rect, Hit)>,
     ) {
         let t = env.theme;
-        if area.height == 0 || area.width < 8 {
-            return;
-        }
-        // text starts past the selection bar's column
-        let (x, right) = (area.x + ds::INSET, area.right());
-        let w = usize::from(right.saturating_sub(x));
-        let mut y = area.y;
         let typing = self.input == Input::Filter;
         let text = if typing { &self.typed } else { &self.filter };
-        if text.is_empty() && !typing {
-            put(buf, x, y, &mid_trunc("/ filter tasks", w), right, t.faint);
+        let meta = if text.is_empty() && !typing {
+            "/ filter".to_owned()
         } else {
-            let end = put(
-                buf,
-                x,
-                y,
-                &mid_trunc(&format!("/ {text}"), w.saturating_sub(1)),
-                right,
-                t.text,
-            );
-            if typing {
-                put(buf, end, y, ds::glyphs(t).bar_lead, right, t.accent);
-            }
+            let room = usize::from(area.width).saturating_sub(20).max(1);
+            let cursor = if typing { ds::glyphs(t).bar_lead } else { "" };
+            format!("/ {}{cursor}", mid_trunc(text, room))
+        };
+        let inner = Panel::new("Tasks")
+            .meta(&meta)
+            .focused(self.pane == Pane::Tasks)
+            .draw(buf, area, t);
+        if inner.height == 0 || inner.width < 4 {
+            return;
         }
-        y += 1;
-        if let Some(n) = self.notices.first()
-            && y < area.bottom()
-        {
+        let (x, right) = (inner.x, inner.right());
+        let w = usize::from(inner.width);
+        let mut y = inner.y;
+        if let Some(n) = self.notices.first() {
             let lines = wrap(n, w);
-            let left = usize::from(area.bottom() - y);
+            let left = usize::from(inner.bottom() - y);
             let take = lines
                 .len()
                 .min(NOTICE_ROWS)
@@ -1007,11 +984,11 @@ impl BuildsView {
                 put(buf, x, y, &ellipsize(&line, w), right, t.warn);
                 y += 1;
             }
+            if y < inner.bottom() {
+                y += 1;
+            }
         }
-        if y < area.bottom() {
-            y += 1;
-        }
-        let list_h = area.bottom().saturating_sub(y);
+        let list_h = inner.bottom().saturating_sub(y);
         if self.tasks.is_empty() {
             let msg = match (&self.root, self.loaded) {
                 (None, _) => "no local copy · proj join to mount it",
@@ -1062,7 +1039,7 @@ impl BuildsView {
         }
         for (n, row) in rows.iter().enumerate().skip(self.top).take(h) {
             let ry = y + (n - self.top) as u16;
-            let strip = Rect::new(area.x, ry, area.width, 1);
+            let strip = Rect::new(inner.x, ry, inner.width, 1);
             match row {
                 Row::Gap => {}
                 Row::Group(g) => {
@@ -1155,7 +1132,7 @@ impl BuildsView {
         );
     }
 
-    // `CACHE   turbo 38 hit · 2 miss this run      history 91%`: this run's hits, else the last run's, else what is wired
+    // `cache     turbo 38 hit · 2 miss this run      history 91%`: this run's hits, else the last run's, else what is wired
     fn cache_row(&self, pen: &mut Pen, task: &Task, live: Option<&Live>, env: &Env) {
         let t = env.theme;
         if pen.y >= pen.bottom {
@@ -1191,7 +1168,8 @@ impl BuildsView {
             .map(|r| format!("history {:.0}%", r * 100.0));
         let y = pen.y;
         let row = Rect::new(pen.x, y, pen.right.saturating_sub(pen.x), 1);
-        let x = put(pen.buf, pen.x, y, "CACHE", pen.right, t.dim) + ds::GUTTER;
+        put(pen.buf, pen.x, y, "cache", pen.right, t.dim);
+        let x = pen.x + LABEL_W;
         let rw = rate
             .as_ref()
             .map_or(0, |r| str_width(r) as u16 + ds::GUTTER);
@@ -1240,84 +1218,127 @@ impl BuildsView {
         }
     }
 
-    // the selected task: its name and state with the timer, the command and folder, then its run, its log or how to start it
-    fn draw_detail(
+    // the run state shown in the detail box's border
+    fn state_text(v: Option<&RunView>, env: &Env) -> String {
+        match v.map(|v| (&v.state, v)) {
+            None => "not run yet".to_owned(),
+            Some((RunState::Running, v)) => format!("running   {}", short(v.elapsed(env.now))),
+            Some((RunState::Stopping(_), _)) => "stopping…".to_owned(),
+            Some((RunState::Done(s), _)) if s.cancelled => {
+                format!("cancelled   {}", short(s.elapsed))
+            }
+            Some((RunState::Done(s), _)) if s.ok => format!("✓ {}", secs(s.elapsed)),
+            Some((RunState::Done(s), _)) => format!("✗ exit {}", s.code),
+        }
+    }
+
+    // the selected task's boxes stacked: its detail, the problems of its run when it has any, and its log filling the rest.
+    // `lead` is set when no task list sits beside them, so they carry the focus
+    fn draw_column(
         &mut self,
         buf: &mut Buffer,
         area: Rect,
         env: &Env,
         show_cache: bool,
+        lead: bool,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
         let t = env.theme;
-        if area.height == 0 || area.width < 8 {
-            return;
-        }
         let Some(task) = self.current().cloned() else {
-            put(buf, area.x, area.y, "select a task", area.right(), t.dim);
+            let inner = Panel::new("Task").focused(lead).draw(buf, area, t);
+            put(buf, inner.x, inner.y, "select a task", inner.right(), t.dim);
             return;
         };
         let view = self.run_view(env);
-        let status = view.as_ref().map(|v| match &v.state {
-            RunState::Running => (format!("running   {}", short(v.elapsed(env.now))), t.accent),
-            RunState::Stopping(_) => ("stopping…".to_owned(), t.warn),
-            RunState::Done(s) if s.cancelled => {
-                (format!("cancelled   {}", short(s.elapsed)), t.warn)
-            }
-            RunState::Done(s) if s.ok => (format!("✓ {}", secs(s.elapsed)), t.ok),
-            RunState::Done(s) => (format!("✗ exit {}", s.code), t.err),
-        });
-        let sw = status
-            .as_ref()
-            .map_or(0, |(s, _)| str_width(s) as u16 + ds::GUTTER);
-        put(
-            buf,
-            area.x,
-            area.y,
-            &mid_trunc(&headline(&task), usize::from(area.width.saturating_sub(sw))),
-            area.right(),
-            t.bold,
-        );
-        if let Some((s, style)) = &status
-            && sw < area.width
+        let problems = view.as_ref().map_or(0, |v| v.live.problems.len());
+        let detail_h = if area.height >= DETAIL_TALL {
+            DETAIL_H
+        } else {
+            DETAIL_SHORT_H
+        };
+        let problems_h = if problems == 0 {
+            0
+        } else {
+            (problems as u16 + ds::panel::BORDER_ROWS).min(PROBLEMS_MAX_H)
+        };
+        let parts = rows(area, &[(detail_h, 0), (problems_h, 0), (LOG_MIN_H, 1)]);
+        let meta = Self::state_text(view.as_ref(), env);
+        let inner = Panel::new(&headline(&task))
+            .meta(&meta)
+            .focused(lead && self.pane == Pane::Tasks)
+            .draw(buf, parts[0], t);
+        self.draw_detail(buf, inner, &task, view.as_ref(), env, show_cache);
+        if problems_h > 0
+            && let Some(v) = &view
         {
-            put_right(buf, area, area.y, s, *style);
+            self.draw_problems(buf, parts[1], v, env, hits);
         }
-        if area.height > 1 {
-            let cmd = format!(
-                "{}{}{}",
-                task.argv.join(" "),
-                ds::glyphs(t).sep,
-                self.place(&task)
-            );
-            put(
-                buf,
-                area.x,
-                area.y + 1,
-                &mid_trunc(&cmd, usize::from(area.width)),
-                area.right(),
-                t.dim,
-            );
-        }
-        let top = 3.min(area.height);
-        let body = Rect::new(area.x, area.y + top, area.width, area.height - top);
-        match view {
-            None => self.draw_idle(buf, body, &task, env, show_cache),
-            Some(v) if self.log_open => self.draw_log(buf, body, &v, env, hits),
-            Some(v) => self.draw_run(buf, body, &task, &v, env, show_cache, hits),
-        }
+        self.draw_log(buf, parts[2], env, false, hits);
     }
 
-    fn draw_idle(&self, buf: &mut Buffer, inner: Rect, task: &Task, env: &Env, show_cache: bool) {
+    // the command and the cache, then the run's progress, or how to start the task
+    fn draw_detail(
+        &mut self,
+        buf: &mut Buffer,
+        inner: Rect,
+        task: &Task,
+        view: Option<&RunView>,
+        env: &Env,
+        show_cache: bool,
+    ) {
         let t = env.theme;
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        let keys = view.is_some() && inner.height >= KEYS_H;
+        if keys {
+            key_line(
+                buf,
+                inner.x,
+                inner.bottom() - 1,
+                inner.right(),
+                &RUN_KEYS,
+                t,
+            );
+        }
         let mut pen = Pen {
             buf,
             x: inner.x,
             right: inner.right(),
             y: inner.y,
-            bottom: inner.bottom(),
+            bottom: if keys {
+                inner.bottom() - 1
+            } else {
+                inner.bottom()
+            },
         };
-        pen.text("not run yet", t.dim);
+        pen.field(
+            "command",
+            &[
+                (task.argv.join(" "), t.text),
+                (format!("{}{}", ds::glyphs(t).sep, self.place(task)), t.dim),
+            ],
+            t,
+        );
+        match view {
+            None => {
+                if show_cache {
+                    self.cache_row(&mut pen, task, None, env);
+                }
+                self.last_run_row(&mut pen, task, env);
+                pen.gap();
+                pen.row(&[
+                    ("enter".into(), t.soft.patch(t.bold)),
+                    (" runs it".into(), t.dim),
+                ]);
+            }
+            Some(v) => self.draw_run(&mut pen, task, v, env, show_cache),
+        }
+    }
+
+    // `last run  ✓ 31s · median 28s · 4 runs`, or a dash before the first one
+    fn last_run_row(&self, pen: &mut Pen, task: &Task, env: &Env) {
+        let t = env.theme;
         let (n, med, last) = env.runs.with_history(|h| {
             (
                 h.runs(&task.id).len(),
@@ -1325,42 +1346,29 @@ impl BuildsView {
                 h.runs(&task.id).last().cloned(),
             )
         });
-        if let Some(r) = last {
-            let med = med
-                .map(|m| format!(" · median {}", secs(Duration::from_millis(m))))
-                .unwrap_or_default();
-            let mark = if r.ok { ("✓", t.ok) } else { ("✗", t.err) };
-            pen.row(&[
-                ("last run ".into(), t.dim),
+        let Some(r) = last else {
+            pen.field("last run", &[("—".into(), t.text)], t);
+            return;
+        };
+        let med = med
+            .map(|m| format!(" · median {}", secs(Duration::from_millis(m))))
+            .unwrap_or_default();
+        let mark = if r.ok { ("✓", t.ok) } else { ("✗", t.err) };
+        pen.field(
+            "last run",
+            &[
                 (mark.0.into(), mark.1),
                 (
                     format!(" {}{med} · {n} runs", secs(Duration::from_millis(r.ms))),
                     t.dim,
                 ),
-            ]);
-        }
-        if show_cache {
-            pen.gap();
-            self.cache_row(&mut pen, task, None, env);
-        }
-        pen.gap();
-        pen.row(&[
-            ("enter".into(), t.soft.patch(t.bold)),
-            (" runs it".into(), t.dim),
-        ]);
+            ],
+            t,
+        );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_run(
-        &mut self,
-        buf: &mut Buffer,
-        inner: Rect,
-        task: &Task,
-        v: &RunView,
-        env: &Env,
-        show_cache: bool,
-        hits: &mut Vec<(Rect, Hit)>,
-    ) {
+    // the progress of the selected task's latest run: the bar, what it is doing, the tests and the cache
+    fn draw_run(&mut self, pen: &mut Pen, task: &Task, v: &RunView, env: &Env, show_cache: bool) {
         let t = env.theme;
         let median_units = env.runs.with_history(|h| h.median_units(&task.id));
         let (target, solid) = match &v.state {
@@ -1376,30 +1384,7 @@ impl BuildsView {
         } else {
             Some(self.tween(v.id, target, env.now).clamp(0.0, 1.0))
         };
-        // the key line sits on the pane's last row, a blank row above it
-        let keys = inner.height >= KEYS_H;
-        if keys {
-            key_line(
-                buf,
-                inner.x,
-                inner.bottom() - 1,
-                inner.right(),
-                &RUN_KEYS,
-                t,
-            );
-        }
-        let bottom = if keys {
-            inner.bottom() - 2
-        } else {
-            inner.bottom()
-        };
-        let mut pen = Pen {
-            buf,
-            x: inner.x,
-            right: inner.right(),
-            y: inner.y,
-            bottom,
-        };
+        let inner = Rect::new(pen.x, pen.y, pen.right.saturating_sub(pen.x), 1);
 
         // the bar with the share done; a sweep while the length is unknown
         if pen.y < pen.bottom {
@@ -1490,53 +1475,82 @@ impl BuildsView {
             parts.push((format!("  {s} ignored"), t.dim));
             pen.row(&parts);
         }
-        if show_cache && pen.left() > 4 {
-            pen.gap();
-            self.cache_row(&mut pen, task, Some(&v.live), env);
+        if show_cache {
+            self.cache_row(pen, task, Some(&v.live), env);
         }
+    }
 
-        let problems = &v.live.problems;
-        if !problems.is_empty() && pen.left() >= 5 {
-            pen.gap();
-            let rest = pen.left();
-            let rows = problems.len().min(usize::from(((rest - 2) / 3).max(1)));
-            let (errs, warns) = (v.live.errors, v.live.warnings);
-            pen.head(
-                &format!("PROBLEMS  {}", errs + warns),
-                &format!("{errs} err {warns} warn"),
-                t,
-            );
-            let start = if self.problem < rows {
-                0
-            } else {
-                self.problem + 1 - rows
-            };
-            for (i, p) in problems.iter().enumerate().skip(start).take(rows) {
-                let selected = self.pane == Pane::Problems && i == self.problem;
-                let parts = problem_parts(p, t, selected);
-                let y = pen.y;
-                if pen.row(&parts).is_some() {
-                    if selected {
-                        pen.buf
-                            .set_style(Rect::new(pen.x, y, inner.width, 1), t.sel);
-                    }
-                    hits.push((Rect::new(pen.x, y, inner.width, 1), Hit::Problem(i)));
-                }
-            }
-        }
-
-        if pen.left() < 3 {
+    // the problems of the selected task's run, one per row, the focused one highlighted
+    fn draw_problems(
+        &self,
+        buf: &mut Buffer,
+        area: Rect,
+        v: &RunView,
+        env: &Env,
+        hits: &mut Vec<(Rect, Hit)>,
+    ) {
+        let t = env.theme;
+        let (errs, warns) = (v.live.errors, v.live.warnings);
+        let meta = format!("{errs} err {warns} warn");
+        let inner = Panel::new("Problems")
+            .count(errs + warns)
+            .meta(&meta)
+            .focused(self.pane == Pane::Problems)
+            .draw(buf, area, t);
+        if inner.height == 0 || inner.width == 0 {
             return;
         }
-        pen.gap();
-        if let Some(s) = &self.snippet {
+        let rows = usize::from(inner.height);
+        let start = (self.problem + 1).saturating_sub(rows);
+        let mut pen = Pen {
+            buf,
+            x: inner.x,
+            right: inner.right(),
+            y: inner.y,
+            bottom: inner.bottom(),
+        };
+        for (i, p) in v.live.problems.iter().enumerate().skip(start).take(rows) {
+            let selected = self.pane == Pane::Problems && i == self.problem;
+            let y = pen.y;
+            if pen.row(&problem_parts(p, t, selected)).is_some() {
+                let strip = Rect::new(inner.x, y, inner.width, 1);
+                if selected {
+                    pen.buf.set_style(strip, t.sel);
+                }
+                hits.push((strip, Hit::Problem(i)));
+            }
+        }
+    }
+
+    // the log of the selected task, or the source snippet a jump opened; `expanded` is the full-screen log with its search
+    fn draw_log(
+        &mut self,
+        buf: &mut Buffer,
+        area: Rect,
+        env: &Env,
+        expanded: bool,
+        hits: &mut Vec<(Rect, Hit)>,
+    ) {
+        let t = env.theme;
+        let Some(task) = self.current().cloned() else {
+            return;
+        };
+        let view = self.run_view(env);
+        if let Some(s) = self.snippet.clone() {
             let col = s.col.map(|c| format!(":{c}")).unwrap_or_default();
             let shown = s.file.strip_prefix(&task.cwd).unwrap_or(s.file.as_path());
-            pen.head(
-                &format!("{}:{}{col}", shown.display(), s.hit),
-                "o open  Esc close",
-                t,
-            );
+            let title = format!("{}:{}{col}", shown.display(), s.hit);
+            let inner = Panel::new(&title)
+                .meta("o open  Esc close")
+                .focused(false)
+                .draw(buf, area, t);
+            let mut pen = Pen {
+                buf,
+                x: inner.x,
+                right: inner.right(),
+                y: inner.y,
+                bottom: inner.bottom(),
+            };
             let gutter = (s.first + s.lines.len() as u32).to_string().len();
             for (i, text) in s.lines.iter().enumerate() {
                 let n = s.first + i as u32;
@@ -1561,40 +1575,50 @@ impl BuildsView {
             }
             return;
         }
-        let Some(log) = env.runs.log(v.id) else {
-            return;
+        let log = view.as_ref().and_then(|v| env.runs.log(v.id));
+        let total = log.as_ref().map_or(0, |l| l.total());
+        let tail = match (&self.input, self.log_end) {
+            (Input::Search, _) if expanded => format!("/{}", self.typed),
+            (_, Some(end)) => {
+                let follow = if expanded { "End" } else { "f" };
+                format!("line {end}/{total}  {follow} follows")
+            }
+            _ if expanded && !self.search.is_empty() => {
+                format!("/{}  n older  N newer", self.search)
+            }
+            _ if log.is_some() => "following".to_owned(),
+            _ => String::new(),
         };
-        let total = log.total();
-        let tail = match self.log_end {
-            Some(end) => format!("line {end}/{total}  f follows"),
-            None => "following".to_owned(),
+        let sep = ds::glyphs(t).sep;
+        let meta = if tail.is_empty() {
+            headline(&task)
+        } else {
+            format!("{}{sep}{tail}", headline(&task))
         };
-        pen.head("LOG", &tail, t);
-        let n = usize::from(pen.left());
-        self.log_h = n.max(1);
-        let region = Rect::new(pen.x, pen.y, inner.width, pen.left());
-        // the newest lines while following, the window it was scrolled to otherwise
-        let lines = match self.log_end {
-            None => log.tail(n),
-            Some(end) => log.window(end.min(total).saturating_sub(n as u64), n),
-        };
-        for l in lines {
-            pen.row(&[(l.text.clone(), sev_style(generic::severity(&l.text), t))]);
+        let mut panel = Panel::new("Log").meta(&meta).focused(expanded);
+        if log.is_some() {
+            panel = panel.count(total);
         }
-        hits.push((region, Hit::Log));
-    }
-
-    fn draw_log(
-        &mut self,
-        buf: &mut Buffer,
-        inner: Rect,
-        v: &RunView,
-        env: &Env,
-        hits: &mut Vec<(Rect, Hit)>,
-    ) {
-        let t = env.theme;
-        let Some(log) = env.runs.log(v.id) else {
+        let inner = panel.draw(buf, area, t);
+        if inner.height == 0 || inner.width == 0 {
             return;
+        }
+        let Some(log) = log else {
+            put(buf, inner.x, inner.y, "no output yet", inner.right(), t.dim);
+            return;
+        };
+        let h = usize::from(inner.height);
+        self.log_h = h;
+        let end = self.log_end.unwrap_or(total).min(total);
+        // the newest lines while following, the window it was scrolled to otherwise
+        let lines = match (self.log_end, expanded) {
+            (None, false) => log.tail(h),
+            _ => log.window(end.saturating_sub(h as u64), h),
+        };
+        let needle = if expanded {
+            self.search.to_lowercase()
+        } else {
+            String::new()
         };
         let mut pen = Pen {
             buf,
@@ -1603,39 +1627,22 @@ impl BuildsView {
             y: inner.y,
             bottom: inner.bottom(),
         };
-        let total = log.total();
-        let tail = match (&self.input, self.log_end) {
-            (Input::Search, _) => format!("/{}", self.typed),
-            (_, Some(end)) => format!("line {end}/{total}  End follows"),
-            _ => {
-                if self.search.is_empty() {
-                    "following".to_owned()
-                } else {
-                    format!("/{}  n older  N newer", self.search)
-                }
-            }
-        };
-        pen.head(&format!("LOG  {total} lines"), &tail, t);
-        let h = usize::from(pen.left());
-        self.log_h = h.max(1);
-        let end = self.log_end.unwrap_or(total).min(total);
-        let start = end.saturating_sub(h as u64);
-        let needle = self.search.to_lowercase();
-        let region = Rect::new(pen.x, pen.y, inner.width, pen.left());
-        for l in log.window(start, h) {
+        for l in lines {
             let mut style = sev_style(generic::severity(&l.text), t);
             if !needle.is_empty() && l.text.to_lowercase().contains(&needle) {
                 style = style.patch(t.sel);
             }
             pen.row(&[(l.text, style)]);
         }
-        hits.push((region, Hit::Log));
+        hits.push((inner, Hit::Log));
     }
 
     // draws into the frame and returns what a click or wheel over each region means
     pub fn draw_core(&mut self, f: &mut Frame, area: Rect, env: &Env) -> Vec<(Rect, Hit)> {
         let t = env.theme;
         let mut hits = Vec::new();
+        let term = f.area();
+        let bp = Breakpoint::of(term.width, term.height);
         let buf = f.buffer_mut();
         if area.width < TINY_W || area.height < TINY_H {
             let line = format!(
@@ -1654,39 +1661,37 @@ impl BuildsView {
             return hits;
         }
         let tasks_focused = self.pane == Pane::Tasks && env.focused;
-        let m = ds::MARGIN.min(area.width / 8);
-        let page = Rect::new(area.x + m, area.y, area.width - 2 * m, area.height);
-        // the cache line shows on wide screens; C flips it either way
-        let show_cache = (area.width >= WIDE) != self.cache_card;
-        let one = if area.width < NARROW {
-            Some(self.detail && self.current().is_some())
-        } else if self.log_open && self.current().is_some() {
-            // the expanded log takes the full width
-            Some(true)
-        } else {
-            None
-        };
-        if let Some(detail) = one {
-            self.parts = vec![page];
-            if detail {
-                self.draw_detail(buf, page, env, show_cache, &mut hits);
-            } else {
-                self.draw_tasks(buf, page, env, true, &mut hits);
-            }
+        // the cache row shows from the two-column layout up; C flips it either way
+        let show_cache = (bp != Breakpoint::Compact) != self.cache_card;
+        let open = self.current().is_some();
+        if self.log_open && open {
+            // the expanded log takes the whole body
+            self.parts = vec![area];
+            self.draw_log(buf, area, env, true, &mut hits);
             return hits;
         }
-        let left = Rect::new(page.x, page.y, list_width(page.width), page.height);
-        let rule = left.right() + 1;
-        let right = Rect::new(
-            rule + ds::GUTTER,
-            page.y,
-            page.right().saturating_sub(rule + ds::GUTTER),
-            page.height,
-        );
-        self.parts = vec![left, right];
-        self.draw_tasks(buf, left, env, tasks_focused, &mut hits);
-        ds::vrule(buf, rule, page.y, page.height, t);
-        self.draw_detail(buf, right, env, show_cache, &mut hits);
+        let (list, column) = if bp == Breakpoint::Compact {
+            if self.detail && open {
+                (None, Some(area))
+            } else {
+                (Some(area), None)
+            }
+        } else {
+            let w = if bp == Breakpoint::Full {
+                TASKS_W_FULL
+            } else {
+                TASKS_W
+            };
+            let c = cols(area, &[(w, 0), (0, 1)]);
+            (Some(c[0]), Some(c[1]))
+        };
+        self.parts = list.into_iter().chain(column).collect();
+        if let Some(r) = list {
+            self.draw_tasks(buf, r, env, tasks_focused, &mut hits);
+        }
+        if let Some(r) = column {
+            self.draw_column(buf, r, env, show_cache, list.is_none(), &mut hits);
+        }
         hits
     }
 }
@@ -1803,12 +1808,13 @@ impl View for BuildsView {
         let running = ui.runs.active();
         if running > 0 {
             s.top
-                .push(Seg::dot(Tone::Accent, format!("{running} running")));
+                .push(Seg::kv("running", Tone::Accent, running.to_string()));
         }
         if let Some(rate) = cache_hit_today(ui.runs, &self.tasks) {
-            s.top.push(Seg::text(
-                Tone::Dim,
-                format!("cache hit {:.0}% today", rate * 100.0),
+            s.top.push(Seg::kv(
+                "cache hit",
+                Tone::Text,
+                format!("{:.0}% today", rate * 100.0),
             ));
         }
         for t in &self.tasks {
@@ -1816,6 +1822,9 @@ impl View for BuildsView {
             if !s.sub.iter().any(|x| x == tool) {
                 s.sub.push(tool.to_owned());
             }
+        }
+        if !s.sub.is_empty() {
+            s.sub_key = Some("tools");
         }
         s
     }
@@ -2219,7 +2228,7 @@ mod tests {
         assert!(
             list.iter()
                 .any(|r| r.contains("build cache off: not signed in;"))
-                && list.iter().any(|r| r.trim_end().ends_with("login`")),
+                && list.iter().any(|r| r.contains("login`")),
             "the whole sentence is on screen across rows: {list:?}"
         );
         assert!(
@@ -2232,81 +2241,128 @@ mod tests {
         assert!(rows.iter().any(|r| r.contains("login`")), "{all}");
     }
 
-    #[test]
-    fn the_list_width_is_a_share_of_the_page_within_its_limits() {
-        assert_eq!(list_width(76), 28);
-        assert_eq!(list_width(116), 44);
-        assert_eq!(list_width(160), 56);
-        assert_eq!(list_width(400), 56);
-        assert_eq!(list_width(40), 20);
-    }
-
     // the column a string starts at, in cells
     fn col(row: &str, needle: &str) -> Option<usize> {
         row.find(needle).map(|b| row[..b].chars().count())
     }
 
+    fn is_edge(c: Option<&char>) -> bool {
+        c.is_some_and(|c| "╭╮╰╯│".contains(*c))
+    }
+
     #[test]
-    fn the_idle_layout_at_80x24_lists_groups_tasks_and_the_selected_command() {
+    fn the_idle_layout_at_135x30_is_a_task_box_beside_the_detail_over_the_log() {
         let f = Rig::new("idle");
         let mut v = view_with(&f);
-        let (rows, hits) = render(&mut v, &f, 80, 24, true);
+        let (rows, hits) = render(&mut v, &f, 135, 30, true);
         assert!(
-            rows[0].trim_start().starts_with("/ filter tasks"),
-            "the filter leads the list: {}",
+            rows[0].starts_with("╭─ Tasks") && rows[0].contains("/ filter"),
+            "the task box carries its filter hint in the border: {}",
             rows[0]
         );
+        assert_eq!(col(&rows[0], "╭─ cargo build"), Some(46), "{}", rows[0]);
         assert!(
-            rows[0].contains("cargo build"),
-            "the run pane is headed by the task: {}",
+            rows[0].contains("not run yet"),
+            "the detail box carries the run state: {}",
             rows[0]
         );
-        assert!(
-            rows[1].contains("cargo build · ."),
-            "the command and its folder under it: {}",
+        assert_eq!(
+            col(&rows[1], "CARGO"),
+            Some(2),
+            "groups are headed by the tool, straight under the border: {}",
             rows[1]
         );
         assert!(
-            rows[2].trim_start().starts_with("CARGO"),
-            "groups are headed by the tool, a blank row under the filter: {}",
+            rows[2].contains("▌") && rows[2].contains("build"),
+            "{}",
             rows[2]
         );
         assert!(
-            rows[3].contains("▌") && rows[3].contains("build"),
-            "{}",
-            rows[3]
-        );
-        assert!(
-            rows[3].contains('·') && rows[3].contains('—'),
+            rows[2].contains('·') && rows[2].contains('—'),
             "a task never run shows a dot and a dash: {}",
-            rows[3]
+            rows[2]
         );
         assert!(
             rows.iter().any(|r| r.contains("PNPM")) && rows.iter().any(|r| r.contains("release"))
         );
-        assert!(rows.iter().any(|r| r.contains("not run yet")));
         assert!(
-            !rows.iter().any(|r| r.contains("CACHE")),
-            "80 columns drop the cache line"
+            rows[1].contains("command") && rows[1].contains("cargo build · ."),
+            "the command and its folder: {}",
+            rows[1]
         );
-        assert!(!rows.iter().any(|r| r.contains('╭')), "no boxes");
-        let rule = col(&rows[0], "│").expect("a rule divides the list from the run");
+        assert!(rows[2].contains(" cache     "), "{}", rows[2]);
         assert!(
-            rows.iter().take(20).all(|r| col(r, "│") == Some(rule)),
-            "the rule runs the full height"
+            rows[3].contains("last run") && rows[3].contains('—'),
+            "{}",
+            rows[3]
         );
-        assert_eq!(rule, 2 + 28 + 1, "the list keeps 28 columns at 80");
+        assert!(rows[5].contains("enter runs it"), "{}", rows[5]);
         assert!(
-            col(&rows[0], "cargo build").unwrap() >= rule + 3,
-            "a gutter after the rule: {}",
-            rows[0]
+            rows[9].contains("╭─ Log") && rows[9].contains("cargo build"),
+            "the log starts under the 9-row detail box: {}",
+            rows[9]
         );
+        assert!(rows.iter().any(|r| r.contains("no output yet")));
         assert_eq!(
             hits.iter()
                 .filter(|(_, h)| matches!(h, Hit::Task(_)))
                 .count(),
             4
         );
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn the_80_column_layout_drops_the_cache_row() {
+        let f = Rig::new("idle80");
+        let mut v = view_with(&f);
+        v.detail = true;
+        let (rows, _) = render(&mut v, &f, 80, 24, true);
+        assert!(
+            rows[0].starts_with("╭─ cargo build") && rows[0].contains("not run yet"),
+            "{}",
+            rows[0]
+        );
+        assert!(!rows.iter().any(|r| r.contains(" cache     ")));
+        let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn the_boxes_tile_the_body_exactly_at_every_breakpoint() {
+        let f = Rig::new("tiling");
+        let mut v = view_with(&f);
+        // width, height, the column where the detail box starts, whether the detail is open
+        let cases = [
+            (135, 30, Some(46), false),
+            (180, 45, Some(56), false),
+            (100, 24, None, false),
+            (100, 24, None, true),
+        ];
+        for (w, h, split, detail) in cases {
+            v.detail = detail;
+            let (rows, _) = render(&mut v, &f, w, h, true);
+            assert_eq!(rows.len(), usize::from(h));
+            for (y, r) in rows.iter().enumerate() {
+                let cells: Vec<char> = r.chars().collect();
+                assert!(
+                    cells.len() == usize::from(w)
+                        && is_edge(cells.first())
+                        && is_edge(cells.last()),
+                    "{w}x{h} row {y} reaches both sides: {r}"
+                );
+                if let Some(s) = split {
+                    assert!(
+                        is_edge(cells.get(s - 1)) && is_edge(cells.get(s)),
+                        "{w}x{h} row {y} has the two columns side by side: {r}"
+                    );
+                }
+            }
+            assert!(
+                rows[usize::from(h) - 1].chars().all(|c| "╰╯─".contains(c)),
+                "{w}x{h} the bottom row is all border: {}",
+                rows[usize::from(h) - 1]
+            );
+        }
         let _ = fs::remove_dir_all(&f.dir);
     }
 
@@ -2325,13 +2381,11 @@ mod tests {
         assert!(f.finish().ok);
         let (rows, _) = render(&mut v, &f, 120, 30, true);
         let all = rows.join("\n");
-        let rule = col(&rows[0], "│").expect("a rule");
-        assert_eq!(rule, 2 + 44 + 1, "the list widens to 44 columns");
         let build = rows
             .iter()
             .find(|r| r.contains("▌"))
             .expect("the selected row");
-        let list: String = build.chars().take(rule).collect();
+        let list: String = build.chars().take(usize::from(TASKS_W)).collect();
         assert!(
             list.contains('✓') && list.contains("0s"),
             "the last result and its duration: {list}"
@@ -2341,7 +2395,7 @@ mod tests {
             "a history spark of the last runs: {list}"
         );
         assert!(
-            all.contains("CACHE"),
+            all.contains(" cache     "),
             "wide screens show the cache line:\n{all}"
         );
         assert!(
@@ -2350,17 +2404,20 @@ mod tests {
         );
         assert!(all.contains("✓ "), "{all}");
         assert!(
-            all.contains("LOG") && all.contains("following") && all.contains("built"),
+            all.contains("Log") && all.contains("following") && all.contains("built"),
             "the log follows:\n{all}"
         );
         assert!(
-            rows[29].contains("enter run") && rows[29].contains("e first error"),
-            "the key line closes the pane: {}",
-            rows[29]
+            rows[7].contains("enter run") && rows[7].contains("e first error"),
+            "the key line closes the detail box: {}",
+            rows[7]
         );
         press(&mut v, &f, ch('C'));
         let (rows, _) = render(&mut v, &f, 120, 30, true);
-        assert!(!rows.join("\n").contains("CACHE"), "C hides the cache line");
+        assert!(
+            !rows.join("\n").contains(" cache     "),
+            "C hides the cache line"
+        );
         let _ = fs::remove_dir_all(&f.dir);
     }
 
@@ -2409,10 +2466,10 @@ mod tests {
         press(&mut v, &f, ch('l'));
         let (rows, _) = render(&mut v, &f, 120, 30, true);
         assert!(
-            !rows.iter().any(|r| r.contains("/ filter tasks")),
+            !rows.iter().any(|r| r.contains("/ filter")),
             "the full log hides the list"
         );
-        assert!(rows.iter().any(|r| r.contains("80 lines")));
+        assert!(rows.iter().any(|r| r.contains("╭─ Log 80")));
         let _ = fs::remove_dir_all(&f.dir);
     }
 
@@ -2440,15 +2497,20 @@ mod tests {
         let all = rows.join("\n");
         assert!(all.contains("✗ exit 101"), "{all}");
         assert!(all.contains("failed in"), "{all}");
-        assert!(all.contains("PROBLEMS  2"), "{all}");
+        assert!(all.contains("Problems 2"), "{all}");
         assert!(
             all.contains("✗ src/net/quic.rs:2:5  mismatched types"),
             "{all}"
         );
         assert!(all.contains("! src/cli.rs:12:5  unused variable"), "{all}");
-        assert!(all.contains("LOG"), "{all}");
+        assert!(all.contains("Log"), "{all}");
         assert!(hits.iter().any(|(_, h)| matches!(h, Hit::Problem(1))));
         assert!(rows.iter().any(|r| r.contains("1 err")), "{all}");
+        assert!(
+            rows.iter()
+                .all(|r| is_edge(r.chars().next().as_ref()) && is_edge(r.chars().last().as_ref())),
+            "the stacked boxes tile the column to both edges: {all}"
+        );
         let _ = fs::remove_dir_all(&f.dir);
     }
 
@@ -2522,7 +2584,7 @@ mod tests {
         assert!(v.log_open);
         let (rows, _) = render(&mut v, &f, 80, 24, true);
         assert!(rows.iter().any(|r| r.contains("line 200")));
-        assert!(rows.iter().any(|r| r.contains("LOG  200 lines")));
+        assert!(rows.iter().any(|r| r.contains("╭─ Log 200")));
         press(&mut v, &f, key(KeyCode::PageUp));
         press(&mut v, &f, key(KeyCode::PageUp));
         let (rows, _) = render(&mut v, &f, 80, 24, true);
@@ -2607,18 +2669,14 @@ mod tests {
         let mut v = view_with(&f);
         let (rows, _) = render(&mut v, &f, 50, 20, true);
         assert!(
-            rows[0].trim_start().starts_with("/ filter tasks"),
+            rows[0].starts_with("╭─ Tasks") && rows[0].contains("/ filter"),
             "{}",
             rows[0]
         );
         assert!(!rows.iter().any(|r| r.contains("not run yet")));
         v.detail = true;
         let (rows, _) = render(&mut v, &f, 50, 20, true);
-        assert!(
-            rows[0].trim_start().starts_with("cargo build"),
-            "{}",
-            rows[0]
-        );
+        assert!(rows[0].starts_with("╭─ cargo build"), "{}", rows[0]);
         press(&mut v, &f, key(KeyCode::Esc));
         assert!(!v.detail);
         let _ = fs::remove_dir_all(&f.dir);

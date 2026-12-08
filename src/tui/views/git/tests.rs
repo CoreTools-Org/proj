@@ -1308,36 +1308,38 @@ fn enter_opens_the_commit_and_skips_graph_only_rows() {
 }
 
 #[test]
-fn on_a_narrow_body_the_detail_slides_over_the_list_and_back() {
+fn on_a_compact_screen_the_list_and_detail_stack_and_the_focused_one_is_taller() {
     let mut h = H::loaded();
     h.key('L');
     h.git(GitResp::Log((0..5).map(commit_row).collect(), false));
-    let wide = Rect::new(0, 1, 100, 22);
-    let (l, r) = h.v.split(wide, &h.cx_at(0));
-    assert_eq!(
-        (l.width, r.map(|r| r.width)),
-        (42, Some(58)),
-        "side by side, the detail is always there"
+    h.take();
+    let heights = |h: &mut H| {
+        let (buf, _) = render(h, 80, 30, Depth::True, 2_000);
+        let tops: Vec<usize> = (0..30u16)
+            .filter(|y| row_text(&buf, *y).starts_with('╭'))
+            .map(usize::from)
+            .collect();
+        assert_eq!(
+            tops.len(),
+            3,
+            "the log, its detail and the remote: {tops:?}"
+        );
+        (tops[1] - tops[0], tops[2] - tops[1])
+    };
+    let (list, detail) = heights(&mut h);
+    assert!(
+        list > detail,
+        "the list has the focus: {list} against {detail}"
     );
     h.press(KeyCode::Enter);
-    let narrow = Rect::new(0, 1, 50, 22);
-    let (l0, r0) = h.v.split(narrow, &h.cx_at(0));
-    assert_eq!(
-        (l0.width, r0),
-        (50, None),
-        "closed at the start of the slide"
+    assert_eq!(h.v.pane(), Pane::Detail);
+    let (list, detail) = heights(&mut h);
+    assert!(
+        detail > list,
+        "the detail has it now: {list} against {detail}"
     );
-    let rm = h.v.split(narrow, &h.cx_at(120)).1.expect("sliding in");
-    assert!(rm.x > 0 && rm.x < 50 && rm.right() == 50, "{rm:?}");
-    let (l1, r1) = h.v.split(narrow, &h.cx_at(400));
-    assert_eq!((l1, r1), (narrow, Some(narrow)), "fully over the list");
     h.press(KeyCode::Esc);
     assert_eq!(h.v.pane(), Pane::List);
-    assert_eq!(
-        h.v.split(narrow, &h.cx_at(2_000)).1,
-        None,
-        "slid away again"
-    );
 }
 
 #[test]
@@ -2005,22 +2007,36 @@ fn every_overlay_lays_out_at_every_size_without_escapes() {
     }
 }
 
+fn col(row: &str, needle: &str) -> Option<usize> {
+    row.find(needle).map(|b| row[..b].chars().count())
+}
+
+fn is_edge(buf: &Buffer, x: u16, y: u16) -> bool {
+    "╭╮╰╯│".contains(buf[(x, y)].symbol())
+}
+
 #[test]
-fn status_at_80x24_is_a_workbench_with_a_slim_rail_the_changes_and_the_diff() {
+fn status_at_135x30_is_the_git_box_changes_over_commit_and_the_diff_over_the_remote_box() {
     let mut h = full();
     h.v.pending.clear();
-    let (buf, hits) = render(&mut h, 80, 24, Depth::True, 2_000);
-    let rows: Vec<String> = (0..24).map(|y| row_text(&buf, y)).collect();
+    let (buf, hits) = render(&mut h, 135, 30, Depth::True, 2_000);
+    let rows: Vec<String> = (0..30).map(|y| row_text(&buf, y)).collect();
+    assert_eq!(col(&rows[0], "╭─ Git"), Some(0), "{}", rows[0]);
+    assert_eq!(col(&rows[0], "╭─ Changes 7"), Some(20), "{}", rows[0]);
+    assert_eq!(col(&rows[0], "╭─ Diff"), Some(66), "{}", rows[0]);
     assert!(
-        rows[0].starts_with("  ▌S  7  Changes  7"),
-        "a margin, the slim rail with the open entry and its count, then the list: {}",
-        rows[0]
+        rows[1].starts_with("│ LOCAL") && rows[2].contains("▌ Status"),
+        "the rail's groups, the open entry marked: {} / {}",
+        rows[1],
+        rows[2]
     );
     assert!(
-        rows[1].contains("─  ─"),
-        "hairlines with a gutter between the list and the diff: {}",
-        rows[1]
+        rows[2].contains('7'),
+        "the rail counts the changes: {}",
+        rows[2]
     );
+    assert!(rows[7].contains("GITHUB"), "{}", rows[7]);
+    assert!(rows[12].contains("Threads"), "{}", rows[12]);
     assert!(
         rows.iter().any(|r| r.contains("STAGED  2"))
             && rows.iter().any(|r| r.contains("UNSTAGED  3"))
@@ -2032,24 +2048,29 @@ fn status_at_80x24_is_a_workbench_with_a_slim_rail_the_changes_and_the_diff() {
         .find(|r| r.contains("▌ M src/lib.rs"))
         .expect("the selected file");
     assert!(lib.contains("+4 −1"), "line counts beside the file: {lib}");
+    assert_eq!(col(&rows[19], "╭─ Commit"), Some(20), "{}", rows[19]);
+    assert!(rows[19].contains("2 staged"), "{}", rows[19]);
+    assert!(rows[20].contains("no message yet"), "{}", rows[20]);
+    assert!(rows[22].contains("c commit   C amend"), "{}", rows[22]);
     assert!(
-        rows.iter().any(|r| r.contains("COMMIT"))
-            && rows.iter().any(|r| r.contains("c commit   C amend")),
-        "the commit box: {rows:#?}"
+        rows[0].contains("src/lib.rs  staged  +2 −1  hunk 1/2"),
+        "the diff's file and where it stands sit in its border: {}",
+        rows[0]
+    );
+    assert!(rows.iter().any(|r| r.contains("@@ -1,4 +1,4 @@ fn dial")));
+    assert_eq!(col(&rows[26], "╭─ Remote"), Some(0), "{}", rows[26]);
+    assert!(rows[26].contains("last fetch 3 m ago"), "{}", rows[26]);
+    assert!(
+        rows[27].contains("main  → origin/main  ↑1 to push  ↓0 to pull"),
+        "{}",
+        rows[27]
     );
     assert!(
-        rows.iter().any(|r| r.contains("src/lib.rs  staged  +2 −1")),
-        "the diff pane: {rows:#?}"
+        rows[28].contains("PR #1") && rows[28].contains("checks ● ◌"),
+        "the pull request on the second row: {}",
+        rows[28]
     );
-    assert!(
-        rows[23].contains("REMOTE   main   ↑1 to push   ↓0 to pull   PR #1   checks ● ◌"),
-        "the remote strip drops what does not fit: {}",
-        rows[23]
-    );
-    assert!(
-        !rows.iter().any(|r| r.contains('╭') || r.contains('╰')),
-        "open sections, no boxes: {rows:#?}"
-    );
+    assert!(rows[29].starts_with('╰'), "{}", rows[29]);
     assert_eq!(
         hits.iter()
             .filter(|(_, h)| matches!(h, Hit::Tab(_)))
@@ -2067,50 +2088,103 @@ fn status_at_80x24_is_a_workbench_with_a_slim_rail_the_changes_and_the_diff() {
         assert!(hits.iter().any(|(_, h)| *h == want), "{want:?}");
     }
     for (r, _) in &hits {
-        assert!(r.right() <= 80 && r.bottom() <= 24, "{r:?}");
+        assert!(r.right() <= 135 && r.bottom() <= 30, "{r:?}");
     }
 }
 
 #[test]
-fn wide_screens_get_the_full_rail_with_both_groups_and_live_counts() {
+fn status_at_80x24_stacks_the_boxes_under_the_switcher() {
     let mut h = full();
     h.v.pending.clear();
-    let (buf, hits) = render(&mut h, 120, 40, Depth::True, 2_000);
-    let rows: Vec<String> = (0..40).map(|y| row_text(&buf, y)).collect();
+    let (buf, hits) = render(&mut h, 80, 24, Depth::True, 2_000);
+    let rows: Vec<String> = (0..24).map(|y| row_text(&buf, y)).collect();
     assert!(
-        rows[0].trim().is_empty(),
-        "a breathing row on a tall screen: {}",
+        rows[0].contains("Status") && rows[0].contains("Stash"),
+        "the sub views are one row: {}",
         rows[0]
     );
-    assert!(
-        rows[1].starts_with("    LOCAL") && rows[1].contains("Changes  7"),
-        "{}",
-        rows[1]
+    let top = |name: &str| rows.iter().position(|r| r.starts_with(name));
+    let (changes, commit, diff, remote) = (
+        top("╭─ Changes 7").expect("changes"),
+        top("╭─ Commit").expect("commit"),
+        top("╭─ Diff").expect("diff"),
+        top("╭─ Remote").expect("remote"),
     );
     assert!(
-        rows[2].starts_with("  ▌ Status         7  ─"),
-        "{}",
-        rows[2]
+        changes == 1 && changes < commit && commit < diff && diff < remote,
+        "{rows:#?}"
     );
-    assert!(rows[4].starts_with("    Branches       2"), "{}", rows[4]);
-    assert!(rows[5].starts_with("    Stash          1"), "{}", rows[5]);
-    assert!(rows[7].starts_with("    GITHUB"), "{}", rows[7]);
-    assert!(rows[8].starts_with("    Pull requests  2"), "{}", rows[8]);
-    assert!(rows[12].starts_with("    Threads"), "{}", rows[12]);
-    assert!(rows[38].trim().is_empty(), "{}", rows[38]);
+    assert_eq!(
+        remote, 21,
+        "the remote box is three rows on a compact screen"
+    );
     assert!(
-        rows[39].contains(
-            "REMOTE   main   → origin/main   ↑1 to push   ↓0 to pull   last fetch 3 m ago   PR #1"
-        ),
+        rows[22].contains("main") && rows[22].contains("↑1 to push"),
         "{}",
-        rows[39]
+        rows[22]
+    );
+    assert!(
+        rows.iter().any(|r| r.contains("▌ M src/lib.rs")),
+        "the selected file stays in view: {rows:#?}"
     );
     assert_eq!(
         hits.iter()
             .filter(|(_, h)| matches!(h, Hit::Tab(_)))
             .count(),
-        9
+        4
     );
+    for (r, _) in &hits {
+        assert!(r.right() <= 80 && r.bottom() <= 24, "{r:?}");
+    }
+}
+
+#[test]
+fn full_screens_give_the_diff_the_extra_width() {
+    let mut h = full();
+    h.v.pending.clear();
+    let (buf, _) = render(&mut h, 180, 45, Depth::True, 2_000);
+    let top = row_text(&buf, 0);
+    assert_eq!(col(&top, "╭─ Changes 7"), Some(22), "{top}");
+    assert_eq!(col(&top, "╭─ Diff"), Some(78), "{top}");
+}
+
+#[test]
+fn every_sub_view_tiles_the_screen_with_boxes_at_every_breakpoint() {
+    for tab_key in ['S', 'L', 'B', 'T', '#', 'I', 'W', 'E', 'V'] {
+        let mut h = full();
+        h.v.pending.clear();
+        h.key(tab_key);
+        h.take();
+        for (w, ht, rail) in [
+            (135u16, 30u16, Some(20u16)),
+            (180, 45, Some(22)),
+            (100, 24, None),
+        ] {
+            let (buf, _) = render(&mut h, w, ht, Depth::True, 2_000);
+            let first = if rail.is_some() { 0 } else { 1 };
+            for y in first..ht {
+                assert!(
+                    is_edge(&buf, 0, y) && is_edge(&buf, w - 1, y),
+                    "{tab_key} {w}x{ht}: row {y} does not reach both sides:\n{}",
+                    text_of(&buf)
+                );
+                if let Some(rw) = rail {
+                    // the rail and the body stop and start on the same column down the body
+                    if y < ht - 4 {
+                        assert!(
+                            is_edge(&buf, rw - 1, y) && is_edge(&buf, rw, y),
+                            "{tab_key} {w}x{ht}: row {y} has no rail edge:\n{}",
+                            text_of(&buf)
+                        );
+                    }
+                }
+            }
+            assert!(
+                row_text(&buf, ht - 1).chars().all(|c| "╰╯─".contains(c)),
+                "{tab_key} {w}x{ht}: the bottom row is the remote box's edge"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2196,7 +2270,7 @@ fn the_diff_pane_shows_hunks_with_a_marker_on_the_current_one() {
     let mut h = H::loaded();
     h.key('j');
     h.git(GitResp::Diff(diff_of("src/net/quic.rs", false)));
-    let (buf, _) = render(&mut h, 80, 24, Depth::True, 2_000);
+    let (buf, _) = render(&mut h, 80, 30, Depth::True, 2_000);
     let t = text_of(&buf);
     assert!(t.contains("src/net/quic.rs  unstaged  +2 −1"), "{t}");
     assert!(t.contains("@@ -1,4 +1,4 @@ fn dial"));
@@ -2261,7 +2335,10 @@ fn the_pr_pane_lists_checks_reviews_and_files() {
     h.take();
     let (buf, _) = render(&mut h, 120, 30, Depth::True, 2_000);
     let t = text_of(&buf);
-    assert!(t.contains("Pull requests  open"), "{t}");
+    assert!(
+        t.contains("Pull requests 2") && t.contains("open ─╮"),
+        "the count and the filter sit in the border: {t}"
+    );
     assert!(t.contains("#1 Faster QUIC dial 1"));
     assert!(t.contains("feat/quic → main  by zak  2 h"));
     assert!(t.contains("build") && t.contains("clippy"));

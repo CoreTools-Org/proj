@@ -8,6 +8,7 @@ use crate::{
     settings::Motion,
     tui::{
         anim::{self, FRAME, NOTICE_FADE_MS, SLIDE},
+        ds::Breakpoint,
         theme::{self, Rgb, Theme},
         view::fmt_rate,
         widgets::{card, ellipsize, put, str_width},
@@ -268,9 +269,10 @@ impl Tone {
     }
 }
 
-// one part of a header status: text in a tone, with a state dot before it when `dot` is set
+// one part of a header status: text in a tone, with a state dot before it when `dot` is set and a dim key before it when `key` is set
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seg {
+    pub key: Option<String>,
     pub text: String,
     pub tone: Tone,
     pub dot: bool,
@@ -279,6 +281,7 @@ pub struct Seg {
 impl Seg {
     pub fn dot(tone: Tone, text: impl Into<String>) -> Self {
         Self {
+            key: None,
             text: text.into(),
             tone,
             dot: true,
@@ -287,18 +290,54 @@ impl Seg {
 
     pub fn text(tone: Tone, text: impl Into<String>) -> Self {
         Self {
+            key: None,
             text: text.into(),
             tone,
             dot: false,
         }
     }
 
-    fn shown(&self, t: &Theme) -> String {
-        if self.dot {
+    pub fn kv(key: impl Into<String>, tone: Tone, text: impl Into<String>) -> Self {
+        Self {
+            key: Some(key.into()),
+            text: text.into(),
+            tone,
+            dot: false,
+        }
+    }
+
+    fn piece(&self, t: &Theme) -> Piece {
+        let text = if self.dot {
             format!("{} {}", crate::tui::ds::glyphs(t).on, self.text)
         } else {
             self.text.clone()
+        };
+        Piece {
+            key: self.key.clone(),
+            text,
+            style: self.tone.style(t),
         }
+    }
+}
+
+// a part of the right side of row 1 as drawn: an optional dim key, then the value in its style
+struct Piece {
+    key: Option<String>,
+    text: String,
+    style: Style,
+}
+
+impl Piece {
+    fn plain(text: String, style: Style) -> Self {
+        Self {
+            key: None,
+            text,
+            style,
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.key.as_deref().map_or(0, |k| str_width(k) + 1) + str_width(&self.text)
     }
 }
 
@@ -309,8 +348,10 @@ pub struct HeaderStatus {
     pub left: Option<(String, Tone)>,
     // the right of row 1, most important first: the last parts go first when the width runs out
     pub top: Vec<Seg>,
-    // the right of row 2 (the tabs row of the wide bar), muted and joined by a separator; the last parts go first
+    // the right of row 2 (the tabs row of the wide bar), joined by a separator; the last parts go first
     pub sub: Vec<String>,
+    // a dim key before `sub`, which then reads in the text colour instead of muted
+    pub sub_key: Option<&'static str>,
 }
 
 pub struct HeaderData {
@@ -346,25 +387,18 @@ fn parts_fit(widths: &[usize], gap: usize, avail: usize) -> usize {
 }
 
 // the right side of row 1 as styled pieces in priority order, and the gap between them
-fn right_pieces(d: &HeaderData, t: &Theme) -> (Vec<(String, Style)>, usize) {
+fn right_pieces(d: &HeaderData, t: &Theme) -> (Vec<Piece>, usize) {
     if !d.status.top.is_empty() {
-        return (
-            d.status
-                .top
-                .iter()
-                .map(|s| (s.shown(t), s.tone.style(t)))
-                .collect(),
-            TOP_GAP,
-        );
+        return (d.status.top.iter().map(|s| s.piece(t)).collect(), TOP_GAP);
     }
     let mut v = Vec::new();
     if let Some((g, s, rgb)) = &d.badge {
-        v.push((format!("{g} {s}"), t.fg(*rgb)));
+        v.push(Piece::plain(format!("{g} {s}"), t.fg(*rgb)));
     }
     if let Some((rx, tx)) = d.rates
         && (rx >= 1.0 || tx >= 1.0)
     {
-        v.push((
+        v.push(Piece::plain(
             format!(
                 "↓{} ↑{}",
                 fmt_rate(rx).trim_end_matches("/s"),
@@ -392,15 +426,19 @@ pub fn draw_header(
     // the right side first: it keeps its width and the left side is cut to what remains
     let floor = x0 + crate::tui::ds::logo_size(size, t.ascii).0 + 2 + CRUMB_FLOOR;
     let (pieces, gap) = right_pieces(d, t);
-    let widths: Vec<usize> = pieces.iter().map(|(s, _)| str_width(s)).collect();
+    let widths: Vec<usize> = pieces.iter().map(Piece::width).collect();
     let keep = parts_fit(&widths, gap, usize::from(right.saturating_sub(floor)));
     let right_w = (widths.iter().take(keep).sum::<usize>() + gap * keep.saturating_sub(1)) as u16;
     let mut rx = right.saturating_sub(right_w);
-    for (i, (s, st)) in pieces.iter().take(keep).enumerate() {
+    for (i, p) in pieces.iter().take(keep).enumerate() {
         if i > 0 {
             rx += gap as u16;
         }
-        rx = put(buf, rx, row.y, s, right, *st);
+        if let Some(k) = &p.key {
+            rx = put(buf, rx, row.y, k, right, t.dim);
+            rx = put(buf, rx, row.y, " ", right, Style::new());
+        }
+        rx = put(buf, rx, row.y, &p.text, right, p.style);
     }
     let limit = right.saturating_sub(right_w + 2);
     let x = match mark {
@@ -451,27 +489,31 @@ pub fn draw_header(
 }
 
 // parts from the end drop until it fits with two columns to spare
-pub fn draw_status_sub(buf: &mut Buffer, row: Rect, from: u16, sub: &[String], t: &Theme) {
+pub fn draw_status_sub(buf: &mut Buffer, row: Rect, from: u16, status: &HeaderStatus, t: &Theme) {
     let right = row.right().saturating_sub(1);
     let sep = crate::tui::ds::glyphs(t).sep;
-    let widths: Vec<usize> = sub.iter().map(|s| str_width(s)).collect();
+    let key_w = status.sub_key.map_or(0, |k| str_width(k) + 1);
+    let widths: Vec<usize> = status.sub.iter().map(|s| str_width(s)).collect();
     let keep = parts_fit(
         &widths,
         str_width(sep),
-        usize::from(right.saturating_sub(from + 2)),
+        usize::from(right.saturating_sub(from + 2)).saturating_sub(key_w),
     );
     if keep == 0 {
         return;
     }
-    let text = sub[..keep].join(sep);
-    put(
-        buf,
-        right.saturating_sub(str_width(&text) as u16),
-        row.y,
-        &text,
-        right,
-        t.dim,
-    );
+    let text = status.sub[..keep].join(sep);
+    let mut x = right.saturating_sub((key_w + str_width(&text)) as u16);
+    if let Some(k) = status.sub_key {
+        x = put(buf, x, row.y, k, right, t.dim);
+        x = put(buf, x, row.y, " ", right, Style::new());
+    }
+    let style = if status.sub_key.is_some() {
+        t.text
+    } else {
+        t.dim
+    };
+    put(buf, x, row.y, &text, right, style);
 }
 
 // the compact bar has no header row, so the project in scope sits right-aligned on the tabs row; returns its rectangle
@@ -599,7 +641,8 @@ pub fn footer_fit(keys: &[(&str, &str)], width: usize, pin_last: bool) -> Vec<us
     out
 }
 
-// whole items drop from the middle when they do not fit, so a pinned last item (help) stays
+// whole items drop from the middle when they do not fit, so a pinned last item (help) stays.
+// the footer is the terminal's last row, so its right and bottom edges are the terminal size the breakpoint is read from
 pub fn draw_footer(
     buf: &mut Buffer,
     row: Rect,
@@ -611,11 +654,19 @@ pub fn draw_footer(
 ) {
     let right = row.right();
     let mut limit = right.saturating_sub(1);
-    if let Some((text, style)) = toast.view(now, t) {
+    let live = toast.view(now, t);
+    if let Some((text, style)) = &live {
         let room = usize::from(row.width.saturating_sub(12));
-        let text = ellipsize(&text, room);
+        let text = ellipsize(text, room);
         let w = str_width(&text) as u16;
-        put(buf, right.saturating_sub(w + 1), row.y, &text, right, style);
+        put(
+            buf,
+            right.saturating_sub(w + 1),
+            row.y,
+            &text,
+            right,
+            *style,
+        );
         limit = right.saturating_sub(w + 3);
     }
     let mut x = row.x + 1;
@@ -635,6 +686,13 @@ pub fn draw_footer(
         x = put(buf, x, row.y, k, limit, t.key);
         x = put(buf, x, row.y, " ", limit, Style::new());
         x = put(buf, x, row.y, what, limit, t.dim);
+    }
+    if live.is_none() {
+        let name = Breakpoint::of(right, row.bottom()).name();
+        let nx = right.saturating_sub(str_width(name) as u16 + 1);
+        if nx >= x + FOOTER_GAP {
+            put(buf, nx, row.y, name, right, t.faint);
+        }
     }
 }
 
@@ -1376,7 +1434,8 @@ mod tests {
             &t,
         );
         let line = text(&buf, 0);
-        assert!(line.ends_with("? help"), "{line:?}");
+        let keys_only = line.trim_end_matches("compact").trim_end();
+        assert!(keys_only.ends_with("? help"), "{line:?}");
         assert!(str_width(&line) <= 80);
         assert_eq!(buf[(1, 0)].fg, t.key.fg.unwrap(), "keys take the accent");
         assert_eq!(buf[(7, 0)].fg, t.dim.fg.unwrap(), "labels are muted");
@@ -1408,6 +1467,7 @@ mod tests {
             left: left.map(|(s, t)| (s.to_owned(), t)),
             top,
             sub: sub.iter().map(|s| (*s).to_owned()).collect(),
+            sub_key: None,
         }
     }
 
@@ -1472,7 +1532,7 @@ mod tests {
         );
         let end = tab_hits.iter().map(|(r, _)| r.right()).max().unwrap();
         if f.mark.is_some() {
-            draw_status_sub(&mut buf, f.tabs, end, &s.sub, &t);
+            draw_status_sub(&mut buf, f.tabs, end, &s, &t);
         }
         (text(&buf, 0), text(&buf, 1), end, hits)
     }
@@ -1620,15 +1680,129 @@ mod tests {
     #[test]
     fn the_second_row_drops_parts_from_the_end_then_all_when_the_tabs_leave_no_room() {
         let t = Theme::new(Depth::True);
-        let sub: Vec<String> = ["2 guests", "up 2h 14m"]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
+        let s = status(None, Vec::new(), &["2 guests", "up 2h 14m"]);
         for (from, want) in [(10, "2 guests · up 2h 14m"), (20, "2 guests"), (30, "")] {
             let mut buf = Buffer::empty(Rect::new(0, 0, 40, 1));
-            draw_status_sub(&mut buf, Rect::new(0, 0, 40, 1), from, &sub, &t);
+            draw_status_sub(&mut buf, Rect::new(0, 0, 40, 1), from, &s, &t);
             assert_eq!(text(&buf, 0).trim(), want, "from {from}");
         }
+    }
+
+    #[test]
+    fn a_keyed_second_row_dims_the_key_and_reads_the_value_in_the_text_colour() {
+        let t = Theme::new(Depth::True);
+        let mut s = status(None, Vec::new(), &["zak@example.com", "pro plan"]);
+        s.sub_key = Some("account");
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 1));
+        draw_status_sub(&mut buf, Rect::new(0, 0, 60, 1), 10, &s, &t);
+        let line = text(&buf, 0);
+        assert!(
+            line.ends_with("account zak@example.com · pro plan"),
+            "{line:?}"
+        );
+        let k = line.find("account").unwrap() as u16;
+        assert_eq!(buf[(k, 0)].fg, t.dim.fg.unwrap(), "the key is muted");
+        assert_eq!(
+            buf[(k + 8, 0)].fg,
+            t.text.fg.unwrap_or(ratatui::style::Color::Reset),
+            "the value is not"
+        );
+        assert_ne!(buf[(k, 0)].fg, buf[(k + 8, 0)].fg, "key and value differ");
+        let mut tight = Buffer::empty(Rect::new(0, 0, 60, 1));
+        draw_status_sub(&mut tight, Rect::new(0, 0, 60, 1), 30, &s, &t);
+        let line = text(&tight, 0);
+        assert!(
+            line.ends_with("account zak@example.com") && !line.contains("pro plan"),
+            "parts drop from the end with the key kept: {line:?}"
+        );
+    }
+
+    #[test]
+    fn keyed_status_parts_draw_a_dim_key_before_a_toned_value() {
+        let t = Theme::new(Depth::True);
+        let s = status(
+            None,
+            vec![
+                Seg::kv("machines", Tone::Ok, "1 of 2 online"),
+                Seg::kv("syncing", Tone::Text, "nothing"),
+            ],
+            &[],
+        );
+        let (r0, _, _, hits) = bar(120, Route::Overview, s);
+        assert!(
+            r0.ends_with("machines 1 of 2 online   syncing nothing"),
+            "{r0:?}"
+        );
+        assert_clear_of_crumbs(&r0, "machines", &hits);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 120, 1));
+        let d = HeaderData {
+            crumbs: vec!["Home".into()],
+            git: None,
+            badge: None,
+            rates: None,
+            status: status(
+                None,
+                vec![Seg::kv("machines", Tone::Ok, "1 of 2 online")],
+                &[],
+            ),
+        };
+        draw_header(&mut buf, Rect::new(0, 0, 120, 1), None, &d, &t);
+        let line = text(&buf, 0);
+        let k = line[..line.find("machines").unwrap()].chars().count() as u16;
+        assert_eq!(buf[(k, 0)].fg, t.dim.fg.unwrap(), "the key is muted");
+        assert_eq!(
+            buf[(k + 9, 0)].fg,
+            t.ok.fg.unwrap(),
+            "the value takes its tone"
+        );
+    }
+
+    #[test]
+    fn the_footer_names_the_breakpoint_at_the_right_when_there_is_room_and_not_over_a_toast() {
+        let t = Theme::new(Depth::Mono);
+        let keys = [("enter", "open"), ("?", "help")];
+        for (w, h, name) in [
+            (90u16, 24u16, "compact"),
+            (135, 30, "two-column"),
+            (180, 50, "full"),
+        ] {
+            let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+            let row = Rect::new(0, h - 1, w, 1);
+            draw_footer(
+                &mut buf,
+                row,
+                &keys,
+                true,
+                &Toasts::default(),
+                Instant::now(),
+                &t,
+            );
+            let line = text(&buf, h - 1);
+            assert!(line.ends_with(name), "{w}x{h}: {line:?}");
+            assert!(line.starts_with(" enter open"), "{line:?}");
+        }
+        let mut buf = Buffer::empty(Rect::new(0, 0, 30, 24));
+        let row = Rect::new(0, 23, 30, 1);
+        draw_footer(
+            &mut buf,
+            row,
+            &keys,
+            true,
+            &Toasts::default(),
+            Instant::now(),
+            &t,
+        );
+        assert!(
+            !text(&buf, 23).contains("compact"),
+            "no name when it would crowd the keys: {:?}",
+            text(&buf, 23)
+        );
+        let mut buf = Buffer::empty(Rect::new(0, 0, 90, 24));
+        let mut ts = Toasts::default();
+        let now = Instant::now();
+        ts.push(Toast::Ok("pushed".into()), now);
+        draw_footer(&mut buf, Rect::new(0, 23, 90, 1), &keys, true, &ts, now, &t);
+        assert!(text(&buf, 23).ends_with("✓ pushed"), "{:?}", text(&buf, 23));
     }
 
     #[test]

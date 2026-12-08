@@ -1,11 +1,13 @@
 // drawing of the issues, actions, releases and review sub views
-use super::draw::{
-    RowFn, ago, clean_block, edge, over, panel, spinner, title_line, two_sided, wrap,
-};
+use super::draw::{RowFn, ago, clean_block, panel, spinner, two_sided, wrap};
 use super::hub::{JobRow, LogView, job_rows};
+use super::layout;
 use super::*;
 use crate::git::forge::model::{IssueState, IssueView, LogKind, Outcome, RunStatus, RunSummary};
-use crate::tui::widgets::{mid_trunc, put};
+use crate::tui::{
+    ds::Breakpoint,
+    widgets::{mid_trunc, put},
+};
 use ratatui::{
     buffer::Buffer,
     style::{Modifier, Style},
@@ -64,20 +66,12 @@ fn text_pane(
     lines: &[Line<'static>],
     scroll: &mut usize,
     marker: Option<usize>,
-    focus: f32,
+    focus: bool,
     cx: &Ctx,
 ) -> usize {
     let t = cx.theme;
-    let inner = panel(
-        buf,
-        r,
-        title_line(
-            &mid_trunc(title, usize::from(r.width).saturating_sub(4)),
-            &t,
-        ),
-        edge(&t, focus),
-        &t,
-    );
+    let title = mid_trunc(title, usize::from(r.width).saturating_sub(8));
+    let inner = panel(&title, None, "").focused(focus).draw(buf, r, &t);
     if inner.height == 0 || inner.width == 0 {
         return 0;
     }
@@ -101,16 +95,13 @@ fn text_pane(
 }
 
 impl GitView {
-    fn hub_title(&self, base: &str, what: &str) -> String {
-        let mut s = if what.is_empty() {
-            base.to_owned()
-        } else {
-            format!("{base}  {what}")
-        };
-        if let Some(i) = &self.hub.info {
-            s.push_str(&format!(" · {}", i.label()));
+    // the meta of a list box: what it shows, then the forge backend
+    fn hub_meta(&self, what: &str) -> String {
+        match (&self.hub.info, what.is_empty()) {
+            (Some(i), true) => i.label(),
+            (Some(i), false) => format!("{what} · {}", i.label()),
+            (None, _) => what.to_owned(),
         }
-        s
     }
 
     fn loading_or(&self, loading: bool, loaded: bool, what: &str, none: &str, cx: &Ctx) -> String {
@@ -144,16 +135,16 @@ impl GitView {
         &mut self,
         buf: &mut Buffer,
         body: Rect,
+        bp: Breakpoint,
         cx: &Ctx,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
-        let t = cx.theme;
         if let ForgeState::Off(why) = &self.forge {
             let why = why.clone();
             self.draw_message(buf, body, "Issues", "no issues here", &why, cx);
             return;
         }
-        let (left, right) = self.split(body, cx);
+        let (left, r) = layout::pair(body, bp, self.pane);
         let st = &self.hub.issues;
         let empty = self.loading_or(
             st.loading,
@@ -162,25 +153,20 @@ impl GitView {
             "no issues match: f changes the filter",
             cx,
         );
-        if left.width > 0 {
-            let title = self.hub_title("Issues", IssueView::ALL[self.hub.issues.view].label());
-            let n = self.hub.issues.list.len();
-            self.list_panel(
-                buf,
-                left,
-                title_line(&title, &t),
-                n,
-                GitView::issue_row as RowFn,
-                &empty,
-                cx,
-                hits,
-            );
-        }
-        let Some(r) = over(buf, left, right) else {
-            return;
-        };
+        let meta = self.hub_meta(IssueView::ALL[self.hub.issues.view].label());
+        let n = self.hub.issues.list.len();
+        self.list_panel(
+            buf,
+            left,
+            panel("Issues", Some(n), &meta),
+            n,
+            GitView::issue_row as RowFn,
+            &empty,
+            cx,
+            hits,
+        );
         let (title, lines) = self.issue_lines(usize::from(r.width.saturating_sub(4)), cx);
-        let focus = self.pane_focus(Pane::Detail, cx);
+        let focus = self.pane == Pane::Detail;
         let mut sc = self.hub.issues.dscroll;
         let h = text_pane(buf, r, &title, &lines, &mut sc, None, focus, cx);
         self.hub.issues.dscroll = sc;
@@ -287,16 +273,16 @@ impl GitView {
         &mut self,
         buf: &mut Buffer,
         body: Rect,
+        bp: Breakpoint,
         cx: &Ctx,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
-        let t = cx.theme;
         if let ForgeState::Off(why) = &self.forge {
             let why = why.clone();
             self.draw_message(buf, body, "Actions", "no workflow runs here", &why, cx);
             return;
         }
-        let (left, right) = self.split(body, cx);
+        let (left, r) = layout::pair(body, bp, self.pane);
         let st = &self.hub.actions;
         let empty = self.loading_or(
             st.loading,
@@ -305,29 +291,24 @@ impl GitView {
             "no workflow runs: f switches between this branch and all",
             cx,
         );
-        if left.width > 0 {
-            let scope = if self.hub.actions.repo_wide {
-                "all branches"
-            } else {
-                "this branch"
-            };
-            let title = self.hub_title("Actions", scope);
-            let n = self.hub.actions.list.len();
-            self.list_panel(
-                buf,
-                left,
-                title_line(&title, &t),
-                n,
-                GitView::run_row as RowFn,
-                &empty,
-                cx,
-                hits,
-            );
-        }
-        let Some(r) = over(buf, left, right) else {
-            return;
+        let scope = if self.hub.actions.repo_wide {
+            "all branches"
+        } else {
+            "this branch"
         };
-        let focus = self.pane_focus(Pane::Detail, cx);
+        let meta = self.hub_meta(scope);
+        let n = self.hub.actions.list.len();
+        self.list_panel(
+            buf,
+            left,
+            panel("Actions", Some(n), &meta),
+            n,
+            GitView::run_row as RowFn,
+            &empty,
+            cx,
+            hits,
+        );
+        let focus = self.pane == Pane::Detail;
         if let Some(mut log) = self.hub.actions.log.take() {
             let h = draw_log(buf, r, &mut log, focus, cx);
             self.hub.actions.log = Some(log);
@@ -488,16 +469,16 @@ impl GitView {
         &mut self,
         buf: &mut Buffer,
         body: Rect,
+        bp: Breakpoint,
         cx: &Ctx,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
-        let t = cx.theme;
         if let ForgeState::Off(why) = &self.forge {
             let why = why.clone();
             self.draw_message(buf, body, "Releases", "no releases here", &why, cx);
             return;
         }
-        let (left, right) = self.split(body, cx);
+        let (left, r) = layout::pair(body, bp, self.pane);
         let st = &self.hub.releases;
         let empty = self.loading_or(
             st.loading,
@@ -506,25 +487,20 @@ impl GitView {
             "no releases yet: n creates one",
             cx,
         );
-        if left.width > 0 {
-            let title = self.hub_title("Releases", "");
-            let n = self.hub.releases.list.len();
-            self.list_panel(
-                buf,
-                left,
-                title_line(&title, &t),
-                n,
-                GitView::release_row as RowFn,
-                &empty,
-                cx,
-                hits,
-            );
-        }
-        let Some(r) = over(buf, left, right) else {
-            return;
-        };
+        let meta = self.hub_meta("");
+        let n = self.hub.releases.list.len();
+        self.list_panel(
+            buf,
+            left,
+            panel("Releases", Some(n), &meta),
+            n,
+            GitView::release_row as RowFn,
+            &empty,
+            cx,
+            hits,
+        );
         let (title, lines) = self.release_lines(usize::from(r.width.saturating_sub(4)), cx);
-        let focus = self.pane_focus(Pane::Detail, cx);
+        let focus = self.pane == Pane::Detail;
         let mut sc = self.hub.releases.dscroll;
         let h = text_pane(buf, r, &title, &lines, &mut sc, None, focus, cx);
         self.hub.releases.dscroll = sc;
@@ -588,10 +564,10 @@ impl GitView {
         &mut self,
         buf: &mut Buffer,
         body: Rect,
+        bp: Breakpoint,
         cx: &Ctx,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
-        let t = cx.theme;
         if let ForgeState::Off(why) = &self.forge {
             let why = why.clone();
             self.draw_message(buf, body, "Review", "no review threads here", &why, cx);
@@ -608,7 +584,7 @@ impl GitView {
             );
             return;
         };
-        let (left, right) = self.split(body, cx);
+        let (left, r) = layout::pair(body, bp, self.pane);
         let st = &self.hub.review;
         let empty = self.loading_or(
             st.loading,
@@ -617,25 +593,20 @@ impl GitView {
             "no review threads on this pull request",
             cx,
         );
-        if left.width > 0 {
-            let title = self.hub_title("Review", &format!("#{n}"));
-            let count = self.hub.review.threads.len();
-            self.list_panel(
-                buf,
-                left,
-                title_line(&title, &t),
-                count,
-                GitView::thread_row as RowFn,
-                &empty,
-                cx,
-                hits,
-            );
-        }
-        let Some(r) = over(buf, left, right) else {
-            return;
-        };
+        let meta = self.hub_meta(&format!("#{n}"));
+        let count = self.hub.review.threads.len();
+        self.list_panel(
+            buf,
+            left,
+            panel("Review", Some(count), &meta),
+            count,
+            GitView::thread_row as RowFn,
+            &empty,
+            cx,
+            hits,
+        );
         let (title, lines) = self.thread_lines(usize::from(r.width.saturating_sub(4)), cx);
-        let focus = self.pane_focus(Pane::Detail, cx);
+        let focus = self.pane == Pane::Detail;
         let mut sc = self.hub.review.dscroll;
         let h = text_pane(buf, r, &title, &lines, &mut sc, None, focus, cx);
         self.hub.review.dscroll = sc;
@@ -729,30 +700,27 @@ impl GitView {
 }
 
 // the log viewer; returns the inner height
-fn draw_log(buf: &mut Buffer, r: Rect, log: &mut LogView, focus: f32, cx: &Ctx) -> usize {
+fn draw_log(buf: &mut Buffer, r: Rect, log: &mut LogView, focus: bool, cx: &Ctx) -> usize {
     let t = cx.theme;
-    let mut title = log.title.clone();
+    let mut meta = Vec::new();
     if log.truncated {
-        title.push_str("  (last lines)");
+        meta.push("last lines".to_owned());
     }
     if !log.query.is_empty() {
-        title.push_str(&format!(
-            "  /{} {}/{}",
+        meta.push(format!(
+            "/{} {}/{}",
             clean(&log.query, 30),
             if log.hits.is_empty() { 0 } else { log.at + 1 },
             log.hits.len()
         ));
     }
-    let inner = panel(
-        buf,
-        r,
-        title_line(
-            &mid_trunc(&clean(&title, 300), usize::from(r.width).saturating_sub(4)),
-            &t,
-        ),
-        edge(&t, focus),
-        &t,
+    let title = mid_trunc(
+        &clean(&log.title, 300),
+        usize::from(r.width).saturating_sub(8),
     );
+    let inner = panel(&title, None, &meta.join("  "))
+        .focused(focus)
+        .draw(buf, r, &t);
     if inner.height == 0 || inner.width == 0 {
         return 0;
     }

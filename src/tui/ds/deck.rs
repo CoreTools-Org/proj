@@ -1,4 +1,4 @@
-use super::tokens::{fit, glyphs};
+use super::tokens::fit;
 use crate::tui::{
     anim::{HISTORY, Hist},
     theme::Theme,
@@ -8,60 +8,6 @@ use ratatui::{buffer::Buffer, layout::Rect, style::Style};
 
 // where text starts in a list row, past the selection bar; labels, headings and strips line up with it
 pub const INSET: u16 = LEAD;
-// the gap between items laid out on one line, like peers or machines
-pub const ITEM_GAP: u16 = 5;
-
-// the hairline under a caps section, from where its label starts
-pub fn caps_rule(area: Rect) -> Rect {
-    let x = area.x + INSET.min(area.width);
-    Rect::new(x, area.y + 1, area.right() - x, 1)
-}
-
-// starts at the text inset so the label sits over the list's first column; returns the full-width body
-pub fn caps_section(
-    buf: &mut Buffer,
-    area: Rect,
-    title: &str,
-    count: &str,
-    meta: &str,
-    t: &Theme,
-) -> Rect {
-    if area.height == 0 || area.width <= INSET {
-        return Rect::new(area.x, area.y, area.width, 0);
-    }
-    let right = area.right();
-    let x0 = area.x + INSET;
-    let mw = str_width(meta) as u16;
-    let show_meta = mw > 0 && x0 + mw + 2 < right;
-    let room = if show_meta { right - mw - 2 } else { right };
-    let x = put(
-        buf,
-        x0,
-        area.y,
-        &fit(
-            t,
-            &title.to_uppercase(),
-            usize::from(room.saturating_sub(x0)),
-        ),
-        room,
-        t.dim,
-    );
-    if !count.is_empty() && x + 2 < room {
-        put(buf, x + 2, area.y, count, room, t.text);
-    }
-    if show_meta {
-        put(buf, right - mw, area.y, meta, right, t.faint);
-    }
-    if area.height > 1 {
-        let g = glyphs(t);
-        let r = caps_rule(area);
-        for cx in r.x..r.right() {
-            put(buf, cx, r.y, g.rule, right, t.faint);
-        }
-    }
-    let top = 2.min(area.height);
-    Rect::new(area.x, area.y + top, area.width, area.height - top)
-}
 
 // a table without its header row: the same columns, selection bar and gliding highlight as `table`. returns rows drawn
 pub fn rows_table(
@@ -210,25 +156,6 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_owned()
-    }
-
-    #[test]
-    fn a_caps_section_is_an_inset_uppercase_label_with_its_count_and_a_rule() {
-        let t = Theme::new(Depth::Mono);
-        let mut b = Buffer::empty(Rect::new(0, 0, 40, 4));
-        let body = caps_section(
-            &mut b,
-            Rect::new(0, 0, 40, 4),
-            "Projects",
-            "7",
-            "/ filter",
-            &t,
-        );
-        assert_eq!(body, Rect::new(0, 2, 40, 2));
-        assert!(row(&b, 0).starts_with("  PROJECTS  7"), "{:?}", row(&b, 0));
-        assert!(row(&b, 0).ends_with("/ filter"));
-        assert_eq!(row(&b, 1), format!("  {}", "─".repeat(38)));
-        assert_eq!(caps_rule(Rect::new(0, 0, 40, 4)), Rect::new(2, 1, 38, 1));
     }
 
     #[test]

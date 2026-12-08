@@ -720,7 +720,7 @@ impl Screen {
         if !vs.feed.on {
             return;
         }
-        let rows = view::feed_rows(snap, vs, area);
+        let rows = view::feed_rows(snap, area);
         let ver = slot.version();
         if vs.feed.needs(rows, ver) {
             let win = slot.window(vs.feed.view, rows);
@@ -2593,7 +2593,7 @@ mod tests {
         sc.vs.feed.on = true;
         let area = Rect::new(0, 0, 80, 24);
         sc.sync_feed(bus.feed(), area);
-        let want = view::feed_rows(&sc.snap, &sc.vs, area);
+        let want = view::feed_rows(&sc.snap, area);
         assert!(want > 0 && want < 100, "{want}");
         assert_eq!(sc.vs.feed.rows.len(), want);
         assert_eq!(sc.vs.feed.len, 100);

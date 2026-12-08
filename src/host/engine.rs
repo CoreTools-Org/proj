@@ -1607,7 +1607,13 @@ pub(crate) mod tests {
             let tree = e.core().tree();
             assert_eq!(got.len(), tree.len());
             for (p, m) in &got {
-                assert_eq!(&tree.get(p).unwrap().meta, m);
+                let live = &tree.get(p).unwrap().meta;
+                // hashing runs in the background, so the tree may have gained a hash since the snapshot
+                let snap = Meta {
+                    hash: m.hash.or(live.hash),
+                    ..m.clone()
+                };
+                assert_eq!(live, &snap);
             }
         }
         e.stop().unwrap();

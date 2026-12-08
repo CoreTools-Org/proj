@@ -1,10 +1,9 @@
 use super::edit::{Field, Form, Purpose};
-use super::rail::{RAIL_SLIM, RAIL_W, REMOTE_MIN_H, RailMode, rail_mode};
+use super::layout;
 use super::*;
 use crate::git::forge::{CheckState, Decision, Mergeable, Verdict};
 use crate::tui::{
-    ds::{fit, glyphs},
-    theme::{ACCENT, FAINT},
+    ds::{Breakpoint, Panel, fit, glyphs, panel::INSET_X},
     widgets::{mid_trunc, put, put_right, str_width},
 };
 use ratatui::{
@@ -17,30 +16,12 @@ use ratatui::{
 const TINY_W: u16 = 36;
 const TINY_H: u16 = 8;
 const BANNER_MIN_H: u16 = 12;
-// below this the list and the detail share one pane and the detail slides over the list
-pub(super) const SINGLE_PANE_W: u16 = 56;
-// the commit box under the changes list, and the list height it needs to fit
-const COMMIT_H: u16 = 5;
-const COMMIT_MIN_H: u16 = 16;
+// the shortest the path in the diff box's meta is cut to before the state beside it gives way
+const MIN_PATH: usize = 16;
+// the columns of the diff box's width its border keeps for itself: the corners, the title and the gaps round the meta
+const DIFF_META_CHROME: usize = 13;
 
 pub(super) type RowFn = fn(&GitView, usize, usize, &Ctx) -> Line<'static>;
-
-// the detail rect, cleared first when it slides over the list in a single-pane layout
-pub(super) fn over(buf: &mut Buffer, left: Rect, right: Option<Rect>) -> Option<Rect> {
-    let r = right?;
-    if left.width > 0 && r.x < left.right() {
-        Clear.render(r, buf);
-    }
-    Some(r)
-}
-
-fn pct(w: u16, p: u32) -> u16 {
-    u16::try_from(u32::from(w) * p / 100).unwrap_or(w)
-}
-
-pub(super) fn val(e: &Ease, cx: &Ctx) -> f32 {
-    if cx.focused { e.value(cx.now) } else { e.to }
-}
 
 pub(super) fn spinner(cx: &Ctx) -> &'static str {
     if cx.focused {
@@ -50,19 +31,7 @@ pub(super) fn spinner(cx: &Ctx) -> &'static str {
     }
 }
 
-// the focused pane's border glides from faint to the accent
-pub(super) fn edge(t: &Theme, f: f32) -> Style {
-    let f = f.clamp(0.0, 1.0);
-    if t.mono() {
-        if f > 0.5 { t.bold } else { t.border }
-    } else if t.depth == crate::tui::theme::Depth::Ansi16 {
-        if f > 0.5 { t.accent } else { t.border }
-    } else {
-        t.fg(t.tone_rgb(FAINT).mix(t.tone_rgb(ACCENT), anim::ease_out(f)))
-    }
-}
-
-pub(super) fn title_line(text: &str, t: &Theme) -> Line<'static> {
+fn title_line(text: &str, t: &Theme) -> Line<'static> {
     Line::from(vec![
         Span::raw(" "),
         Span::styled(text.to_owned(), t.bold),
@@ -70,40 +39,13 @@ pub(super) fn title_line(text: &str, t: &Theme) -> Line<'static> {
     ])
 }
 
-// columns every pane gives up on its right, so side-by-side panes get a gutter and the last one a margin
-pub(super) const PANE_GAP: u16 = 2;
-
-// takes the rows a bordered box did, so pane heights still add up
-pub(super) fn panel(
-    buf: &mut Buffer,
-    rect: Rect,
-    title: Line<'static>,
-    style: Style,
-    t: &Theme,
-) -> Rect {
-    panel_meta(buf, rect, title, None, style, t)
-}
-
-// the same section with text on the right of its title row
-pub(super) fn panel_meta(
-    buf: &mut Buffer,
-    rect: Rect,
-    title: Line<'static>,
-    meta: Option<Line<'static>>,
-    style: Style,
-    t: &Theme,
-) -> Rect {
-    if rect.width < 4 + PANE_GAP || rect.height < 3 {
-        return Rect::new(rect.x, rect.y, 0, 0);
+// a box with its title, an optional count and its meta in the top border
+pub(super) fn panel<'a>(title: &'a str, count: Option<usize>, meta: &'a str) -> Panel<'a> {
+    let p = Panel::new(title).meta(meta);
+    match count {
+        Some(n) => p.count(n),
+        None => p,
     }
-    let r = Rect::new(rect.x, rect.y, rect.width - PANE_GAP, rect.height);
-    let mut section = crate::tui::ds::Section::new(title, t).focus(style).inset(1);
-    if let Some(m) = meta {
-        section = section.meta(m);
-    }
-    let inner = section.inner(r);
-    section.render(r, buf);
-    inner
 }
 
 // overlays (confirm and result cards, forms) float over the panes, so they keep a rounded frame
@@ -242,15 +184,14 @@ pub(super) fn verb(op: &str) -> &'static str {
 impl GitView {
     pub fn draw_core(&mut self, f: &mut Frame, area: Rect, cx: &Ctx) -> Vec<(Rect, Hit)> {
         let mut hits = Vec::new();
+        let term = f.area();
+        let bp = Breakpoint::of(term.width, term.height);
         let buf = f.buffer_mut();
         if area.width < TINY_W || area.height < TINY_H {
             self.draw_tiny(buf, area, cx);
             return hits;
         }
-        // a left margin; every pane keeps PANE_GAP columns on its right, which is the right margin of the last one
-        let m = PANE_GAP.min(area.width / 16);
-        let line_w = area.width.saturating_sub(m + PANE_GAP);
-        let (mut top, mut bottom) = (area.y, area.bottom());
+        let mut page = area;
         if let Some((level, text)) = self.banner(cx)
             && area.height >= BANNER_MIN_H
         {
@@ -262,58 +203,25 @@ impl GitView {
             };
             put(
                 buf,
-                area.x + m,
-                top,
-                &mid_trunc(&text, usize::from(line_w)),
+                area.x + INSET_X,
+                area.y,
+                &mid_trunc(&text, usize::from(area.width.saturating_sub(2 * INSET_X))),
                 area.right(),
                 style,
             );
-            top += 1;
+            page = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
         }
-        if area.height >= REMOTE_MIN_H {
-            bottom -= 1;
-            self.draw_remote(buf, Rect::new(area.x + m, bottom, line_w, 1), cx);
+        let shell = layout::shell(page, bp);
+        if let Some(r) = shell.rail {
+            self.draw_rail(buf, r, cx, &mut hits);
         }
-        // tall screens get a breathing row above the panes and above the remote strip
-        if area.height >= 30 {
-            top += 1;
-            bottom -= 1;
+        if let Some(r) = shell.strip {
+            self.draw_switcher(buf, r, cx, &mut hits);
         }
-        let inner = Rect::new(area.x + m, top, area.width - m, bottom.saturating_sub(top));
-        let body = match rail_mode(area.width) {
-            mode @ (RailMode::Full | RailMode::Slim) => {
-                let rw = if mode == RailMode::Full {
-                    RAIL_W
-                } else {
-                    RAIL_SLIM
-                };
-                let rw = rw.min(inner.width / 3);
-                self.draw_rail(
-                    buf,
-                    Rect::new(inner.x, inner.y, rw, inner.height),
-                    mode == RailMode::Slim,
-                    cx,
-                    &mut hits,
-                );
-                Rect::new(inner.x + rw, inner.y, inner.width - rw, inner.height)
-            }
-            RailMode::Strip => {
-                if inner.height > 0 {
-                    self.draw_switcher(
-                        buf,
-                        Rect::new(inner.x, inner.y, inner.width.saturating_sub(PANE_GAP), 1),
-                        cx,
-                        &mut hits,
-                    );
-                }
-                Rect::new(
-                    inner.x,
-                    inner.y + inner.height.min(1),
-                    inner.width,
-                    inner.height.saturating_sub(1),
-                )
-            }
-        };
+        if let Some(r) = shell.remote {
+            self.draw_remote(buf, r, cx);
+        }
+        let body = shell.body;
         if self.not_repo {
             self.draw_message(
                 buf,
@@ -325,15 +233,15 @@ impl GitView {
             );
         } else {
             match self.tab {
-                Tab::Status => self.draw_status(buf, body, cx, &mut hits),
-                Tab::Log => self.draw_log(buf, body, cx, &mut hits),
-                Tab::Branches => self.draw_branches(buf, body, cx, &mut hits),
-                Tab::Stash => self.draw_stash(buf, body, cx, &mut hits),
-                Tab::Prs => self.draw_prs(buf, body, cx, &mut hits),
-                Tab::Issues => self.draw_issues(buf, body, cx, &mut hits),
-                Tab::Actions => self.draw_actions(buf, body, cx, &mut hits),
-                Tab::Releases => self.draw_releases(buf, body, cx, &mut hits),
-                Tab::Review => self.draw_review(buf, body, cx, &mut hits),
+                Tab::Status => self.draw_status(buf, body, bp, cx, &mut hits),
+                Tab::Log => self.draw_log(buf, body, bp, cx, &mut hits),
+                Tab::Branches => self.draw_branches(buf, body, bp, cx, &mut hits),
+                Tab::Stash => self.draw_stash(buf, body, bp, cx, &mut hits),
+                Tab::Prs => self.draw_prs(buf, body, bp, cx, &mut hits),
+                Tab::Issues => self.draw_issues(buf, body, bp, cx, &mut hits),
+                Tab::Actions => self.draw_actions(buf, body, bp, cx, &mut hits),
+                Tab::Releases => self.draw_releases(buf, body, bp, cx, &mut hits),
+                Tab::Review => self.draw_review(buf, body, bp, cx, &mut hits),
             }
         }
         self.draw_overlay(buf, area, cx);
@@ -419,7 +327,9 @@ impl GitView {
         let t = &cx.theme;
         let (head, tail) = (clean(head, 200), clean(tail, 200));
         let (head, tail) = (head.as_str(), tail.as_str());
-        let inner = panel(buf, body, title_line(title, t), edge(t, 0.0), t);
+        let inner = panel(title, None, "")
+            .focused(self.pane != Pane::Rail)
+            .draw(buf, body, t);
         if inner.height == 0 {
             return;
         }
@@ -440,39 +350,12 @@ impl GitView {
 
     // ---- status ----
 
-    // the list and the detail side by side; on a narrow body the detail slides in over the list while it is open
-    pub(super) fn split(&self, body: Rect, cx: &Ctx) -> (Rect, Option<Rect>) {
-        let w = body.width;
-        if w < SINGLE_PANE_W {
-            let v = val(&self.side_open, cx).clamp(0.0, 1.0);
-            let off = ((1.0 - v) * f32::from(w)).round() as u16;
-            if v < 0.02 || off >= w {
-                return (body, None);
-            }
-            return (
-                body,
-                Some(Rect::new(body.x + off, body.y, w - off, body.height)),
-            );
-        }
-        let lw = pct(w, 42).clamp(28, 72).min(w);
-        (
-            Rect::new(body.x, body.y, lw, body.height),
-            Some(Rect::new(body.x + lw, body.y, w - lw, body.height)),
-        )
-    }
-
-    // 1 for the focused pane, gliding to 0 for the others as focus moves
-    pub(super) fn pane_focus(&self, pane: Pane, cx: &Ctx) -> f32 {
-        let v = val(&self.focus, cx);
-        (1.0 - (v - pane.at()).abs()).clamp(0.0, 1.0)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn list_panel(
         &mut self,
         buf: &mut Buffer,
         rect: Rect,
-        title: Line<'static>,
+        head: Panel<'_>,
         n: usize,
         row: RowFn,
         empty: &str,
@@ -482,13 +365,7 @@ impl GitView {
         let t = cx.theme;
         // clicking between rows focuses the list without selecting anything
         hits.push((rect, Hit::List));
-        let inner = panel(
-            buf,
-            rect,
-            title,
-            edge(&t, self.pane_focus(Pane::List, cx)),
-            &t,
-        );
+        let inner = head.focused(self.pane == Pane::List).draw(buf, rect, &t);
         if inner.height == 0 || inner.width == 0 {
             return;
         }
@@ -534,9 +411,15 @@ impl GitView {
         }
     }
 
-    fn draw_status(&mut self, buf: &mut Buffer, body: Rect, cx: &Ctx, hits: &mut Vec<(Rect, Hit)>) {
-        let t = cx.theme;
-        let (left, right) = self.split(body, cx);
+    fn draw_status(
+        &mut self,
+        buf: &mut Buffer,
+        body: Rect,
+        bp: Breakpoint,
+        cx: &Ctx,
+        hits: &mut Vec<(Rect, Hit)>,
+    ) {
+        let (list, commit, diff) = layout::status(body, bp, self.pane);
         let empty = if self.loading_status {
             format!("{} reading status", spinner(cx))
         } else if let Some(e) = &self.status_err {
@@ -544,70 +427,56 @@ impl GitView {
         } else {
             "working tree clean".to_owned()
         };
-        if left.width > 0 {
-            // the commit box sits under the list when the pane is tall enough for both
-            let box_h = if left.height >= COMMIT_MIN_H {
-                COMMIT_H
-            } else {
-                0
-            };
-            let list = Rect::new(left.x, left.y, left.width, left.height - box_h);
-            let dirty = self.status.as_ref().map_or(0, Status::dirty);
-            let title = if dirty > 0 {
-                format!("Changes  {dirty}")
-            } else {
-                "Changes".to_owned()
-            };
-            let n = self.rows.len();
-            self.list_panel(
-                buf,
-                list,
-                title_line(&title, &t),
-                n,
-                GitView::status_row,
-                &empty,
-                cx,
-                hits,
-            );
-            if box_h > 0 {
-                self.draw_commit_box(buf, Rect::new(left.x, list.bottom(), left.width, box_h), cx);
-            }
+        let dirty = self.status.as_ref().map_or(0, Status::dirty);
+        let n = self.rows.len();
+        self.list_panel(
+            buf,
+            list,
+            panel("Changes", Some(dirty), ""),
+            n,
+            GitView::status_row,
+            &empty,
+            cx,
+            hits,
+        );
+        if let Some(r) = commit {
+            self.draw_commit_box(buf, r, cx);
         }
-        let Some(r) = over(buf, left, right) else {
-            return;
-        };
         let key = self.diff_key.clone();
-        let avail = usize::from(r.width.saturating_sub(PANE_GAP));
-        let (title, meta, stage) = match &key {
+        let meta = match &key {
             Some(k) => {
-                let st = if k.untracked {
+                let state = if k.untracked {
                     "untracked"
                 } else if k.staged {
                     "staged"
                 } else {
                     "unstaged"
                 };
-                let counts = self
-                    .diff_file
-                    .as_ref()
-                    .map(|f| format!("  +{} −{}", f.added, f.removed))
-                    .unwrap_or_default();
-                let rest = format!("  {st}{counts}");
-                let path = clean(&k.path, 400);
+                let mut rest = state.to_owned();
+                if let Some(f) = &self.diff_file {
+                    rest.push_str(&format!("  +{} −{}", f.added, f.removed));
+                }
                 let hunks = self.diff.starts.len();
-                let meta = (hunks > 0)
-                    .then(|| format!("hunk {}/{hunks}", (self.diff.cur + 1).min(hunks)))
-                    .filter(|m| str_width(&path) + str_width(&rest) + str_width(m) + 2 < avail);
-                let room = avail
-                    .saturating_sub(
-                        str_width(&rest) + meta.as_ref().map_or(0, |m| str_width(m) + 2),
-                    )
-                    .max(10);
-                (format!("{}{rest}", mid_trunc(&path, room)), meta, true)
+                let with_hunk = if hunks > 0 {
+                    format!("{rest}  hunk {}/{hunks}", (self.diff.cur + 1).min(hunks))
+                } else {
+                    rest.clone()
+                };
+                // the border shows its meta only when it fits beside the title: the path takes what the
+                // state leaves, the hunk position goes first and the state next when the path would be cut short
+                let path = clean(&k.path, 400);
+                let budget = usize::from(diff.width).saturating_sub(DIFF_META_CHROME);
+                [with_hunk, rest]
+                    .into_iter()
+                    .find_map(|r| {
+                        let room = budget.checked_sub(str_width(&r) + 2)?;
+                        (room >= MIN_PATH).then(|| format!("{}  {r}", mid_trunc(&path, room)))
+                    })
+                    .unwrap_or_else(|| mid_trunc(&path, budget))
             }
-            None => ("Diff".to_owned(), None, false),
+            None => String::new(),
         };
-        let note = if !stage {
+        let note = if key.is_none() {
             "select a file to see its changes".to_owned()
         } else if self.diff_loading {
             format!("{} loading diff", spinner(cx))
@@ -618,12 +487,11 @@ impl GitView {
                 .unwrap_or_else(|| "no changes".to_owned())
         };
         let mut pg = std::mem::take(&mut self.diff);
-        let focus = self.pane_focus(Pane::Detail, cx);
+        let focus = self.pane == Pane::Detail;
         let inner = draw_pager(
             buf,
-            r,
-            &title,
-            meta.as_deref(),
+            diff,
+            panel("Diff", None, &meta),
             &mut pg,
             &note,
             self.lines,
@@ -635,30 +503,12 @@ impl GitView {
         if self.pane == Pane::Detail {
             self.view_h = usize::from(inner.height);
         }
-        hits.push((r, Hit::Detail));
+        hits.push((diff, Hit::Detail));
     }
 
     // the commit box: the draft message and the keys that commit or amend; the message is written in the form
     fn draw_commit_box(&self, buf: &mut Buffer, r: Rect, cx: &Ctx) {
         let t = &cx.theme;
-        let g = glyphs(t);
-        let x = r.x + 1;
-        let right = r.right().saturating_sub(PANE_GAP);
-        if right <= x + 4 || r.height < COMMIT_H {
-            return;
-        }
-        let w = usize::from(right - x);
-        for cx0 in x..right {
-            put(buf, cx0, r.y, g.rule, right, t.faint);
-        }
-        put(
-            buf,
-            x,
-            r.y + 1,
-            "COMMIT",
-            right,
-            t.dim.add_modifier(Modifier::BOLD),
-        );
         let staged = self.status.as_ref().map_or(0, |s| s.staged.len());
         let mut meta = if staged > 0 {
             format!("{staged} staged")
@@ -668,15 +518,12 @@ impl GitView {
         if self.draft.amend {
             meta.push_str(" · amend");
         }
-        if str_width(&meta) + 8 < w {
-            put_right(
-                buf,
-                Rect::new(x, r.y + 1, right - x, 1),
-                r.y + 1,
-                &meta,
-                t.dim,
-            );
+        let inner = panel("Commit", None, &meta).draw(buf, r, t);
+        if inner.width < 4 || inner.height < 3 {
+            return;
         }
+        let (x, right, y) = (inner.x, inner.right(), inner.y);
+        let w = usize::from(inner.width);
         let subject = self
             .draft
             .msg
@@ -685,7 +532,7 @@ impl GitView {
             .map(clean_line);
         match subject {
             Some(s) => {
-                put(buf, x, r.y + 2, &fit(t, &s, w), right, t.text);
+                put(buf, x, y, &fit(t, &s, w), right, t.text);
                 let more = self
                     .draft
                     .msg
@@ -697,7 +544,7 @@ impl GitView {
                     put(
                         buf,
                         x,
-                        r.y + 3,
+                        y + 1,
                         &fit(t, &format!("and {more} more lines"), w),
                         right,
                         t.faint,
@@ -705,20 +552,13 @@ impl GitView {
                 }
             }
             None => {
-                put(
-                    buf,
-                    x,
-                    r.y + 2,
-                    &fit(t, "no message yet", w),
-                    right,
-                    t.faint,
-                );
+                put(buf, x, y, &fit(t, "no message yet", w), right, t.faint);
             }
         }
-        let kx = put(buf, x, r.y + 4, "c", right, t.key);
-        let kx = put(buf, kx, r.y + 4, " commit   ", right, t.dim);
-        let kx = put(buf, kx, r.y + 4, "C", right, t.key);
-        put(buf, kx, r.y + 4, " amend", right, t.dim);
+        let kx = put(buf, x, y + 2, "c", right, t.key);
+        let kx = put(buf, kx, y + 2, " commit   ", right, t.dim);
+        let kx = put(buf, kx, y + 2, "C", right, t.key);
+        put(buf, kx, y + 2, " amend", right, t.dim);
     }
 
     // per-file added and removed lines, from the status's numstat
@@ -796,42 +636,43 @@ impl GitView {
 
     // ---- log ----
 
-    fn draw_log(&mut self, buf: &mut Buffer, body: Rect, cx: &Ctx, hits: &mut Vec<(Rect, Hit)>) {
-        let t = cx.theme;
-        let (left, right) = self.split(body, cx);
+    fn draw_log(
+        &mut self,
+        buf: &mut Buffer,
+        body: Rect,
+        bp: Breakpoint,
+        cx: &Ctx,
+        hits: &mut Vec<(Rect, Hit)>,
+    ) {
+        let (left, right) = layout::pair(body, bp, self.pane);
         let empty = if self.log.loading {
             format!("{} loading history", spinner(cx))
         } else {
             "no commits yet".to_owned()
         };
-        if left.width > 0 {
-            let n = self.log.rows.len();
-            self.list_panel(
-                buf,
-                left,
-                title_line("Log", &t),
-                n,
-                GitView::log_row,
-                &empty,
-                cx,
-                hits,
-            );
-        }
-        let right = over(buf, left, right);
+        let n = self.log.rows.len();
+        let commits = self.log.commits;
+        self.list_panel(
+            buf,
+            left,
+            panel("Log", Some(commits), ""),
+            n,
+            GitView::log_row,
+            &empty,
+            cx,
+            hits,
+        );
         self.draw_side(buf, right, "select a commit to see it", cx, hits);
     }
 
     fn draw_side(
         &mut self,
         buf: &mut Buffer,
-        right: Option<Rect>,
+        r: Rect,
         none: &str,
         cx: &Ctx,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
-        let Some(r) = right else {
-            return;
-        };
         let note = if self.side_loading {
             format!("{} loading", spinner(cx))
         } else if self.side_key.is_none() {
@@ -842,11 +683,21 @@ impl GitView {
         let title = if self.side_title.is_empty() {
             "Details".to_owned()
         } else {
-            mid_trunc(&self.side_title, usize::from(r.width).saturating_sub(6))
+            mid_trunc(&self.side_title, usize::from(r.width).saturating_sub(8))
         };
         let mut pg = std::mem::take(&mut self.side);
-        let focus = self.pane_focus(Pane::Detail, cx);
-        let inner = draw_pager(buf, r, &title, None, &mut pg, &note, None, false, focus, cx);
+        let focus = self.pane == Pane::Detail;
+        let inner = draw_pager(
+            buf,
+            r,
+            panel(&title, None, ""),
+            &mut pg,
+            &note,
+            None,
+            false,
+            focus,
+            cx,
+        );
         self.side = pg;
         if self.pane == Pane::Detail {
             self.view_h = usize::from(inner.height);
@@ -896,37 +747,34 @@ impl GitView {
         &mut self,
         buf: &mut Buffer,
         body: Rect,
+        bp: Breakpoint,
         cx: &Ctx,
         hits: &mut Vec<(Rect, Hit)>,
     ) {
-        let t = cx.theme;
-        let title = if self.br_filter.is_empty() {
-            "Branches".to_owned()
+        let meta = if self.br_filter.is_empty() {
+            String::new()
         } else {
-            format!("Branches  /{}", clean(&self.br_filter, 30))
+            format!("/{}", clean(&self.br_filter, 30))
         };
         let empty = if self.br_loaded {
             "no branches match"
         } else {
             "loading branches"
         };
-        let (left, right) = self.split(body, cx);
-        if left.width > 0 {
-            let n = self.br_rows.len();
-            self.list_panel(
-                buf,
-                left,
-                title_line(&title, &t),
-                n,
-                GitView::branch_row,
-                empty,
-                cx,
-                hits,
-            );
-        }
-        if let Some(r) = over(buf, left, right) {
-            self.draw_branch_detail(buf, r, cx, hits);
-        }
+        let (left, right) = layout::pair(body, bp, self.pane);
+        let rows = self.br_rows.len();
+        let count = self.br_rows.iter().flatten().count();
+        self.list_panel(
+            buf,
+            left,
+            panel("Branches", Some(count), &meta),
+            rows,
+            GitView::branch_row,
+            empty,
+            cx,
+            hits,
+        );
+        self.draw_branch_detail(buf, right, cx, hits);
     }
 
     fn branch_row(&self, i: usize, w: usize, cx: &Ctx) -> Line<'static> {
@@ -988,10 +836,10 @@ impl GitView {
         hits: &mut Vec<(Rect, Hit)>,
     ) {
         let t = cx.theme;
-        let focus = self.pane_focus(Pane::Detail, cx);
+        let focus = self.pane == Pane::Detail;
         hits.push((r, Hit::Detail));
         let Some(b) = self.sel_branch().cloned() else {
-            let inner = panel(buf, r, title_line("Branch", &t), edge(&t, focus), &t);
+            let inner = panel("Branch", None, "").focused(focus).draw(buf, r, &t);
             if inner.height > 0 {
                 let msg = if self.br_loaded {
                     "select a branch"
@@ -1003,17 +851,17 @@ impl GitView {
             return;
         };
         let meta = if b.current {
-            Some(Line::from(Span::styled("current", t.accent)))
+            "current"
         } else if b.remote {
-            Some(Line::from(Span::styled("remote", t.dim)))
+            "remote"
         } else {
-            None
+            ""
         };
         let title = mid_trunc(
             &clean(&b.name, 200),
-            usize::from(r.width).saturating_sub(14),
+            usize::from(r.width).saturating_sub(16),
         );
-        let inner = panel_meta(buf, r, title_line(&title, &t), meta, edge(&t, focus), &t);
+        let inner = panel(&title, None, meta).focused(focus).draw(buf, r, &t);
         if inner.height == 0 || inner.width == 0 {
             return;
         }
@@ -1133,28 +981,31 @@ impl GitView {
 
     // ---- stash ----
 
-    fn draw_stash(&mut self, buf: &mut Buffer, body: Rect, cx: &Ctx, hits: &mut Vec<(Rect, Hit)>) {
-        let t = cx.theme;
-        let (left, right) = self.split(body, cx);
+    fn draw_stash(
+        &mut self,
+        buf: &mut Buffer,
+        body: Rect,
+        bp: Breakpoint,
+        cx: &Ctx,
+        hits: &mut Vec<(Rect, Hit)>,
+    ) {
+        let (left, right) = layout::pair(body, bp, self.pane);
         let empty = if self.st_loaded {
             "no stashes: n stashes your changes"
         } else {
             "loading stashes"
         };
-        if left.width > 0 {
-            let n = self.stashes.len();
-            self.list_panel(
-                buf,
-                left,
-                title_line("Stash", &t),
-                n,
-                GitView::stash_row,
-                empty,
-                cx,
-                hits,
-            );
-        }
-        let right = over(buf, left, right);
+        let n = self.stashes.len();
+        self.list_panel(
+            buf,
+            left,
+            panel("Stash", Some(n), ""),
+            n,
+            GitView::stash_row,
+            empty,
+            cx,
+            hits,
+        );
         self.draw_side(buf, right, "select a stash to see its changes", cx, hits);
     }
 
@@ -1171,7 +1022,14 @@ impl GitView {
 
     // ---- pull requests ----
 
-    fn draw_prs(&mut self, buf: &mut Buffer, body: Rect, cx: &Ctx, hits: &mut Vec<(Rect, Hit)>) {
+    fn draw_prs(
+        &mut self,
+        buf: &mut Buffer,
+        body: Rect,
+        bp: Breakpoint,
+        cx: &Ctx,
+        hits: &mut Vec<(Rect, Hit)>,
+    ) {
         let t = cx.theme;
         if let ForgeState::Off(why) = &self.forge {
             let why = why.clone();
@@ -1185,45 +1043,32 @@ impl GitView {
             );
             return;
         }
-        let (left, right) = self.split(body, cx);
+        let (left, r) = layout::pair(body, bp, self.pane);
         let empty = if self.prs.loading || self.prs.loaded.is_none() {
             format!("{} loading pull requests", spinner(cx))
         } else {
             "no pull requests match".to_owned()
         };
-        if left.width > 0 {
-            let title = format!("Pull requests  {}", FILTERS[self.prs.filter].label());
-            let n = self.prs.list.len();
-            self.list_panel(
-                buf,
-                left,
-                title_line(&title, &t),
-                n,
-                GitView::pr_row,
-                &empty,
-                cx,
-                hits,
-            );
-        }
-        let Some(r) = over(buf, left, right) else {
-            return;
-        };
+        let n = self.prs.list.len();
+        let filter = FILTERS[self.prs.filter].label();
+        self.list_panel(
+            buf,
+            left,
+            panel("Pull requests", Some(n), &filter),
+            n,
+            GitView::pr_row,
+            &empty,
+            cx,
+            hits,
+        );
         if self.prs.patch {
-            self.draw_side(buf, Some(r), "no patch", cx, hits);
+            self.draw_side(buf, r, "no patch", cx, hits);
             return;
         }
         let (title, lines) = self.pr_lines(usize::from(r.width.saturating_sub(4)), cx);
-        let focus = self.pane_focus(Pane::Detail, cx);
-        let inner = panel(
-            buf,
-            r,
-            title_line(
-                &mid_trunc(&title, usize::from(r.width).saturating_sub(4)),
-                &t,
-            ),
-            edge(&t, focus),
-            &t,
-        );
+        let focus = self.pane == Pane::Detail;
+        let title = mid_trunc(&title, usize::from(r.width).saturating_sub(8));
+        let inner = panel(&title, None, "").focused(focus).draw(buf, r, &t);
         if inner.height > 0 {
             let h = usize::from(inner.height);
             if self.pane == Pane::Detail {
@@ -1538,18 +1383,15 @@ pub(super) fn centered(area: Rect, w: u16, h: u16) -> Rect {
 fn draw_pager(
     buf: &mut Buffer,
     rect: Rect,
-    title: &str,
-    meta: Option<&str>,
+    head: Panel<'_>,
     pg: &mut Pager,
     empty: &str,
     lines: Option<LineSel>,
     marker: bool,
-    focus: f32,
+    focus: bool,
     cx: &Ctx,
 ) -> Rect {
-    let t = &cx.theme;
-    let meta = meta.map(|m| Line::from(Span::styled(m.to_owned(), t.dim)));
-    let inner = panel_meta(buf, rect, title_line(title, t), meta, edge(t, focus), t);
+    let inner = head.focused(focus).draw(buf, rect, &cx.theme);
     pager_body(buf, rect, inner, pg, empty, lines, marker, cx);
     inner
 }

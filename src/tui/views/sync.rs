@@ -2,6 +2,7 @@ use super::{
     View,
     boot::{LoadCard, StepState},
     common::{ask_folder, rel_time, session_status, short_path, status_of},
+    overview::{Spans, put_spans},
     telemetry::{self, BarHit, LogOut, LogView, Lvl, METRICS, Metrics, Row, Telemetry},
 };
 use crate::{
@@ -21,8 +22,8 @@ use crate::{
         dash::SessionRow,
         dither,
         ds::{
-            self, Col, Enter, INSET, ITEM_GAP, KvRow, MARGIN, Page as Scroll, ROW_GAP, TableView,
-            Txt, glyphs, put, section, str_width, table,
+            self, Breakpoint, Col, Enter, KvRow, Panel, ROW_GAP, TableView, Txt, empty, glyphs,
+            put, str_width, table,
         },
         feed::{self, Entry, FEED_MAX, FeedSlot},
         on_key, on_mouse,
@@ -48,15 +49,14 @@ const SESSION_STALE_MS: u64 = 60_000;
 const BAR_ID: u8 = 60;
 const LEDGER_LIST: u8 = 70;
 const LEDGER_AREA: u8 = 71;
-const PAGE_ID: u8 = 74;
 const PEER_ID: u8 = 100;
 const PEERS_MAX: usize = 100;
-// the parts of the ledger page that enter one after another: sentence, metrics, peers, ledger
-const PARTS: usize = 4;
+// the boxes of the live page that enter one after another: session, actions, peers, transfers, ledger
+const PARTS: usize = 5;
 // the least width one metric of the strip takes before the strip wraps
 const METRIC_W: u16 = 15;
-// columns from the peers label to the first peer
-const PEERS_LABEL_W: u16 = 9;
+// the width of the label column of the key and value rows
+const LABEL_W: usize = 11;
 // the `o open it   s stop it` keys after the background session line, and the least of its sentence kept beside them
 const BG_KEYS_W: usize = 24;
 const BG_TEXT_MIN: usize = 12;
@@ -154,9 +154,130 @@ fn bar_of(id: u8) -> Option<BarHit> {
 // metrics on one row of the strip at this width; the strip wraps into as few even rows as fit
 fn metric_cols(width: u16) -> usize {
     let n = METRICS.len();
-    let room = usize::from(width.saturating_sub(INSET)).max(1);
+    let room = usize::from(width).max(1);
     let rows = (n * usize::from(METRIC_W)).div_ceil(room).max(1);
     n.div_ceil(rows)
+}
+
+// the rows the metric strip takes at this width: three per metric row with a gap between them
+fn metrics_height(width: u16) -> u16 {
+    let rows = METRICS.len().div_ceil(metric_cols(width)) as u16;
+    rows * 3 + (rows - 1) * ROW_GAP
+}
+
+// the boxes of the page with no session
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Idle {
+    Session,
+    Start,
+    Hosts,
+    CloudSessions,
+    Peers,
+    Transfers,
+}
+
+// the boxes of the page with a session
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Live {
+    Session,
+    Actions,
+    Peers,
+    Transfers,
+    Ledger,
+}
+
+// a row of boxes side by side: each box's share of the width, the row's least height and its share of the spare
+struct Band<P> {
+    panes: Vec<(P, u16)>,
+    min: u16,
+    grow: u16,
+}
+
+fn band<P: Copy>(panes: &[(P, u16)], min: u16, grow: u16) -> Band<P> {
+    Band {
+        panes: panes.to_vec(),
+        min,
+        grow,
+    }
+}
+
+// the boxes that tile `area` exactly, band by band
+fn tile<P: Copy>(area: Rect, bands: &[Band<P>]) -> Vec<(P, Rect)> {
+    let heights: Vec<(u16, u16)> = bands.iter().map(|b| (b.min, b.grow)).collect();
+    bands
+        .iter()
+        .zip(ds::panel::rows(area, &heights))
+        .flat_map(|(b, row)| {
+            let widths: Vec<(u16, u16)> = b.panes.iter().map(|(_, w)| (0, *w)).collect();
+            b.panes
+                .iter()
+                .map(|(p, _)| *p)
+                .zip(ds::panel::cols(row, &widths))
+        })
+        .collect()
+}
+
+// the idle page: the session beside the ways to start, the hosts and cloud sessions found, then peers and transfers.
+// `lines` and `keys` are what the session and start boxes list; `found` is how many rows the tables above need
+fn idle_bands(
+    bp: Breakpoint,
+    height: u16,
+    lines: u16,
+    keys: u16,
+    hosts: usize,
+    sessions: usize,
+) -> Vec<Band<Idle>> {
+    let found = (3 + hosts.max(sessions).min(5)) as u16;
+    let found_panes: Vec<(Idle, u16)> = [
+        (Idle::Hosts, hosts > 0),
+        (Idle::CloudSessions, sessions > 0),
+    ]
+    .into_iter()
+    .filter_map(|(p, on)| on.then_some((p, 1)))
+    .collect();
+    if bp == Breakpoint::Compact {
+        let mut v = vec![
+            band(&[(Idle::Session, 1)], 2 + lines, 0),
+            band(&[(Idle::Start, 1)], 2 + keys, 0),
+        ];
+        v.extend(found_panes.iter().map(|p| band(&[*p], found, 0)));
+        v.push(band(&[(Idle::Peers, 1)], 4, 1));
+        v.push(band(&[(Idle::Transfers, 1)], 4, 1));
+        return v;
+    }
+    let top = (2 + lines).max(2 + keys).max(height.div_ceil(3));
+    let mut v = vec![band(&[(Idle::Session, 3), (Idle::Start, 2)], top, 0)];
+    if !found_panes.is_empty() {
+        v.push(band(&found_panes, found, 0));
+    }
+    v.push(band(&[(Idle::Peers, 1), (Idle::Transfers, 2)], 4, 1));
+    v
+}
+
+// the live page: the session beside its actions, peers beside transfers, then the ledger taking the most height
+fn live_bands(bp: Breakpoint, actions: u16, transfers: (u16, u16)) -> Vec<Band<Live>> {
+    if bp == Breakpoint::Compact {
+        return vec![
+            band(&[(Live::Session, 1)], 5, 0),
+            band(&[(Live::Actions, 1)], 2 + actions, 0),
+            band(&[(Live::Peers, 1)], 4, 1),
+            band(&[(Live::Transfers, 1)], 4, 1),
+            band(&[(Live::Ledger, 1)], 8, 3),
+        ];
+    }
+    vec![
+        band(
+            &[(Live::Session, 3), (Live::Actions, 2)],
+            (2 + actions).max(8),
+            0,
+        ),
+        band(
+            &[(Live::Peers, 1), (Live::Transfers, 2)],
+            transfers.0,
+            transfers.1,
+        ),
+        band(&[(Live::Ledger, 1)], 8, 2),
+    ]
 }
 
 // how the session's traffic travels, when that is known
@@ -183,13 +304,6 @@ struct PeerItem {
     details: Vec<String>,
 }
 
-impl PeerItem {
-    fn width(&self) -> u16 {
-        (2 + str_width(&self.name) + self.details.iter().map(|d| 2 + str_width(d)).sum::<usize>())
-            as u16
-    }
-}
-
 pub struct SyncView {
     pub vs: ViewState,
     shown: Buffer,
@@ -200,7 +314,6 @@ pub struct SyncView {
     load_since: Option<Instant>,
     pub tel: Telemetry,
     log: LogView,
-    idle: Scroll,
     // the whole activity feed of this process, newest first, for the ledger
     feed: Vec<Entry>,
     feed_ver: Option<u64>,
@@ -210,7 +323,7 @@ pub struct SyncView {
     rows_ver: u64,
     details: bool,
     enter: Enter,
-    // the peers in the strip as last drawn, by position, for clicks
+    // the peers in the peers box as last drawn, by position, for clicks
     strip: Vec<String>,
     // when this process first saw the session it shows now; None while there is none
     since: Option<Instant>,
@@ -228,7 +341,6 @@ impl SyncView {
             load_since: None,
             tel: Telemetry::default(),
             log: LogView::new(now),
-            idle: Scroll::new(now),
             feed: Vec::new(),
             feed_ver: None,
             rows: Vec::new(),
@@ -250,20 +362,9 @@ impl SyncView {
         ui.snap.or(ui.sess.attached())
     }
 
-    // where the session body goes inside the view's area
+    // where the session body goes inside the view's area: the boxes tile all of it
     pub fn session_rect(area: Rect) -> Rect {
-        Self::frame(area)
-    }
-
-    // the page inside its side margins
-    fn frame(area: Rect) -> Rect {
-        let m = MARGIN.min(area.width / 8);
-        Rect::new(
-            area.x + m,
-            area.y,
-            area.width.saturating_sub(2 * m),
-            area.height,
-        )
+        area
     }
 
     // copies the feed: all of it for the ledger when it changed, and the window the setup scenes' panel shows
@@ -277,7 +378,7 @@ impl SyncView {
             self.feed_ver = Some(ver);
         }
         let vs = &mut self.vs;
-        let rows = view::body_feed_rows(snap, vs, Self::frame(area));
+        let rows = view::body_feed_rows(snap, Self::session_rect(area));
         if vs.feed.needs(rows, ver) {
             let win = slot.window(vs.feed.view, rows);
             vs.feed.set_rows(win, slot.len(), rows, ver);
@@ -782,7 +883,7 @@ impl SyncView {
         }
     }
 
-    fn draw_idle(&mut self, f: &mut Frame, area: Rect, ui: &Ui) -> HitMap {
+    fn draw_idle(&self, f: &mut Frame, area: Rect, ui: &Ui) -> HitMap {
         let t = ui.theme;
         let mut map = HitMap::default();
         if let Some(st) = ui.sess.starting_in(ui.scope) {
@@ -796,13 +897,6 @@ impl SyncView {
             c.draw(f, area, &t, ui.now);
             return map;
         }
-        let m = MARGIN.min(area.width / 8);
-        let page = Rect::new(
-            area.x + m,
-            area.y,
-            area.width.saturating_sub(2 * m),
-            area.height,
-        );
         let g = glyphs(&t);
         let rows = self
             .sessions
@@ -815,257 +909,251 @@ impl SyncView {
         let bg = ui.sess.background(ui.scope);
         let ended = ui.sess.ended_in(ui.scope).and_then(|e| e.error.clone());
         let keys = self.start_keys(ui);
-        let head_h: u16 = 3 + u16::from(bg.is_some()) + u16::from(ended.is_some());
-        let start_h = 2 + keys.len() as u16;
-        let hosts_h = if hosts.is_empty() {
-            0
-        } else {
-            3 + hosts.len() as u16
-        };
-        let sess_h = if rows.is_empty() {
-            0
-        } else {
-            3 + rows.len() as u16
-        };
-        let gap = |h: u16| if h > 0 { ROW_GAP + h } else { 0 };
-        let total = head_h + start_h + gap(hosts_h) + gap(sess_h);
-        self.idle.measure(page.height, total, ui.now);
-        let w = Scroll::inner_width(page, total);
-        let mut canvas = Buffer::empty(Rect::new(page.x, 0, w.max(1), total.max(1)));
-        let right = page.x + w;
-        let x = put(&mut canvas, page.x, 0, g.on, right, hosted.tone().style(&t));
-        put(
-            &mut canvas,
-            x + 1,
-            0,
-            &ds::fit(
-                &t,
-                &hosted.title(),
-                usize::from(right.saturating_sub(x + 1)),
-            ),
-            right,
-            t.bold,
+        let size = f.area();
+        let bp = Breakpoint::of(size.width, size.height);
+        let lines = 5 + u16::from(bg.is_some()) + u16::from(ended.is_some());
+        let bands = idle_bands(
+            bp,
+            area.height,
+            lines,
+            keys.len() as u16,
+            hosts.len(),
+            rows.len(),
         );
-        put(
-            &mut canvas,
-            page.x + 2,
-            1,
-            &ds::fit(
-                &t,
-                &Self::hosted_detail(&hosted, ui),
-                usize::from(w.saturating_sub(2)),
-            ),
-            right,
-            t.dim,
-        );
-        let mut y = 2;
-        if let Some(o) = bg {
-            let st = o.state();
-            let x = put(&mut canvas, page.x, y, g.on, right, st.tone().style(&t));
-            let text = format!(
-                "{} syncs in the background: {}",
-                clean(&o.label(), 40),
-                st.detail(ui.wall_ms)
-            );
-            let room = usize::from(right.saturating_sub(x + 1));
-            // the keys go when the sentence would be cut for them
-            let with_keys = room >= BG_KEYS_W + BG_TEXT_MIN || str_width(&text) + BG_KEYS_W <= room;
-            let text_room = if with_keys { room - BG_KEYS_W } else { room };
-            let x = put(
-                &mut canvas,
-                x + 1,
-                y,
-                &ds::fit(&t, &text, text_room),
-                right,
-                t.text,
-            );
-            if with_keys {
-                let x = put(&mut canvas, x + 3, y, "o", right, t.key);
-                let x = put(&mut canvas, x + 1, y, "open it", right, t.dim);
-                let x = put(&mut canvas, x + 3, y, "s", right, t.key);
-                put(&mut canvas, x + 1, y, "stop it", right, t.dim);
-            }
-            y += 1;
-        }
-        if let Some(e) = &ended {
-            let x = put(&mut canvas, page.x, y, g.off, right, t.err);
-            put(
-                &mut canvas,
-                x + 1,
-                y,
-                &ds::fit(
-                    &t,
-                    &format!("the last session ended: {}", clean(e, 120)),
-                    usize::from(right.saturating_sub(x + 1)),
-                ),
-                right,
-                t.err,
-            );
-        }
-        let sr = Rect::new(page.x, head_h, w, start_h);
-        let body = section(
-            &mut canvas,
-            sr,
-            "Start a session",
-            "lan · relay · cloud",
-            &t,
-        );
-        for (i, (k, v, why)) in keys.iter().enumerate() {
-            let y = body.y + i as u16;
-            let on = why.is_none();
-            let label_room = usize::from(body.width.saturating_sub(3)).saturating_sub(str_width(k));
-            let end = ds::button(
-                &mut canvas,
-                body.x + 1,
-                y,
-                k,
-                &ds::fit(&t, v, label_room),
-                i == 0 && on,
-                body.right(),
-                &t,
-            );
-            if !on {
-                for cx in body.x..end.min(body.right()) {
-                    canvas[(cx, y)].set_style(t.faint);
+        let none = if t.ascii { "-" } else { "—" };
+        let buf = f.buffer_mut();
+        for (pane, r) in tile(area, &bands) {
+            match pane {
+                Idle::Session => {
+                    let inner = Panel::new("Session")
+                        .meta("lan · relay · cloud")
+                        .draw(buf, r, &t);
+                    let mut out: Vec<Spans> = vec![
+                        vec![
+                            (format!("{} ", g.on), hosted.tone().style(&t)),
+                            (hosted.title(), t.bold),
+                        ],
+                        vec![(Self::hosted_detail(&hosted, ui), t.dim)],
+                    ];
+                    if let Some(o) = &bg {
+                        let st = o.state();
+                        let text = format!(
+                            "{} syncs in the background: {}",
+                            clean(&o.label(), 40),
+                            st.detail(ui.wall_ms)
+                        );
+                        let room = usize::from(inner.width).saturating_sub(2);
+                        // the keys go when the sentence would be cut for them
+                        let with_keys =
+                            room >= BG_KEYS_W + BG_TEXT_MIN || str_width(&text) + BG_KEYS_W <= room;
+                        let text_room = if with_keys { room - BG_KEYS_W } else { room };
+                        let mut line: Spans = vec![
+                            (format!("{} ", g.on), st.tone().style(&t)),
+                            (ds::fit(&t, &text, text_room), t.text),
+                        ];
+                        if with_keys {
+                            line.extend([
+                                ("   o".into(), t.key),
+                                (" open it".into(), t.dim),
+                                ("   s".into(), t.key),
+                                (" stop it".into(), t.dim),
+                            ]);
+                        }
+                        out.push(line);
+                    }
+                    if let Some(e) = &ended {
+                        out.push(vec![
+                            (format!("{} ", g.off), t.err),
+                            (format!("the last session ended: {}", clean(e, 120)), t.err),
+                        ]);
+                    }
+                    out.push(Vec::new());
+                    let mode = ui
+                        .sess
+                        .presence
+                        .cloud
+                        .as_ref()
+                        .map(|c| c.mode.clone())
+                        .or_else(|| ui.scope.project.as_ref().and_then(|p| p.mode.clone()));
+                    for (label, value) in
+                        [("mode", mode.as_deref().unwrap_or(none)), ("mount", none)]
+                    {
+                        out.push(vec![
+                            (format!("{label:<w$} ", w = LABEL_W), t.dim),
+                            (value.to_owned(), t.text),
+                        ]);
+                    }
+                    for (k, line) in out.iter().enumerate().take(usize::from(inner.height)) {
+                        put_spans(buf, inner.x, inner.y + k as u16, inner.right(), line);
+                    }
+                }
+                Idle::Start => {
+                    let body = Panel::new("Start a session").focused(true).draw(buf, r, &t);
+                    for (i, (k, v, why)) in keys.iter().enumerate().take(usize::from(body.height)) {
+                        let y = body.y + i as u16;
+                        let on = why.is_none();
+                        let label_room =
+                            usize::from(body.width.saturating_sub(3)).saturating_sub(str_width(k));
+                        let end = ds::button(
+                            buf,
+                            body.x + 1,
+                            y,
+                            k,
+                            &ds::fit(&t, v, label_room),
+                            i == 0 && on,
+                            body.right(),
+                            &t,
+                        );
+                        if !on {
+                            for cx in body.x..end.min(body.right()) {
+                                buf[(cx, y)].set_style(t.faint);
+                            }
+                        }
+                        // the note shows whole or not at all
+                        if let Some(why) = why
+                            && end + 2 + str_width(why) as u16 <= body.right()
+                        {
+                            put(buf, end + 2, y, why, body.right(), t.faint);
+                        }
+                    }
+                }
+                Idle::Hosts => {
+                    let body = Panel::new("Hosts")
+                        .count(hosts.len())
+                        .meta("found")
+                        .draw(buf, r, &t);
+                    Self::hosts_table(buf, body, &hosts, ui, &t);
+                }
+                Idle::CloudSessions => {
+                    let body = Panel::new("Cloud sessions")
+                        .count(rows.len())
+                        .meta("live")
+                        .draw(buf, r, &t);
+                    Self::sessions_table(buf, body, rows, &t);
+                }
+                Idle::Peers => {
+                    let body = Panel::new("Peers").count(0).draw(buf, r, &t);
+                    empty(
+                        buf,
+                        body,
+                        "no peers yet",
+                        "they show once a session starts",
+                        &t,
+                    );
+                }
+                Idle::Transfers => {
+                    let body = Panel::new("Transfers")
+                        .meta("this session")
+                        .draw(buf, r, &t);
+                    empty(buf, body, "nothing transferred yet", "", &t);
                 }
             }
-            // the note shows whole or not at all
-            if let Some(why) = why
-                && end + 2 + str_width(why) as u16 <= body.right()
-            {
-                put(&mut canvas, end + 2, y, why, body.right(), t.faint);
-            }
+            map.part(r);
         }
-        let mut parts = vec![Rect::new(page.x, 0, w, head_h), sr];
-        let mut y = head_h + start_h;
-        if hosts_h > 0 {
-            let r = Rect::new(page.x, y + ROW_GAP, w, hosts_h);
-            y = r.bottom();
-            parts.push(r);
-            let body = section(
-                &mut canvas,
-                r,
-                "Hosts",
-                &format!("{} found", hosts.len()),
-                &t,
-            );
-            let cols = [
-                Col::flex("MACHINE", 14),
-                Col::fixed("VIA", 8, 1),
-                Col::fixed("SINCE", 14, 2),
-            ];
-            let now = ui.wall_ms / 1000;
-            let body_rows: Vec<Vec<Txt>> = hosts
-                .iter()
-                .map(|h| match h {
-                    Hosted::Cloud { guests } => vec![
-                        Txt::new("proj cloud".to_owned(), t.text),
-                        Txt::new("cloud".to_owned(), t.info),
-                        Txt::new(format!("{guests} guests"), t.dim),
-                    ],
-                    Hosted::Machine {
-                        name,
-                        link,
-                        since,
-                        mine,
-                    } => vec![
-                        Txt::new(
-                            if *mine {
-                                format!("{} (this machine)", clean(name, 40))
-                            } else {
-                                clean(name, 40)
-                            },
-                            t.text,
-                        ),
-                        Txt::new(
-                            link.word().to_owned(),
-                            if *link == Link::Lan { t.ok } else { t.info },
-                        ),
-                        Txt::new(
-                            since.map_or_else(|| "-".to_owned(), |s| rel_time(s, now)),
-                            t.dim,
-                        ),
-                    ],
-                    Hosted::Unpaired { fpr, since } => vec![
-                        Txt::new(format!("unpaired host {fpr}"), t.warn),
-                        Txt::new(Link::Lan.word().to_owned(), t.ok),
-                        Txt::new(
-                            since.map_or_else(|| "-".to_owned(), |s| rel_time(s, now)),
-                            t.dim,
-                        ),
-                    ],
-                    Hosted::Nobody | Hosted::Unknown => Vec::new(),
-                })
-                .collect();
-            table(
-                &mut canvas,
-                body,
-                &cols,
-                &body_rows,
-                TableView {
-                    top: 0,
-                    bar_row: None,
-                    focused: false,
-                },
-                &t,
-            );
-        }
-        if sess_h > 0 {
-            let r = Rect::new(page.x, y + ROW_GAP, w, sess_h);
-            parts.push(r);
-            let body = section(
-                &mut canvas,
-                r,
-                "Cloud sessions",
-                &format!("{} live", rows.len()),
-                &t,
-            );
-            let cols = [
-                Col::flex("MACHINE", 10),
-                Col::fixed("USER", 18, 3),
-                Col::fixed("ROLE", 7, 2),
-                Col::fixed("VIA", 7, 1),
-                Col::fixed("RTT", 8, 4).right(),
-            ];
-            let body_rows: Vec<Vec<Txt>> = rows
-                .iter()
-                .map(|s| {
-                    let rtt = s
-                        .rtt_us
-                        .map_or("-".to_owned(), |u| format!("{} ms", u / 1000));
-                    vec![
-                        Txt::new(clean(&s.machine, 40), t.text),
-                        Txt::new(clean(&s.user, 40), t.dim),
-                        Txt::new(clean(&s.role, 12), t.dim),
-                        Txt::new(
-                            clean(&s.via, 12),
-                            if s.via == "direct" { t.ok } else { t.info },
-                        ),
-                        Txt::new(rtt, t.dim),
-                    ]
-                })
-                .collect();
-            table(
-                &mut canvas,
-                body,
-                &cols,
-                &body_rows,
-                TableView {
-                    top: 0,
-                    bar_row: None,
-                    focused: false,
-                },
-                &t,
-            );
-        }
-        self.idle.blit(f.buffer_mut(), page, &canvas, ui.now, &t);
-        for r in parts {
-            if let Some(sr) = self.idle.on_screen(r, page, ui.now) {
-                map.part(sr);
-            }
-        }
-        map.push(page, HitId::Scroll(PAGE_ID));
         map
+    }
+
+    fn hosts_table(buf: &mut Buffer, body: Rect, hosts: &[Hosted], ui: &Ui, t: &Theme) {
+        let cols = [
+            Col::flex("MACHINE", 14),
+            Col::fixed("VIA", 8, 1),
+            Col::fixed("SINCE", 14, 2),
+        ];
+        let now = ui.wall_ms / 1000;
+        let body_rows: Vec<Vec<Txt>> = hosts
+            .iter()
+            .map(|h| match h {
+                Hosted::Cloud { guests } => vec![
+                    Txt::new("proj cloud".to_owned(), t.text),
+                    Txt::new("cloud".to_owned(), t.info),
+                    Txt::new(format!("{guests} guests"), t.dim),
+                ],
+                Hosted::Machine {
+                    name,
+                    link,
+                    since,
+                    mine,
+                } => vec![
+                    Txt::new(
+                        if *mine {
+                            format!("{} (this machine)", clean(name, 40))
+                        } else {
+                            clean(name, 40)
+                        },
+                        t.text,
+                    ),
+                    Txt::new(
+                        link.word().to_owned(),
+                        if *link == Link::Lan { t.ok } else { t.info },
+                    ),
+                    Txt::new(
+                        since.map_or_else(|| "-".to_owned(), |s| rel_time(s, now)),
+                        t.dim,
+                    ),
+                ],
+                Hosted::Unpaired { fpr, since } => vec![
+                    Txt::new(format!("unpaired host {fpr}"), t.warn),
+                    Txt::new(Link::Lan.word().to_owned(), t.ok),
+                    Txt::new(
+                        since.map_or_else(|| "-".to_owned(), |s| rel_time(s, now)),
+                        t.dim,
+                    ),
+                ],
+                Hosted::Nobody | Hosted::Unknown => Vec::new(),
+            })
+            .collect();
+        table(
+            buf,
+            body,
+            &cols,
+            &body_rows,
+            TableView {
+                top: 0,
+                bar_row: None,
+                focused: false,
+            },
+            t,
+        );
+    }
+
+    fn sessions_table(buf: &mut Buffer, body: Rect, rows: &[SessionRow], t: &Theme) {
+        let cols = [
+            Col::flex("MACHINE", 10),
+            Col::fixed("USER", 18, 3),
+            Col::fixed("ROLE", 7, 2),
+            Col::fixed("VIA", 7, 1),
+            Col::fixed("RTT", 8, 4).right(),
+        ];
+        let body_rows: Vec<Vec<Txt>> = rows
+            .iter()
+            .map(|s| {
+                let rtt = s
+                    .rtt_us
+                    .map_or("-".to_owned(), |u| format!("{} ms", u / 1000));
+                vec![
+                    Txt::new(clean(&s.machine, 40), t.text),
+                    Txt::new(clean(&s.user, 40), t.dim),
+                    Txt::new(clean(&s.role, 12), t.dim),
+                    Txt::new(
+                        clean(&s.via, 12),
+                        if s.via == "direct" { t.ok } else { t.info },
+                    ),
+                    Txt::new(rtt, t.dim),
+                ]
+            })
+            .collect();
+        table(
+            buf,
+            body,
+            &cols,
+            &body_rows,
+            TableView {
+                top: 0,
+                bar_row: None,
+                focused: false,
+            },
+            t,
+        );
     }
 
     // one sentence on how the session is doing: the dot or spinner, its style and the words
@@ -1251,12 +1339,11 @@ impl SyncView {
 
     fn draw_metrics(&self, buf: &mut Buffer, r: Rect, per_row: usize, s: &UiSnapshot, t: &Theme) {
         let vals = Metrics::values(s);
-        let x0 = r.x + INSET;
-        let cw = r.width.saturating_sub(INSET) / per_row.max(1) as u16;
+        let cw = r.width / per_row.max(1) as u16;
         for (i, label) in METRICS.iter().enumerate() {
             let (row, col) = ((i / per_row) as u16, (i % per_row) as u16);
             let cell = Rect::new(
-                x0 + col * cw,
+                r.x + col * cw,
                 r.y + row * (3 + ROW_GAP),
                 cw.saturating_sub(1),
                 3,
@@ -1272,7 +1359,7 @@ impl SyncView {
         }
     }
 
-    // the peers on one line, each clickable to filter the ledger; a count when they do not fit
+    // one peer per row, each clickable to filter the ledger; the rest are counted when the rows run out
     fn draw_peers(
         &mut self,
         buf: &mut Buffer,
@@ -1283,63 +1370,86 @@ impl SyncView {
         map: &mut HitMap,
     ) {
         self.strip.clear();
-        if r.height == 0 || r.width <= INSET {
+        if r.height == 0 || r.width == 0 {
             return;
         }
-        let right = r.right();
-        let x0 = r.x + INSET;
-        let end = put(buf, x0, r.y, "PEERS", right, t.dim);
-        let start = (x0 + PEERS_LABEL_W).max(end + 2);
         let items = Self::peer_items(s, live, t);
         if items.is_empty() {
-            let none = if s.role == Role::Host {
-                "no guests yet"
+            let (none, hint) = if s.role == Role::Host {
+                ("no guests yet", "they show once one connects")
             } else {
-                "not connected"
+                ("not connected", "the host shows once the link is up")
             };
-            put(buf, start, r.y, none, right, t.dim);
+            empty(buf, r, none, hint, t);
             return;
         }
-        let need: u16 =
-            items.iter().map(PeerItem::width).sum::<u16>() + ITEM_GAP * (items.len() as u16 - 1);
-        if start + need > right {
-            let n = items.len();
-            let pairing = s
-                .peers
-                .iter()
-                .filter(|p| matches!(p.state, ConnState::Pairing { .. }))
-                .count();
-            let peers = if n == 1 {
-                "1 peer".to_owned()
-            } else {
-                format!("{n} peers")
-            };
-            let text = if pairing > 0 {
-                format!("{peers}, {pairing} pairing")
-            } else {
-                peers
-            };
-            put(buf, start, r.y, &text, right, t.text);
-            return;
-        }
-        let mut cx = start;
-        for (i, it) in items.into_iter().take(PEERS_MAX).enumerate() {
-            let ix = cx;
-            cx = put(buf, cx, r.y, it.glyph, right, it.style);
-            cx = put(buf, cx + 1, r.y, &it.name, right, t.text);
-            for d in &it.details {
-                cx = put(buf, cx + 2, r.y, d, right, t.dim);
-            }
+        let rows = usize::from(r.height);
+        let total = items.len();
+        let shown = if total > rows && rows > 1 {
+            rows - 1
+        } else {
+            rows.min(total)
+        };
+        for (i, it) in items.into_iter().take(shown.min(PEERS_MAX)).enumerate() {
+            let y = r.y + i as u16;
+            let mut spans: Spans = vec![
+                (format!("{} ", it.glyph), it.style),
+                (it.name.clone(), t.text),
+            ];
+            spans.extend(it.details.iter().map(|d| (format!("  {d}"), t.dim)));
+            put_spans(buf, r.x, y, r.right(), &spans);
             map.push(
-                Rect::new(ix, r.y, cx - ix, 1),
+                Rect::new(r.x, y, r.width, 1),
                 HitId::Button(PEER_ID + i as u8),
             );
             self.strip.push(it.name);
-            cx += ITEM_GAP;
+        }
+        if shown < total && shown < rows {
+            put(
+                buf,
+                r.x,
+                r.y + shown as u16,
+                &format!("+{} more", total - shown),
+                r.right(),
+                t.faint,
+            );
         }
     }
 
-    // a rule, the filter line, a rule, then the rows
+    // the metrics as a strip when they fit, else one labelled row each as far as the height goes
+    fn draw_transfers(&self, buf: &mut Buffer, r: Rect, s: &UiSnapshot, t: &Theme) {
+        if r.height == 0 || r.width == 0 {
+            return;
+        }
+        if r.height >= metrics_height(r.width) {
+            self.draw_metrics(buf, r, metric_cols(r.width), s, t);
+            return;
+        }
+        let vals = Metrics::values(s);
+        for (i, label) in METRICS.iter().enumerate().take(usize::from(r.height)) {
+            let value = if matches!(i, 1 | 2) {
+                fmt_bytes(vals[i])
+            } else {
+                fmt_count(vals[i])
+            };
+            let st = if i == 6 && vals[i] > 0 { t.err } else { t.text };
+            ds::kv(
+                buf,
+                r.x,
+                r.y + i as u16,
+                r.right(),
+                KvRow {
+                    label,
+                    label_w: LABEL_W,
+                    value: &value,
+                    style: st,
+                },
+                t,
+            );
+        }
+    }
+
+    // the filter line, a rule, then the rows
     fn draw_log(&mut self, buf: &mut Buffer, r: Rect, s: &UiSnapshot, ui: &Ui, map: &mut HitMap) {
         if r.height == 0 {
             return;
@@ -1347,24 +1457,18 @@ impl SyncView {
         let t = ui.theme;
         map.push(r, HitId::Scroll(LEDGER_AREA));
         let g = glyphs(&t);
-        let rule = |buf: &mut Buffer, y: u16| {
-            if y < r.bottom() {
-                for x in (r.x + INSET.min(r.width))..r.right() {
-                    put(buf, x, y, g.rule, r.right(), t.faint);
-                }
-            }
-        };
-        rule(buf, r.y);
-        let bar = Rect::new(r.x, r.y + 1, r.width, 1).intersection(r);
-        if bar.height > 0 {
-            let (cursor, hits) = self.log.draw_bar(buf, bar, &t);
-            map.cursor = cursor;
-            for (hr, h) in hits {
-                map.push(hr, HitId::Button(bar_id(h)));
+        let bar = Rect::new(r.x, r.y, r.width, 1);
+        let (cursor, hits) = self.log.draw_bar(buf, bar, &t);
+        map.cursor = cursor;
+        for (hr, h) in hits {
+            map.push(hr, HitId::Button(bar_id(h)));
+        }
+        if r.height > 1 {
+            for x in r.x..r.right() {
+                put(buf, x, r.y + 1, g.rule, r.right(), t.faint);
             }
         }
-        rule(buf, r.y + 2);
-        let list = Rect::new(r.x, r.y + 3, r.width, r.height.saturating_sub(3)).intersection(r);
+        let list = Rect::new(r.x, r.y + 2, r.width, r.height.saturating_sub(2)).intersection(r);
         self.log.sync(&self.rows, self.rows_ver, ui.now, ui.motion);
         let pairing = s
             .pairing
@@ -1403,55 +1507,110 @@ impl SyncView {
         let (now, motion) = (ui.now, ui.motion);
         self.refresh_rows(s);
         self.enter.begin(now);
-        let w = page.width;
-        let per_row = metric_cols(w);
-        let mrows = METRICS.len().div_ceil(per_row) as u16;
-        let metrics_h = mrows * 3 + (mrows - 1) * ROW_GAP;
-        let air = u16::from(page.height >= 24) * ROW_GAP;
-        let lead = u16::from(page.height >= 34) * ROW_GAP;
-        // the metrics give way first so the ledger keeps a few rows on short screens
-        let top_need = lead + 1 + air + metrics_h + air + 1 + air;
-        let show_metrics = page.height >= top_need + 6;
-        let clip = |r: Rect| r.intersection(page);
-        let mut y = page.y + lead;
-        let sentence = clip(Rect::new(page.x, y, w, 1));
-        y += 1 + air;
-        let metrics = if show_metrics {
-            let r = clip(Rect::new(page.x, y, w, metrics_h));
-            y += metrics_h + air;
-            r
+        let size = f.area();
+        let bp = Breakpoint::of(size.width, size.height);
+        let actions = self.actions(s, ui);
+        let transfers_w = if bp == Breakpoint::Compact {
+            page.width
         } else {
-            Rect::new(page.x, y, w, 0)
+            page.width - page.width / 3
         };
-        let peers = clip(Rect::new(page.x, y, w, 1));
-        y += 1 + air;
-        let ledger = clip(Rect::new(page.x, y, w, page.bottom().saturating_sub(y)));
+        // the strip gets exactly its rows where the screen is tall enough to leave the ledger most of the height
+        let transfers = if page.height >= 32 {
+            let box_rows = ds::panel::BORDER_ROWS;
+            let strip = Panel::inner(Rect::new(0, 0, transfers_w, box_rows)).width;
+            (box_rows + metrics_height(strip), 0)
+        } else {
+            (6, 1)
+        };
+        let bands = live_bands(bp, actions.len() as u16, transfers);
         let (glyph, gst, text) = self.sentence(s, ui, &t);
+        let facts = Self::facts(s, &t);
         let buf = f.buffer_mut();
-        if sentence.height > 0 && sentence.width > INSET {
-            let right = sentence.right();
-            let x = put(buf, sentence.x + INSET, sentence.y, glyph, right, gst);
-            put(
-                buf,
-                x + 1,
-                sentence.y,
-                &ds::fit(&t, &text, usize::from(right.saturating_sub(x + 1))),
-                right,
-                t.text,
-            );
-        }
-        if metrics.height > 0 {
-            self.draw_metrics(buf, metrics, per_row, s, &t);
-        }
-        self.draw_peers(buf, peers, s, ui.snap.is_some(), &t, map);
-        self.draw_log(buf, ledger, s, ui, map);
-        for (i, r) in [sentence, metrics, peers, ledger].into_iter().enumerate() {
+        self.strip.clear();
+        for (i, (pane, r)) in tile(page, &bands).into_iter().enumerate() {
+            match pane {
+                Live::Session => {
+                    let meta = if s.role == Role::Host {
+                        "host"
+                    } else {
+                        "guest"
+                    };
+                    let inner = Panel::new("Session").meta(meta).draw(buf, r, &t);
+                    if inner.height > 0 {
+                        let right = inner.right();
+                        let x = put(buf, inner.x, inner.y, glyph, right, gst);
+                        put(
+                            buf,
+                            x + 1,
+                            inner.y,
+                            &ds::fit(&t, &text, usize::from(right.saturating_sub(x + 1))),
+                            right,
+                            t.text,
+                        );
+                    }
+                    if inner.height > 2 {
+                        let rest = Rect::new(inner.x, inner.y + 2, inner.width, inner.height - 2);
+                        Self::draw_facts(buf, rest, &facts, &t);
+                    }
+                }
+                Live::Actions => {
+                    let inner = Panel::new("Actions").draw(buf, r, &t);
+                    for (k, (key, what)) in
+                        actions.iter().enumerate().take(usize::from(inner.height))
+                    {
+                        let y = inner.y + k as u16;
+                        if key.is_empty() {
+                            put(buf, inner.x, y, what, inner.right(), t.dim);
+                        } else {
+                            ds::button(buf, inner.x + 1, y, key, what, false, inner.right(), &t);
+                        }
+                    }
+                }
+                Live::Peers => {
+                    let inner = Panel::new("Peers").count(s.peers.len()).draw(buf, r, &t);
+                    self.draw_peers(buf, inner, s, ui.snap.is_some(), &t, map);
+                }
+                Live::Transfers => {
+                    let inner = Panel::new("Transfers")
+                        .meta("this session")
+                        .draw(buf, r, &t);
+                    self.draw_transfers(buf, inner, s, &t);
+                }
+                Live::Ledger => {
+                    let inner = Panel::new("Ledger")
+                        .count(self.rows.len())
+                        .meta("newest first")
+                        .focused(true)
+                        .draw(buf, r, &t);
+                    self.draw_log(buf, inner, s, ui, map);
+                }
+            }
             map.part(r);
             ds::appear(buf, r, self.enter.at(i, now, motion), motion, &t);
         }
         if self.details {
             self.draw_details(f, page, s, &t);
         }
+    }
+
+    // the keys that act on the session itself, as the actions box lists them
+    fn actions(&self, s: &UiSnapshot, ui: &Ui) -> Vec<(&'static str, &'static str)> {
+        let mut v = Vec::new();
+        if ui.snap.is_none() {
+            return vec![("", "attached to another console's session, read only")];
+        }
+        if ui.sess.own().is_some_and(|o| !o.stopping) {
+            v.push(("s", "stop the session"));
+        }
+        v.push(("i", "session details"));
+        if s.role == Role::Host && !s.peers.is_empty() {
+            v.push(("x", "revoke a guest"));
+        }
+        if s.role == Role::Guest && s.git == GitUi::Held {
+            v.push(("g", "release the git claim"));
+        }
+        v
     }
 
     // the session facts, queues and caches over the ledger, until i or esc
@@ -1468,11 +1627,11 @@ impl SyncView {
         let inner = ds::card(f, area, w, h.min(area.height), "Session details", t);
         let buf = f.buffer_mut();
         let rects = ds::stack(inner.x, inner.y, inner.width, &hs, ROW_GAP);
-        let b = section(buf, rects[0].intersection(inner), "Session", "", t);
+        let b = Panel::new("Session").draw(buf, rects[0].intersection(inner), t);
         Self::draw_facts(buf, b, &facts, t);
-        let b = section(buf, rects[1].intersection(inner), "Queues", "", t);
+        let b = Panel::new("Queues").draw(buf, rects[1].intersection(inner), t);
         telemetry::draw_queues(buf, b, s, t);
-        let b = section(buf, rects[2].intersection(inner), "Caches", "", t);
+        let b = Panel::new("Caches").draw(buf, rects[2].intersection(inner), t);
         telemetry::draw_caches(buf, b, s, t);
         if inner.height > 0 {
             put(
@@ -1643,15 +1802,11 @@ impl View for SyncView {
                 if let Some(s) = ui.sess.attached().cloned() {
                     return self.ledger_scene(&s) && self.ledger_key(*k, &s, ui, fx);
                 }
-                self.idle_key(*k, ui, fx) || self.idle.key(k, ui.now, ui.motion)
+                self.idle_key(*k, ui, fx)
             }
             Msg::Mouse(m, id) => {
                 let Some(s) = self.snap(ui).cloned() else {
-                    let wheel = matches!(
-                        m.kind,
-                        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
-                    );
-                    return wheel && self.idle.wheel(m.kind, ui.now, ui.motion);
+                    return false;
                 };
                 if in_process && view::prompt_open(&s, &self.vs) {
                     return false;
@@ -1726,7 +1881,7 @@ impl View for SyncView {
         }
         self.load_since = None;
         let mut map = HitMap::default();
-        let body = Self::frame(area);
+        let body = Self::session_rect(area);
         let scene = view::body_scene(&snap, &self.vs);
         if scene != self.vs.scene {
             if ui.settings.animated() {
@@ -1776,9 +1931,7 @@ impl View for SyncView {
         if let Some(st) = ui.sess.starting_in(ui.scope) {
             return Some(anim::next_spin(st.since, ui.now, anim::SPIN));
         }
-        let moving = self.idle.moving(ui.now)
-            || self.log.moving(ui.now)
-            || self.enter.moving(PARTS, ui.now, ui.motion);
+        let moving = self.log.moving(ui.now) || self.enter.moving(PARTS, ui.now, ui.motion);
         let own = moving.then_some(ui.now + anim::FRAME);
         let Some(s) = self.snap(ui) else { return own };
         if s.load.is_some() {
@@ -2196,7 +2349,10 @@ mod tests {
                 "each way to start is listed once: {label} in {text}"
             );
         }
-        assert!(!text.contains('╭'), "open sections, no boxes: {text}");
+        for title in ["Session", "Peers", "Transfers"] {
+            assert!(text.contains(title), "{title} box: {text}");
+        }
+        assert!(text.contains('╭'), "every section is a box: {text}");
     }
 
     #[test]
@@ -2225,16 +2381,15 @@ mod tests {
             .find(|l| l.contains("join a host"))
             .expect("the join row");
         assert!(
-            join.ends_with('…'),
+            join.trim_end_matches(['│', ' ']).ends_with('…'),
             "a label that cannot fit ends in an ellipsis: {join:?}"
         );
     }
 
     #[test]
-    fn a_live_host_reads_as_a_sentence_a_metric_strip_a_peer_line_and_the_ledger_at_80_and_160_columns()
-     {
+    fn a_live_host_is_tiled_into_session_actions_peers_transfers_and_ledger_boxes() {
         let snap = live_host();
-        for (w, h) in [(80u16, 24u16), (160, 50)] {
+        for (w, h) in [(100u16, 30u16), (135, 30), (160, 50)] {
             let e = env(scope_with_root());
             let u = ui(&e, Some(&snap), Rect::new(0, 0, w, h));
             let mut v = SyncView::new(Depth::True, e.epoch);
@@ -2247,19 +2402,16 @@ mod tests {
                 "{w}x{h}\n{text}"
             );
             for want in [
-                "FILES",
-                "SENT",
-                "RECEIVED",
-                "FETCHES",
-                "COMMITS",
-                "MERGED",
-                "REFUSED",
-                "18,204",
-                "9,412",
-                "PEERS",
+                "Session",
+                "Actions",
+                "Peers",
+                "Transfers",
+                "Ledger",
+                "i  session details",
                 "vm-1",
                 "cloud 0.9 ms",
                 "git claim",
+                "18,204",
                 "/ filter events",
                 "all  info  warn  error",
                 "peer: all",
@@ -2267,15 +2419,23 @@ mod tests {
             ] {
                 assert!(text.contains(want), "{w}x{h}: {want} missing\n{text}");
             }
-            let files = lines.iter().position(|l| l.contains("FILES")).unwrap();
-            let refused = lines.iter().position(|l| l.contains("REFUSED")).unwrap();
-            if w == 80 {
+            if h >= 32 {
+                for want in [
+                    "FILES", "SENT", "RECEIVED", "FETCHES", "COMMITS", "MERGED", "REFUSED", "9,412",
+                ] {
+                    assert!(text.contains(want), "{w}x{h}: {want} missing\n{text}");
+                }
+                let files = lines.iter().position(|l| l.contains("FILES")).unwrap();
+                let refused = lines.iter().position(|l| l.contains("REFUSED")).unwrap();
                 assert!(
                     refused > files,
-                    "80 columns wrap the strip onto a second row:\n{text}"
+                    "the strip wraps onto a second row:\n{text}"
                 );
             } else {
-                assert_eq!(refused, files, "a wide strip is one row:\n{text}");
+                assert!(
+                    text.contains("files") && !text.contains("FILES"),
+                    "a short screen lists the metrics one per row:\n{text}"
+                );
             }
             assert!(
                 text.contains("hosting site") && text.contains("connected, live"),
@@ -2290,7 +2450,7 @@ mod tests {
                 .position(|l| l.contains("connected, live"))
                 .unwrap();
             assert!(joined <= hosting, "newest first:\n{text}");
-            assert!(!text.contains("Not syncing") && !text.contains('╭'));
+            assert!(!text.contains("Not syncing") && text.contains('╭'));
             assert!(lines.iter().all(|l| str_width(l) <= usize::from(w)));
         }
     }
@@ -2564,5 +2724,111 @@ mod tests {
             assert_eq!(bar_of(bar_id(h)), Some(h));
         }
         assert_eq!(bar_of(BAR_ID + 7), None);
+        assert_eq!(metrics_height(116), 3);
+        assert_eq!(metrics_height(76), 7);
+    }
+
+    fn assert_tiles<P: Copy>(area: Rect, bands: &[Band<P>], what: &str) -> Vec<(P, Rect)> {
+        let all = tile(area, bands);
+        let covered: u32 = all
+            .iter()
+            .map(|(_, r)| u32::from(r.width) * u32::from(r.height))
+            .sum();
+        assert_eq!(
+            covered,
+            u32::from(area.width) * u32::from(area.height),
+            "{what}: no gap"
+        );
+        for (i, (_, a)) in all.iter().enumerate() {
+            assert_eq!(a.intersection(area), *a, "{what}: inside the body");
+            for (_, b) in &all[i + 1..] {
+                assert_eq!(a.intersection(*b).area(), 0, "{what}: {a:?} overlaps {b:?}");
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn the_boxes_tile_the_body_exactly_at_every_breakpoint() {
+        for (w, h) in [
+            (100u16, 30u16),
+            (109, 24),
+            (110, 26),
+            (135, 26),
+            (200, 39),
+            (160, 50),
+        ] {
+            let area = Rect::new(2, 3, w, h);
+            let bp = Breakpoint::of(w, h);
+            for (hosts, sessions) in [(0, 0), (2, 0), (0, 3), (2, 3)] {
+                let what = format!("idle {w}x{h} {bp:?} {hosts} {sessions}");
+                let all = assert_tiles(area, &idle_bands(bp, h, 7, 4, hosts, sessions), &what);
+                assert_eq!(
+                    all.iter().filter(|(p, _)| *p == Idle::Hosts).count(),
+                    usize::from(hosts > 0)
+                );
+                assert_eq!(
+                    all.iter()
+                        .filter(|(p, _)| *p == Idle::CloudSessions)
+                        .count(),
+                    usize::from(sessions > 0)
+                );
+            }
+            for transfers in [(6, 1), (9, 0)] {
+                let what = format!("live {w}x{h} {bp:?} {transfers:?}");
+                let all = assert_tiles(area, &live_bands(bp, 3, transfers), &what);
+                assert!(all.iter().any(|(p, _)| *p == Live::Ledger));
+            }
+        }
+    }
+
+    #[test]
+    fn the_idle_page_puts_session_beside_start_and_peers_beside_transfers_in_the_stated_shares() {
+        let area = Rect::new(0, 0, 135, 26);
+        let all = tile(area, &idle_bands(Breakpoint::Two, 26, 7, 4, 0, 0));
+        let at = |p: Idle| all.iter().find(|(x, _)| *x == p).map(|(_, r)| *r).unwrap();
+        let (session, start) = (at(Idle::Session), at(Idle::Start));
+        assert_eq!(
+            (session.width, start.width),
+            (81, 54),
+            "three fifths and two fifths"
+        );
+        assert_eq!(session.y, start.y);
+        assert_eq!(session.height, 9, "a third of the screen");
+        let (peers, transfers) = (at(Idle::Peers), at(Idle::Transfers));
+        assert_eq!(
+            (peers.width, transfers.width),
+            (45, 90),
+            "a third and two thirds"
+        );
+        assert_eq!(peers.y, session.bottom());
+        assert_eq!(peers.bottom(), 26, "peers and transfers fill the rest");
+    }
+
+    #[test]
+    fn the_live_page_fills_the_screen_in_boxes_at_every_size_and_depth() {
+        let snap = live_host();
+        for depth in [Depth::True, Depth::Ansi16, Depth::Mono] {
+            for (w, h) in [(100u16, 30u16), (135, 30), (160, 50)] {
+                let e = env(scope_with_root());
+                let mut u = ui(&e, Some(&snap), Rect::new(0, 0, w, h));
+                u.theme = Theme::new(depth);
+                let mut v = SyncView::new(depth, e.epoch);
+                let (text, map) = settled(&mut v, &u, w, h);
+                let corners = text.chars().filter(|c| *c == '╭').count();
+                assert_eq!(corners, 5, "{depth:?} {w}x{h}: five boxes\n{text}");
+                let lines: Vec<&str> = text.lines().collect();
+                assert_eq!(
+                    lines.len(),
+                    usize::from(h),
+                    "{w}x{h}: the boxes reach the last row"
+                );
+                assert!(
+                    lines.last().unwrap().starts_with('╰'),
+                    "{w}x{h}: the bottom row is a border:\n{text}"
+                );
+                assert!(map.parts.len() >= 5);
+            }
+        }
     }
 }

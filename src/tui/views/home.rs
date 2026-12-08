@@ -19,7 +19,7 @@ use crate::{
             nav::ListNav,
             route::ProjectRef,
         },
-        ds::{self, LogoSize, logo, logo_size},
+        ds::{self, LogoSize, Panel, logo, logo_size},
         theme::Theme,
         view::{clean, fmt_bytes},
         widgets::{
@@ -604,20 +604,29 @@ impl HomeView {
 
     // ---- drawing ----
 
+    // the first error of the last refresh takes the bottom row, so the panels above it still tile what is left
     fn draw_signed_in(&mut self, f: &mut Frame, area: Rect, ui: &Ui, map: &mut HitMap) {
-        self.dash.draw(f, area, ui, map);
-        if let Some(e) = self.errors.first()
-            && !self.dash.detail_open()
-            && area.height > 4
-        {
+        let note = self
+            .errors
+            .first()
+            .cloned()
+            .filter(|_| !self.dash.detail_open() && area.height > 4);
+        let body = Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            area.height - u16::from(note.is_some()),
+        );
+        self.dash.draw(f, body, ui, map);
+        if let Some(e) = note {
             let t = &ui.theme;
             let y = area.bottom() - 1;
-            let x = area.x + ds::MARGIN.min(area.width / 8);
+            let x = area.x + ds::INSET;
             put(
                 f.buffer_mut(),
                 x,
                 y,
-                &ellipsize(e, usize::from(area.right().saturating_sub(x))),
+                &ellipsize(&e, usize::from(area.right().saturating_sub(x))),
                 area.right(),
                 t.warn,
             );
@@ -677,11 +686,14 @@ impl HomeView {
         if area.bottom() < top + 4 {
             return;
         }
-        let m = ds::MARGIN.min(area.width / 8);
-        let panel = Rect::new(area.x + m, top, area.width - 2 * m, area.bottom() - top);
+        let panel = Rect::new(area.x, top, area.width, area.bottom() - top);
         map.part(panel);
         map.push(panel, HitId::Scroll(0));
-        let inner = ds::section(f.buffer_mut(), panel, "Recent projects", "", t);
+        let mut frame = Panel::new("Recent projects").focused(true);
+        if !self.recent.is_empty() {
+            frame = frame.count(self.recent.len());
+        }
+        let inner = frame.draw(f.buffer_mut(), panel, t);
         if self.recent.is_empty() {
             ds::empty(
                 f.buffer_mut(),
@@ -1209,8 +1221,14 @@ impl View for HomeView {
                 Tone::Ok
             };
             s.top
-                .push(Seg::dot(tone, format!("{on} of {n} machines online")));
+                .push(Seg::kv("machines", tone, format!("{on} of {n} online")));
         }
+        s.top.push(match self.dash.syncing() {
+            0 => Seg::kv("syncing", Tone::Text, "nothing"),
+            1 => Seg::kv("syncing", Tone::Ok, "1 project"),
+            n => Seg::kv("syncing", Tone::Ok, format!("{n} projects")),
+        });
+        s.sub_key = Some("account");
         if !snap.who.email.is_empty() {
             s.sub.push(clean(&snap.who.email, 60));
         }
@@ -1408,10 +1426,8 @@ mod tests {
         assert_eq!(v.hint(&u).keys.last(), Some(&("l", "sign in")));
     }
 
-    #[test]
-    fn signed_in_home_shows_projects_machines_and_the_plan() {
-        let e = env();
-        let u = ui(&e, Rect::new(0, 0, 100, 24));
+    fn signed_in(e: &Env, w: u16, h: u16) -> (HomeView, Fx) {
+        let u = ui(e, Rect::new(0, 0, w, h));
         let mut v = HomeView::new(e.epoch);
         let mut fx = Fx::new(1);
         v.update(
@@ -1419,28 +1435,114 @@ mod tests {
             &u,
             &mut fx,
         );
-        let s = screen(&mut v, &u, 100, 24);
+        (v, fx)
+    }
+
+    #[test]
+    fn full_home_shows_the_hero_and_every_panel_with_its_title_count_and_meta() {
+        let e = env();
+        let u = ui(&e, Rect::new(0, 0, 160, 50));
+        let (mut v, _) = signed_in(&e, 160, 50);
+        let s = screen(&mut v, &u, 160, 50);
         for want in [
-            "Welcome back, Zak",
+            "Welcome back",
             "pro plan",
             "0 of 1 machines online",
             "1 project syncing",
-            "STORAGE 2.0 GiB",
+            "STORAGE",
+            "2.0 GiB",
             "20%",
-            "SYNCING 1 project",
-            "PROJECTS  2",
+            "SYNCING NOW",
+            "Projects 2",
+            "/ filter",
             "myapp",
             "● syncing",
             "site",
             "idle",
-            "ACTIVITY",
-            "MACHINES  1",
+            "Activity",
+            "14 days",
+            "Machines 1",
+            "0 online",
             "mac  this machine",
-            "INVITES",
+            "Invites",
             "No invites waiting",
         ] {
             assert!(s.contains(want), "{want} missing:\n{s}");
         }
+        assert!(
+            s.lines().any(|l| l.contains('╭') && l.contains("Projects")),
+            "sections are boxes with the title in the top border:\n{s}"
+        );
+    }
+
+    #[test]
+    fn compact_home_collapses_the_hero_to_a_line_and_stacks_the_panels() {
+        let e = env();
+        let u = ui(&e, Rect::new(0, 0, 100, 24));
+        let (mut v, _) = signed_in(&e, 100, 24);
+        let s = screen(&mut v, &u, 100, 24);
+        let first = s.lines().next().unwrap();
+        for want in [
+            "Zak",
+            "pro plan",
+            "storage 2.0 GiB of 10 GiB",
+            "build cache",
+        ] {
+            assert!(
+                first.contains(want),
+                "{want} missing from the hero line:\n{s}"
+            );
+        }
+        for want in [
+            "Projects 2",
+            "myapp",
+            "● syncing",
+            "Activity",
+            "Machines 1",
+            "mac  this machine",
+        ] {
+            assert!(s.contains(want), "{want} missing:\n{s}");
+        }
+        assert!(
+            !s.contains("Welcome back") && !s.contains("Invites"),
+            "no banner, and no invites panel while none wait:\n{s}"
+        );
+    }
+
+    #[test]
+    fn compact_home_shows_invites_only_while_some_wait_and_tab_skips_the_hidden_panel() {
+        let e = env();
+        let u = ui(&e, Rect::new(0, 0, 100, 30));
+        let (mut v, mut fx) = signed_in(&e, 100, 30);
+        screen(&mut v, &u, 100, 30);
+        for _ in 0..3 {
+            v.update(&key(KeyCode::Tab), &u, &mut fx);
+        }
+        assert_eq!(
+            v.dash.focused(),
+            dashboard::Tile::Projects,
+            "Invites is not on screen, so the third tab wraps from Machines to Projects"
+        );
+        let mut s = snapshot();
+        s.invites.push(crate::cloud::api::Invite {
+            id: "i1".into(),
+            project_id: "p9".into(),
+            project_name: "ios-app".into(),
+            role: "editor".into(),
+            invited_by: "priya".into(),
+            created_at: String::new(),
+            expires_at: String::new(),
+        });
+        v.update(
+            &Msg::Data(Data::Cloud(2, CloudResp::Overview(Box::new(s)))),
+            &u,
+            &mut fx,
+        );
+        let text = screen(&mut v, &u, 100, 30);
+        assert!(
+            text.contains("Invites 1") && text.contains("priya → ios-app (editor)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1459,7 +1561,7 @@ mod tests {
         typed(&mut v, "si", &u, &mut fx);
         let s = screen(&mut v, &u, 100, 24);
         assert!(
-            s.contains("PROJECTS  1 of 2") && s.contains("site") && !s.contains("myapp"),
+            s.contains("Projects 1 of 2") && s.contains("site") && !s.contains("myapp"),
             "{s}"
         );
         v.update(&key(KeyCode::Enter), &u, &mut fx);
@@ -1502,7 +1604,7 @@ mod tests {
         );
         let text = screen(&mut v, &u, 120, 40);
         assert!(
-            text.contains("INVITES  1")
+            text.contains("Invites 1")
                 && text.contains("priya → ios-app (editor)")
                 && text.contains("a accept"),
             "{text}"
@@ -1596,7 +1698,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hero_deck_spans_the_width_side_by_side_when_wide_and_stacks_at_80_columns() {
+    fn the_hero_is_the_big_banner_with_room_and_one_line_when_compact_or_short() {
         let e = env();
         for depth in [Depth::True, Depth::Ansi16, Depth::Mono] {
             for (w, h) in [(80u16, 24u16), (120, 40), (160, 50), (220, 60)] {
@@ -1625,73 +1727,234 @@ mod tests {
                     &mut fx,
                 );
                 let text = screen(&mut v, &u, w, h);
-                let lay = v.dash.layout(Rect::new(0, 0, w, h), u.theme.ascii);
-                assert!(
-                    text.contains("Welcome back"),
-                    "{w}x{h} {depth:?}: hero missing\n{text}"
-                );
+                let area = Rect::new(0, 0, w, h);
+                let lay = v.dash.layout(area, area, u.theme.ascii);
+                assert_eq!(lay.bp, ds::Breakpoint::of(w, h), "{w}x{h}");
                 assert!(
                     text.contains('…'),
                     "{w}x{h}: overflow ends in an ellipsis\n{text}"
                 );
                 assert!(
-                    text.contains("PROJECTS")
-                        && text.contains("ACTIVITY")
-                        && text.contains("MACHINES")
-                        && text.contains("INVITES"),
+                    text.contains("Projects")
+                        && text.contains("Activity")
+                        && text.contains("Machines"),
                     "{w}x{h}\n{text}"
                 );
-                let at = |t: dashboard::Tile| {
-                    lay.tiles
-                        .iter()
-                        .find(|(x, _)| *x == t)
-                        .map(|(_, r)| *r)
-                        .unwrap()
-                };
-                let (p, a) = (at(dashboard::Tile::Projects), at(dashboard::Tile::Activity));
-                assert_eq!(lay.wide, w >= 100, "{w}");
-                if lay.wide {
-                    assert_eq!(
-                        (p.y, p.height),
-                        (a.y, a.height),
-                        "{w}x{h}: projects and activity side by side"
-                    );
-                    assert!(
-                        p.width > a.width * 3 / 2,
-                        "{w}x{h}: projects take about two thirds: {p:?} {a:?}"
-                    );
-                } else {
-                    assert!(a.y >= p.bottom(), "{w}x{h}: activity moves below projects");
-                }
-                if lay.total <= lay.view.height {
-                    let right = lay.tiles.iter().map(|(_, r)| r.right()).max().unwrap();
-                    assert_eq!(
-                        right,
-                        lay.view.right(),
-                        "{w}x{h}: the sections reach the right edge"
-                    );
-                }
+                assert_eq!(
+                    text.contains("Invites"),
+                    lay.bp != ds::Breakpoint::Compact,
+                    "{w}x{h}: the compact column leaves out an empty invites panel\n{text}"
+                );
                 match lay.kind {
                     dashboard::Hero::Big { side } => {
-                        assert!(h >= 26, "{w}x{h}");
+                        assert!(h >= 26 && lay.bp != ds::Breakpoint::Compact, "{w}x{h}");
                         assert!(side, "{w}x{h}: wide enough for the meters beside the name");
                         assert!(
-                            text.contains("STORAGE")
+                            text.contains("Welcome back")
+                                && text.contains("STORAGE")
                                 && text.contains("of 10 GiB")
                                 && text.contains("SYNCING NOW"),
                             "{w}x{h}\n{text}"
                         );
                     }
-                    dashboard::Hero::Small => {
-                        assert!(h < 26, "{w}x{h}");
+                    dashboard::Hero::Line => {
+                        assert!(h < 26 || lay.bp == ds::Breakpoint::Compact, "{w}x{h}");
                         assert!(
-                            text.contains("STORAGE 2.0 GiB"),
-                            "{w}x{h}: the meters fold into one line\n{text}"
+                            text.contains("storage 2.0 GiB of 10 GiB"),
+                            "{w}x{h}: the usage folds into the hero line\n{text}"
                         );
                     }
                 }
             }
         }
+    }
+
+    // every cell of the body belongs to exactly one panel
+    fn assert_tiles_the_body(lay: &dashboard::Layout, what: &str) {
+        let body = lay.body;
+        let mut seen = vec![0u8; usize::from(body.width) * usize::from(body.height)];
+        for (tile, r) in &lay.tiles {
+            assert!(
+                r.x >= body.x
+                    && r.y >= body.y
+                    && r.right() <= body.right()
+                    && r.bottom() <= body.bottom(),
+                "{what}: {tile:?} {r:?} leaves {body:?}"
+            );
+            for y in r.y..r.bottom() {
+                for x in r.x..r.right() {
+                    seen[usize::from(y - body.y) * usize::from(body.width)
+                        + usize::from(x - body.x)] += 1;
+                }
+            }
+        }
+        assert!(
+            seen.iter().all(|n| *n == 1),
+            "{what}: panels leave a gap or overlap in {body:?}: {:?}",
+            lay.tiles
+        );
+    }
+
+    #[test]
+    fn the_panels_tile_the_whole_body_at_every_breakpoint_with_invites_waiting_or_not() {
+        let e = env();
+        for (w, h) in [
+            (100u16, 24u16),
+            (109, 40),
+            (110, 30),
+            (135, 62),
+            (159, 50),
+            (160, 40),
+            (180, 32),
+            (220, 60),
+        ] {
+            for invites in [0usize, 2] {
+                let u = ui(&e, Rect::new(0, 0, w, h));
+                let mut v = HomeView::new(e.epoch);
+                let mut fx = Fx::new(1);
+                let mut s = snapshot();
+                for i in 0..invites {
+                    s.invites.push(crate::cloud::api::Invite {
+                        id: format!("i{i}"),
+                        project_id: "p9".into(),
+                        project_name: "ios-app".into(),
+                        role: "editor".into(),
+                        invited_by: "priya".into(),
+                        created_at: String::new(),
+                        expires_at: String::new(),
+                    });
+                }
+                v.update(
+                    &Msg::Data(Data::Cloud(1, CloudResp::Overview(Box::new(s)))),
+                    &u,
+                    &mut fx,
+                );
+                let area = Rect::new(0, 0, w, h);
+                let lay = v.dash.layout(area, area, false);
+                assert_tiles_the_body(&lay, &format!("{w}x{h} with {invites} invites"));
+                assert_eq!(
+                    lay.body.bottom(),
+                    h,
+                    "{w}x{h}: the panels run to the foot of the page"
+                );
+                let names: Vec<_> = lay.tiles.iter().map(|(t, _)| *t).collect();
+                assert_eq!(
+                    names.contains(&dashboard::Tile::Invites),
+                    lay.bp != ds::Breakpoint::Compact || invites > 0,
+                    "{w}x{h} {invites}: {names:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_column_home_gives_projects_and_activity_three_fifths_and_machines_a_real_share() {
+        let e = env();
+        let area = Rect::new(0, 0, 135, 62);
+        let (v, _) = signed_in(&e, 135, 62);
+        let lay = v.dash.layout(area, area, false);
+        assert_eq!(lay.bp, ds::Breakpoint::Two);
+        let at = |t: dashboard::Tile| {
+            lay.tiles
+                .iter()
+                .find(|(x, _)| *x == t)
+                .map(|(_, r)| *r)
+                .unwrap()
+        };
+        let (p, a) = (at(dashboard::Tile::Projects), at(dashboard::Tile::Activity));
+        let (m, i) = (at(dashboard::Tile::Machines), at(dashboard::Tile::Invites));
+        assert_eq!(
+            (p.y, p.height),
+            (a.y, a.height),
+            "projects and activity share the top"
+        );
+        assert_eq!(
+            (m.y, m.height),
+            (i.y, i.height),
+            "machines and invites share the bottom"
+        );
+        assert_eq!(
+            p.width,
+            135 * 3 / 5,
+            "the left column is three fifths of the width"
+        );
+        assert_eq!(m.x, p.x);
+        assert_eq!(i.x, a.x);
+        assert!(
+            p.height.abs_diff(lay.body.height * 3 / 5) <= 2,
+            "the top takes three fifths of the height: {p:?} of {:?}",
+            lay.body
+        );
+        assert!(
+            m.height >= 20,
+            "machines are not squeezed into a row at the foot: {m:?}"
+        );
+        assert_eq!(
+            ds::Panel::inner(m).height,
+            m.height - 2,
+            "the machines list may use every row inside its box"
+        );
+    }
+
+    #[test]
+    fn full_home_puts_projects_activity_and_machines_over_invites_in_three_columns() {
+        let e = env();
+        let area = Rect::new(0, 0, 180, 50);
+        let (v, _) = signed_in(&e, 180, 50);
+        let lay = v.dash.layout(area, area, false);
+        assert_eq!(lay.bp, ds::Breakpoint::Full);
+        let at = |t: dashboard::Tile| {
+            lay.tiles
+                .iter()
+                .find(|(x, _)| *x == t)
+                .map(|(_, r)| *r)
+                .unwrap()
+        };
+        let (p, a) = (at(dashboard::Tile::Projects), at(dashboard::Tile::Activity));
+        let (m, i) = (at(dashboard::Tile::Machines), at(dashboard::Tile::Invites));
+        assert_eq!(p.width, 180 * 2 / 5);
+        assert_eq!(a.width, 180 * 10 / 30);
+        assert_eq!(m.width, 180 - p.width - a.width);
+        assert!([p.height, a.height].iter().all(|h| *h == lay.body.height));
+        assert_eq!(m.height + i.height, lay.body.height);
+        assert!(m.height.abs_diff(i.height) <= 1, "{m:?} {i:?}");
+        assert_eq!((m.x, i.x), (a.right(), a.right()));
+    }
+
+    #[test]
+    fn panel_rows_are_hit_targets_inside_the_panel_boxes() {
+        let e = env();
+        let u = ui(&e, Rect::new(0, 0, 135, 62));
+        let (mut v, _) = signed_in(&e, 135, 62);
+        let later = Ui {
+            now: u.now + SETTLED,
+            ..u
+        };
+        let mut term = Terminal::new(TestBackend::new(135, 62)).unwrap();
+        let mut map = HitMap::default();
+        term.draw(|f| {
+            map = v.draw(f, f.area(), &later);
+        })
+        .unwrap();
+        let area = Rect::new(0, 0, 135, 62);
+        let lay = v.dash.layout(area, area, false);
+        let projects = lay
+            .tiles
+            .iter()
+            .find(|(t, _)| *t == dashboard::Tile::Projects)
+            .map(|(_, r)| *r)
+            .unwrap();
+        let inner = ds::Panel::inner(projects);
+        let first = map.at(inner.x + 4, inner.y);
+        assert!(
+            matches!(first, Some(HitId::Row { list: 40, index: 0 })),
+            "the first project row sits at the top of the panel's inner rect: {first:?}"
+        );
+        let border = map.at(projects.x, projects.y);
+        assert!(
+            matches!(border, Some(HitId::Scroll(40))),
+            "the box itself focuses the panel: {border:?}"
+        );
     }
 
     #[test]

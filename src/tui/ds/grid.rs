@@ -1,4 +1,3 @@
-use super::tokens::{GUTTER, ROW_GAP};
 use crate::{
     settings::Motion,
     tui::anim::{GLIDE, Glide},
@@ -21,21 +20,6 @@ pub fn columns(x: u16, width: u16, cols: usize, gutter: u16) -> Vec<(u16, u16)> 
         cx += w + gutter;
     }
     out
-}
-
-pub fn span(cols: &[(u16, u16)], start: usize, span: usize, y: u16, h: u16) -> Rect {
-    let start = start.min(cols.len().saturating_sub(1));
-    let end = (start + span.max(1)).min(cols.len()) - 1;
-    let (x0, _) = cols[start];
-    let (x1, w1) = cols[end];
-    Rect::new(x0, y, x1 + w1 - x0, h)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Row<T> {
-    pub cells: Vec<(T, usize)>,
-    pub min: u16,
-    pub grow: u16,
 }
 
 pub fn heights(rows: &[(u16, u16)], avail: u16, gap: u16) -> Vec<u16> {
@@ -61,47 +45,6 @@ pub fn heights(rows: &[(u16, u16)], avail: u16, gap: u16) -> Vec<u16> {
         }
     }
     out
-}
-
-pub struct Placed<T> {
-    pub tile: T,
-    pub rect: Rect,
-    pub row: usize,
-}
-
-pub fn place<T: Copy>(
-    x: u16,
-    y: u16,
-    width: u16,
-    cols: usize,
-    rows: &[Row<T>],
-    avail: u16,
-) -> (Vec<Placed<T>>, u16) {
-    let cols = columns(x, width, cols, GUTTER);
-    let hs = heights(
-        &rows.iter().map(|r| (r.min, r.grow)).collect::<Vec<_>>(),
-        avail,
-        ROW_GAP,
-    );
-    let mut out = Vec::new();
-    let mut cy = y;
-    for (ri, (row, h)) in rows.iter().zip(&hs).enumerate() {
-        let mut c = 0;
-        for (tile, sp) in &row.cells {
-            let r = span(&cols, c, *sp, cy, *h);
-            out.push(Placed {
-                tile: *tile,
-                rect: r,
-                row: ri,
-            });
-            c += sp;
-        }
-        cy += h + ROW_GAP;
-    }
-    let total = cy
-        .saturating_sub(y)
-        .saturating_sub(if rows.is_empty() { 0 } else { ROW_GAP });
-    (out, total)
 }
 
 pub fn stack(x: u16, y: u16, w: u16, hs: &[u16], gap: u16) -> Vec<Rect> {
@@ -188,7 +131,7 @@ impl Viewport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::ds::tokens::columns_for;
+    use crate::tui::ds::tokens::GUTTER;
 
     #[test]
     fn columns_fill_the_width_exactly_with_even_gutters() {
@@ -201,8 +144,6 @@ mod tests {
             let ws: Vec<u16> = c.iter().map(|(_, w)| *w).collect();
             assert!(ws.iter().max().unwrap() - ws.iter().min().unwrap() <= 1);
         }
-        let c = columns(10, 100, 2, GUTTER);
-        assert_eq!(span(&c, 0, 2, 3, 4), Rect::new(10, 3, 100, 4));
     }
 
     #[test]
@@ -214,31 +155,6 @@ mod tests {
             vec![8, 8],
             "too little room keeps the least heights"
         );
-    }
-
-    #[test]
-    fn placed_rows_share_their_top_and_height() {
-        let rows = vec![
-            Row {
-                cells: vec![(0u8, 1), (1, 1)],
-                min: 6,
-                grow: 0,
-            },
-            Row {
-                cells: vec![(2u8, 2)],
-                min: 5,
-                grow: 1,
-            },
-        ];
-        let (p, total) = place(0, 2, 120, columns_for(120), &rows, 30);
-        assert_eq!(p.len(), 3);
-        assert_eq!(
-            (p[0].rect.y, p[0].rect.height),
-            (p[1].rect.y, p[1].rect.height)
-        );
-        assert_eq!(p[2].rect.y, 2 + 6 + ROW_GAP);
-        assert_eq!(p[2].rect.width, 120);
-        assert_eq!(total, 30);
     }
 
     #[test]

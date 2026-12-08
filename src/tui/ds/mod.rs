@@ -5,6 +5,7 @@ pub mod grid;
 pub mod keycap;
 pub mod logo;
 pub mod motion;
+pub mod panel;
 pub mod parts;
 pub mod scroll;
 pub mod tokens;
@@ -18,24 +19,19 @@ pub use super::{
     theme::{Depth, Rgb, Theme, Tone},
     widgets::{
         Col, Fill, KvRow, TableView, Txt, bar, card, col_layout, ellipsize, gauge, kv, mid_trunc,
-        pad_to, panel_block as panel, put, put_right, right_pad, spark, str_width, sweep, table,
+        pad_to, put, put_right, right_pad, spark, str_width, sweep, table,
     },
 };
-pub use deck::{
-    INSET, ITEM_GAP, METER_ROWS, Meter, blocks, caps_rule, caps_section, meter4, metric, rows_table,
-};
+pub use deck::{INSET, METER_ROWS, Meter, blocks, meter4, metric, rows_table};
 pub use font::{HERO_ROWS, hero_text, hero_width};
-pub use grid::{Placed, Row, Viewport, columns, heights, place, span, stack};
+pub use grid::{columns, heights, stack};
 pub use logo::{Size as LogoSize, logo, logo_size, mark_only, mark_size, word_style};
 pub use motion::{ENTER, Enter, Reveal, STAGGER, appear};
-pub use parts::{
-    FocusLine, Section, badge, bars, button, dot, empty, gauge2, meter, rule_of, section, stat,
-    vrule,
-};
+pub use panel::{Breakpoint, Panel};
+pub use parts::{button, empty, gauge2};
 pub use scroll::{Page, list_edges, scrollbar};
 pub use tokens::{
-    GUTTER, Level, MARGIN, MEASURE, PAD, ROW_GAP, Role, State, columns_for, fit, glyphs,
-    state_style, style, surface,
+    GUTTER, Level, MARGIN, ROW_GAP, Role, State, fit, glyphs, state_style, style, surface,
 };
 
 #[cfg(test)]
@@ -84,8 +80,8 @@ mod gallery {
                         !s.chars().any(|c| c.is_control()),
                         "{name} [{theme}] wrote a control character"
                     );
-                    // tables, panels, tabs and toasts belong to the shared widget layer, which is unicode only
-                    if theme == "ascii" && !matches!(name, "table" | "panel" | "tabs" | "toast") {
+                    // tables, tabs and toasts belong to the shared widget layer, which is unicode only
+                    if theme == "ascii" && !matches!(name, "table" | "tabs" | "toast") {
                         assert!(s.is_ascii() || s == " ", "{name} [ascii] drew {s:?}");
                     }
                 }
@@ -110,28 +106,18 @@ mod gallery {
         for (tn, t) in themes() {
             for w in [24u16, 48, 96] {
                 let (mut b, r) = framed(w, 6);
-                let body = section(&mut b, r, "Projects with a long title", "12 total", &t);
-                assert_eq!(body.y, r.y + 2);
-                check("section", tn, &b, r);
-
-                let (mut b, r) = framed(w, 1);
-                let end = badge(&mut b, r.x, r.y, "PRO", r.right(), &t);
-                stat(&mut b, end + 1, r.y, "3", "machines online", r.right(), &t);
-                check("badge+stat", tn, &b, r);
+                let inner = Panel::new("Projects with a long title")
+                    .count(12)
+                    .meta("12 total")
+                    .focused(true)
+                    .draw(&mut b, r, &t);
+                assert_eq!(inner, Panel::inner(r));
+                put(&mut b, inner.x, inner.y, "inside", inner.right(), t.text);
+                check("panel", tn, &b, r);
 
                 let (mut b, r) = framed(w, 2);
                 gauge2(&mut b, r, "storage", 0.42, "2.0 GiB of 10 GiB", &t);
                 check("gauge", tn, &b, r);
-
-                let (mut b, r) = framed(w, 3);
-                bars(
-                    &mut b,
-                    r,
-                    &[0, 3, 1, 7, 2, 0, 9, 4, 4, 1, 0, 2, 6, 5],
-                    1.0,
-                    &t,
-                );
-                check("bars", tn, &b, r);
 
                 let (mut b, r) = framed(w, 1);
                 button(
@@ -182,16 +168,6 @@ mod gallery {
                     );
                 }
 
-                let (mut b, r) = framed(w, 3);
-                let mut f = FocusLine::new(now);
-                f.to(
-                    rule_of(Rect::new(r.x, r.y, r.width / 2, 3)),
-                    now,
-                    Motion::Full,
-                );
-                f.draw(&mut b, r, now, &t);
-                check("focus", tn, &b, r);
-
                 let (mut b, r) = framed(w, HERO_ROWS);
                 hero_text(&mut b, r.x, r.y, "Welcome Zak", r.right(), &t, 0.3);
                 check("hero", tn, &b, r);
@@ -222,13 +198,6 @@ mod gallery {
                     assert_eq!(end - r.x, lw, "{size:?}");
                     check("logo", tn, &b, r);
                 }
-
-                let (mut b, r) = framed(w, 4);
-                let block = panel("Panel", &t, 1.0);
-                let inner = block.inner(r);
-                ratatui::widgets::Widget::render(block, r, &mut b);
-                put(&mut b, inner.x, inner.y, "inside", inner.right(), t.text);
-                check("panel", tn, &b, r);
 
                 let (mut b, r) = framed(w, 2);
                 let labels = ["Home", "Sync", "Git", "Builds", "Account", "Help"];

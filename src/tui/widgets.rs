@@ -201,7 +201,6 @@ pub fn spark(buf: &mut Buffer, area: Rect, h: &Hist, max: f32, t: &Theme, colour
 }
 
 // the grid every screen shares, in cells
-pub const PAD: u16 = 1;
 pub const COL_GAP: usize = 2;
 // first columns of a table row: the selection bar and one space
 pub const LEAD: u16 = 2;
@@ -242,22 +241,6 @@ pub fn right_pad(s: &str, w: usize) -> String {
     let mut out = " ".repeat(w.saturating_sub(used));
     out.push_str(&t);
     out
-}
-
-// a rounded panel; `ring` is the focus tween, 0 idle and 1 focused
-pub fn panel_block<'a>(title: &'a str, t: &Theme, ring: f32) -> Block<'a> {
-    let mut b = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(t.ring(ring))
-        .padding(Padding::horizontal(PAD));
-    if !title.is_empty() {
-        b = b.title(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(title, t.bold),
-            Span::raw(" "),
-        ]));
-    }
-    b
 }
 
 // a centred modal card with an accent gradient edge; returns the inside

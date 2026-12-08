@@ -20,10 +20,7 @@ use crate::{
             route::Route,
             session::{self, State},
         },
-        ds::{
-            self, Enter, FocusLine, MARGIN, Page as Scroll, Row, ellipsize, empty, gauge2, place,
-            put, rule_of, section, spark, str_width,
-        },
+        ds::{self, Breakpoint, Enter, Panel, ellipsize, empty, gauge2, put, spark, str_width},
         feed::Entry,
         theme::Theme,
         view::{self, clean, fmt_count, fmt_rtt, fmt_secs},
@@ -40,7 +37,6 @@ use std::time::{Duration, Instant};
 
 const STALE_MS: u64 = 60_000;
 const DEBOUNCE: Duration = Duration::from_millis(300);
-const PAGE_ID: u8 = 0;
 const CARD_LIST: u8 = 0;
 
 pub fn keymap() -> &'static [(&'static str, &'static str, &'static str)] {
@@ -52,7 +48,6 @@ pub fn keymap() -> &'static [(&'static str, &'static str, &'static str)] {
         ),
         ("Overview", "arrows", "move between sections"),
         ("Overview", "enter", "open the focused section's view"),
-        ("Overview", "pgup pgdn", "scroll the page"),
         (
             "Overview",
             "c / m",
@@ -99,80 +94,42 @@ impl Tile {
     }
 }
 
-// grid columns for a page width
-fn cols_for(w: u16) -> usize {
-    if w >= 150 {
-        4
-    } else if w >= 76 {
-        2
-    } else {
-        1
-    }
-}
-
-// the rows a section's header (title and rule) takes above its body
-const HEAD_ROWS: u16 = 2;
-// how many body lines a section may show, from all of them down to the first
-const LINE_CAPS: [usize; 3] = [usize::MAX, 2, 1];
-
-// the height of a stack of grid rows with the gaps between them
-fn stack_h(rows: &[Row<Tile>]) -> u16 {
-    let gaps = rows.len().saturating_sub(1) as u16 * ds::ROW_GAP;
-    rows.iter().map(|r| r.min).sum::<u16>() + gaps
-}
-
-// the rows of the grid: the four area sections first (each as tall as its content, `need` in `CARDS` order), the
-// session's network and events while one runs, then activity, which takes what is left
-fn rows_for(cols: usize, session: bool, peers: u16, need: [u16; 4]) -> Vec<Row<Tile>> {
-    let r = |cells: Vec<(Tile, usize)>, min: u16, grow: u16| Row { cells, min, grow };
-    let net_h = 2 + peers.max(1) + 1;
-    let [sync, git, builds, cloud] = need;
-    let mut v = match cols {
-        4 => vec![r(
-            vec![
-                (Tile::Sync, 1),
-                (Tile::Git, 1),
-                (Tile::Builds, 1),
-                (Tile::Cloud, 1),
-            ],
-            need.into_iter().max().unwrap_or(0),
-            0,
-        )],
-        2 => vec![
-            r(vec![(Tile::Sync, 1), (Tile::Git, 1)], sync.max(git), 0),
-            r(
-                vec![(Tile::Builds, 1), (Tile::Cloud, 1)],
-                builds.max(cloud),
-                0,
-            ),
+// the boxes that tile `area` exactly: the four area sections, the session's network and events while one runs,
+// then activity, which takes the height the rest leave. each band is (minimum height, share of the spare)
+fn tiles(area: Rect, bp: Breakpoint, session: bool) -> Vec<(Tile, Rect)> {
+    let mut bands: Vec<(Vec<Tile>, (u16, u16))> = match bp {
+        Breakpoint::Full => vec![(CARDS.to_vec(), (7, 2))],
+        Breakpoint::Two => vec![
+            (vec![Tile::Sync, Tile::Git], (5, 2)),
+            (vec![Tile::Builds, Tile::Cloud], (5, 2)),
         ],
-        _ => vec![
-            r(vec![(Tile::Sync, 1)], sync, 0),
-            r(vec![(Tile::Git, 1)], git, 0),
-            r(vec![(Tile::Builds, 1)], builds, 0),
-            r(vec![(Tile::Cloud, 1)], cloud, 0),
-        ],
+        Breakpoint::Compact => CARDS.iter().map(|c| (vec![*c], (5, 1))).collect(),
     };
     if session {
-        match cols {
-            4 => v.push(r(
-                vec![(Tile::Network, 2), (Tile::Events, 2)],
-                net_h.max(7),
-                0,
-            )),
-            _ => {
-                v.push(r(vec![(Tile::Network, cols)], net_h, 0));
-                v.push(r(vec![(Tile::Events, cols)], 7, 0));
-            }
+        if bp == Breakpoint::Compact {
+            bands.push((vec![Tile::Network], (5, 1)));
+            bands.push((vec![Tile::Events], (5, 1)));
+        } else {
+            bands.push((vec![Tile::Network, Tile::Events], (6, 2)));
         }
     }
-    v.push(r(vec![(Tile::Activity, cols)], 5, 1));
-    v
+    let activity = if bp == Breakpoint::Compact {
+        (4, 2)
+    } else {
+        (5, 3)
+    };
+    bands.push((vec![Tile::Activity], activity));
+    let heights: Vec<(u16, u16)> = bands.iter().map(|(_, h)| *h).collect();
+    bands
+        .iter()
+        .zip(ds::panel::rows(area, &heights))
+        .flat_map(|((row, _), band)| row.iter().copied().zip(ds::panel::even(band, row.len())))
+        .collect()
 }
 
-type Spans = Vec<(String, Style)>;
+pub(super) type Spans = Vec<(String, Style)>;
 
-fn put_spans(buf: &mut Buffer, x: u16, y: u16, right: u16, spans: &Spans) {
+pub(super) fn put_spans(buf: &mut Buffer, x: u16, y: u16, right: u16, spans: &Spans) {
     let mut x = x;
     let mut room = usize::from(right.saturating_sub(x));
     for (s, st) in spans {
@@ -203,12 +160,8 @@ pub struct OverviewView {
     rtt_seen: u32,
     primed: bool,
     tel: Telemetry,
-    page: Scroll,
-    canvas: Buffer,
-    line: FocusLine,
     enter: Enter,
-    follow: bool,
-    // sections as last laid out, in canvas coordinates
+    // sections as last laid out, in screen coordinates
     placed: Vec<(Tile, Rect)>,
 }
 
@@ -240,11 +193,7 @@ impl OverviewView {
             rtt_seen: 0,
             primed: false,
             tel: Telemetry::default(),
-            page: Scroll::new(now),
-            canvas: Buffer::default(),
-            line: FocusLine::new(now),
             enter: Enter::default(),
-            follow: false,
             placed: Vec::new(),
         }
     }
@@ -274,7 +223,6 @@ impl OverviewView {
         self.ring[self.focus].set_for(0.0, ui.now, FOCUS, ui.motion);
         self.focus = to;
         self.ring[to].set_for(1.0, ui.now, FOCUS, ui.motion);
-        self.follow = true;
     }
 
     fn ask_git(&mut self, fx: &mut Fx) {
@@ -614,23 +562,14 @@ impl OverviewView {
         }
     }
 
-    // the height a section needs for its header and at most `cap` lines; the cloud section adds its usage gauges
-    fn card_need(&self, tile: Tile, ui: &Ui, cap: usize) -> u16 {
-        let lines = self.lines(tile, ui, &ui.theme).len().clamp(1, cap);
-        let gauges = if tile == Tile::Cloud && self.cloud.as_ref().is_some_and(|s| s.me.is_some()) {
-            match cap {
-                3.. => 4,
-                2 => 2,
-                _ => 0,
-            }
-        } else {
-            0
-        };
-        HEAD_ROWS + (lines + gauges) as u16
-    }
-
+    // the text set into a box's top border, right of its title
     fn meta(&self, tile: Tile, ui: &Ui) -> String {
         match tile {
+            Tile::Sync => match self.snap(ui).map(|s| s.role) {
+                None => "not syncing".to_owned(),
+                Some(crate::proto::hs::Role::Host) => "hosting".to_owned(),
+                Some(crate::proto::hs::Role::Guest) => "joined".to_owned(),
+            },
             Tile::Git => self
                 .git_summary()
                 .map(|(_, d)| {
@@ -641,14 +580,30 @@ impl OverviewView {
                     }
                 })
                 .unwrap_or_default(),
-            Tile::Builds if ui.runs.active() > 0 => "running".to_owned(),
-            Tile::Network => self
-                .snap(ui)
-                .map(|s| format!("{} connections", s.peers.len()))
+            Tile::Builds => match (ui.runs.active(), ui.runs.tasks().len()) {
+                (n, _) if n > 0 => "running".to_owned(),
+                (_, 0) => String::new(),
+                (_, n) => format!("{n} tasks"),
+            },
+            Tile::Cloud => self
+                .cloud
+                .as_ref()
+                .and_then(|s| s.me.as_ref())
+                .and_then(|m| m.plan.name.clone())
                 .unwrap_or_default(),
-            Tile::Events => format!("{} logged", self.tel.events.len()),
+            Tile::Network => "connections".to_owned(),
+            Tile::Events => "logged".to_owned(),
             Tile::Activity => "utc".to_owned(),
-            _ => String::new(),
+        }
+    }
+
+    // the count after a box's title, where the box lists things
+    fn count(&self, tile: Tile, ui: &Ui) -> Option<usize> {
+        match tile {
+            Tile::Network => Some(self.snap(ui).map_or(0, |s| s.peers.len())),
+            Tile::Events => Some(self.tel.events.len()),
+            Tile::Activity => Some(self.feed.len()).filter(|n| *n > 0),
+            _ => None,
         }
     }
 
@@ -845,9 +800,6 @@ impl View for OverviewView {
                 {
                     return false;
                 }
-                if self.page.key(k, ui.now, ui.motion) {
-                    return true;
-                }
                 let n = CARDS.len();
                 let (next, prev) = ((self.focus + 1) % n, (self.focus + n - 1) % n);
                 let press = k.kind == KeyEventKind::Press;
@@ -906,9 +858,6 @@ impl View for OverviewView {
                         self.ring[index].set_for(1.0, ui.now, FOCUS, ui.motion);
                     }
                     true
-                }
-                (MouseEventKind::ScrollDown | MouseEventKind::ScrollUp, _) => {
-                    self.page.wheel(m.kind, ui.now, ui.motion)
                 }
                 _ => false,
             },
@@ -996,98 +945,34 @@ impl View for OverviewView {
         {
             self.tel.observe(&s, now, ui.wall_ms);
         }
-        let m = MARGIN.min(area.width / 8);
-        let page = Rect::new(
-            area.x + m,
-            area.y,
-            area.width.saturating_sub(2 * m),
-            area.height,
-        );
-        let session = self.snap(ui).is_some();
-        let peers = self.snap(ui).map_or(0, |s| s.peers.len() as u16);
-        // lay out once to learn the height, then again at the width the scrollbar leaves
-        let cols = cols_for(page.width);
-        // sections drop their later lines, tier by tier, until the grid fits; a page that scrolls anyway keeps them all
-        let rows_at = |cap: usize| {
-            let need = CARDS.map(|c| self.card_need(c, ui, cap));
-            rows_for(cols, session, peers, need)
-        };
-        let rows = LINE_CAPS
-            .iter()
-            .map(|&cap| rows_at(cap))
-            .find(|rows| stack_h(rows) <= page.height)
-            .unwrap_or_else(|| rows_at(LINE_CAPS[0]));
-        let (mut placed, mut total) = place(page.x, 0, page.width, cols, &rows, page.height);
-        let w = Scroll::inner_width(page, total);
-        if w != page.width {
-            (placed, total) = place(page.x, 0, w, cols, &rows, page.height);
-        }
-        self.page.measure(page.height, total, now);
-        self.placed.clear();
-        self.placed.extend(placed.iter().map(|p| (p.tile, p.rect)));
-        let focus = self.focused_tile();
-        let focus_rect = self
-            .placed
-            .iter()
-            .find(|(tl, _)| *tl == focus)
-            .map(|(_, r)| *r);
-        if self.follow {
-            if let Some(r) = focus_rect {
-                self.page.follow(r.y, r.bottom(), now, ui.motion);
-            }
-            self.follow = false;
-        }
-        let mut canvas = std::mem::take(&mut self.canvas);
-        canvas.resize(Rect::new(page.x, 0, w.max(1), total.max(1)));
-        canvas.reset();
-        for (tile, r) in &self.placed {
+        let size = f.area();
+        let bp = Breakpoint::of(size.width, size.height);
+        self.placed = tiles(area, bp, self.snap(ui).is_some());
+        let buf = f.buffer_mut();
+        for (k, (tile, r)) in self.placed.iter().enumerate() {
             let focused = CARDS
                 .iter()
                 .position(|c| c == tile)
-                .map(|i| self.ring[i].value(now));
-            let body = section(&mut canvas, *r, tile.title(), &self.meta(*tile, ui), &t);
-            if focused.is_some_and(|p| p > 0.5) {
-                put(
-                    &mut canvas,
-                    r.x,
-                    r.y,
-                    &ds::fit(&t, tile.title(), usize::from(r.width)),
-                    r.right(),
-                    t.accent.patch(t.bold),
+                .is_some_and(|i| self.ring[i].value(now) > 0.5);
+            let meta = self.meta(*tile, ui);
+            let mut panel = Panel::new(tile.title()).meta(&meta).focused(focused);
+            if let Some(n) = self.count(*tile, ui) {
+                panel = panel.count(n);
+            }
+            let body = panel.draw(buf, *r, &t);
+            self.draw_tile(buf, *tile, body, ui);
+            map.part(*r);
+            if let Some(i) = CARDS.iter().position(|c| c == tile) {
+                map.push(
+                    *r,
+                    HitId::Row {
+                        list: CARD_LIST,
+                        index: i,
+                    },
                 );
             }
-            self.draw_tile(&mut canvas, *tile, body, ui);
+            ds::appear(buf, *r, self.enter.at(k, now, ui.motion), ui.motion, &t);
         }
-        self.page.blit(f.buffer_mut(), page, &canvas, now, &t);
-        self.canvas = canvas;
-        for (k, (tile, r)) in self.placed.iter().enumerate() {
-            if let Some(sr) = self.page.on_screen(*r, page, now) {
-                map.part(sr);
-                if let Some(i) = CARDS.iter().position(|c| c == tile) {
-                    map.push(
-                        sr,
-                        HitId::Row {
-                            list: CARD_LIST,
-                            index: i,
-                        },
-                    );
-                }
-                ds::appear(
-                    f.buffer_mut(),
-                    sr,
-                    self.enter.at(k, now, ui.motion),
-                    ui.motion,
-                    &t,
-                );
-            }
-        }
-        if let Some(r) = focus_rect
-            && let Some(sr) = self.page.on_screen(rule_of(r), page, now)
-        {
-            self.line.to(sr, now, ui.motion);
-        }
-        self.line.draw(f.buffer_mut(), page, now, &t);
-        map.regions.insert(0, (page, HitId::Scroll(PAGE_ID)));
         map
     }
 
@@ -1100,8 +985,6 @@ impl View for OverviewView {
         let moving = self.ring.iter().any(|g| g.moving(now))
             || self.files.moving(now)
             || self.commits.moving(now)
-            || self.page.moving(now)
-            || self.line.moving(now)
             || self.enter.moving(self.placed.len().max(1), now, ui.motion);
         if moving {
             v.push(now + FRAME);
@@ -1117,9 +1000,6 @@ impl View for OverviewView {
 
     fn hint(&self, ui: &Ui) -> Hint {
         let mut keys = vec![("tab", "focus"), ("enter", "open"), ("r", "refresh")];
-        if self.page.overflows() {
-            keys.push(("pgup pgdn", "scroll"));
-        }
         if ui.snap.is_none() && ui.sess.attached().is_none() && self.cloud.is_some() {
             keys.extend([("c", "host on cloud"), ("m", "mount from cloud")]);
         }
@@ -1363,7 +1243,7 @@ mod tests {
     #[test]
     fn git_and_pr_data_fill_the_git_card_and_the_pr_is_asked_after_the_remote_is_known() {
         let e = env();
-        let u = ui(&e, None, Rect::new(0, 0, 100, 24));
+        let u = ui(&e, None, Rect::new(0, 0, 120, 30));
         let mut v = OverviewView::new(e.epoch);
         let mut fx = Fx::new(1);
         v.update(
@@ -1388,7 +1268,7 @@ mod tests {
             &u,
             &mut fx,
         );
-        let s = screen(&mut v, &u, 100, 24);
+        let s = screen(&mut v, &u, 120, 30);
         for want in [
             "main",
             "origin/main",
@@ -1463,7 +1343,7 @@ mod tests {
         ] {
             assert!(s.contains(want), "{want}\n{s}");
         }
-        assert!(!s.contains('╭'), "open sections, no boxes:\n{s}");
+        assert!(s.contains('╭'), "every section is a box:\n{s}");
     }
 
     #[test]
@@ -1489,10 +1369,10 @@ mod tests {
     #[test]
     fn arrows_move_spatially_once_the_grid_is_known() {
         let e = env();
-        let u = ui(&e, None, Rect::new(0, 0, 100, 30));
+        let u = ui(&e, None, Rect::new(0, 0, 120, 30));
         let mut v = OverviewView::new(e.epoch);
         let mut fx = Fx::new(1);
-        screen(&mut v, &u, 100, 30);
+        screen(&mut v, &u, 120, 30);
         v.update(&key(KeyCode::Down), &u, &mut fx);
         assert_eq!(
             v.focused_tile(),
@@ -1503,6 +1383,19 @@ mod tests {
         assert_eq!(v.focused_tile(), Tile::Cloud);
         v.update(&key(KeyCode::Up), &u, &mut fx);
         assert_eq!(v.focused_tile(), Tile::Git);
+    }
+
+    #[test]
+    fn a_compact_screen_stacks_the_sections_so_down_walks_them_in_order() {
+        let e = env();
+        let u = ui(&e, None, Rect::new(0, 0, 100, 30));
+        let mut v = OverviewView::new(e.epoch);
+        let mut fx = Fx::new(1);
+        screen(&mut v, &u, 100, 30);
+        for want in [Tile::Git, Tile::Builds, Tile::Cloud] {
+            v.update(&key(KeyCode::Down), &u, &mut fx);
+            assert_eq!(v.focused_tile(), want);
+        }
     }
 
     #[test]
@@ -1532,16 +1425,32 @@ mod tests {
         assert!(fx.list.is_empty(), "a single click opens nothing");
         v.update(&key(KeyCode::Enter), &u, &mut fx);
         assert!(matches!(fx.list.pop(), Some(Effect::Go(Route::Git))));
-        assert!(!v.update(&Msg::Mouse(m, Some(HitId::Scroll(0))), &u, &mut fx));
-        screen(&mut v, &u, 100, 12);
-        let wheel = ratatui::crossterm::event::MouseEvent {
-            kind: MouseEventKind::ScrollDown,
-            ..m
+        assert!(!v.update(&Msg::Mouse(m, None), &u, &mut fx));
+        let map = {
+            let later = Ui {
+                now: u.now + Duration::from_secs(2),
+                ..u
+            };
+            let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            let mut map = HitMap::default();
+            term.draw(|f| map = v.draw(f, Rect::new(0, 0, 120, 30), &later))
+                .unwrap();
+            map
         };
-        assert!(
-            v.update(&Msg::Mouse(wheel, Some(HitId::Scroll(0))), &u, &mut fx),
-            "a page taller than the window scrolls"
-        );
+        for (i, tile) in CARDS.iter().enumerate() {
+            let hit = map
+                .regions
+                .iter()
+                .find(|(_, id)| {
+                    *id == HitId::Row {
+                        list: CARD_LIST,
+                        index: i,
+                    }
+                })
+                .map(|(r, _)| *r)
+                .expect("every section is a click target");
+            assert_eq!(hit, placed(&v, *tile), "{tile:?}");
+        }
     }
 
     #[test]
@@ -1640,34 +1549,70 @@ mod tests {
     }
 
     #[test]
-    fn the_grid_takes_one_two_or_four_columns_and_activity_grows() {
-        assert_eq!(cols_for(60), 1);
-        assert_eq!(cols_for(96), 2);
-        assert_eq!(cols_for(156), 4);
-        let need = [5, 5, 3, 7];
-        let rows = rows_for(2, false, 0, need);
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows.last().map(|r| r.grow), Some(1));
-        assert_eq!(
-            rows.iter().map(|r| r.min).collect::<Vec<_>>(),
-            [5, 7, 5],
-            "a row is as tall as its tallest section, the activity keeps its least"
-        );
-        let with = rows_for(4, true, 3, need);
+    fn the_boxes_tile_the_body_exactly_at_every_breakpoint() {
+        for (w, h, bp) in [
+            (100u16, 30u16, Breakpoint::Compact),
+            (109, 24, Breakpoint::Compact),
+            (110, 26, Breakpoint::Two),
+            (135, 26, Breakpoint::Two),
+            (200, 39, Breakpoint::Two),
+            (160, 40, Breakpoint::Full),
+            (200, 50, Breakpoint::Full),
+        ] {
+            assert_eq!(Breakpoint::of(w, h), bp);
+            for session in [false, true] {
+                let area = Rect::new(2, 3, w, h);
+                let all = tiles(area, bp, session);
+                let covered: u32 = all
+                    .iter()
+                    .map(|(_, r)| u32::from(r.width) * u32::from(r.height))
+                    .sum();
+                assert_eq!(
+                    covered,
+                    u32::from(w) * u32::from(h),
+                    "{w}x{h} {bp:?} {session}: no gap"
+                );
+                for (i, (_, a)) in all.iter().enumerate() {
+                    assert_eq!(a.intersection(area), *a, "{w}x{h}: inside the body");
+                    for (_, b) in &all[i + 1..] {
+                        assert_eq!(
+                            a.intersection(*b).area(),
+                            0,
+                            "{w}x{h}: {a:?} overlaps {b:?}"
+                        );
+                    }
+                }
+                let has = |t: Tile| all.iter().any(|(x, _)| *x == t);
+                assert!(has(Tile::Activity));
+                assert_eq!(has(Tile::Network) && has(Tile::Events), session);
+            }
+        }
+    }
+
+    #[test]
+    fn the_layout_is_a_grid_of_two_a_row_of_four_or_a_single_column() {
+        let at = |w, h, bp| {
+            tiles(Rect::new(0, 0, w, h), bp, false)
+                .into_iter()
+                .filter(|(t, _)| CARDS.contains(t))
+                .map(|(_, r)| r)
+                .collect::<Vec<_>>()
+        };
+        let two = at(135, 26, Breakpoint::Two);
+        assert_eq!(two[0].y, two[1].y);
+        assert_eq!(two[2].y, two[0].bottom());
+        assert_eq!(two[1].x, two[0].right());
+        assert_eq!(two[0].height, two[1].height);
+        assert!(two[0].width.abs_diff(two[1].width) <= 1, "equal boxes");
+        let four = at(160, 40, Breakpoint::Full);
         assert!(
-            with.iter()
-                .any(|r| r.cells.iter().any(|(t, _)| *t == Tile::Network))
+            four.iter()
+                .all(|r| r.y == four[0].y && r.height == four[0].height)
         );
-        let (placed, _) = place(0, 0, 156, 4, &with, 40);
-        let top: Vec<u16> = placed
-            .iter()
-            .filter(|p| p.row == 0)
-            .map(|p| p.rect.y)
-            .collect();
-        assert!(
-            top.iter().all(|y| *y == top[0]),
-            "section tops align in a row"
-        );
+        assert_eq!(four[3].right(), 160);
+        let one = at(100, 30, Breakpoint::Compact);
+        assert!(one.iter().all(|r| r.x == 0 && r.width == 100));
+        assert!(one.windows(2).all(|p| p[1].y == p[0].bottom()));
     }
 
     #[test]
@@ -1689,7 +1634,7 @@ mod tests {
                     u.theme = Theme::new(depth);
                     let mut v = OverviewView::new(e.epoch);
                     v.git = Some(Err(
-                        "a very long reason the repository could not be read that goes on and on"
+                        "a very long reason the repository could not be read that goes on and on past the edge of any box"
                             .into(),
                     ));
                     let later = Ui {
@@ -1739,66 +1684,72 @@ mod tests {
     }
 
     #[test]
-    fn sections_are_as_tall_as_their_content_and_activity_fills_the_rest() {
+    fn the_two_column_grid_has_equal_boxes_with_their_meta_in_the_border_and_activity_below() {
         let e = env();
-        for (w, h) in [(120u16, 34u16), (100, 30)] {
-            let u = ui(&e, None, Rect::new(0, 0, w, h));
-            let mut v = OverviewView::new(e.epoch);
-            let s = screen(&mut v, &u, w, h);
-            let cloud = placed(&v, Tile::Cloud);
-            let act = placed(&v, Tile::Activity);
-            assert_eq!(
-                act.y,
-                cloud.bottom() + ds::ROW_GAP,
-                "{w}x{h}: activity follows the cards with one gap:\n{s}"
-            );
-            assert_eq!(act.bottom(), h, "{w}x{h}: activity takes the rest:\n{s}");
-            assert_eq!(
-                cloud.height, 3,
-                "{w}x{h}: a one-line section has no filler rows"
-            );
-            let lines: Vec<&str> = s.lines().collect();
-            let line_of = |needle: &str| lines.iter().position(|l| l.contains(needle)).unwrap();
-            assert_eq!(
-                line_of("Activity"),
-                line_of("asking proj cloud") + 2,
-                "{w}x{h}: no blank run between the last card and activity:\n{s}"
-            );
-        }
+        let (w, h) = (135u16, 26u16);
+        let u = ui(&e, None, Rect::new(0, 0, w, h));
+        let mut v = OverviewView::new(e.epoch);
+        let s = screen(&mut v, &u, w, h);
+        let (sync, git) = (placed(&v, Tile::Sync), placed(&v, Tile::Git));
+        let (builds, cloud) = (placed(&v, Tile::Builds), placed(&v, Tile::Cloud));
+        let act = placed(&v, Tile::Activity);
+        assert_eq!((sync.y, git.y), (0, 0));
+        assert_eq!((builds.y, cloud.y), (sync.bottom(), sync.bottom()));
+        assert_eq!(act.y, builds.bottom(), "activity follows the grid:\n{s}");
+        assert_eq!(act.bottom(), h, "activity takes the rest:\n{s}");
+        assert_eq!(act.width, w);
+        let top = s.lines().next().unwrap();
+        assert!(
+            top.starts_with("╭─ Sync") && top.contains("not syncing") && top.contains("Git"),
+            "titles and meta sit in the top border:\n{s}"
+        );
+        assert!(
+            s.lines()
+                .any(|l| l.contains("Activity") && l.contains("utc")),
+            "{s}"
+        );
     }
 
     #[test]
-    fn short_pages_drop_secondary_lines_before_they_would_scroll() {
+    fn a_short_box_keeps_its_first_lines_and_nothing_scrolls() {
         let e = env();
-        let full = Rect::new(0, 0, 60, 40);
-        let mut loaded = OverviewView::new(e.epoch);
-        loaded.git = Some(Ok(status()));
-        loaded.pr = Some(Some(pr()));
-        let u = ui(&e, None, full);
-        let tall = screen(&mut loaded, &u, 60, 40);
-        assert!(
-            tall.contains("PR #42") && tall.contains("1 unstaged"),
-            "{tall}"
-        );
         let mut v = OverviewView::new(e.epoch);
-        v.git = loaded.git.clone();
-        v.pr = loaded.pr.clone();
+        v.git = Some(Ok(status()));
+        v.pr = Some(Some(pr()));
         let u = ui(&e, None, Rect::new(0, 0, 60, 21));
         let s = screen(&mut v, &u, 60, 21);
-        assert!(!v.page.overflows(), "the grid fits without scrolling:\n{s}");
         assert!(
             s.contains("main → origin/main"),
             "the first line stays:\n{s}"
-        );
-        assert!(
-            !s.contains("PR #42"),
-            "the secondary lines went first:\n{s}"
         );
         assert!(
             v.placed.iter().all(|(_, r)| r.bottom() <= 21),
             "{:?}",
             v.placed
         );
+    }
+
+    #[test]
+    fn the_focused_box_takes_the_accent_border() {
+        let e = env();
+        let u = ui(&e, None, Rect::new(0, 0, 120, 30));
+        let mut v = OverviewView::new(e.epoch);
+        let later = Ui {
+            now: e.epoch + Duration::from_secs(2),
+            ..u
+        };
+        let mut term = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| {
+            v.draw(f, Rect::new(0, 0, 120, 30), &later);
+        })
+        .unwrap();
+        let b = term.backend().buffer();
+        let sync = placed(&v, Tile::Sync);
+        let git = placed(&v, Tile::Git);
+        let t = Theme::new(Depth::True);
+        assert_eq!(b[(sync.x, sync.y)].style().fg, t.accent.fg);
+        assert_eq!(b[(git.x, git.y)].style().fg, t.faint.fg);
+        assert_ne!(t.accent.fg, t.faint.fg);
     }
 
     #[test]
