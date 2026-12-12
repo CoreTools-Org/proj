@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
 
 * On Windows, proj no longer needs `HOME`: from PowerShell or cmd, where it is unset, every command failed with "cannot
   locate the proj directories". The config file lives in `%APPDATA%\proj` and state and cache in
