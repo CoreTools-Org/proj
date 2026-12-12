@@ -410,6 +410,8 @@ mod tests {
         assert_eq!(peek(&t.0, &unknown, Some(9)).note, None);
     }
 
+    // windows has no fifos; git bash's mkfifo only emulates one
+    #[cfg(unix)]
     #[test]
     fn a_fifo_is_rejected_without_blocking() {
         if !have_git() {
