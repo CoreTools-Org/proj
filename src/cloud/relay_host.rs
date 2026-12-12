@@ -20,6 +20,7 @@ use crate::proto::{
     Name, PROTO,
     hs::{HsHello, HsMode, Role},
 };
+use crate::sys::ipc::PairStream;
 use crate::tui::{UiBus, UiCmd};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use serde_json::Value;
@@ -27,7 +28,6 @@ use std::{
     collections::HashMap,
     io,
     net::Shutdown,
-    os::unix::net::UnixStream,
     sync::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -259,7 +259,7 @@ struct Active {
     generation: u64,
     key: PeerKey,
     // a clone of the app end; shutting it down ends the session from the host side
-    app: UnixStream,
+    app: PairStream,
     legs: mpsc::UnboundedSender<Leg>,
     handle: PathHandle,
 }
@@ -648,7 +648,7 @@ async fn open_leg(sh: Arc<Shared>, g: GuestMsg) {
         return;
     }
 
-    let Ok((app, drv)) = UnixStream::pair() else {
+    let Ok((app, drv)) = crate::sys::ipc::pair() else {
         return;
     };
     let Ok(app_ctl) = app.try_clone() else {
@@ -717,14 +717,14 @@ async fn open_leg(sh: Arc<Shared>, g: GuestMsg) {
 }
 
 // a session whose handshake fails or times out is ended, which frees its slot and its app end
-fn handshake_or_end(sh: &Shared, app: UnixStream, key: PeerKey, id: &str, generation: u64) {
+fn handshake_or_end(sh: &Shared, app: PairStream, key: PeerKey, id: &str, generation: u64) {
     if !handshake(sh, app, key) {
         sh.end_session(id, generation);
     }
 }
 
 // runs on its own thread because the noise handshake blocks; false when the session did not reach the engine
-fn handshake(sh: &Shared, app: UnixStream, key: PeerKey) -> bool {
+fn handshake(sh: &Shared, app: PairStream, key: PeerKey) -> bool {
     let mut gate = SessionGate {
         roster: sh.roster.clone(),
         expect: key,
@@ -956,7 +956,7 @@ mod tests {
         sh.roster
             .replace(vec![(guest.public, member(MemberRole::Viewer, "laptop"))]);
         let host_key = sh.identity.public;
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = crate::sys::ipc::pair().unwrap();
         let sh2 = sh.clone();
         let t = thread::spawn(move || handshake(&sh2, b, guest.public));
         let sess = dial_stream(a, &guest, Dial::Resume(host_key), &guest_hello("laptop")).unwrap();
@@ -977,7 +977,7 @@ mod tests {
         let (sh, incoming, _rev, _quit) = shared();
         let stranger = Identity::generate().unwrap();
         let host_key = sh.identity.public;
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = crate::sys::ipc::pair().unwrap();
         let sh2 = sh.clone();
         let t = thread::spawn(move || handshake(&sh2, b, stranger.public));
         let r = dial_stream(a, &stranger, Dial::Resume(host_key), &guest_hello("x"));
@@ -1007,7 +1007,7 @@ mod tests {
         assert!(sh.roster.admitted(&key(2)).unwrap().read_only);
     }
 
-    fn active(sh: &Shared, id: &str, generation: u64, k: PeerKey, app: UnixStream) {
+    fn active(sh: &Shared, id: &str, generation: u64, k: PeerKey, app: PairStream) {
         let (handle, _carriers) = driver::channel();
         let (legs, _legs_rx) = mpsc::unbounded_channel();
         lock(&sh.active).insert(
@@ -1028,7 +1028,7 @@ mod tests {
         let (sh, incoming, _rev, _quit) = shared();
         sh.roster
             .replace(vec![(key(1), member(MemberRole::Editor, "a"))]);
-        let (app, mut guest) = UnixStream::pair().unwrap();
+        let (app, mut guest) = crate::sys::ipc::pair().unwrap();
         // macos refuses socket options once the socket is shut down
         guest
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1052,7 +1052,7 @@ mod tests {
         assert!(incoming.try_recv().is_err());
 
         // a newer session under the same id is left alone
-        let (app, _peer) = UnixStream::pair().unwrap();
+        let (app, _peer) = crate::sys::ipc::pair().unwrap();
         active(&sh, "s1", 8, key(1), app);
         sh.end_session("s1", 7);
         assert!(lock(&sh.active).contains_key("s1"));
@@ -1076,7 +1076,7 @@ mod tests {
 
         let mut pairs = Vec::new();
         for i in 0..PEER_MAX {
-            let (app, peer) = UnixStream::pair().unwrap();
+            let (app, peer) = crate::sys::ipc::pair().unwrap();
             active(&sh, &format!("a{i}"), i as u64, key(3), app);
             pairs.push(peer);
         }

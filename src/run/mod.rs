@@ -13,16 +13,17 @@ pub mod tasks;
 use crate::{
     cloud::buildcache::{self, Wiring},
     config::Dirs,
-    sys::lock,
+    sys::{
+        lock,
+        proc::{Group, Sig, exit_signal},
+    },
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use history::History;
 use parse::{Ev, Parser, Sev, Stream};
-use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use std::{
     collections::VecDeque,
     io::{self, Read},
-    os::unix::process::{CommandExt, ExitStatusExt},
     path::PathBuf,
     process::{Command, ExitStatus, Stdio},
     sync::{
@@ -159,7 +160,7 @@ pub struct Exit {
 }
 
 fn exit_of(st: ExitStatus) -> Exit {
-    match (st.code(), st.signal()) {
+    match (st.code(), exit_signal(&st)) {
         (Some(code), _) => Exit { code, signal: None },
         (None, Some(sig)) => Exit {
             code: 128 + sig,
@@ -464,8 +465,7 @@ pub struct Spawn {
 
 #[derive(Clone)]
 pub struct RunHandle {
-    pid: Pid,
-    group: bool,
+    proc: Group,
     pub log: Arc<RunLog>,
     pub done: Receiver<Exit>,
     pub started: Instant,
@@ -473,24 +473,20 @@ pub struct RunHandle {
 
 impl RunHandle {
     pub fn pid(&self) -> u32 {
-        self.pid.as_raw_nonzero().get() as u32
+        self.proc.pid()
     }
 
-    pub(crate) fn signal(&self, sig: Signal) {
-        let _ = if self.group {
-            kill_process_group(self.pid, sig)
-        } else {
-            kill_process(self.pid, sig)
-        };
+    pub(crate) fn signal(&self, sig: Sig) {
+        let _ = self.proc.signal(sig);
     }
 
     // INT first; again (or after 3 s) TERM; then KILL. a second call escalates at once
     pub fn cancel(&self) {
         let Some(stage) = self.log.bump() else { return };
         self.signal(match stage {
-            1 => Signal::INT,
-            2 => Signal::TERM,
-            _ => Signal::KILL,
+            1 => Sig::Int,
+            2 => Sig::Term,
+            _ => Sig::Kill,
         });
         if stage != 1 {
             return;
@@ -499,7 +495,7 @@ impl RunHandle {
         let _ = thread::Builder::new()
             .name("proj-run-cancel".into())
             .spawn(move || {
-                for (from, sig) in [(1, Signal::TERM), (2, Signal::KILL)] {
+                for (from, sig) in [(1, Sig::Term), (2, Sig::Kill)] {
                     if h.log.wait_finished(ESCALATE_AFTER) {
                         return;
                     }
@@ -564,7 +560,7 @@ impl Runner {
         }
         cmd.envs(s.env.iter().map(|(k, v)| (k, v)));
         if s.group {
-            cmd.process_group(0);
+            Group::isolate(&mut cmd);
         }
         cmd.stdin(match s.stdin {
             StdinMode::Null => Stdio::null(),
@@ -574,7 +570,14 @@ impl Runner {
         .stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
         let started = Instant::now();
-        let pid = Pid::from_child(&child);
+        let proc = match Group::adopt(&child, s.group) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
         let log = Arc::new(RunLog::new(s.parsers));
         let (rd_tx, rd_rx) = bounded::<()>(1);
         let readers = [
@@ -624,13 +627,11 @@ impl Runner {
         });
         if let Err(e) = waiter {
             // the child and its group are still running with nobody to reap them
-            let _ =
-                kill_process_group(pid, Signal::KILL).or_else(|_| kill_process(pid, Signal::KILL));
+            let _ = proc.kill();
             return Err(e);
         }
         Ok(RunHandle {
-            pid,
-            group: s.group,
+            proc,
             log,
             done,
             started,
@@ -1104,7 +1105,7 @@ impl RunManager {
     // terminates every live process group; used when the console exits
     pub fn shutdown(&self) {
         for h in self.live_handles() {
-            h.signal(Signal::TERM);
+            h.signal(Sig::Term);
         }
     }
 }
@@ -1152,6 +1153,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_killed_command_exits_128_plus_the_signal() {
         let h = sh("kill -9 $$", Vec::new()).unwrap();
@@ -1231,6 +1233,7 @@ mod tests {
         assert!(h.log.total() > LINES_MAX as u64);
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancel_reaches_grandchildren_and_both_are_gone() {
         let h = sh("sleep 100 & echo $!; wait", Vec::new()).unwrap();
@@ -1243,10 +1246,7 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         let grand = grand.expect("the shell printed its background pid");
-        let gone = |raw: i32| {
-            let pid = Pid::from_raw(raw).unwrap();
-            rustix::process::test_kill_process(pid).is_err()
-        };
+        let gone = |raw: i32| !Group::from_pid(raw as u32, false).unwrap().alive();
         assert!(!gone(grand));
         // non-interactive shells leave background jobs deaf to INT, so the second call goes straight to TERM
         h.cancel();
@@ -1268,7 +1268,7 @@ mod tests {
         let t = Instant::now();
         assert_eq!(wait(&h).code, 0);
         assert!(t.elapsed() < Duration::from_secs(10));
-        h.signal(Signal::KILL);
+        h.signal(Sig::Kill);
     }
 
     #[test]

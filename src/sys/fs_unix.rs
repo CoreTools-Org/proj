@@ -1,4 +1,4 @@
-use super::{invalid, key_size, ts_ns};
+use super::{Swap, invalid, key_size, same_version, ts_ns};
 use crate::{
     index::tree::StatKey,
     proto::{NAME_MAX, RelPath, path::TMP_PREFIX},
@@ -184,25 +184,8 @@ pub fn rename_noreplace(dir: BorrowedFd<'_>, from: &str, to: &str) -> io::Result
     )?)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Swap {
-    Committed,
-    Raced,
-}
-
-// ctime is excluded: the exchange itself bumps ctime on both inodes
-pub fn same_version(a: &StatKey, b: &StatKey) -> bool {
-    a.dev == b.dev
-        && a.ino == b.ino
-        && a.size == b.size
-        && a.mtime_ns == b.mtime_ns
-        && a.mode == b.mode
-}
-
-// the bytes are those of `b`: a chmod alone changes the version but not the content
-pub fn same_bytes(a: &StatKey, b: &StatKey) -> bool {
-    a.dev == b.dev && a.ino == b.ino && a.size == b.size && a.mtime_ns == b.mtime_ns
-}
+// a swap is a rename exchange, which the watcher sees naming the destination twice
+pub const SWAP_MOVES: u8 = 2;
 
 pub fn exchange_checked(
     dir: BorrowedFd<'_>,
@@ -222,6 +205,28 @@ pub fn exchange_checked(
     exchange(dir, tmp, dest)?;
     rustix::fs::unlinkat(dir, tmp, AtFlags::empty())?;
     Ok(Swap::Raced)
+}
+
+// moves `from` over `to` while `to` is still the version `expect` describes; false puts both back
+pub fn move_over_checked(
+    from_dir: BorrowedFd<'_>,
+    from: &str,
+    to_dir: BorrowedFd<'_>,
+    to: &str,
+    old: BorrowedFd<'_>,
+    expect: &StatKey,
+) -> io::Result<bool> {
+    rustix::fs::renameat_with(from_dir, from, to_dir, to, RenameFlags::EXCHANGE)?;
+    let ok = match (stat_key(old), stat_key_at(from_dir, from)) {
+        (Ok(n), Ok(m)) => same_version(&n, expect) && m.dev == n.dev && m.ino == n.ino,
+        _ => false,
+    };
+    if !ok {
+        rustix::fs::renameat_with(from_dir, from, to_dir, to, RenameFlags::EXCHANGE)?;
+        return Ok(false);
+    }
+    rustix::fs::unlinkat(from_dir, from, AtFlags::empty())?;
+    Ok(true)
 }
 
 pub fn fsync(fd: BorrowedFd<'_>) -> io::Result<()> {

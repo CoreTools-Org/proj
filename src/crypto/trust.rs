@@ -5,9 +5,8 @@ use snow::{
 };
 use std::{
     fmt,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -311,99 +310,24 @@ fn parse_peers(text: &str) -> io::Result<Vec<TrustEntry>> {
     Ok(out)
 }
 
-fn uid() -> u32 {
-    rustix::process::getuid().as_raw()
-}
-
-fn loose(mode: u32) -> bool {
-    mode & 0o077 != 0
-}
-
 pub fn check_private_dir(dir: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(dir)?;
-    if !m.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a directory", dir.display()),
-        ));
-    }
-    if m.uid() != uid() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is not owned by the current user", dir.display()),
-        ));
-    }
-    if loose(m.mode()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} is accessible by other users (mode {:o}); run chmod 700 on it",
-                dir.display(),
-                m.mode() & 0o777
-            ),
-        ));
-    }
-    Ok(())
+    crate::sys::private::check_dir(dir)
 }
 
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            DirBuilder::new().recursive(true).mode(0o700).create(dir)?
-        }
-        Err(e) => return Err(e),
-        Ok(_) => {}
-    }
-    check_private_dir(dir)
-}
-
-fn check_private_file(f: &File, p: &Path) -> io::Result<()> {
-    let m = f.metadata()?;
-    if !m.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", p.display()),
-        ));
-    }
-    if m.uid() != uid() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is not owned by the current user", p.display()),
-        ));
-    }
-    if loose(m.mode()) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} is accessible by other users (mode {:o}); run chmod 600 on it",
-                p.display(),
-                m.mode() & 0o777
-            ),
-        ));
-    }
-    Ok(())
+    crate::sys::private::ensure_dir(dir)
 }
 
 pub fn open_private(p: &Path) -> io::Result<File> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(p)?;
-    check_private_file(&f, p)?;
-    Ok(f)
+    crate::sys::private::open(p)
 }
 
 fn create_private(p: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(p)
+    crate::sys::private::create(p)
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+    crate::sys::sync_dir(dir)
 }
 
 // unpredictable, exclusively created temp name: a planted file or symlink cannot be written through, writers never share one
@@ -495,13 +419,12 @@ fn b64_decode32(s: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn tmpdir(tag: &str) -> PathBuf {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
         let d = std::env::temp_dir().join(format!("proj-test-{tag}-{}", hex(&r)));
-        DirBuilder::new().mode(0o700).create(&d).unwrap();
+        crate::sys::private::create_new_dir(&d).unwrap();
         d
     }
 
@@ -531,6 +454,7 @@ mod tests {
         assert!(a.dh(&[]).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn identity_persists_and_refuses_loose_permissions() {
         let d = tmpdir("id");
@@ -538,12 +462,12 @@ mod tests {
         let b = Identity::load(&d).unwrap();
         assert_eq!(a.public, b.public);
         let p = d.join(IDENTITY_FILE);
-        assert_eq!(fs::metadata(&p).unwrap().mode() & 0o777, 0o600);
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(crate::sys::private::is_private(&p));
+        crate::sys::chmod(&p, 0o644).unwrap();
         let e = Identity::load(&d).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
-        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::chmod(&p, 0o600).unwrap();
+        crate::sys::chmod(&d, 0o755).unwrap();
         assert_eq!(
             Identity::load(&d).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
@@ -555,6 +479,7 @@ mod tests {
         fs::remove_dir_all(&d).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn trust_file_add_forget_and_loose_refusal() {
         let d = tmpdir("trust");
@@ -579,13 +504,13 @@ mod tests {
         assert_eq!(e.name.as_str(), "dev vm");
         assert_eq!(e.added_unix, 5);
         let p = d.join(PEERS_FILE);
-        assert_eq!(fs::metadata(&p).unwrap().mode() & 0o777, 0o600);
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(crate::sys::private::is_private(&p));
+        crate::sys::chmod(&p, 0o640).unwrap();
         assert_eq!(
             Trust::load(&d).err().map(|e| e.kind()),
             Some(io::ErrorKind::PermissionDenied)
         );
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        crate::sys::chmod(&p, 0o600).unwrap();
         let gone = t2.forget(&k.fpr_hex()[..6]).unwrap();
         assert_eq!(gone.len(), 1);
         assert!(Trust::load(&d).unwrap().get(&k).is_none());
@@ -598,14 +523,11 @@ mod tests {
         let victim = d.join("victim");
         fs::write(&victim, b"untouched").unwrap();
         // the old fixed temp name, planted as a symlink to another file
-        std::os::unix::fs::symlink(&victim, d.join(".peers.tmp")).unwrap();
+        crate::sys::symlink(&victim, d.join(".peers.tmp")).unwrap();
         write_atomic(&d, "peers", b"new").unwrap();
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
         assert_eq!(fs::read(d.join("peers")).unwrap(), b"new");
-        assert_eq!(
-            fs::metadata(d.join("peers")).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(crate::sys::private::is_private(&d.join("peers")));
         let temps: Vec<_> = fs::read_dir(&d)
             .unwrap()
             .filter_map(|e| e.ok()?.file_name().into_string().ok())

@@ -2,13 +2,13 @@ use super::Core;
 use crate::ignore::repo::run_git;
 use crate::proto::{RelPath, Seq};
 use crate::sys;
+use crate::sys::fd::{AsFd, BorrowedFd};
+use crate::sys::fs::OFlags;
 use crate::tui::diff::{DIFF_SIDE_MAX, DiffSource, Side, Sides};
 use crate::tui::feed::{By, Entry, FEED_MAX, What};
-use rustix::fs::OFlags;
 use std::{
     fs::{self, File},
     io::{self, Read},
-    os::fd::{AsFd, BorrowedFd},
     path::{Path, PathBuf},
     sync::{Arc, Weak},
 };
@@ -133,9 +133,10 @@ fn work_side(root: BorrowedFd<'_>, path: &RelPath) -> Side {
     let fd = match sys::open_beneath(root, path, flags) {
         Ok(fd) => fd,
         Err(e) => {
-            return match e.raw_os_error() {
-                Some(libc::ENOENT | libc::ENOTDIR) => Side::Absent,
-                Some(libc::ELOOP | libc::EMLINK) => Side::Gone("a symlink now: it is not followed"),
+            use crate::sys::fs::Errno;
+            return match Errno::from_io_error(&e) {
+                Some(Errno::NOENT | Errno::NOTDIR) => Side::Absent,
+                Some(Errno::LOOP | Errno::MLINK) => Side::Gone("a symlink now: it is not followed"),
                 _ => Side::Gone("the file could not be opened"),
             };
         }
@@ -194,7 +195,7 @@ pub(crate) fn sides_for(
 mod tests {
     use super::*;
     use crate::proto::NoticeKind;
-    use rustix::fs::Mode;
+    use crate::sys::fs::Mode;
     use std::process::Command;
 
     struct Tmp(PathBuf);
@@ -269,7 +270,7 @@ mod tests {
     }
 
     fn peek(root: &Path, e: &Entry, current: Option<Seq>) -> Sides {
-        let fd = rustix::fs::open(
+        let fd = crate::sys::fs::open(
             root,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
@@ -432,7 +433,7 @@ mod tests {
         let t = tmpdir("link");
         git(&t.0, &["init", "-q"]);
         fs::write(t.0.join("real"), "secret\n").unwrap();
-        std::os::unix::fs::symlink("real", t.0.join("link")).unwrap();
+        crate::sys::symlink("real", t.0.join("link")).unwrap();
         let s = peek(&t.0, &entry("link", What::Modified), Some(5));
         assert!(matches!(s.new, Side::Gone(_)), "{:?}", s.new);
     }

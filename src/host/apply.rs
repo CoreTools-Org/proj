@@ -10,13 +10,13 @@ use crate::index::{
 use crate::proto::{
     Change, FILE_MAX, Hash32, Kind, LinkTarget, Name, Notice, NoticeKind, RelPath, Seq,
 };
+use crate::sys::fd::{AsFd, BorrowedFd};
+use crate::sys::fs::{Mode, OFlags};
 use crate::sys::{self, WatchEvent, Watcher, wflag};
 use crossbeam_channel::{Receiver, at, never, select};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
-use rustix::fs::{Mode, OFlags};
 use std::{
-    os::fd::{AsFd, BorrowedFd},
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
@@ -282,7 +282,10 @@ fn gone_err(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-    ) || matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+    ) || matches!(
+        crate::sys::fs::Errno::from_io_error(e),
+        Some(crate::sys::fs::Errno::LOOP | crate::sys::fs::Errno::NOTDIR)
+    )
 }
 
 // a rule file that is there but cannot be read right now is not a removal; keeping its rules fails closed
@@ -395,7 +398,7 @@ fn respelled(dfd: BorrowedFd<'_>, p: &Probe) -> bool {
 
 // the same holds for each directory above it: a late event or retry under a renamed parent's old spelling
 fn dir_spelled(root: BorrowedFd<'_>, dir: &RelPath) -> bool {
-    let mut cur: Option<rustix::fd::OwnedFd> = None;
+    let mut cur: Option<crate::sys::fd::OwnedFd> = None;
     for c in dir.components() {
         let at = cur.as_ref().map_or(root, AsFd::as_fd);
         if matches!(sys::spelled_at(at, c), Ok(false)) {
@@ -414,9 +417,10 @@ fn dir_spelled(root: BorrowedFd<'_>, dir: &RelPath) -> bool {
 
 // fd or memory exhaustion and interrupted calls pass; anything else (permissions) leaves the path unsynced
 fn skip(e: &std::io::Error) -> Seen {
-    match e.raw_os_error() {
+    use crate::sys::fs::Errno;
+    match Errno::from_io_error(e) {
         Some(
-            libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EINTR | libc::EAGAIN | libc::EBUSY,
+            Errno::MFILE | Errno::NFILE | Errno::NOMEM | Errno::INTR | Errno::AGAIN | Errno::BUSY,
         ) => Seen::Raced,
         _ => Seen::Skip,
     }
@@ -447,7 +451,7 @@ fn look(dfd: BorrowedFd<'_>, p: &Probe) -> Seen {
                 .filter(|x| x.2 == Kind::Symlink && sys::same_version(&x.0, &st))
                 .and_then(|x| x.4.clone());
             let link = same.or_else(|| {
-                let t = rustix::fs::readlinkat(dfd.as_fd(), name, Vec::new()).ok()?;
+                let t = crate::sys::fs::readlinkat(dfd.as_fd(), name, Vec::new()).ok()?;
                 LinkTarget::new(t.to_str().ok()?).ok()
             });
             match link {
@@ -483,7 +487,7 @@ fn look(dfd: BorrowedFd<'_>, p: &Probe) -> Seen {
                 };
             }
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            let fd = match rustix::fs::openat(dfd.as_fd(), name, flags, Mode::empty()) {
+            let fd = match crate::sys::fs::openat(dfd.as_fd(), name, flags, Mode::empty()) {
                 Ok(fd) => fd,
                 Err(e) if gone_err(&e.into()) => return Seen::Raced,
                 Err(e) => return skip(&e.into()),

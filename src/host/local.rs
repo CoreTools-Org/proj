@@ -12,7 +12,6 @@ use crossbeam_channel::bounded;
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::{fs::OpenOptionsExt, net::UnixStream},
     path::PathBuf,
     sync::Arc,
     thread,
@@ -84,7 +83,7 @@ pub struct LocalClient {
 
 impl LocalClient {
     pub(crate) fn connect(engine: &Engine, who: Attach) -> io::Result<Self> {
-        let (a, b) = UnixStream::pair()?;
+        let (a, b) = crate::sys::ipc::pair()?;
         let host = Identity::generate()?;
         let guest = Identity::generate()?;
         let (host_key, key) = (host.public, guest.public);
@@ -289,12 +288,9 @@ impl LocalClient {
         let path = self
             .spool
             .join(format!("spool-{:016x}", u64::from_le_bytes(r)));
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
+        let f =
+            crate::sys::private_mode(OpenOptions::new().read(true).write(true).create_new(true))
+                .open(&path)?;
         let _ = std::fs::remove_file(&path);
         Ok(f)
     }

@@ -352,6 +352,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_worker_applies_a_suggestion_to_the_working_tree() {
         use crate::git::{Git, GitReq, GitResp};

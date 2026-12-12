@@ -79,8 +79,11 @@ jobs:
           - { os: macos-15, target: x86_64-apple-darwin }
           - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, ext: zip }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, ext: zip }
     env:
       TARGET: ${{ matrix.target }}
+      EXT: ${{ matrix.ext || 'tar.gz' }}
     # no rust-cache here: release binaries are built from a clean tree, never from a restored cache
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,7 +92,13 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools
       - run: rustup toolchain install stable --profile minimal --target "$TARGET"
+        shell: bash
+      # the c runtime is linked in, so the exe needs no visual c++ redistributable
+      - if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+        shell: bash
       - run: cargo build --locked --release --target "$TARGET"
+        shell: bash
       - name: package
         shell: bash
         run: |
@@ -97,27 +106,33 @@ jobs:
           name="proj-$TARGET"
           stage="$RUNNER_TEMP/$name"
           mkdir -p "$stage" dist
-          cp "target/$TARGET/release/proj" LICENSE README.md "$stage/"
-          chmod 755 "$stage/proj"
-          # flat archive with exactly these three entries; install.sh rejects anything else
-          COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C "$stage" proj LICENSE README.md
+          # flat archive with exactly these three entries; install.sh, install.ps1 and proj update reject anything else
+          if [ "$EXT" = zip ]; then
+            cp "target/$TARGET/release/proj.exe" LICENSE README.md "$stage/"
+            # system32's bsdtar writes zips; git bash's tar does not
+            "$SYSTEMROOT/System32/tar.exe" -a -cf "dist/$name.zip" -C "$stage" proj.exe LICENSE README.md
+          else
+            cp "target/$TARGET/release/proj" LICENSE README.md "$stage/"
+            chmod 755 "$stage/proj"
+            COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C "$stage" proj LICENSE README.md
+          fi
           cd dist
           if command -v sha256sum >/dev/null; then
-            sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+            sha256sum "$name.$EXT" > "$name.$EXT.sha256"
           else
-            shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+            shasum -a 256 "$name.$EXT" > "$name.$EXT.sha256"
           fi
       # artifact attestations need a public repo (or enterprise cloud for private ones)
       - if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: dist/proj-${{ matrix.target }}.tar.gz
+          subject-path: dist/proj-${{ matrix.target }}.${{ env.EXT }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: proj-${{ matrix.target }}
           path: |
-            dist/proj-${{ matrix.target }}.tar.gz
-            dist/proj-${{ matrix.target }}.tar.gz.sha256
+            dist/proj-${{ matrix.target }}.${{ env.EXT }}
+            dist/proj-${{ matrix.target }}.${{ env.EXT }}.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -227,7 +242,7 @@ jobs:
         working-directory: dist
         run: |
           sha256sum -c ./*.sha256
-          sha256sum proj-*.tar.gz Proj-macos.zip > SHA256SUMS
+          sha256sum proj-*.tar.gz proj-*.zip Proj-macos.zip > SHA256SUMS
           cat SHA256SUMS
       - name: create release
         env:

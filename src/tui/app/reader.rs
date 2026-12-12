@@ -1,7 +1,6 @@
-// parking raises SIGWINCH so the blocked `event::read` returns, then the thread waits on a condvar
+// parking queues a resize notice so the blocked `event::read` returns, then the thread waits on a condvar
 use crossbeam_channel::{Receiver, bounded};
 use ratatui::crossterm::event::{self, Event};
-use rustix::process::{Signal, getpid, kill_process};
 use std::{
     io,
     sync::{Arc, Condvar, Mutex, PoisonError},
@@ -82,7 +81,7 @@ impl Reader {
         }
         let end = Instant::now() + PARK_WAIT;
         loop {
-            let _ = kill_process(getpid(), Signal::WINCH);
+            crate::sys::tty::wake_input();
             let st = self
                 .shared
                 .state

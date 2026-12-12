@@ -347,12 +347,13 @@ impl Forge for GhCli {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::git::forge::{
         ForgeResp, PrStateFilter, PrWho,
         hub::{HubReq, HubResp, answer},
         model::IssueView,
     };
-    use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::AtomicU32};
+    use std::{fs, sync::atomic::AtomicU32};
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -385,6 +386,8 @@ pub mod tests {
     }
 
     // fake `gh`: logs `args<TAB>stdin`, answers other calls with the first fixture whose pattern occurs in the args
+    // a shell script standing in for gh, so only where scripts run as programs
+    #[cfg(unix)]
     pub fn fake_gh(dir: &Dir, auth: i32, fixtures: &[(&str, &str)]) -> PathBuf {
         let mut arms = String::new();
         for (i, (pat, json)) in fixtures.iter().enumerate() {
@@ -399,7 +402,7 @@ pub mod tests {
         );
         let p = dir.0.join("gh");
         fs::write(&p, script).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::chmod(&p, 0o755).unwrap();
         p
     }
 
@@ -430,6 +433,7 @@ pub mod tests {
         assert_eq!(parse_version("nope"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn detection_tells_missing_signed_out_and_ready_apart() {
         let d = Dir::new();
@@ -491,6 +495,7 @@ pub mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn graphql_goes_through_gh_api_with_the_body_on_stdin() {
         let d = Dir::new();
@@ -517,6 +522,7 @@ pub mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn rest_calls_use_the_path_and_report_failures_from_stderr() {
         let d = Dir::new();
@@ -538,6 +544,7 @@ pub mod tests {
         assert_eq!(e, ForgeError::Http(404, "gh: Not Found (HTTP 404)".into()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn logs_and_run_actions_use_the_porcelain_with_the_repo_in_the_environment() {
         let d = Dir::new();
@@ -567,6 +574,7 @@ pub mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn hub_requests_run_through_gh_and_parse() {
         let d = Dir::new();
@@ -581,6 +589,7 @@ pub mod tests {
         assert!(d.log().contains("is:issue is:open sort:updated-desc"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn pull_request_lookups_use_the_same_queries() {
         let d = Dir::new();
@@ -596,6 +605,7 @@ pub mod tests {
         assert_eq!(c.backend(), Backend::Gh);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_signed_out_gh_reports_no_token_and_a_graphql_error_body_is_still_read() {
         let o = |code, out: &str, err: &str| exec::Output {

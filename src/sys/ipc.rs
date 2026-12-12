@@ -1,0 +1,256 @@
+// in-process stream pairs and the per-user control socket
+use std::{io, path::Path};
+
+#[cfg(unix)]
+pub use unix::*;
+#[cfg(windows)]
+pub use win::*;
+
+#[cfg(unix)]
+mod unix {
+    use super::{Path, io};
+    use std::os::unix::{fs::FileTypeExt, net::UnixStream};
+
+    pub type PairStream = UnixStream;
+    pub type AsyncPair = tokio::net::UnixStream;
+    pub type AsyncPairRead = tokio::net::unix::OwnedReadHalf;
+    pub type AsyncPairWrite = tokio::net::unix::OwnedWriteHalf;
+    pub type CtlStream = UnixStream;
+    pub type CtlListener = std::os::unix::net::UnixListener;
+
+    pub fn pair() -> io::Result<(PairStream, PairStream)> {
+        UnixStream::pair()
+    }
+
+    pub fn same_user(c: &CtlStream) -> io::Result<()> {
+        use std::os::fd::AsFd;
+        if crate::sys::peer_uid(c.as_fd())? != rustix::process::getuid().as_raw() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "control socket peer is a different user",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn is_socket(p: &Path) -> io::Result<bool> {
+        Ok(std::fs::symlink_metadata(p)?.file_type().is_socket())
+    }
+
+    pub fn bind(p: &Path) -> io::Result<CtlListener> {
+        use std::os::unix::fs::PermissionsExt;
+        let l = CtlListener::bind(p)?;
+        if let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(p);
+            return Err(e);
+        }
+        Ok(l)
+    }
+
+    pub fn connect(p: &Path) -> io::Result<CtlStream> {
+        UnixStream::connect(p)
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::{Path, io};
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::{
+        io::{Read, Write},
+        net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+        os::windows::io::{AsRawSocket, FromRawHandle, OwnedHandle},
+        ptr::null_mut,
+        time::Duration,
+    };
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        Networking::WinSock::{SIO_AF_UNIX_GETPEERPID, SOCKET, SOCKET_ERROR, WSAIoctl},
+        Security::{EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
+        System::Threading::{
+            GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+
+    // windows has no socketpair: a loopback connection whose accepted peer is checked to be our own connect
+    pub type PairStream = TcpStream;
+    pub type AsyncPair = tokio::net::TcpStream;
+    pub type AsyncPairRead = tokio::net::tcp::OwnedReadHalf;
+    pub type AsyncPairWrite = tokio::net::tcp::OwnedWriteHalf;
+
+    pub fn pair() -> io::Result<(PairStream, PairStream)> {
+        let s = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        exclusive(&s)?;
+        s.bind(&SockAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))?;
+        s.listen(1)?;
+        let l: TcpListener = s.into();
+        let a = TcpStream::connect(l.local_addr()?)?;
+        let mine = a.local_addr()?;
+        loop {
+            let (b, peer) = l.accept()?;
+            if peer == mine {
+                a.set_nodelay(true)?;
+                b.set_nodelay(true)?;
+                return Ok((a, b));
+            }
+        }
+    }
+
+    // no other socket may bind the port while it is listening, so the connect cannot reach anyone else
+    fn exclusive(s: &Socket) -> io::Result<()> {
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt,
+        };
+        let on: i32 = 1;
+        // safety: the option value is a valid i32 for the call.
+        let r = unsafe {
+            setsockopt(
+                s.as_raw_socket() as SOCKET,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&raw const on).cast(),
+                4,
+            )
+        };
+        if r == SOCKET_ERROR {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub struct CtlStream(Socket);
+    pub struct CtlListener(Socket);
+
+    impl CtlStream {
+        pub fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+            self.0.set_read_timeout(d)
+        }
+        pub fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
+            self.0.set_write_timeout(d)
+        }
+        pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+            self.0.shutdown(how)
+        }
+    }
+
+    impl Read for &CtlStream {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            (&self.0).read(b)
+        }
+    }
+
+    impl Write for &CtlStream {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            (&self.0).write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CtlListener {
+        pub fn incoming(&self) -> impl Iterator<Item = io::Result<CtlStream>> + '_ {
+            std::iter::repeat_with(|| self.0.accept().map(|(s, _)| CtlStream(s)))
+        }
+    }
+
+    pub fn bind(p: &Path) -> io::Result<CtlListener> {
+        let s = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        s.bind(&SockAddr::unix(p)?)?;
+        s.listen(16)?;
+        Ok(CtlListener(s))
+    }
+
+    pub fn connect(p: &Path) -> io::Result<CtlStream> {
+        let s = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        s.connect(&SockAddr::unix(p)?)?;
+        Ok(CtlStream(s))
+    }
+
+    pub fn is_socket(p: &Path) -> io::Result<bool> {
+        use crate::sys::windows::fs as wfs;
+        let f = std::fs::OpenOptions::new()
+            .access_mode(windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES)
+            .custom_flags(
+                windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT
+                    | windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS,
+            )
+            .open(p)?;
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let (attrs, tag) = wfs::attr_tag(crate::sys::fd::AsFd::as_fd(&f))?;
+        Ok(wfs::mode_of(attrs, tag, None) & crate::sys::S_IFMT == wfs::S_IFSOCK)
+    }
+
+    fn token_user(process: HANDLE) -> io::Result<Vec<u64>> {
+        let mut tok: HANDLE = null_mut();
+        // safety: process is a live process handle and tok is valid for writes.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut tok) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // safety: tok is a fresh handle owned here.
+        let _tok = unsafe { OwnedHandle::from_raw_handle(tok as _) };
+        let mut buf = vec![0u64; 64];
+        let mut n = 0u32;
+        // safety: buf is writable for its length.
+        if unsafe {
+            GetTokenInformation(
+                tok,
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 8) as u32,
+                &mut n,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buf)
+    }
+
+    // the peer's process id from the socket, then its token's user compared with ours
+    pub fn same_user(c: &CtlStream) -> io::Result<()> {
+        let mut pid: u32 = 0;
+        let mut n = 0u32;
+        // safety: pid is valid for a four-byte write and no overlapped io is used.
+        let r = unsafe {
+            WSAIoctl(
+                c.0.as_raw_socket() as SOCKET,
+                SIO_AF_UNIX_GETPEERPID,
+                std::ptr::null(),
+                0,
+                (&raw mut pid).cast(),
+                4,
+                &mut n,
+                null_mut(),
+                None,
+            )
+        };
+        if r == SOCKET_ERROR {
+            return Err(io::Error::last_os_error());
+        }
+        // safety: the handle is opened for this check and closed by its owner.
+        let ph = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if ph.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // safety: ph is a fresh handle owned here.
+        let _ph = unsafe { OwnedHandle::from_raw_handle(ph as _) };
+        // safety: the pseudo handle names this process.
+        let mine = token_user(unsafe { GetCurrentProcess() })?;
+        let theirs = token_user(ph)?;
+        // safety: both buffers hold a TOKEN_USER whose sid points into the same buffer.
+        let same = unsafe {
+            EqualSid(
+                (*mine.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+                (*theirs.as_ptr().cast::<TOKEN_USER>()).User.Sid,
+            ) != 0
+        };
+        if !same {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "control socket peer is a different user",
+            ));
+        }
+        Ok(())
+    }
+}

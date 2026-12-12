@@ -29,6 +29,8 @@ use crate::proto::{
     hs::{HsHello, PAIR_TIMEOUT_S, PairStep, Role},
     path::TMP_PREFIX,
 };
+use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
+use crate::sys::fs::{AtFlags, Mode, OFlags};
 use crate::sys::{self, WatchEvent, wflag};
 #[cfg(test)]
 use crate::tui::PeerView;
@@ -39,14 +41,12 @@ use crossbeam_channel::bounded;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, at, never, select};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use rustix::fs::{AtFlags, Mode, OFlags};
 use std::{
     cell::Cell,
     collections::VecDeque,
     fs::File,
     io::{self, Read},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
@@ -171,16 +171,17 @@ fn now_ms() -> u64 {
 }
 
 pub(crate) fn wire(e: &io::Error) -> WireErr {
-    match e.raw_os_error() {
-        Some(libc::ENOENT) => WireErr::NotFound,
-        Some(libc::EEXIST) => WireErr::Exists,
-        Some(libc::ENOTEMPTY) => WireErr::NotEmpty,
-        Some(libc::ENOTDIR) => WireErr::NotDir,
-        Some(libc::EISDIR) => WireErr::IsDir,
-        Some(libc::EROFS) => WireErr::ReadOnly,
-        Some(libc::ELOOP | libc::EACCES | libc::EPERM | libc::EXDEV) => WireErr::Denied,
-        Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG | libc::ENAMETOOLONG) => WireErr::TooLarge,
-        Some(libc::EBUSY | libc::EAGAIN) => WireErr::Busy,
+    use crate::sys::fs::Errno;
+    match Errno::from_io_error(e) {
+        Some(Errno::NOENT) => WireErr::NotFound,
+        Some(Errno::EXIST) => WireErr::Exists,
+        Some(Errno::NOTEMPTY) => WireErr::NotEmpty,
+        Some(Errno::NOTDIR) => WireErr::NotDir,
+        Some(Errno::ISDIR) => WireErr::IsDir,
+        Some(Errno::ROFS) => WireErr::ReadOnly,
+        Some(Errno::LOOP | Errno::ACCESS | Errno::PERM | Errno::XDEV) => WireErr::Denied,
+        Some(Errno::NOSPC | Errno::DQUOT | Errno::FBIG | Errno::NAMETOOLONG) => WireErr::TooLarge,
+        Some(Errno::BUSY | Errno::AGAIN) => WireErr::Busy,
         _ => match e.kind() {
             io::ErrorKind::NotFound => WireErr::NotFound,
             io::ErrorKind::InvalidInput => WireErr::Invalid,
@@ -189,7 +190,7 @@ pub(crate) fn wire(e: &io::Error) -> WireErr {
     }
 }
 
-pub(crate) fn wire_errno(e: rustix::io::Errno) -> WireErr {
+pub(crate) fn wire_errno(e: crate::sys::fs::Errno) -> WireErr {
     wire(&e.into())
 }
 
@@ -255,13 +256,13 @@ pub(crate) fn hash_fd(fd: BorrowedFd<'_>, size: u64) -> io::Result<Hash32> {
             break Ok(());
         }
         let want = (size - off).min(buf.len() as u64) as usize;
-        match rustix::io::pread(fd, &mut buf[..want], off) {
+        match crate::sys::fs::pread(fd, &mut buf[..want], off) {
             Ok(0) => break Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => {
                 h.update(&buf[..n]);
                 off += n as u64;
             }
-            Err(rustix::io::Errno::INTR) => {}
+            Err(crate::sys::fs::Errno::INTR) => {}
             Err(e) => break Err(e.into()),
         }
     };
@@ -319,7 +320,7 @@ fn hash_verified_with(
             break Ok(false);
         }
         let n = (k1.size - off).min(VERIFY_BLOCK as u64) as usize;
-        match rustix::io::pread(fd, &mut buf[..n], off) {
+        match crate::sys::fs::pread(fd, &mut buf[..n], off) {
             // the file shrank under the read
             Ok(0) => break Ok(false),
             Ok(m) => {
@@ -330,7 +331,7 @@ fn hash_verified_with(
                 }
                 off += m as u64;
             }
-            Err(rustix::io::Errno::INTR) => {}
+            Err(crate::sys::fs::Errno::INTR) => {}
             Err(e) => break Err(io::Error::from(e)),
         }
     };
@@ -352,13 +353,13 @@ fn hash_verified_with(
 pub(crate) fn read_exact_at(fd: BorrowedFd<'_>, buf: &mut [u8], mut off: u64) -> io::Result<()> {
     let mut done = 0;
     while done < buf.len() {
-        match rustix::io::pread(fd, &mut buf[done..], off) {
+        match crate::sys::fs::pread(fd, &mut buf[done..], off) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(n) => {
                 done += n;
                 off += n as u64;
             }
-            Err(rustix::io::Errno::INTR) => {}
+            Err(crate::sys::fs::Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -368,13 +369,13 @@ pub(crate) fn read_exact_at(fd: BorrowedFd<'_>, buf: &mut [u8], mut off: u64) ->
 pub(crate) fn write_all_at(fd: BorrowedFd<'_>, data: &[u8], mut off: u64) -> io::Result<()> {
     let mut done = 0;
     while done < data.len() {
-        match rustix::io::pwrite(fd, &data[done..], off) {
+        match crate::sys::fs::pwrite(fd, &data[done..], off) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => {
                 done += n;
                 off += n as u64;
             }
-            Err(rustix::io::Errno::INTR) => {}
+            Err(crate::sys::fs::Errno::INTR) => {}
             Err(e) => return Err(e.into()),
         }
     }
@@ -838,7 +839,7 @@ impl Core {
         rules: Arc<RwLock<Rules>>,
         events: Sender<Vec<WatchEvent>>,
     ) -> io::Result<Self> {
-        let root = rustix::fs::open(
+        let root = crate::sys::fs::open(
             &root_path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
@@ -847,9 +848,9 @@ impl Core {
         getrandom::fill(&mut seed).map_err(|_| io::Error::other("system random source failed"))?;
         let tmp_seed = u64::from_le_bytes(seed);
         let fs = detect_fs(root.as_fd(), tmp_seed);
-        let st = rustix::fs::fstat(&root)?;
+        let st = sys::stat_key(root.as_fd())?;
         Ok(Self {
-            root_id: dev_ino(&st),
+            root_id: (st.dev, st.ino),
             lost: AtomicBool::new(false),
             root,
             root_path,
@@ -967,7 +968,7 @@ impl Core {
         if self.lost.load(Ordering::Acquire) {
             return false;
         }
-        rustix::fs::stat(&self.root_path).is_ok_and(|s| dev_ino(&s) == self.root_id)
+        sys::stat_key_path(&self.root_path, true).is_ok_and(|s| (s.dev, s.ino) == self.root_id)
     }
 
     pub(crate) fn root_lost(&self) {
@@ -1300,17 +1301,12 @@ impl Core {
     }
 }
 
-// stat field widths differ by platform
-#[allow(clippy::unnecessary_cast)]
-fn dev_ino(s: &rustix::fs::Stat) -> (u64, u64) {
-    (s.st_dev as u64, s.st_ino as u64)
-}
-
 // probes with an internal name, which watchers and scans never report
 fn detect_fs(root: BorrowedFd<'_>, seed: u64) -> FsTraits {
     let name = format!("{TMP_PREFIX}probe{seed:x}\u{e9}");
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let Ok(fd) = rustix::fs::openat(root, name.as_str(), flags, Mode::from_bits_truncate(0o600))
+    let Ok(fd) =
+        crate::sys::fs::openat(root, name.as_str(), flags, Mode::from_bits_truncate(0o600))
     else {
         return FsTraits {
             case_fold: false,
@@ -1320,7 +1316,7 @@ fn detect_fs(root: BorrowedFd<'_>, seed: u64) -> FsTraits {
     drop(fd);
     let case_fold = sys::stat_key_at(root, &name.to_uppercase()).is_ok();
     let norm_fold = sys::stat_key_at(root, &name.replace('\u{e9}', "e\u{301}")).is_ok();
-    let _ = rustix::fs::unlinkat(root, name.as_str(), AtFlags::empty());
+    let _ = crate::sys::fs::unlinkat(root, name.as_str(), AtFlags::empty());
     FsTraits {
         case_fold,
         norm_fold,
@@ -1393,13 +1389,12 @@ fn sweep_temps(core: &Core, started: SystemTime) {
         else {
             return;
         };
-        let Ok(it) = rustix::fs::Dir::read_from(fd.as_fd()) else {
+        let mut names = Vec::new();
+        if sys::read_names(fd.as_fd(), &mut names).is_err() {
             return;
-        };
-        for ent in it.flatten() {
-            let Ok(name) = ent.file_name().to_str() else {
-                continue;
-            };
+        }
+        for name in &names {
+            let name = name.as_str();
             if !name.starts_with(TMP_PREFIX) {
                 continue;
             }
@@ -1407,7 +1402,7 @@ fn sweep_temps(core: &Core, started: SystemTime) {
                 && sys::kind_of_mode(st.mode) == Some(Kind::File)
                 && st.mtime_ns < cutoff
             {
-                let _ = rustix::fs::unlinkat(fd.as_fd(), name, AtFlags::empty());
+                let _ = crate::sys::fs::unlinkat(fd.as_fd(), name, AtFlags::empty());
             }
         }
     });
@@ -1418,7 +1413,7 @@ fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> io::Result<JoinHandl
 }
 
 pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
-    let root_path = std::fs::canonicalize(&cfg.root)?;
+    let root_path = crate::sys::paths::canonicalize(&cfg.root)?;
     let project = match cfg.project.take() {
         Some(p) => p,
         None => root_path
@@ -3345,8 +3340,7 @@ mod tests {
         fresh();
         let q = p.clone();
         let chmod = hook(Box::new(move || {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&q, std::fs::Permissions::from_mode(0o600)).unwrap();
+            crate::sys::chmod(&q, 0o600).unwrap();
         }));
         assert_eq!(verified(&p, chmod), None);
 

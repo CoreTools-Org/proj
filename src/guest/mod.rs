@@ -1,40 +1,43 @@
 pub mod tree;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod cache;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod coherence;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod fs;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod fsops;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod fuse;
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
 pub mod gitindex;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod inject;
 #[cfg(target_os = "macos")]
 mod mount_mac;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod peek;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod pipe;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod prefetch;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod ramcache;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod retain;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod wipe;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod write;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use live::run;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod live {
     use super::cache::{BlobCache, CacheConfig, Done, Remote, RemoteSlot, lock};
     #[cfg(target_os = "macos")]
@@ -42,6 +45,7 @@ mod live {
     use super::fs::{self, Core, Counters, Mounted};
     #[cfg(target_os = "macos")]
     use super::inject::Boot;
+    #[cfg(unix)]
     use super::inject::{Injector, InjectorThread};
     use super::peek::{self, GuestPeek};
     use super::pipe::Pipe;
@@ -63,15 +67,15 @@ mod live {
         WireErr,
         hs::{HsHello, PAIR_TIMEOUT_S, PairStep, Role},
     };
+    #[cfg(target_os = "macos")]
+    use crate::sys::fd::AsFd;
+    use crate::sys::fs::{Mode, OFlags};
     use crate::tui::feed::Entry;
     use crate::tui::{ConnState, GitUi, PeerView, UiBus, UiCmd, now_ms};
     use crossbeam_channel::{
         Receiver, RecvTimeoutError, Sender, after, bounded, never, select, unbounded,
     };
     use rustc_hash::{FxHashMap, FxHashSet};
-    use rustix::fs::{Mode, OFlags};
-    #[cfg(target_os = "macos")]
-    use std::os::fd::AsFd;
     use std::{
         collections::VecDeque,
         io,
@@ -111,6 +115,8 @@ mod live {
     // spotlight skips directories named *.noindex
     #[cfg(target_os = "macos")]
     const OVERLAY_DIR: &str = "overlay.noindex";
+    #[cfg(windows)]
+    const OVERLAY_DIR: &str = "overlay";
     // how long shutdown waits for the last thread holding the session core to let go of it
     const CORE_WAIT: Duration = Duration::from_secs(3);
     const CRASH_HINT: &str =
@@ -170,6 +176,7 @@ mod live {
             NetError::KeyMismatch => {
                 Fail::Fatal(denied("the host's key does not match the trusted key"))
             }
+            NetError::Ended(m) => Fail::Fatal(denied(m)),
             NetError::Rejected(r) if first => Fail::Fatal(denied(unverified(r))),
             NetError::Handshake(m) if first => Fail::Fatal(denied(m)),
             NetError::Rejected(_)
@@ -612,7 +619,7 @@ mod live {
             .set_source(Arc::new(GuestPeek::new(&cache, &tree)));
         let view: Arc<dyn TreeView> = tree.clone();
         let prefetch = Prefetch::start(cache.clone(), view)?;
-        let overlay = rustix::fs::open(
+        let overlay = crate::sys::fs::open(
             overlay_path.as_path(),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
@@ -625,11 +632,12 @@ mod live {
             prefetch,
             rules: RwLock::new(Rules::new(&[])),
             initial_rules: OnceLock::new(),
+            #[cfg(unix)]
             inj: OnceLock::new(),
             inval: OnceLock::new(),
             overlay,
-            uid: rustix::process::getuid().as_raw(),
-            gid: rustix::process::getgid().as_raw(),
+            uid: crate::sys::capacity::user_ids().0,
+            gid: crate::sys::capacity::user_ids().1,
             ctr,
             kicked: Mutex::new(Vec::new()),
             kick: kick_tx,
@@ -682,6 +690,7 @@ mod live {
             project: None,
             mounted: None,
             mount_dev: None,
+            #[cfg(unix)]
             inj: None,
             back: never(),
             kick_rx,
@@ -731,6 +740,7 @@ mod live {
         mounted: Option<Mounted>,
         // the device under the mount point before this session mounted over it
         mount_dev: Option<u64>,
+        #[cfg(unix)]
         inj: Option<InjectorThread>,
         back: Receiver<Vec<Effect>>,
         kick_rx: Receiver<()>,
@@ -875,7 +885,12 @@ mod live {
                     }
                 }
                 Effect::Synth(s) => {
-                    if !core.inj.get().is_some_and(|i| i.offer(s.clone())) {
+                    // windows has no injector: the event settles at once and its invalidations become change notifications
+                    #[cfg(unix)]
+                    let offered = core.inj.get().is_some_and(|i| i.offer(s.clone()));
+                    #[cfg(windows)]
+                    let offered = false;
+                    if !offered {
                         let mut more = Vec::new();
                         core.tw().settle(&s, &mut more);
                         work.extend(more);
@@ -1491,9 +1506,14 @@ mod live {
                 self.mount_dev,
                 probe_boot(self.core.clone(), m.inval(), backend),
             )?;
-            let _ = self.core.inj.set(inj);
-            self.inj = Some(thread);
-            self.back = back;
+            #[cfg(windows)]
+            let m = fs::mount(self.core.clone(), &self.cfg.mount, self.cfg.allow_other)?;
+            #[cfg(unix)]
+            {
+                let _ = self.core.inj.set(inj);
+                self.inj = Some(thread);
+                self.back = back;
+            }
             self.core.tw().set_mounted(true);
             let (tx, rx) = unbounded();
             let (core, inval) = (self.core.clone(), m.inval());
@@ -1557,7 +1577,10 @@ mod live {
                 c.refused.load(Relaxed),
                 c.inflight.load(Relaxed),
             );
+            #[cfg(unix)]
             let backlog = self.core.inj.get().map_or(0, |i| i.backlog());
+            #[cfg(windows)]
+            let backlog = 0;
             let passthrough = self.core.passthrough.load(Relaxed);
             let pg = &self.core.prefetch.progress;
             let (pf_total, pf_done) = (pg.total.load(Relaxed), pg.done.load(Relaxed));
@@ -1609,6 +1632,7 @@ mod live {
             // handlers the unmount waits on must not wait for a link the stopped dialer never brings
             self.remote.close();
             self.hash_stop.store(true, Relaxed);
+            #[cfg(unix)]
             if let Some(t) = self.inj.take() {
                 t.stop();
             }
@@ -2081,6 +2105,17 @@ mod live {
                 classify(NetError::Rejected(Reject::RateLimited), false),
                 Fail::Retry
             ));
+        }
+
+        #[test]
+        fn a_cloud_server_ending_the_session_stops_the_reconnect_loop() {
+            for first in [true, false] {
+                let Fail::Fatal(e) = classify(NetError::Ended("the project was deleted"), first)
+                else {
+                    panic!("an end from the cloud server must stop the guest");
+                };
+                assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            }
         }
 
         #[test]

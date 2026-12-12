@@ -1,17 +1,14 @@
 // bounded retention for stale on-disk state; runs at most daily and never touches a live session
 use super::wipe;
+use crate::sys::fd::OwnedFd;
+use crate::sys::fs::{FlockOperation, Mode, OFlags};
 use crate::{
     config::{self, Dirs},
     crypto::trust::now_unix,
     links,
 };
-use rustix::fs::{FlockOperation, Mode, OFlags};
 use std::{
     fs, io,
-    os::{
-        fd::OwnedFd,
-        unix::{fs::MetadataExt, net::UnixStream},
-    },
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime},
@@ -154,15 +151,15 @@ fn stale_hosts(dirs: &Dirs, age: Duration) -> usize {
 // the engine lock of a project state dir when no engine holds it; the sweep keeps it while it removes the dir
 fn lock_idle(dir: &Path) -> Option<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let dfd = rustix::fs::open(dir, flags, Mode::empty()).ok()?;
-    let fd = rustix::fs::openat(
+    let dfd = crate::sys::fs::open(dir, flags, Mode::empty()).ok()?;
+    let fd = crate::sys::fs::openat(
         &dfd,
         crate::host::LOCK_FILE,
         OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_bits_truncate(0o600),
     )
     .ok()?;
-    rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive).ok()?;
+    crate::sys::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive).ok()?;
     Some(fd)
 }
 
@@ -213,14 +210,10 @@ fn move_aside(root: &Path, name: &str) -> Option<PathBuf> {
         "{TRASH_PREFIX}{name}-{}",
         crate::crypto::trust::hex(&r)
     ));
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        root.join(name),
-        rustix::fs::CWD,
-        &aside,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )
-    .ok()?;
+    let dir = crate::sys::fs::open(root, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    let to = aside.file_name()?.to_str()?;
+    crate::sys::fs::renameat_with(&dir, name, &dir, to, crate::sys::fs::RenameFlags::NOREPLACE)
+        .ok()?;
     Some(aside)
 }
 
@@ -233,7 +226,7 @@ fn dead_sockets(socks: Vec<PathBuf>, age: Duration) -> usize {
         if !older_than(old, age) {
             continue;
         }
-        let refused = matches!(UnixStream::connect(&p), Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
+        let refused = matches!(crate::sys::ipc::connect(&p), Err(e) if e.kind() == io::ErrorKind::ConnectionRefused);
         if refused && fs::remove_file(&p).is_ok() {
             removed += 1;
         }
@@ -243,7 +236,6 @@ fn dead_sockets(socks: Vec<PathBuf>, age: Duration) -> usize {
 
 // entries of ours left by a process that died before it cleaned up
 fn leftovers(dir: &Path, prefix: &str, age: Duration) -> usize {
-    let me = rustix::process::getuid().as_raw();
     let Ok(rd) = fs::read_dir(dir) else { return 0 };
     let mut removed = 0;
     for e in rd.flatten() {
@@ -253,7 +245,7 @@ fn leftovers(dir: &Path, prefix: &str, age: Duration) -> usize {
         let Ok(m) = fs::symlink_metadata(e.path()) else {
             continue;
         };
-        if m.uid() != me || !older_than(m.modified().ok(), age) {
+        if !crate::sys::private::is_mine(&e.path()) || !older_than(m.modified().ok(), age) {
             continue;
         }
         let ok = if m.is_dir() {
@@ -270,7 +262,7 @@ fn leftovers(dir: &Path, prefix: &str, age: Duration) -> usize {
     removed
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
@@ -299,19 +291,19 @@ mod tests {
     }
 
     fn backdate_secs(p: &Path, secs: u64) {
-        let t = rustix::fs::Timespec {
+        let t = crate::sys::fs::Timespec {
             tv_sec: (now_unix() - secs) as _,
             tv_nsec: 0,
         };
-        let ts = rustix::fs::Timestamps {
+        let ts = crate::sys::fs::Timestamps {
             last_access: t,
             last_modification: t,
         };
-        rustix::fs::utimensat(
+        crate::sys::fs::utimensat(
             rustix::fs::CWD,
             p,
             &ts,
-            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            crate::sys::fs::AtFlags::SYMLINK_NOFOLLOW,
         )
         .unwrap();
     }
@@ -342,7 +334,11 @@ mod tests {
         }
         fs::create_dir_all(dirs.cache.join("not-a-host")).unwrap();
         let lock = fs::File::open(dirs.cache.join(held)).unwrap();
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        crate::sys::fs::flock(
+            &lock,
+            crate::sys::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .unwrap();
         assert_eq!(stale_hosts(&dirs, HOST_AGE), 1);
         assert!(!dirs.cache.join(old).exists() && !state.join(old).exists());
         assert!(dirs.cache.join(fresh).exists() && state.join(fresh).exists());
@@ -388,7 +384,11 @@ mod tests {
             .write(true)
             .open(root.join(held).join(crate::host::LOCK_FILE))
             .unwrap();
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        crate::sys::fs::flock(
+            &lock,
+            crate::sys::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .unwrap();
         backdate(&root.join(held).join(crate::host::LOCK_FILE), 200);
         backdate(&root.join(held), 200);
         assert_eq!(stale_projects(&dirs, PROJECT_AGE, &[]), 1);

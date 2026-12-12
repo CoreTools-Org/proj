@@ -2276,6 +2276,7 @@ dependencies = [
  "toml",
  "unicode-normalization",
  "ureq",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

@@ -11,7 +11,6 @@ use std::{
     collections::HashMap,
     fs,
     io::{self, BufRead, Write},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         Mutex, PoisonError,
@@ -346,6 +345,9 @@ pub struct Ctx<'a> {
     pub trimpath: bool,
 }
 
+// how a list of paths is joined in one environment variable
+const PATH_LIST_SEP: char = if cfg!(windows) { ';' } else { ':' };
+
 impl Ctx<'_> {
     fn base(&self, tool: &str) -> String {
         format!(
@@ -361,25 +363,26 @@ impl Ctx<'_> {
 
     // path prefixes stripped from sccache keys: the checkout and the cargo home, which differ per machine
     fn basedirs(&self) -> String {
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
         let cargo_home = self
             .var("CARGO_HOME")
             .map(PathBuf::from)
-            .or_else(|| self.var("HOME").map(|h| Path::new(&h).join(".cargo")));
+            .or_else(|| self.var(home).map(|h| Path::new(&h).join(".cargo")));
         let mut dirs: Vec<String> = self
             .var("SCCACHE_BASEDIRS")
-            .map(|v| v.split(':').map(str::to_owned).collect())
+            .map(|v| v.split(PATH_LIST_SEP).map(str::to_owned).collect())
             .unwrap_or_default();
         for d in [Some(self.root.to_path_buf()), cargo_home]
             .into_iter()
             .flatten()
         {
             let s = d.display().to_string();
-            if d.is_absolute() && !s.contains(':') && !dirs.contains(&s) {
+            if d.is_absolute() && !s.contains(PATH_LIST_SEP) && !dirs.contains(&s) {
                 dirs.push(s);
             }
         }
         dirs.retain(|d| !d.is_empty());
-        dirs.join(":")
+        dirs.join(&PATH_LIST_SEP.to_string())
     }
 
     // one sccache server per project and cache, since the server keeps the endpoint and basedirs it started with
@@ -468,9 +471,17 @@ fn kv(k: &str, v: impl Into<String>) -> (String, String) {
 
 // only a directory of this user that nobody else can enter may hold a socket the build talks to
 fn private_dir(d: &Path) -> bool {
-    fs::metadata(d).is_ok_and(|m| {
-        m.is_dir() && m.uid() == rustix::process::getuid().as_raw() && m.mode() & 0o077 == 0
-    })
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(d).is_ok_and(|m| {
+            m.is_dir() && m.uid() == rustix::process::getuid().as_raw() && m.mode() & 0o077 == 0
+        })
+    }
+    #[cfg(windows)]
+    {
+        crate::sys::paths::canonicalize(d).is_ok_and(|c| crate::sys::private::check_dir(&c).is_ok())
+    }
 }
 
 pub fn wire(tools: &[Tool], c: &Ctx) -> Wiring {
@@ -1845,6 +1856,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn cache_keys_leave_out_the_checkout_and_home_paths() {
         let (exe, st) = (PathBuf::from("/bin/proj"), PathBuf::from("/s"));
@@ -1905,6 +1917,7 @@ mod tests {
         assert_eq!(get(&w, "CCACHE_NOHASHDIR"), Some("true"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn each_project_gets_its_own_sccache_server_in_a_private_dir() {
         use std::os::unix::fs::PermissionsExt;
@@ -2011,6 +2024,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn gradle_maven_and_bazel_generate_helpers_in_the_state_dir() {
         let (exe, st) = (PathBuf::from("/bin/proj"), PathBuf::from("/s"));

@@ -14,16 +14,16 @@ use crate::proto::{
     Bytes, Change, DeltaOp, Expect, FILE_MAX, Hash32, INLINE_MAX, IndexId, Kind, LinkTarget, Meta,
     Mk, Op, RelPath, Reply, ReqId, Seq, Version, WireErr,
 };
+use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
+use crate::sys::fs::Errno;
+use crate::sys::fs::{AtFlags, Mode, OFlags, RenameFlags};
 use crate::sys::{self, Swap, WatchEvent, wflag};
 use crossbeam_channel::Receiver;
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
-use rustix::io::Errno;
 use std::{
     cell::Cell,
     io,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{Arc, atomic::Ordering},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const COPY_BUF: usize = 1 << 20;
@@ -42,7 +42,7 @@ impl Staged {
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         for _ in 0..8 {
             let name = core.tmp_name();
-            match rustix::fs::openat(
+            match crate::sys::fs::openat(
                 dir.as_fd(),
                 name.as_str(),
                 flags,
@@ -76,8 +76,15 @@ impl Staged {
                 std::os::fd::AsRawFd::as_raw_fd(&self.fd)
             );
             if let Ok(fd) =
-                rustix::fs::open(me.as_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+                crate::sys::fs::open(me.as_str(), OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
             {
+                self.fd = fd;
+            }
+        }
+        // ntfs reports the write as a change when its handle closes, which must happen under the temp name too
+        #[cfg(windows)]
+        {
+            if let Ok(fd) = sys::reopen_read(self.fd.as_fd()) {
                 self.fd = fd;
             }
         }
@@ -102,8 +109,8 @@ impl Staged {
         if !self.still_named() {
             return Err(WireErr::Busy);
         }
-        let to = rustix::io::fcntl_dupfd_cloexec(dir, 0).map_err(|_| WireErr::Busy)?;
-        rustix::fs::renameat_with(
+        let to = crate::sys::fs::fcntl_dupfd_cloexec(dir, 0).map_err(|_| WireErr::Busy)?;
+        crate::sys::fs::renameat_with(
             self.dir.as_fd(),
             self.name.as_str(),
             to.as_fd(),
@@ -123,7 +130,8 @@ impl Staged {
 impl Drop for Staged {
     fn drop(&mut self) {
         if !self.done {
-            let _ = rustix::fs::unlinkat(self.dir.as_fd(), self.name.as_str(), AtFlags::empty());
+            let _ =
+                crate::sys::fs::unlinkat(self.dir.as_fd(), self.name.as_str(), AtFlags::empty());
         }
     }
 }
@@ -435,7 +443,7 @@ fn read_small(fd: BorrowedFd<'_>) -> Result<Option<Vec<u8>>, WireErr> {
     let mut out = vec![0u8; gitguard::CONTENT_MAX + 1];
     let mut n = 0;
     while n < out.len() {
-        match rustix::io::pread(fd, &mut out[n..], n as u64) {
+        match crate::sys::fs::pread(fd, &mut out[n..], n as u64) {
             Ok(0) => break,
             Ok(k) => n += k,
             Err(Errno::INTR) => {}
@@ -503,7 +511,7 @@ fn indexed_dirs(core: &Core, dir: &str) -> Result<(), WireErr> {
 
 fn listed(dir: BorrowedFd<'_>, name: &str) -> bool {
     let mut ents = Vec::new();
-    rustix::fs::openat(
+    crate::sys::fs::openat(
         dir,
         ".",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -607,7 +615,7 @@ fn movable(core: &Core, from: &RelPath, to: &RelPath) -> Result<(), WireErr> {
             match e.kind {
                 Some(Kind::Dir) => stack.push(d.join(&e.name).map_err(|_| WireErr::Denied)?),
                 Some(Kind::Symlink) => {
-                    let ok = rustix::fs::readlinkat(fd.as_fd(), e.name.as_str(), Vec::new())
+                    let ok = crate::sys::fs::readlinkat(fd.as_fd(), e.name.as_str(), Vec::new())
                         .ok()
                         .and_then(|t| LinkTarget::new(t.to_str().ok()?).ok())
                         .is_some_and(|t| t.climbs_within(depth));
@@ -676,7 +684,7 @@ fn git_lands(
         (Guard::Hooks, _) if content_guard(rules, src) == Guard::Hooks => Ok(()),
         (Guard::Config | Guard::Redirect, Some(Kind::Dir)) => Ok(()),
         (Guard::Config | Guard::Redirect, Some(Kind::File)) => {
-            let f = rustix::fs::openat(
+            let f = crate::sys::fs::openat(
                 dir,
                 e.name.as_str(),
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -767,7 +775,7 @@ fn current_from(
     match sys::kind_of_mode(st.mode) {
         Some(Kind::File) => {
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            let fd = rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(wire_errno)?;
+            let fd = crate::sys::fs::openat(dir, name, flags, Mode::empty()).map_err(wire_errno)?;
             let k1 = sys::stat_key(fd.as_fd()).map_err(|e| wire(&e))?;
             if sys::kind_of_mode(k1.mode) != Some(Kind::File) {
                 return Err(WireErr::Busy);
@@ -817,7 +825,7 @@ fn current_from(
             link: None,
         })),
         Some(Kind::Symlink) => {
-            let t = rustix::fs::readlinkat(dir, name, Vec::new()).map_err(wire_errno)?;
+            let t = crate::sys::fs::readlinkat(dir, name, Vec::new()).map_err(wire_errno)?;
             let link = t
                 .to_str()
                 .ok()
@@ -955,20 +963,20 @@ fn reindex(core: &Core, path: &RelPath) {
 }
 
 fn chmod(fd: BorrowedFd<'_>, perm: u32) -> Result<(), WireErr> {
-    rustix::fs::fchmod(fd, Mode::from_bits_truncate((perm & 0o777) as _)).map_err(wire_errno)
+    crate::sys::fs::fchmod(fd, Mode::from_bits_truncate((perm & 0o777) as _)).map_err(wire_errno)
 }
 
 // access and modification time both set to the guest's value
 pub(crate) fn stamp(fd: BorrowedFd<'_>, mtime_ns: i64) -> Result<(), WireErr> {
-    let t = rustix::fs::Timespec {
+    let t = crate::sys::fs::Timespec {
         tv_sec: mtime_ns.div_euclid(1_000_000_000) as _,
         tv_nsec: mtime_ns.rem_euclid(1_000_000_000) as _,
     };
-    let ts = rustix::fs::Timestamps {
+    let ts = crate::sys::fs::Timestamps {
         last_access: t,
         last_modification: t,
     };
-    rustix::fs::futimens(fd, &ts).map_err(wire_errno)
+    crate::sys::fs::futimens(fd, &ts).map_err(wire_errno)
 }
 
 const BUSY_WAIT: Duration = Duration::from_millis(50);
@@ -1105,8 +1113,11 @@ fn commit(
     let pre = sys::stat_key(tmp.fd.as_fd()).map_err(|e| wire(&e))?;
     // the watcher must still see a rule file land so the host re-reads its rules
     if !core.rules_r().is_rule_file(path) {
-        core.echoes
-            .expect(path, &tmp.name, if cur.is_some() { 2 } else { 1 });
+        core.echoes.expect(
+            path,
+            &tmp.name,
+            if cur.is_some() { sys::SWAP_MOVES } else { 1 },
+        );
     }
     let swapped = match &cur {
         None => match sys::rename_noreplace(tmp.dir.as_fd(), &tmp.name, name) {
@@ -1114,7 +1125,7 @@ fn commit(
                 tmp.consumed();
                 true
             }
-            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => false,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
             Err(e) => return Err(wire(&e)),
         },
         Some(c) => {
@@ -1191,7 +1202,7 @@ fn settle_same(
         touched = true;
     }
     if let Some(t) = mtime_ns
-        && t != st.mtime_ns
+        && sys::stored_mtime(t) != st.mtime_ns
     {
         stamp(fd.as_fd(), t)?;
         touched = true;
@@ -1305,11 +1316,11 @@ fn mk(
     }
     let (meta, stat) = match what {
         Mk::Dir { perm } => {
-            match rustix::fs::mkdirat(dir.as_fd(), name, Mode::from_bits_truncate(0o700)) {
+            match crate::sys::fs::mkdirat(dir.as_fd(), name, Mode::from_bits_truncate(0o700)) {
                 Ok(()) => {
                     let flags =
                         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                    let d = rustix::fs::openat(dir.as_fd(), name, flags, Mode::empty())
+                    let d = crate::sys::fs::openat(dir.as_fd(), name, flags, Mode::empty())
                         .map_err(wire_errno)?;
                     chmod(d.as_fd(), u32::from(*perm))?;
                 }
@@ -1323,10 +1334,10 @@ fn mk(
             (dir_meta(&st, false), st)
         }
         Mk::Symlink { target } => {
-            match rustix::fs::symlinkat(target.as_str(), dir.as_fd(), name) {
+            match crate::sys::fs::symlinkat(target.as_str(), dir.as_fd(), name) {
                 Ok(()) => {}
                 Err(Errno::EXIST) => {
-                    let same = rustix::fs::readlinkat(dir.as_fd(), name, Vec::new())
+                    let same = crate::sys::fs::readlinkat(dir.as_fd(), name, Vec::new())
                         .is_ok_and(|t| t.to_str().is_ok_and(|s| s == target.as_str()));
                     if !same {
                         return Err(WireErr::Exists);
@@ -1375,9 +1386,10 @@ fn remove(
         if has_unmaterialised_children(core, path) {
             return Err(WireErr::NotEmpty);
         }
-        match rustix::fs::unlinkat(dir.as_fd(), name, AtFlags::REMOVEDIR) {
+        match crate::sys::fs::unlinkat(dir.as_fd(), name, AtFlags::REMOVEDIR) {
             Err(Errno::NOTEMPTY) if clear_leftovers(core, dir.as_fd(), path, name) => {
-                rustix::fs::unlinkat(dir.as_fd(), name, AtFlags::REMOVEDIR).map_err(wire_errno)?
+                crate::sys::fs::unlinkat(dir.as_fd(), name, AtFlags::REMOVEDIR)
+                    .map_err(wire_errno)?
             }
             r => r.map_err(wire_errno)?,
         }
@@ -1398,7 +1410,7 @@ fn remove(
             let again = current(core, dir.as_fd(), path, name)?;
             return Ok(conflict(again.as_ref()));
         }
-        rustix::fs::unlinkat(dir.as_fd(), tmp.as_str(), AtFlags::empty()).map_err(|e| {
+        crate::sys::fs::unlinkat(dir.as_fd(), tmp.as_str(), AtFlags::empty()).map_err(|e| {
             reindex(core, path);
             wire_errno(e)
         })?;
@@ -1410,7 +1422,7 @@ fn remove(
 // leftovers of a guest's self-ignoring rule (python -m venv): empty dirs, inside links, guest rule files; a host file keeps the dir
 fn clear_leftovers(core: &Core, parent: BorrowedFd<'_>, path: &RelPath, name: &str) -> bool {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let Ok(d) = rustix::fs::openat(parent, name, flags, Mode::empty()) else {
+    let Ok(d) = crate::sys::fs::openat(parent, name, flags, Mode::empty()) else {
         return false;
     };
     let rules = core.rules_r();
@@ -1444,16 +1456,16 @@ fn leftovers(
         let ok = match kind {
             Some(Kind::Dir) => {
                 let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-                rustix::fs::openat(d, nm, flags, Mode::empty())
+                crate::sys::fs::openat(d, nm, flags, Mode::empty())
                     .is_ok_and(|s| leftovers(rules, s.as_fd(), &p, depth + 1, n, wipe))
             }
-            Some(Kind::Symlink) => rustix::fs::readlinkat(d, nm, Vec::new())
+            Some(Kind::Symlink) => crate::sys::fs::readlinkat(d, nm, Vec::new())
                 .ok()
                 .and_then(|t| LinkTarget::new(t.to_str().ok()?).ok())
                 .is_some_and(|t| t.stays_within(&p)),
             Some(Kind::File) if e.stat.size <= RULE_MAX && rules.is_rule_file(&p) => {
                 let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-                rustix::fs::openat(d, nm, flags, Mode::empty())
+                crate::sys::fs::openat(d, nm, flags, Mode::empty())
                     .ok()
                     .and_then(|f| read_all(f.as_fd(), e.stat.size).ok())
                     .is_some_and(|b| rules.guest_wrote(&p, blake3::hash(&b).as_bytes()))
@@ -1468,7 +1480,7 @@ fn leftovers(
                 Some(Kind::Dir) => AtFlags::REMOVEDIR,
                 _ => AtFlags::empty(),
             };
-            if rustix::fs::unlinkat(d, nm, fl).is_err() {
+            if crate::sys::fs::unlinkat(d, nm, fl).is_err() {
                 return false;
             }
         }
@@ -1476,14 +1488,19 @@ fn leftovers(
     true
 }
 
-fn systime(ns: i64) -> SystemTime {
-    if ns >= 0 {
-        UNIX_EPOCH + Duration::from_nanos(ns as u64)
-    } else {
-        UNIX_EPOCH
-            .checked_sub(Duration::from_nanos(ns.unsigned_abs()))
-            .unwrap_or(UNIX_EPOCH)
-    }
+// the modification time alone; the access time is left as it is
+fn stamp_modified(fd: BorrowedFd<'_>, mtime_ns: i64) -> Result<(), WireErr> {
+    let ts = crate::sys::fs::Timestamps {
+        last_access: crate::sys::fs::Timespec {
+            tv_sec: 0,
+            tv_nsec: crate::sys::fs::UTIME_OMIT,
+        },
+        last_modification: crate::sys::fs::Timespec {
+            tv_sec: mtime_ns.div_euclid(1_000_000_000) as _,
+            tv_nsec: mtime_ns.rem_euclid(1_000_000_000) as _,
+        },
+    };
+    crate::sys::fs::futimens(fd, &ts).map_err(wire_errno)
 }
 
 fn set_attr(
@@ -1509,18 +1526,18 @@ fn set_attr(
             return Err(WireErr::Invalid);
         }
         if let Some(t) = mtime_ns {
-            let omit = rustix::fs::Timespec {
+            let omit = crate::sys::fs::Timespec {
                 tv_sec: 0,
-                tv_nsec: rustix::fs::UTIME_OMIT,
+                tv_nsec: crate::sys::fs::UTIME_OMIT,
             };
-            let ts = rustix::fs::Timestamps {
+            let ts = crate::sys::fs::Timestamps {
                 last_access: omit,
-                last_modification: rustix::fs::Timespec {
+                last_modification: crate::sys::fs::Timespec {
                     tv_sec: t.div_euclid(1_000_000_000) as _,
                     tv_nsec: t.rem_euclid(1_000_000_000) as _,
                 },
             };
-            rustix::fs::utimensat(dir.as_fd(), name, &ts, AtFlags::SYMLINK_NOFOLLOW)
+            crate::sys::fs::utimensat(dir.as_fd(), name, &ts, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(wire_errno)?;
         }
         let post = lstat(dir.as_fd(), name)?.ok_or(WireErr::NotFound)?;
@@ -1543,8 +1560,8 @@ fn set_attr(
         Kind::File => c.fd.as_ref().ok_or(WireErr::Busy)?.as_fd(),
         Kind::Dir => {
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            opened =
-                rustix::fs::openat(dir.as_fd(), name, flags, Mode::empty()).map_err(wire_errno)?;
+            opened = crate::sys::fs::openat(dir.as_fd(), name, flags, Mode::empty())
+                .map_err(wire_errno)?;
             opened.as_fd()
         }
         Kind::Symlink => return Err(WireErr::Invalid),
@@ -1555,9 +1572,7 @@ fn set_attr(
     // sampled before set_times overwrites the mtime that reveals a host write racing this call
     let mid = sys::stat_key(fd).map_err(|e| wire(&e))?;
     if let Some(t) = mtime_ns {
-        let f = std::fs::File::from(rustix::io::dup(fd).map_err(wire_errno)?);
-        f.set_times(std::fs::FileTimes::new().set_modified(systime(t)))
-            .map_err(|e| wire(&e))?;
+        stamp_modified(fd, t)?;
     }
     let post = sys::stat_key(fd).map_err(|e| wire(&e))?;
     let meta = match c.kind {
@@ -1704,10 +1719,9 @@ fn rename(
         None
     };
     match &tc {
-        None if respell => {
-            rustix::fs::renameat(fdir.as_fd(), fname, tdir.as_fd(), tname).map_err(wire_errno)?
-        }
-        None => match rustix::fs::renameat_with(
+        None if respell => crate::sys::fs::renameat(fdir.as_fd(), fname, tdir.as_fd(), tname)
+            .map_err(wire_errno)?,
+        None => match crate::sys::fs::renameat_with(
             fdir.as_fd(),
             fname,
             tdir.as_fd(),
@@ -1723,39 +1737,23 @@ fn rename(
         },
         Some(t) if t.kind == Kind::File && !is_dir => {
             let old = t.fd.as_ref().ok_or(WireErr::Busy)?;
-            rustix::fs::renameat_with(
+            let moved = sys::move_over_checked(
                 fdir.as_fd(),
                 fname,
                 tdir.as_fd(),
                 tname,
-                RenameFlags::EXCHANGE,
+                old.as_fd(),
+                &t.stat,
             )
-            .map_err(wire_errno)?;
-            let ok = match (
-                sys::stat_key(old.as_fd()),
-                sys::stat_key_at(fdir.as_fd(), fname),
-            ) {
-                (Ok(n), Ok(m)) => {
-                    sys::same_version(&n, &t.stat) && m.dev == n.dev && m.ino == n.ino
-                }
-                _ => false,
-            };
-            if !ok {
-                rustix::fs::renameat_with(
-                    fdir.as_fd(),
-                    fname,
-                    tdir.as_fd(),
-                    tname,
-                    RenameFlags::EXCHANGE,
-                )
-                .map_err(wire_errno)?;
+            .map_err(|e| wire(&e))?;
+            if !moved {
                 let again = current(core, tdir.as_fd(), to, tname)?;
                 return Ok(conflict(again.as_ref()));
             }
-            rustix::fs::unlinkat(fdir.as_fd(), fname, AtFlags::empty()).map_err(wire_errno)?;
         }
         Some(t) if (t.kind == Kind::Dir) == is_dir && t.kind != Kind::File => {
-            rustix::fs::renameat(fdir.as_fd(), fname, tdir.as_fd(), tname).map_err(wire_errno)?;
+            crate::sys::fs::renameat(fdir.as_fd(), fname, tdir.as_fd(), tname)
+                .map_err(wire_errno)?;
         }
         Some(t) if t.kind == Kind::Dir => return Err(WireErr::IsDir),
         Some(_) => return Err(WireErr::NotDir),
@@ -1772,7 +1770,7 @@ fn rename(
                 None => {
                     let flags =
                         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-                    let fd = rustix::fs::openat(tdir.as_fd(), tname, flags, Mode::empty())
+                    let fd = crate::sys::fs::openat(tdir.as_fd(), tname, flags, Mode::empty())
                         .map_err(wire_errno)?;
                     hash_fd(fd.as_fd(), st.size).map_err(|e| wire(&e))?
                 }
@@ -1830,6 +1828,7 @@ mod tests {
     use super::*;
     use crate::index::tree::Tree;
     use crate::proto::{Body, VerKey};
+    use std::time::UNIX_EPOCH;
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -1914,8 +1913,7 @@ mod tests {
     }
 
     fn mtime_of(p: &Path) -> i64 {
-        let f = fs::File::open(p).unwrap();
-        sys::stat_key(f.as_fd()).unwrap().mtime_ns
+        sys::stat_key_path(p, true).unwrap().mtime_ns
     }
 
     fn temps(dir: &Path) -> Vec<String> {
@@ -2178,7 +2176,7 @@ mod tests {
         fs::create_dir(t.0.join(".git")).unwrap();
         fs::write(t.0.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
         fs::create_dir(t.0.join("build")).unwrap();
-        std::os::unix::fs::symlink(&outside.0, t.0.join("esc")).unwrap();
+        crate::sys::symlink(&outside.0, t.0.join("esc")).unwrap();
         let (core, _rx) = core_at(&t.0);
 
         assert_eq!(
@@ -2368,6 +2366,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn guest_edits_keep_host_extended_attributes() {
         let t = tmpdir("xattr");
@@ -2510,7 +2509,7 @@ mod tests {
         let t = tmpdir("venv");
         for v in ["v", "w"] {
             fs::create_dir_all(t.0.join(v).join("lib/site")).unwrap();
-            std::os::unix::fs::symlink("lib", t.0.join(v).join("lib64")).unwrap();
+            crate::sys::symlink("lib", t.0.join(v).join("lib64")).unwrap();
         }
         fs::write(t.0.join("w/data.txt"), b"host\n").unwrap();
         let (core, _rx) = core_at(&t.0);
@@ -2665,7 +2664,7 @@ mod tests {
         assert!(temps(&t.0).is_empty(), "{:?}", temps(&t.0));
 
         let dir =
-            rustix::fs::open(&t.0, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+            crate::sys::fs::open(&t.0, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
         let s = Staged::create(&core, dir, 0o600).unwrap();
         write_all_at(s.fd.as_fd(), b"partial upload", 0).unwrap();
         assert_eq!(temps(&t.0).len(), 1);
@@ -2673,7 +2672,7 @@ mod tests {
         assert!(temps(&t.0).is_empty());
 
         let dir =
-            rustix::fs::open(&t.0, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+            crate::sys::fs::open(&t.0, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
         let s = Staged::create(&core, dir, 0o600).unwrap();
         write_all_at(s.fd.as_fd(), b"streamed", 0).unwrap();
         let op = Op::Commit {
@@ -2694,7 +2693,7 @@ mod tests {
 
         let ops = vec![DeltaOp::Copy { off: 0, len: 6 }, DeltaOp::Data { len: 3 }];
         let dir =
-            rustix::fs::open(&t.0, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+            crate::sys::fs::open(&t.0, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
         let lits = Staged::create(&core, dir, 0o600).unwrap();
         write_all_at(lits.fd.as_fd(), b"!!!", 0).unwrap();
         let op = Op::Commit {
@@ -2724,13 +2723,11 @@ mod tests {
     }
 
     fn fresh_stat(p: &Path) -> StatKey {
-        let f = fs::File::open(p).unwrap();
-        sys::stat_key(f.as_fd()).unwrap()
+        sys::stat_key_path(p, true).unwrap()
     }
 
     #[test]
     fn commit_with_mtime_lands_complete_and_the_index_matches_the_file() {
-        use std::os::unix::fs::PermissionsExt;
         const WHEN: i64 = 1_600_000_000_123_456_789;
         let t = tmpdir("mtime");
         fs::write(t.0.join("old.txt"), b"before").unwrap();
@@ -2742,18 +2739,15 @@ mod tests {
         ] {
             match put_at(&core, name, base, b"after", WHEN) {
                 Ok(Reply::Done { meta }) => {
-                    assert_eq!(meta.mtime_ns, WHEN);
+                    assert_eq!(meta.mtime_ns, crate::sys::stored_mtime(WHEN));
                     assert_eq!(meta.hash, Some(ver(b"after").hash));
                 }
                 other => panic!("expected done, got {other:?}"),
             }
             let p = t.0.join(name);
             assert_eq!(fs::read(&p).unwrap(), b"after");
-            assert_eq!(mtime_of(&p), WHEN);
-            assert_eq!(
-                fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-                0o640
-            );
+            assert_eq!(mtime_of(&p), crate::sys::stored_mtime(WHEN));
+            assert_eq!(crate::sys::mode_of(&p) & 0o777, 0o640);
             let indexed = core.tree().get(&rp(name)).unwrap().stat;
             assert_eq!(indexed, fresh_stat(&p));
         }
@@ -2775,7 +2769,7 @@ mod tests {
 
         match put_at(&core, "f.txt", Expect::Absent, b"body", WHEN) {
             Ok(Reply::Done { meta }) => {
-                assert_eq!(meta.mtime_ns, WHEN);
+                assert_eq!(meta.mtime_ns, crate::sys::stored_mtime(WHEN));
                 assert_eq!(meta.hash, Some(ver(b"body").hash));
             }
             other => panic!("expected done, got {other:?}"),
@@ -2797,12 +2791,12 @@ mod tests {
         assert_ne!(mtime_of(&p), WHEN);
 
         match put_at(&core, "f.txt", Expect::Absent, b"body", WHEN) {
-            Ok(Reply::Done { meta }) => assert_eq!(meta.mtime_ns, WHEN),
+            Ok(Reply::Done { meta }) => assert_eq!(meta.mtime_ns, crate::sys::stored_mtime(WHEN)),
             other => panic!("expected done, got {other:?}"),
         }
         let after = fresh_stat(&p);
         assert_eq!(after.ino, ino);
-        assert_eq!(after.mtime_ns, WHEN);
+        assert_eq!(after.mtime_ns, crate::sys::stored_mtime(WHEN));
         assert_eq!(fs::read(&p).unwrap(), b"body");
         assert_eq!(core.tree().get(&rp("f.txt")).unwrap().stat, after);
         assert!(temps(&t.0).is_empty());
@@ -2811,11 +2805,11 @@ mod tests {
     // the guest sends an mk and then the mode and mtime the application set, without waiting in between
     #[test]
     fn attribute_changes_queued_behind_an_mk_land_and_the_index_matches_the_filesystem() {
-        use std::os::unix::fs::PermissionsExt;
         const WHEN: i64 = 1_650_000_000_123_456_789;
         let t = tmpdir("mk-attr");
         let (core, _rx) = core_at(&t.0);
-        let root = fs::File::open(&t.0).unwrap();
+        let root =
+            crate::sys::fs::open(&t.0, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
         let mk = |p: &str, what: Mk| Op::Mk { path: rp(p), what };
         let dir = || Mk::Dir { perm: 0o755 };
         let link = || Mk::Symlink {
@@ -2833,15 +2827,15 @@ mod tests {
             mtime_ns: Some(WHEN),
         };
         match exec(&core, attr, Payload::None, None) {
-            Ok(Reply::Done { meta }) => assert_eq!((meta.perm, meta.mtime_ns), (0o750, WHEN)),
+            Ok(Reply::Done { meta }) => assert_eq!(
+                (meta.perm, meta.mtime_ns),
+                (0o750, crate::sys::stored_mtime(WHEN))
+            ),
             other => panic!("expected done, got {other:?}"),
         }
         let p = t.0.join("d");
-        assert_eq!(mtime_of(&p), WHEN);
-        assert_eq!(
-            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
-            0o750
-        );
+        assert_eq!(mtime_of(&p), crate::sys::stored_mtime(WHEN));
+        assert_eq!(crate::sys::mode_of(&p) & 0o777, 0o750);
         let landed = fresh_stat(&p);
         assert_eq!(core.tree().get(&rp("d")).unwrap().stat, landed);
 
@@ -2868,7 +2862,7 @@ mod tests {
             Ok(Reply::Done { .. })
         ));
         let st = sys::stat_key_at(root.as_fd(), "l").unwrap();
-        assert_eq!(st.mtime_ns, WHEN);
+        assert_eq!(st.mtime_ns, crate::sys::stored_mtime(WHEN));
         assert_eq!(core.tree().get(&rp("l")).unwrap().stat, st);
         assert!(matches!(
             exec(&core, mk("l", link()), Payload::None, None),

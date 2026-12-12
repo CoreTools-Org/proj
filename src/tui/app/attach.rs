@@ -20,9 +20,11 @@ use crate::{
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::fs;
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -340,7 +342,7 @@ fn url_host(url: &str) -> &str {
 
 fn net_text(e: NetError) -> String {
     match e {
-        NetError::Handshake(m) => m.to_owned(),
+        NetError::Handshake(m) | NetError::Ended(m) => m.to_owned(),
         NetError::Io(e) => e.to_string(),
         NetError::KeyMismatch => "the project host's key does not match".to_owned(),
         other => format!("{other:?}"),
@@ -488,8 +490,8 @@ fn serve_ctl(
 }
 
 fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
-    let root =
-        fs::canonicalize(root).map_err(|e| format!("project root {}: {e}", root.display()))?;
+    let root = crate::sys::paths::canonicalize(root)
+        .map_err(|e| format!("project root {}: {e}", root.display()))?;
     if !root.is_dir() {
         return Err(format!(
             "project root {} is not a directory",
@@ -531,6 +533,8 @@ fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
             .map_err(|e| e.to_string())?,
     };
     let label = format!("{}/{}", url_host(&acct.url), project.name);
+    // dropped on every way out, including the early errors below
+    let end = cloud::session::EndGuard::new(dirs, &acct, &root, &project.id);
     let _ = links::record(dirs, &root, &project.id, &project.name, &acct.url);
     let proj_name = Name::new(&pname).unwrap_or_else(|_| config::project_name(&root));
     let state_dir = dirs.project_dir(&root);
@@ -542,6 +546,11 @@ fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
         s.host_addr = Some(label.clone());
     });
     let (cmd_tx, cmd_rx) = bounded(CMD_QUEUE);
+    let (end_dirs, end_project, end_key) = (
+        dirs.clone(),
+        project.id.clone(),
+        cloud::sandbox::project_key(&project),
+    );
     let (front, relay) = relay_host::start(RelayCfg {
         account: acct,
         project_id: project.id,
@@ -572,8 +581,15 @@ fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
     cfg.front = front;
     let (b, r) = (bus.clone(), relay.clone());
     let (done, handle) = spawn_work(move || {
-        let out = crate::host::run(cfg, b, cmd_rx);
+        let out = crate::host::run(cfg, b.clone(), cmd_rx);
         r.stop();
+        // a relay project exists only while its host does
+        drop(end);
+        if !cloud::sandbox::boxes_for_project(&end_dirs, &end_project, &end_key).is_empty() {
+            b.update(|s| {
+                s.hint("sandbox boxes still use this project; list them with `proj sandbox ls`")
+            });
+        }
         match r.fatal() {
             Some(why) => Err(io::Error::other(why)),
             None => out,
@@ -607,6 +623,7 @@ fn mount_dir_name(project: &Name) -> String {
     }
 }
 
+#[cfg(unix)]
 fn force_unmount(at: &Path) {
     let mut cmd = if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("diskutil");
@@ -625,7 +642,13 @@ fn force_unmount(at: &Path) {
         .status();
 }
 
+#[cfg(windows)]
+fn prepare_mount(p: &Path) -> io::Result<PathBuf> {
+    crate::cli::prepare_mount(p)
+}
+
 // an existing or new empty directory to mount on, with a stale mount cleared first
+#[cfg(unix)]
 fn prepare_mount(p: &Path) -> io::Result<PathBuf> {
     let abs = if p.is_absolute() {
         p.to_path_buf()
@@ -650,19 +673,19 @@ fn prepare_mount(p: &Path) -> io::Result<PathBuf> {
     if !abs.exists() {
         fs::create_dir_all(&abs)?;
     }
-    fs::canonicalize(&abs)
+    crate::sys::paths::canonicalize(&abs)
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run_guest(cfg: GuestCfg, bus: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
     crate::guest::run(cfg, bus, cmds)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn run_guest(cfg: GuestCfg, bus: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
     let _ = (cfg, bus, cmds);
     Err(io::Error::other(
-        "proj join mounts with FUSE and runs on Linux or macOS only",
+        "proj join mounts with FUSE and runs on Linux, macOS or Windows only",
     ))
 }
 
@@ -681,11 +704,14 @@ fn ram_cap(central: &settings::Settings) -> Result<Option<u64>, String> {
 }
 
 fn join_cloud(dirs: &Dirs, spec: &str, mount: Option<&Path>) -> Result<Started, String> {
-    if !cfg!(any(target_os = "linux", target_os = "macos")) {
-        return Err("proj join mounts with FUSE and runs on Linux or macOS only".into());
+    if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        return Err("proj join mounts with FUSE and runs on Linux, macOS or Windows only".into());
     }
     #[cfg(target_os = "macos")]
     crate::sys::macos::fskit::probe()
+        .map_err(|e| with_help(e.to_string(), mount_help(dirs, mount)))?;
+    #[cfg(windows)]
+    crate::sys::windows::fsp::probe()
         .map_err(|e| with_help(e.to_string(), mount_help(dirs, mount)))?;
     let central = settings::load_default().map(|(s, _)| s).unwrap_or_default();
     let name = config::machine_name(None)?;

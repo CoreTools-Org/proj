@@ -1,37 +1,50 @@
 // what a macfuse backend does with kernel cache notifications, measured once after the mount, and the cache policy that follows
+use super::inject::SIZES_FROM_ATTRS;
+#[cfg(unix)]
 use super::{
     cache::{pread_full, pwrite_all},
     fs::{Core, Inval, LOCAL_TTL},
-    inject::SIZES_FROM_ATTRS,
     tree::{GDomain, ROOT},
 };
+#[cfg(unix)]
+use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(unix)]
 use crate::{
     proto::{Name, RelPath},
     sys,
 };
+#[cfg(unix)]
 use rustix::{
     fs::{AtFlags, Mode, OFlags},
     io::Errno,
 };
+#[cfg(unix)]
+use std::{io, time::Instant};
 use std::{
-    io,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::atomic::{
         AtomicBool, AtomicU8, AtomicU32, AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
+#[cfg(unix)]
 const DIR: &str = ".TemporaryItems";
 // os junk, so the guest keeps it in the overlay and it never syncs
 pub const FILE: &str = "proj-probe";
+#[cfg(unix)]
 const MOVED: &str = "proj-probe-moved";
+#[cfg(unix)]
 const PATH: &str = ".TemporaryItems/proj-probe";
+#[cfg(unix)]
 const MOVED_PATH: &str = ".TemporaryItems/proj-probe-moved";
+#[cfg(unix)]
 const ATTR_SIZE: u64 = 100;
+#[cfg(unix)]
 const TRUNC_SIZE: u64 = 321;
+#[cfg(unix)]
 const MARK_A: [u8; 8] = *b"projAAAA";
+#[cfg(unix)]
 const MARK_B: [u8; 8] = *b"projBBBB";
 const SHORT_TTL_MS: u64 = 1_000;
 const UNSET: u64 = u64::MAX;
@@ -308,6 +321,7 @@ impl Probe {
         self.active.load(Acquire)
     }
 
+    #[cfg(unix)]
     fn begin(&self) {
         self.seen.store(false, Relaxed);
         self.ino.store(0, Relaxed);
@@ -320,6 +334,7 @@ impl Probe {
         self.active.store(true, Release);
     }
 
+    #[cfg(unix)]
     fn end(&self) {
         self.active.store(false, Release);
         self.ino.store(0, Release);
@@ -363,19 +378,23 @@ impl Probe {
         ino != 0 && ino == self.ino.load(Relaxed)
     }
 
+    #[cfg(unix)]
     fn target(&self) -> Option<(u64, u64)> {
         let ino = self.ino.load(Acquire);
         (ino != 0).then(|| (ino, self.parent.load(Relaxed)))
     }
 
+    #[cfg(unix)]
     fn gets(&self) -> u32 {
         self.gets.load(Relaxed)
     }
 
+    #[cfg(unix)]
     fn lookups(&self) -> u32 {
         self.lookups.load(Relaxed)
     }
 
+    #[cfg(unix)]
     fn requester(&self) -> Option<Seen> {
         let opt = |v: u64| u32::try_from(v).ok();
         self.seen.load(Relaxed).then(|| Seen {
@@ -386,12 +405,14 @@ impl Probe {
     }
 }
 
+#[cfg(unix)]
 pub struct Env<'a> {
     pub root: BorrowedFd<'a>,
     pub core: &'a Core,
     pub inval: &'a Inval,
 }
 
+#[cfg(unix)]
 fn own_ident() -> Seen {
     Seen {
         pid: std::process::id(),
@@ -400,6 +421,7 @@ fn own_ident() -> Seen {
     }
 }
 
+#[cfg(unix)]
 // runs on the injector thread right after the mount and leaves the policy applied
 pub fn run(env: &Env<'_>, backend: BackendKind) -> Coherence {
     let own = own_ident();
@@ -409,6 +431,7 @@ pub fn run(env: &Env<'_>, backend: BackendKind) -> Coherence {
     c
 }
 
+#[cfg(unix)]
 // the mount root could not be opened, so nothing was observed
 pub fn run_unverified(backend: BackendKind) -> Coherence {
     let c = decide(&ProbeObs::unverified(own_ident()), backend);
@@ -416,14 +439,17 @@ pub fn run_unverified(backend: BackendKind) -> Coherence {
     c
 }
 
+#[cfg(unix)]
 fn rel(p: &str) -> io::Result<RelPath> {
     RelPath::new(p).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
 }
 
+#[cfg(unix)]
 fn kernel_size(fd: &OwnedFd) -> io::Result<u64> {
     Ok(u64::try_from(rustix::fs::fstat(fd)?.st_size).unwrap_or(0))
 }
 
+#[cfg(unix)]
 // serves the probe's own requests as a user's for as long as it lives, and removes every trace of it
 struct Guard<'a> {
     env: &'a Env<'a>,
@@ -431,6 +457,7 @@ struct Guard<'a> {
     made_dir: bool,
 }
 
+#[cfg(unix)]
 impl<'a> Guard<'a> {
     fn new(env: &'a Env<'a>, probe: &'a Probe) -> io::Result<Self> {
         // a tracked directory of this name would carry the probe file to the host
@@ -451,8 +478,8 @@ impl<'a> Guard<'a> {
             probe,
             made_dir: false,
         };
-        let _ = rustix::fs::unlinkat(env.root, PATH, AtFlags::empty());
-        g.made_dir = match rustix::fs::mkdirat(env.root, DIR, Mode::from_bits_truncate(0o700)) {
+        let _ = crate::sys::fs::unlinkat(env.root, PATH, AtFlags::empty());
+        g.made_dir = match crate::sys::fs::mkdirat(env.root, DIR, Mode::from_bits_truncate(0o700)) {
             Ok(()) => true,
             Err(Errno::EXIST) => false,
             Err(e) => return Err(e.into()),
@@ -461,11 +488,12 @@ impl<'a> Guard<'a> {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        let _ = rustix::fs::unlinkat(self.env.root, PATH, AtFlags::empty());
+        let _ = crate::sys::fs::unlinkat(self.env.root, PATH, AtFlags::empty());
         if self.made_dir {
-            let _ = rustix::fs::unlinkat(self.env.root, DIR, AtFlags::REMOVEDIR);
+            let _ = crate::sys::fs::unlinkat(self.env.root, DIR, AtFlags::REMOVEDIR);
         }
         if let Ok(p) = rel(MOVED_PATH) {
             self.env.core.remove_overlay(&p);
@@ -474,9 +502,10 @@ impl Drop for Guard<'_> {
     }
 }
 
+#[cfg(unix)]
 fn observe(env: &Env<'_>, probe: &Probe, own: Seen) -> io::Result<ProbeObs> {
     let _guard = Guard::new(env, probe)?;
-    let mfd = rustix::fs::openat(
+    let mfd = crate::sys::fs::openat(
         env.root,
         PATH,
         OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -507,7 +536,7 @@ fn observe(env: &Env<'_>, probe: &Probe, own: Seen) -> io::Result<ProbeObs> {
     let name = Name::new(FILE).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
 
     let gets = probe.gets();
-    rustix::fs::ftruncate(&backing, ATTR_SIZE)?;
+    crate::sys::fs::ftruncate(&backing, ATTR_SIZE)?;
     let held = kernel_size(&mfd)? == 0 && probe.gets() == gets;
     timely &= started.elapsed() < LOCAL_TTL;
     env.inval.attrs(ino);
@@ -517,14 +546,14 @@ fn observe(env: &Env<'_>, probe: &Probe, own: Seen) -> io::Result<ProbeObs> {
     };
 
     let lookups = probe.lookups();
-    rustix::fs::renameat(&odir, FILE, &odir, MOVED)?;
+    crate::sys::fs::renameat(&odir, FILE, &odir, MOVED)?;
     let _ = rustix::fs::statat(env.root, PATH, AtFlags::SYMLINK_NOFOLLOW);
     let held = probe.lookups() == lookups;
     timely &= started.elapsed() < LOCAL_TTL;
     env.inval.entry(parent, &name);
     let _ = rustix::fs::statat(env.root, PATH, AtFlags::SYMLINK_NOFOLLOW);
     let fresh = probe.lookups() > lookups;
-    rustix::fs::renameat(&odir, MOVED, &odir, FILE)?;
+    crate::sys::fs::renameat(&odir, MOVED, &odir, FILE)?;
     let entries = Step { held, fresh };
 
     let mut buf = [0u8; MARK_A.len()];
@@ -541,8 +570,8 @@ fn observe(env: &Env<'_>, probe: &Probe, own: Seen) -> io::Result<ProbeObs> {
         fresh: buf == MARK_B,
     };
 
-    rustix::fs::ftruncate(&backing, TRUNC_SIZE)?;
-    rustix::fs::ftruncate(&mfd, TRUNC_SIZE)?;
+    crate::sys::fs::ftruncate(&backing, TRUNC_SIZE)?;
+    crate::sys::fs::ftruncate(&mfd, TRUNC_SIZE)?;
     let truncate_sets_size = kernel_size(&mfd)? == TRUNC_SIZE;
 
     Ok(ProbeObs {
@@ -556,7 +585,7 @@ fn observe(env: &Env<'_>, probe: &Probe, own: Seen) -> io::Result<ProbeObs> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

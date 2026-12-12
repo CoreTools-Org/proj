@@ -8,10 +8,6 @@ use crate::{
     cloud::buildcache::{Shell, quote},
     config::{self, Dirs},
 };
-use rustix::{
-    io::Errno,
-    process::{Pid, test_kill_process},
-};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -427,10 +423,7 @@ const STALE_AFTER: Duration = Duration::from_secs(5);
 
 // only a missing process counts as dead; a pid owned by someone else is still alive
 fn pid_alive(pid: u32) -> bool {
-    let Some(p) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
-        return true;
-    };
-    !matches!(test_kill_process(p), Err(Errno::SRCH))
+    crate::sys::proc::Group::from_pid(pid, false).is_none_or(|g| g.alive())
 }
 
 // removes session dirs `<pid>-<n>` left by shells that were killed; never this process's own
@@ -532,6 +525,7 @@ pub fn main() -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::process::{Command, Stdio};
 
     fn v(a: &[&str]) -> Vec<String> {
@@ -756,6 +750,7 @@ end
         assert!(t.contains("env PROJ_WRAP=0 '/it\\'s/proj' run --"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn zsh_gets_a_zdotdir_whose_files_source_the_users_files_before_the_hooks() {
         let dir = Path::new("/s/shell/1-0");
@@ -804,6 +799,7 @@ end
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_starts_from_a_generated_rcfile_that_sources_bashrc_first() {
         let dir = Path::new("/s/1");
@@ -827,6 +823,7 @@ end
         assert!(!p.env.iter().any(|(k, _)| k == "ZDOTDIR"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn fish_sources_the_hooks_with_an_init_command() {
         let p = plan(
@@ -911,6 +908,7 @@ end
         assert!(pid_alive(std::process::id()));
     }
 
+    #[cfg(unix)]
     fn script(path: &Path, body: &str) {
         use std::os::unix::fs::PermissionsExt;
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -918,6 +916,7 @@ end
     }
 
     // runs the shell with no terminal and returns what it printed on stdout
+    #[cfg(unix)]
     fn run_without_tty(shell: &str, args: &[&str], env: &[(&str, String)], bin: &Path) -> String {
         let path = format!("{}:{}", bin.display(), env::var("PATH").unwrap_or_default());
         for _ in 0..5 {
@@ -939,6 +938,7 @@ end
         String::new()
     }
 
+    #[cfg(unix)]
     fn smoke(flavor: Flavor, name: &str) {
         let path = env::var_os("PATH").unwrap_or_default();
         if frust::find_in(name, &path).is_none() {
@@ -1005,16 +1005,19 @@ end
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn bash_defines_the_override_but_does_not_wrap_without_a_terminal() {
         smoke(Flavor::Bash, "bash");
     }
 
+    #[cfg(unix)]
     #[test]
     fn zsh_defines_the_override_but_does_not_wrap_without_a_terminal() {
         smoke(Flavor::Zsh, "zsh");
     }
 
+    #[cfg(unix)]
     #[test]
     fn fish_defines_the_override_but_does_not_wrap_without_a_terminal() {
         smoke(Flavor::Fish, "fish");

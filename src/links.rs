@@ -67,7 +67,7 @@ pub fn normalize(path: &Path) -> io::Result<PathBuf> {
     } else {
         env::current_dir()?.join(path)
     };
-    Ok(std::fs::canonicalize(&abs).unwrap_or(abs))
+    Ok(crate::sys::paths::canonicalize(&abs).unwrap_or(abs))
 }
 
 fn key(path: &Path) -> io::Result<String> {
@@ -159,20 +159,21 @@ pub fn linked_project(path: &Path) -> Option<LinkInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::MetadataExt};
+    use std::fs;
 
     fn scratch(tag: &str) -> PathBuf {
         let mut r = [0u8; 6];
         getrandom::fill(&mut r).unwrap();
         let base = env::temp_dir().join(format!("proj-links-{tag}-{}", trust::hex(&r)));
         fs::create_dir_all(&base).unwrap();
-        fs::canonicalize(&base).unwrap()
+        crate::sys::paths::canonicalize(&base).unwrap()
     }
 
     fn dirs(base: &Path) -> Dirs {
         Dirs::under(&base.join("home"))
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_is_recorded_listed_and_removed() {
         let base = scratch("basic");
@@ -185,7 +186,7 @@ mod tests {
             (l.path.as_path(), l.project_id.as_str(), l.project.as_str()),
             (proj.as_path(), "p1", "web")
         );
-        assert_eq!(fs::metadata(file(&d)).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(crate::sys::mode_of(file(&d)) & 0o777, 0o600);
         record(&d, &proj, "p2", "web2", "https://proj.sh").unwrap();
         let all = list(&d).unwrap();
         assert_eq!(all.len(), 1);
@@ -257,7 +258,7 @@ mod tests {
         let real = base.join("real");
         fs::create_dir_all(&real).unwrap();
         let via = base.join("via");
-        std::os::unix::fs::symlink(&real, &via).unwrap();
+        crate::sys::symlink(&real, &via).unwrap();
         record(&d, &via, "p", "p", "https://proj.sh").unwrap();
         assert_eq!(nearest(&d, &real).unwrap().unwrap().path, real);
         fs::remove_dir_all(&base).unwrap();

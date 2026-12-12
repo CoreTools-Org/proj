@@ -7,8 +7,8 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/CoreTools-Org/proj/ci.yml?branch=main&style=flat-square&labelColor=08090a&label=CI)](https://github.com/CoreTools-Org/proj/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-ff6b2c?style=flat-square&labelColor=08090a)](https://github.com/CoreTools-Org/proj/blob/main/LICENSE)
 [![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-ff6b2c?style=flat-square&labelColor=08090a)](https://www.rust-lang.org)
-![Host](https://img.shields.io/badge/host-macOS%20%7C%20Linux-8a8a90?style=flat-square&labelColor=08090a)
-![Guest](https://img.shields.io/badge/guest-Linux%20(FUSE)%20%7C%20macOS%20(experimental)-8a8a90?style=flat-square&labelColor=08090a)
+![Host](https://img.shields.io/badge/host-macOS%20%7C%20Linux%20%7C%20Windows-8a8a90?style=flat-square&labelColor=08090a)
+![Guest](https://img.shields.io/badge/guest-Linux%20(FUSE)%20%7C%20macOS%20(experimental)%20%7C%20Windows%20(WinFsp)-8a8a90?style=flat-square&labelColor=08090a)
 
 [Install](#install) · [Use](#use) · [proj Cloud](#proj-cloud) · [Console](#the-console) · [Builds](#builds-and-build-cache) · [How it works](#how-it-works) · [Speed](#speed) · [Security](#security) · [Docs](#docs)
 
@@ -23,7 +23,7 @@ machine holds the real files. The others mount them as a normal directory, so `c
 editors work there without a copy that can drift. Edits from either side show up on the other side within
 milliseconds, including inotify events, so file watchers keep working.
 
-The machine that holds the files can be a Mac or Linux box on your network, or proj Cloud, which can host the files
+The machine that holds the files can be a Mac, Linux or Windows box on your network, or proj Cloud, which can host the files
 for you or relay between your machines. The same engine, the same Noise-encrypted protocol and the same merge rules
 run in every case.
 
@@ -52,6 +52,15 @@ On macOS 27 and later the script installs the native app, `~/Applications/Proj.a
 line tool inside it; enable "proj" once under System Settings > General > Login Items & Extensions > File System
 Extensions. `PROJ_NO_APP=1` installs only the bare binary there.
 
+**Windows**
+
+```powershell
+irm https://proj.sh/install.ps1 | iex
+```
+
+The script does the same for Windows 10 and 11 (x86_64 and arm64): it checks the SHA-256, installs `proj.exe` to
+`~\.local\bin` (the same `PROJ_INSTALL_DIR` and `PROJ_VERSION` apply) and adds that directory to your user `PATH`.
+
 **Update**
 
 ```sh
@@ -62,7 +71,7 @@ This installs the latest release over the running binary with the same checks as
 GitHub release only, the archive verified against its published SHA-256, and the new binary run once before it replaces
 the old one. `proj update --check` prints the current and latest versions and exits with 10 when an update is
 available; `proj update --version X` installs a specific release, older ones included; `--json` prints the result as
-JSON. It needs `curl` and `tar`. When `proj` runs from `Proj.app`, `proj update` replaces the whole app (it needs
+JSON. It needs `curl` and `tar` (Windows ships both in System32). When `proj` runs from `Proj.app`, `proj update` replaces the whole app (it needs
 `ditto` and `codesign`, which macOS has) with the same checks plus the Developer ID signature.
 Running host and join sessions keep the old version until you restart them. A binary that a package manager owns, or
 in a directory you cannot write, is left alone with a message.
@@ -84,6 +93,10 @@ Otherwise a macOS guest needs macFUSE 5.5 or later (https://macfuse.github.io), 
 real mount yet. It mounts with macFUSE's FSKit backend (macOS 15.4 or later, with its extension enabled in the same
 System Settings pane). `auto` uses the native module whenever `Proj.app` is installed and never touches macFUSE then; it uses macFUSE FSKit only without the app;
 `mount.macos_backend` in the config file forces one. A Mac that only runs `proj host` needs none of this.
+
+A Windows guest mounts through WinFsp's native API (https://winfsp.dev, `winget install WinFsp.WinFsp`). The mount
+point is a directory that does not exist yet, or a free drive letter such as `proj join P:`. Symlinks in the project
+need Developer Mode (Settings > System > For developers) on a Windows host; a Windows guest creates them without it.
 
 Run `proj doctor` on each machine to check the setup; it prints a fix for anything missing.
 
@@ -149,17 +162,38 @@ proj join --cloud orbit ./orbit         # mount it from any machine
 - **Cloud projects.** The files live on proj Cloud, which runs the host engine itself. A mount lists the tree at once
   and fetches file contents the first time they are read. Compare-and-set, merge and ignore rules are the ones a LAN
   host applies. `proj share orbit EMAIL --role editor` (or `viewer`, which is read-only) gives someone else access.
-- **Relay projects.** `proj cloud create orbit --relay`, then `proj host --cloud orbit` hosts the project from one of
-  your machines, and guests run `proj join --cloud orbit`. proj Cloud only relays: the Noise session is end to end
-  between the host and each guest. When the network allows, the pair upgrades to a direct QUIC path, authenticated with
-  a P-384 certificate whose hash was exchanged over the signalling channel, and falls back to the relay without
-  dropping the session.
+- **Relay projects.** `proj host --cloud orbit` hosts the project from one of your machines, and guests run
+  `proj join --cloud orbit`. proj Cloud only relays: the Noise session is end to end between the host and each guest.
+  When the network allows, the pair upgrades to a direct QUIC path, authenticated with a P-384 certificate whose hash
+  was exchanged over the signalling channel, and falls back to the relay without dropping the session. A relay project
+  is a session: it exists while it is hosted, and proj Cloud deletes it, with its shares, when the host quits or
+  has been gone for two minutes. Share it again for the next session.
 - **Git in shared projects.** A guest cannot write `.git` on a LAN host. On cloud projects, one editor session at a
   time holds a git claim and may change `.git`; it frees itself after 30 seconds without a change by default, or
   when you press `g`. A guard refuses hooks, config keys outside an allowlist, and gitlink files that point outside a `.git`
   tree, because git would run them on every member's machine.
 - **Directory links.** `proj link`, `proj unlink` and `proj links` record which cloud project a directory belongs to;
   `cloud push`, `host --cloud` and `join --cloud` record it themselves.
+
+### Sandboxes on instabox
+
+`proj sandbox` provisions an [instabox](https://instabox.sh) sandbox and joins it to a cloud or relay project in the
+background, so an agent or a second shell can work on the project from a cloud VM. The instabox API key is yours and
+stays on this machine: `proj sandbox key set` stores it in a private file in the config directory (`INSTABOX_API_KEY`
+overrides it) and it is never sent to proj Cloud.
+
+```sh
+proj sandbox key set                    # paste the instabox API key (ibk_...)
+proj sandbox up orbit                   # new box, proj installed, project mounted at ~/orbit
+proj sandbox ls                         # boxes proj made, with their project and state
+proj sandbox down box-name              # disconnect, then delete, pause or keep the box (asks)
+```
+
+`up` asks proj Cloud for a single-use enrollment key that expires after 30 minutes and hands it to the box over the
+exec channel only. The box installs proj, signs in as an ephemeral machine and runs `proj join` as a systemd service, so
+the mount survives reconnects and restarts of the box. An ephemeral machine is deleted from your account two minutes
+after it disconnects. `--mount PATH` picks another mount point, `--cd` makes shells in the box start in the project, and
+`--name` reuses a box proj made before. When a relay host quits, proj asks what to do with the sandboxes joined to it.
 
 `proj machines` lists and revokes the machines on your account, and `proj logout` revokes this one. For local
 development, `proj config set server http://localhost:3000` points `proj login` at a dev stack. Every command is in
@@ -223,7 +257,7 @@ When frust is installed (`fcargo` on your `PATH`), `proj run` and the Builds vie
 
 <p align="center"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/flow.svg" alt="The host watches the disk and keeps an index; the guest mounts it over FUSE with an in-memory tree, a blob cache and a local overlay; one Noise session travels over the LAN, a relay through proj Cloud, or a direct QUIC path" width="880"></p>
 
-The host runs one file-system watcher on the project root (FSEvents on macOS, inotify on Linux) and keeps an index of
+The host runs one file-system watcher on the project root (FSEvents on macOS, inotify on Linux, ReadDirectoryChangesExW on Windows) and keeps an index of
 every synced file. It indexes by stat keys alone and hashes file contents lazily in the background. The guest receives
 that index when it joins, so `stat`, `readdir` and `git status` are answered from memory without a network round trip.
 File contents are fetched on first read, checked against their hash and kept in an on-disk cache. When a file changes
@@ -269,9 +303,11 @@ threat model are in [SECURITY.md](SECURITY.md). Report problems privately throug
 
 ## Limits
 
-- The guest runs on Linux, and experimentally on macOS through proj's own FSKit module (macOS 27 or later) or macFUSE
-  5.5 or later; only the native module has been verified on real mounts, and the performance numbers here are from a
-  Linux guest. A Linux host works, mainly so the tests can run host and guest on one machine.
+- The guest runs on Linux, on Windows through WinFsp, and experimentally on macOS through proj's own FSKit module
+  (macOS 27 or later) or macFUSE 5.5 or later; only the native module has been verified on real mounts there, and the
+  performance numbers here are from a Linux guest. Linux and Windows hosts work as well as a Mac.
+- On a Windows guest, POSIX permission bits other than the owner's write bit (shown as the read-only attribute) are
+  kept but not shown, files are owned by the mounting user, and `rename` with `RENAME_EXCHANGE` is refused.
 - One project per `proj host` process.
 - Paths deeper than 128 directories, and symlinks that would point outside the project root, are refused.
 - Kernel passthrough, used for ignored files and for synced files while a guest writes them, needs `CAP_SYS_ADMIN`

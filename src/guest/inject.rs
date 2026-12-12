@@ -2,26 +2,36 @@
 use super::coherence::Ident;
 #[cfg(target_os = "macos")]
 use super::mount_mac;
-use super::tree::{Effect, GTree, NodeId, ROOT, Synth, Vis};
+use super::tree::NodeId;
+#[cfg(unix)]
+use super::tree::{Effect, GTree, ROOT, Synth, Vis};
+#[cfg(unix)]
 use crate::proto::{Kind, Name};
+#[cfg(unix)]
+use crate::sys::fd::OwnedFd;
+#[cfg(unix)]
+use crate::sys::fs::Errno;
+#[cfg(unix)]
+use crate::sys::fs::{AtFlags, Mode, OFlags};
 #[cfg(target_os = "macos")]
 use crossbeam_channel::RecvTimeoutError;
+#[cfg(unix)]
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select_biased};
+#[cfg(unix)]
 use rustc_hash::{FxHashMap, FxHashSet};
-use rustix::fs::{AtFlags, Mode, OFlags};
-use rustix::io::Errno;
+use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU8;
 #[cfg(target_os = "macos")]
 use std::time::Instant;
+#[cfg(unix)]
 use std::{
     collections::VecDeque,
     io,
-    os::fd::OwnedFd,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
-        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -30,8 +40,11 @@ use std::{
 // set when the kernel takes sizes from attribute replies: a truncate would hold back every size until its reply
 pub static SIZES_FROM_ATTRS: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 pub const QUEUE_MAX: usize = 4_096;
+#[cfg(unix)]
 const BACK_MAX: usize = 1_024;
+#[cfg(unix)]
 const OFFER_WAIT: Duration = Duration::from_secs(1);
 
 // fskit takes about a millisecond per injected create, nearly all of it waiting, so independent creates run side by side
@@ -40,13 +53,18 @@ const LANES: usize = 8;
 // linux recognises the injector by its one thread id
 #[cfg(target_os = "linux")]
 const LANES: usize = 1;
+#[cfg(unix)]
 const BATCH_MAX: usize = 64;
+#[cfg(unix)]
 // fskit cannot drop the root's cached names, so only a create through the mount clears a negative entry there
 const FAST_ROOT: bool = cfg!(target_os = "macos");
+#[cfg(unix)]
 const FAST_MAX: usize = 1_024;
+#[cfg(unix)]
 // priority batches in a row before an older normal event is served
 const FAST_STREAK: usize = 4;
 
+#[cfg(unix)]
 // an event with its place in offer order
 type Queued = (u64, Synth);
 
@@ -80,6 +98,7 @@ pub const ROOT_HINT: &str =
 #[cfg(target_os = "macos")]
 pub type Boot = Box<dyn FnOnce(Option<&OwnedFd>) -> Ident + Send>;
 
+#[cfg(unix)]
 struct Shared {
     tid: AtomicI32,
     stalled: AtomicBool,
@@ -101,6 +120,7 @@ struct Shared {
     fast_seqs: Mutex<VecDeque<u64>>,
 }
 
+#[cfg(unix)]
 impl Shared {
     fn new() -> Self {
         Shared {
@@ -124,10 +144,12 @@ impl Shared {
     }
 }
 
+#[cfg(unix)]
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(unix)]
 fn names_of(s: &Synth) -> [Option<(NodeId, &Name)>; 2] {
     match s {
         Synth::Create { parent, name, .. } | Synth::Delete { parent, name, .. } => {
@@ -143,6 +165,7 @@ fn names_of(s: &Synth) -> [Option<(NodeId, &Name)>; 2] {
     }
 }
 
+#[cfg(unix)]
 impl Shared {
     fn hold(&self, s: &Synth) {
         let mut named = lock(&self.named);
@@ -187,6 +210,7 @@ pub enum Act<'a> {
     Fallocate(NodeId, bool),
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Class {
     Lookup,
@@ -203,9 +227,12 @@ enum Class {
     Fallocate,
 }
 
+#[cfg(unix)]
 type Key<'a> = (Class, NodeId, &'a [u8], NodeId, &'a [u8]);
+#[cfg(unix)]
 type Held = (Class, NodeId, Vec<u8>, NodeId, Vec<u8>);
 
+#[cfg(unix)]
 impl<'a> Act<'a> {
     fn key(&self) -> Option<Key<'a>> {
         const NO: &[u8] = &[];
@@ -226,6 +253,7 @@ impl<'a> Act<'a> {
     }
 }
 
+#[cfg(unix)]
 // a request is the injector's only while the very same operation is armed, so a user's is never mistaken for one
 pub struct Window {
     armed: AtomicUsize,
@@ -234,12 +262,14 @@ pub struct Window {
     held: Mutex<Vec<(u64, Held)>>,
 }
 
+#[cfg(unix)]
 impl Default for Window {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(unix)]
 impl Window {
     pub const fn new() -> Self {
         Window {
@@ -275,8 +305,10 @@ impl Window {
     }
 }
 
+#[cfg(unix)]
 pub struct Armed<'a>(&'a Window, u64);
 
+#[cfg(unix)]
 impl Drop for Armed<'_> {
     fn drop(&mut self) {
         let mut held = lock(&self.0.held);
@@ -370,6 +402,7 @@ impl Root {
     }
 }
 
+#[cfg(unix)]
 pub struct Injector {
     tx: Sender<Queued>,
     fast: Sender<Queued>,
@@ -377,11 +410,13 @@ pub struct Injector {
     tree: Arc<RwLock<GTree>>,
 }
 
+#[cfg(unix)]
 pub struct InjectorThread {
     stop: Sender<()>,
     join: Option<JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 impl InjectorThread {
     pub fn stop(mut self) {
         let _ = self.stop.try_send(());
@@ -391,12 +426,14 @@ impl InjectorThread {
     }
 }
 
+#[cfg(unix)]
 impl Drop for InjectorThread {
     fn drop(&mut self) {
         let _ = self.stop.try_send(());
     }
 }
 
+#[cfg(unix)]
 impl Injector {
     // the returned receiver carries settle effects for events that could not be replayed
     #[cfg(target_os = "linux")]
@@ -585,6 +622,7 @@ impl Injector {
     }
 }
 
+#[cfg(unix)]
 // the heads already taken from each queue, and how many priority batches ran in a row
 #[derive(Default)]
 struct Turns {
@@ -593,6 +631,7 @@ struct Turns {
     streak: usize,
 }
 
+#[cfg(unix)]
 struct Worker {
     rx: Receiver<Queued>,
     fast: Receiver<Queued>,
@@ -605,6 +644,7 @@ struct Worker {
     back: Sender<Vec<Effect>>,
 }
 
+#[cfg(unix)]
 fn push_name(path: &mut String, name: &Name) {
     if !path.is_empty() {
         path.push('/');
@@ -612,14 +652,17 @@ fn push_name(path: &mut String, name: &Name) {
     path.push_str(name.as_str());
 }
 
+#[cfg(unix)]
 fn mode(perm: u16) -> Mode {
     Mode::from_bits_truncate((u32::from(perm) & 0o7777) as _)
 }
 
+#[cfg(unix)]
 fn open_root(mount: &Path) -> Option<OwnedFd> {
-    rustix::fs::open(mount, ROOT_FLAGS, Mode::empty()).ok()
+    crate::sys::fs::open(mount, ROOT_FLAGS, Mode::empty()).ok()
 }
 
+#[cfg(unix)]
 impl Worker {
     fn run(self, #[cfg(target_os = "macos")] boot: Boot) {
         #[cfg(target_os = "linux")]
@@ -901,12 +944,12 @@ impl Worker {
                 match kind {
                     Kind::Dir => {
                         let _w = self.arm(&[Act::Lookup(*parent, nm), Act::Mkdir(*parent, nm)]);
-                        rustix::fs::mkdirat(root, a.as_str(), mode(perm))?
+                        crate::sys::fs::mkdirat(root, a.as_str(), mode(perm))?
                     }
                     Kind::Symlink => {
                         let Some(l) = link else { return Ok(()) };
                         let _w = self.arm(&[Act::Lookup(*parent, nm), Act::Symlink(*parent, nm)]);
-                        rustix::fs::symlinkat(l.as_str(), root, a.as_str())?
+                        crate::sys::fs::symlinkat(l.as_str(), root, a.as_str())?
                     }
                     Kind::File => {
                         let flags = OFlags::CREATE
@@ -920,12 +963,12 @@ impl Worker {
                                 Act::Create(*parent, nm),
                                 Act::Open(id, true),
                             ]);
-                            rustix::fs::openat(root, a.as_str(), flags, mode(perm))?
+                            crate::sys::fs::openat(root, a.as_str(), flags, mode(perm))?
                         };
                         // a file born with content also shows IN_MODIFY before its close, as natively
                         if size > 0 {
                             let _w = self.arm(&[Act::Setattr(id, true)]);
-                            rustix::fs::ftruncate(&fd, size)?;
+                            crate::sys::fs::ftruncate(&fd, size)?;
                         }
                     }
                 }
@@ -946,7 +989,7 @@ impl Worker {
                     // truncating to the current size raises IN_MODIFY without touching content
                     let opened = {
                         let _w = self.arm(&[Act::Open(*node, true)]);
-                        rustix::fs::openat(
+                        crate::sys::fs::openat(
                             root,
                             a.as_str(),
                             OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -962,12 +1005,12 @@ impl Worker {
                         }
                         Ok(fd) => {
                             let _w = self.arm(&[Act::Setattr(*node, true)]);
-                            rustix::fs::ftruncate(&fd, size)?;
+                            crate::sys::fs::ftruncate(&fd, size)?;
                             // fskit keeps its cached pages across a same-size truncate: zero and back drops them
                             #[cfg(target_os = "macos")]
                             if size > 0 {
-                                rustix::fs::ftruncate(&fd, 0)?;
-                                rustix::fs::ftruncate(&fd, size)?;
+                                crate::sys::fs::ftruncate(&fd, 0)?;
+                                crate::sys::fs::ftruncate(&fd, size)?;
                             }
                             return Ok(());
                         }
@@ -997,7 +1040,7 @@ impl Worker {
                     (AtFlags::empty(), Act::Unlink(*parent, nm))
                 };
                 let _w = self.arm(&[Act::Lookup(*parent, nm), last]);
-                rustix::fs::unlinkat(root, a.as_str(), flags)?;
+                crate::sys::fs::unlinkat(root, a.as_str(), flags)?;
             }
             Synth::Move {
                 from_parent,
@@ -1019,14 +1062,14 @@ impl Worker {
                     Act::Lookup(*to_parent, dst),
                     Act::Rename(*from_parent, src, *to_parent, dst),
                 ]);
-                rustix::fs::renameat(root, a.as_str(), root, b.as_str())?;
+                crate::sys::fs::renameat(root, a.as_str(), root, b.as_str())?;
             }
         }
         Ok(())
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -1721,7 +1764,7 @@ mod tests {
                 }
                 let readers: Vec<OwnedFd> = (0..LANES)
                     .filter_map(|i| {
-                        rustix::fs::open(
+                        crate::sys::fs::open(
                             dir.join(format!("p{i}")),
                             OFlags::RDONLY | OFlags::NONBLOCK,
                             Mode::empty(),

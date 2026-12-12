@@ -216,7 +216,7 @@ fn fetch_side(cache: &BlobCache, h: &Hash32, path: &RelPath, size: u64) -> Side 
     }
     match cache.fetch_whole(h, path, size, Instant::now() + FETCH_WAIT) {
         Ok(b) => read_side(&b),
-        Err(libc::ESTALE | libc::ENOENT) => {
+        Err(crate::sys::errno::ESTALE | libc::ENOENT) => {
             Side::Gone("the host has a newer version; this one is gone")
         }
         Err(_) => Side::Gone("this version could not be fetched from the host"),

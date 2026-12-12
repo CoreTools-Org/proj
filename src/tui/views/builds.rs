@@ -1848,10 +1848,11 @@ fn cache_hit_today(runs: &RunManager, tasks: &[Task]) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::symlink;
     use crate::{config::Dirs, run::Summary, tui::theme::Depth};
     use crossbeam_channel::{Receiver, bounded, unbounded};
     use ratatui::{Terminal, backend::TestBackend, crossterm::event::KeyEventState};
-    use std::{fs, os::unix::fs::symlink, path::Path, time::Duration};
+    use std::{fs, path::Path, time::Duration};
 
     fn key(c: KeyCode) -> KeyEvent {
         KeyEvent {
@@ -2473,6 +2474,7 @@ mod tests {
         let _ = fs::remove_dir_all(&f.dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failed_cargo_run_shows_its_problem_summary_and_log() {
         let f = Rig::new("failed");
@@ -2514,6 +2516,7 @@ mod tests {
         let _ = fs::remove_dir_all(&f.dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn e_opens_a_snippet_around_the_first_error_and_escape_closes_it() {
         let f = Rig::new("snippet");

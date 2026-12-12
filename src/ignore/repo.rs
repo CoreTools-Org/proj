@@ -1,14 +1,12 @@
 use super::rules::Rules;
 use crate::proto::{RelPath, TEXT_MAX};
 use crate::sys;
-use rustix::fs::OFlags;
+use crate::sys::fd::{AsFd, BorrowedFd};
+use crate::sys::fs::OFlags;
 use std::{
     env,
-    ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::fd::{AsFd, BorrowedFd},
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -53,11 +51,7 @@ pub struct RepoInfo {
 }
 
 pub fn read_bounded(path: &Path, max: usize) -> io::Result<Option<Vec<u8>>> {
-    let f = match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let f = match crate::sys::open_nofollow(OpenOptions::new().read(true), path, true) {
         Ok(f) => f,
         Err(e)
             if matches!(
@@ -100,7 +94,7 @@ fn resolve_gitdir(wt_abs: &Path) -> Option<PathBuf> {
     let dotgit = wt_abs.join(".git");
     let md = fs::symlink_metadata(&dotgit).ok()?;
     if md.is_dir() {
-        return fs::canonicalize(&dotgit).ok();
+        return crate::sys::paths::canonicalize(&dotgit).ok();
     }
     if !md.is_file() {
         return None;
@@ -111,7 +105,7 @@ fn resolve_gitdir(wt_abs: &Path) -> Option<PathBuf> {
     if target.is_empty() {
         return None;
     }
-    fs::canonicalize(wt_abs.join(OsStr::from_bytes(target))).ok()
+    crate::sys::paths::canonicalize(wt_abs.join(crate::sys::paths::from_bytes(target)?)).ok()
 }
 
 fn common_dir(gitdir: &Path) -> PathBuf {
@@ -126,12 +120,13 @@ fn common_dir(gitdir: &Path) -> PathBuf {
     if target.is_empty() {
         return gitdir.to_path_buf();
     }
-    fs::canonicalize(gitdir.join(OsStr::from_bytes(target)))
-        .unwrap_or_else(|_| gitdir.to_path_buf())
+    crate::sys::paths::from_bytes(target)
+        .and_then(|t| crate::sys::paths::canonicalize(gitdir.join(t)).ok())
+        .unwrap_or_else(|| gitdir.to_path_buf())
 }
 
 pub fn inspect(root: &Path, worktree: &RelPath) -> RepoInfo {
-    let root_c = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_c = crate::sys::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let gitdir = resolve_gitdir(&abs(root, worktree));
     let common = gitdir.as_deref().map(common_dir);
     let common_rel = common.as_deref().and_then(|c| rel_inside(&root_c, c));
@@ -208,7 +203,7 @@ pub fn register_plain_root_with(rules: &mut Rules, root: &Path, run: GitRun) {
 // uploaded tree: reads only beneath the root, never through a symlink, never runs git or honours its config; outside gitlinks are ignored
 fn register_untrusted(rules: &mut Rules, root: &Path, worktree: &RelPath) -> RepoInfo {
     let nominal = RelPath::new(&join_rel(worktree, ".git")).unwrap_or_else(|_| worktree.clone());
-    let root_c = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_c = crate::sys::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let Ok(root_fd) = open_root(root) else {
         rules.add_repo(worktree, &nominal);
         rules.set_extra(worktree, None);
@@ -236,11 +231,11 @@ fn register_untrusted(rules: &mut Rules, root: &Path, worktree: &RelPath) -> Rep
     info
 }
 
-fn open_root(root: &Path) -> io::Result<rustix::fd::OwnedFd> {
-    Ok(rustix::fs::open(
+fn open_root(root: &Path) -> io::Result<crate::sys::fd::OwnedFd> {
+    Ok(crate::sys::fs::open(
         root,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        crate::sys::fs::Mode::empty(),
     )?)
 }
 
@@ -264,7 +259,7 @@ fn read_beneath(root_fd: BorrowedFd<'_>, rel: &RelPath, max: usize) -> Option<Ve
 
 // resolves a path written in a gitlink or commondir lexically against base; None when it leaves the root
 fn contained(root_c: &Path, base: &RelPath, target: &[u8]) -> Option<RelPath> {
-    let t = Path::new(OsStr::from_bytes(target));
+    let t = crate::sys::paths::from_bytes(target)?;
     let (mut parts, rest): (Vec<&str>, &Path) = if t.is_absolute() {
         (Vec::new(), t.strip_prefix(root_c).ok()?)
     } else {
@@ -376,7 +371,7 @@ fn index_tracked_in(root_fd: BorrowedFd<'_>, info: &RepoInfo) -> Vec<RelPath> {
 }
 
 pub fn index_tracked(root: &Path, worktree: &RelPath) -> Vec<RelPath> {
-    let root_c = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root_c = crate::sys::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let Ok(root_fd) = open_root(root) else {
         return Vec::new();
     };
@@ -496,10 +491,12 @@ fn probe_fold(rules: &mut Rules, root: &Path) {
     if rules.fold_known() {
         return;
     }
-    let probed = rustix::fs::open(
+    let probed = crate::sys::fs::open(
         root,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        crate::sys::fs::OFlags::RDONLY
+            | crate::sys::fs::OFlags::DIRECTORY
+            | crate::sys::fs::OFlags::CLOEXEC,
+        crate::sys::fs::Mode::empty(),
     )
     .map_err(io::Error::from)
     .and_then(|fd| sys::probe_fold(fd.as_fd()));
@@ -607,7 +604,7 @@ fn excludes_file_with(run: GitRun, wt_abs: &Path, common: Option<&Path>) -> Opti
             if v.is_empty() {
                 return None;
             }
-            Some(wt_abs.join(OsStr::from_bytes(v)))
+            Some(wt_abs.join(crate::sys::paths::from_bytes(v)?))
         }
         Ok((1, _)) => default_excludes(),
         _ => {
@@ -772,8 +769,8 @@ mod tests {
     use super::*;
     use crate::host::engine::tests::tmp;
     use crate::ignore::rules::Class;
+    use crate::sys::symlink;
     use std::cell::Cell;
-    use std::os::unix::fs::symlink;
 
     const SECRET: &str = "secret-marker-7f3a";
 
@@ -825,6 +822,11 @@ mod tests {
         e
     }
 
+    // git config reads a backslash as an escape, so a windows path is written with forward slashes
+    fn git_path(p: &Path) -> String {
+        p.display().to_string().replace('\\', "/")
+    }
+
     fn index_v2(paths: &[&str]) -> Vec<u8> {
         let mut out = b"DIRC".to_vec();
         out.extend_from_slice(&2u32.to_be_bytes());
@@ -845,7 +847,7 @@ mod tests {
         let t = tmp();
         let root = t.0.join("root");
         let secret = secret(&t.0);
-        let cfg = format!("[core]\n\texcludesFile = {}\n", secret.display());
+        let cfg = format!("[core]\n\texcludesFile = {}\n", git_path(&secret));
         write(&root.join(".git/config"), cfg.as_bytes());
 
         let spawned = Cell::new(0);
@@ -868,9 +870,9 @@ mod tests {
         let inc = t.0.join("outside").join("inc.cfg");
         write(
             &inc,
-            format!("[core]\n\texcludesFile = {}\n", secret.display()).as_bytes(),
+            format!("[core]\n\texcludesFile = {}\n", git_path(&secret)).as_bytes(),
         );
-        let cfg = format!("[include]\n\tpath = {}\n", inc.display());
+        let cfg = format!("[include]\n\tpath = {}\n", git_path(&inc));
         write(&root.join(".git/config"), cfg.as_bytes());
 
         let spawned = Cell::new(0);

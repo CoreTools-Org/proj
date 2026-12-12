@@ -465,7 +465,7 @@ fn neutral_filter(name: &str) -> Result<Vec<String>, GitError> {
 
 // others may write this tree's .git: a guest mount, a cloud-linked directory or a hosted tree
 fn shared_tree(root: &Path) -> bool {
-    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let root = crate::sys::paths::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if crate::links::linked_project(&root).is_some() {
         return true;
     }
@@ -498,13 +498,8 @@ fn proj_mounts() -> Vec<PathBuf> {
 
 // opened without blocking so a fifo planted in its place cannot stall the guard
 fn read_small(path: &Path) -> Result<Option<Vec<u8>>, GitError> {
-    use std::os::unix::fs::OpenOptionsExt;
     let unreadable = |e: io::Error| exit_err(format!("cannot read {}: {e}", path.display()));
-    let f = match std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-    {
+    let f = match crate::sys::paths::open_read_nonblock(path) {
         Ok(f) => f,
         Err(e)
             if matches!(
@@ -531,8 +526,8 @@ fn read_small(path: &Path) -> Result<Option<Vec<u8>>, GitError> {
 
 // where path sits in the project, for the checks that depend on it
 fn project_rel(root: &Path, path: &Path) -> Option<RelPath> {
-    let real = std::fs::canonicalize(path).ok()?;
-    let root = std::fs::canonicalize(root).ok()?;
+    let real = crate::sys::paths::canonicalize(path).ok()?;
+    let root = crate::sys::paths::canonicalize(root).ok()?;
     RelPath::new(real.strip_prefix(root).ok()?.to_str()?).ok()
 }
 
@@ -641,7 +636,7 @@ fn work_tree_git_dirs(wt: &Path) -> Result<Option<(PathBuf, PathBuf)>, GitError>
         wt.join(target)
     };
     let real = |p: &Path| {
-        std::fs::canonicalize(p).map_err(|e| {
+        crate::sys::paths::canonicalize(p).map_err(|e| {
             unsafe_link(&format!(
                 "leads to {}, which cannot be resolved: {e}",
                 p.display()
@@ -662,7 +657,7 @@ fn work_tree_git_dirs(wt: &Path) -> Result<Option<(PathBuf, PathBuf)>, GitError>
 
 // writes are guarded only inside a .git tree, so a git dir anywhere else (a synced bare repository) is never used
 fn in_git_class(dir: &Path) -> Result<(), GitError> {
-    let real = std::fs::canonicalize(dir)
+    let real = crate::sys::paths::canonicalize(dir)
         .map_err(|e| exit_err(format!("cannot resolve {}: {e}", dir.display())))?;
     if real
         .components()
@@ -962,7 +957,6 @@ impl Git {
         top: &Path,
         repo: Option<(&Path, &Path)>,
     ) -> Result<Vec<PathBuf>, GitError> {
-        use std::os::unix::ffi::OsStrExt;
         let top_arg = top.to_string_lossy().into_owned();
         let args = ["ls-files", "-z", "--stage", "--full-name", "--", &top_arg];
         let mut c = match repo {
@@ -980,7 +974,8 @@ impl Git {
             .filter_map(|rec| {
                 let tab = rec.iter().position(|&b| b == b'\t')?;
                 rec.starts_with(b"160000 ")
-                    .then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&rec[tab + 1..])))
+                    .then(|| crate::sys::paths::from_bytes(&rec[tab + 1..]).map(PathBuf::from))
+                    .flatten()
             })
             .collect())
     }
@@ -1862,10 +1857,7 @@ impl Drop for Worker {
 mod tests {
     use super::patch::Dir;
     use super::*;
-    use std::{
-        collections::BTreeSet, fs, os::unix::fs::PermissionsExt, path::Path,
-        sync::atomic::AtomicU32, time::Duration,
-    };
+    use std::{collections::BTreeSet, fs, path::Path, sync::atomic::AtomicU32, time::Duration};
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
@@ -1982,10 +1974,11 @@ mod tests {
             format!("#!/bin/sh\ntouch '{}'\ncat\n", mark.display()),
         )
         .unwrap();
-        fs::set_permissions(&prog, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::chmod(&prog, 0o755).unwrap();
         (prog, mark)
     }
 
+    #[cfg(unix)]
     #[test]
     fn reads_run_no_filter_or_signature_program_the_repository_names() {
         if !have_git() {
@@ -2158,6 +2151,7 @@ mod tests {
         assert_eq!(git.handle(GitReq::Status), GitResp::NotRepo);
     }
 
+    #[cfg(unix)]
     #[test]
     fn stage_and_unstage_files_including_before_the_first_commit() {
         if !have_git() {
@@ -2388,6 +2382,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_failing_pre_commit_hook_is_reported_and_nothing_is_committed() {
         if !have_git() {
@@ -2400,7 +2395,7 @@ mod tests {
         let hook = t.0.join(".git/hooks/pre-commit");
         fs::create_dir_all(hook.parent().unwrap()).unwrap();
         fs::write(&hook, "#!/bin/sh\necho hook says no >&2\nexit 1\n").unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::chmod(&hook, 0o755).unwrap();
         write(&t.0, "a.txt", "2\n");
         g(&t.0, &["add", "a.txt"]);
         match git.handle(GitReq::Commit {
@@ -3217,7 +3212,7 @@ mod tests {
         let p = dir.join("hooks").join(name);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::chmod(&p, 0o755).unwrap();
     }
 
     fn args_of(c: &Command) -> Vec<String> {
@@ -3226,6 +3221,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_remote_named_like_an_option_is_never_passed_to_git() {
         if !have_git() {
@@ -3275,6 +3271,7 @@ mod tests {
         assert!(!mark.exists(), "a remote name ran as an option");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_branch_named_like_an_option_is_never_pushed() {
         if !have_git() {
@@ -3501,6 +3498,7 @@ mod tests {
         assert!(text.contains("not inside a .git directory"), "{text}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_shared_tree_never_runs_a_submodules_filter_or_trusts_its_config() {
         if !have_git() {
@@ -3659,6 +3657,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn merge_options_from_config_never_reach_a_merge_in_a_shared_tree() {
         if !have_git() {
@@ -3728,6 +3727,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_tag_named_like_the_branch_changes_neither_the_merge_override_nor_the_push() {
         if !have_git() {
@@ -3902,6 +3902,7 @@ mod tests {
         assert!(text.contains("will not run git here"), "{text}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_config_the_mount_will_not_serve_stops_proj_git() {
         if !have_git() {
@@ -3914,17 +3915,18 @@ mod tests {
         assert!(matches!(git.handle(GitReq::Status), GitResp::Status(_)));
         // a guest mount answers a .git file the guard refuses with an io error, which proj reports rather than skips
         let cfg = t.0.join(".git/config");
-        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o000)).unwrap();
+        crate::sys::chmod(&cfg, 0o000).unwrap();
         if fs::read(&cfg).is_ok() {
-            fs::set_permissions(&cfg, fs::Permissions::from_mode(0o644)).unwrap();
+            crate::sys::chmod(&cfg, 0o644).unwrap();
             eprintln!("this user reads any file: test skipped");
             return;
         }
         let text = failed_text(git.handle(GitReq::Status));
-        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o644)).unwrap();
+        crate::sys::chmod(&cfg, 0o644).unwrap();
         assert!(text.contains("config"), "{text}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_submodule_gitfile_must_lead_to_a_checked_git_dir() {
         if !have_git() {
@@ -4302,6 +4304,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_shared_guard_never_follows_links_or_walks_past_its_budget() {
         if !have_git() {
@@ -4313,7 +4316,7 @@ mod tests {
         share(&t, &mut git);
         let modules = t.0.join(".git/modules");
         fs::create_dir_all(&modules).unwrap();
-        std::os::unix::fs::symlink("/", modules.join("x")).unwrap();
+        crate::sys::symlink("/", modules.join("x")).unwrap();
         // git itself never walks there, so plain git is unaffected
         g(&t.0, &["status", "--porcelain"]);
         let text = failed_text(git.handle(GitReq::Status));

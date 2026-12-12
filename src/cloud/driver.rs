@@ -7,6 +7,7 @@ use crate::cloud::{
     },
     rt,
 };
+use crate::sys::ipc::{AsyncPair, AsyncPairWrite, PairStream};
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::VecDeque,
@@ -19,7 +20,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{UnixStream, unix::OwnedWriteHalf},
     sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{interval_at, sleep_until, timeout},
@@ -479,7 +479,7 @@ async fn room(
 }
 
 async fn write_app(
-    mut w: OwnedWriteHalf,
+    mut w: AsyncPairWrite,
     mut rx: mpsc::UnboundedReceiver<Delivery>,
     taken: Arc<Taken>,
 ) {
@@ -502,7 +502,7 @@ async fn wait(deadline: Option<Instant>) {
 }
 
 // runs one session until it closes. the app end sees EOF when the session ends for any reason.
-pub async fn run(app: UnixStream, carriers: Carriers, role: PathRole) -> CloseCause {
+pub async fn run(app: AsyncPair, carriers: Carriers, role: PathRole) -> CloseCause {
     let Carriers { mut attach, status } = carriers;
     let (mut app_r, app_w) = app.into_split();
     let (w_tx, w_rx) = mpsc::unbounded_channel();
@@ -587,14 +587,14 @@ pub async fn run(app: UnixStream, carriers: Carriers, role: PathRole) -> CloseCa
 
 // for callers on plain threads: hands the std end to the runtime and drives the session there
 pub fn spawn_session(
-    app: std::os::unix::net::UnixStream,
+    app: PairStream,
     carriers: Carriers,
     role: PathRole,
 ) -> io::Result<JoinHandle<CloseCause>> {
     app.set_nonblocking(true)?;
     let h = rt::handle()?;
     let _guard = h.enter();
-    let app = UnixStream::from_std(app)?;
+    let app = AsyncPair::from_std(app)?;
     Ok(h.spawn(run(app, carriers, role)))
 }
 
@@ -944,12 +944,12 @@ mod tests {
 
     // writes `data` in `chunk`-byte writes and records how far it ever ran ahead of what the reader took
     async fn send_all(
-        mut w: OwnedWriteHalf,
+        mut w: AsyncPairWrite,
         data: Vec<u8>,
         chunk: usize,
         written: Arc<AtomicUsize>,
         read: Arc<AtomicUsize>,
-    ) -> (OwnedWriteHalf, usize) {
+    ) -> (AsyncPairWrite, usize) {
         let mut ahead = 0;
         for mut c in data.chunks(chunk) {
             // a carrier can stall halfway through a large write
@@ -965,7 +965,7 @@ mod tests {
     }
 
     async fn recv_all(
-        mut r: tokio::net::unix::OwnedReadHalf,
+        mut r: crate::sys::ipc::AsyncPairRead,
         len: usize,
         chunk: usize,
         read: Arc<AtomicUsize>,
@@ -1189,11 +1189,21 @@ mod tests {
         assert_eq!(h.status().via, want);
     }
 
+    fn async_pair() -> (AsyncPair, AsyncPair) {
+        let (a, b) = crate::sys::ipc::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        b.set_nonblocking(true).unwrap();
+        (
+            AsyncPair::from_std(a).unwrap(),
+            AsyncPair::from_std(b).unwrap(),
+        )
+    }
+
     struct Pair {
         guest: PathHandle,
         host: PathHandle,
-        app_g: UnixStream,
-        app_h: UnixStream,
+        app_g: AsyncPair,
+        app_h: AsyncPair,
         jg: JoinHandle<CloseCause>,
         jh: JoinHandle<CloseCause>,
     }
@@ -1201,8 +1211,8 @@ mod tests {
     fn pair() -> Pair {
         let (guest, cg) = channel();
         let (host, ch) = channel();
-        let (drv_g, app_g) = UnixStream::pair().unwrap();
-        let (drv_h, app_h) = UnixStream::pair().unwrap();
+        let (drv_g, app_g) = async_pair();
+        let (drv_h, app_h) = async_pair();
         Pair {
             guest,
             host,
@@ -1330,10 +1340,11 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
     async fn app_eof_with_nothing_pending_closes_the_session_at_once() {
         let (_h, c) = channel();
-        let (drv, app) = UnixStream::pair().unwrap();
+        let (drv, app) = async_pair();
         let j = tokio::spawn(run(drv, c, PathRole::Guest));
         drop(app);
         assert_eq!(timeout(WAIT, j).await.unwrap().unwrap(), CloseCause::Normal);

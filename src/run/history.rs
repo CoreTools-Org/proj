@@ -58,7 +58,13 @@ pub fn now_secs() -> u64 {
 pub fn task_key(root: &Path, cwd: &Path, argv: &[String]) -> String {
     let cmd = argv.join(" ");
     let mut key = match cwd.strip_prefix(root) {
-        Ok(rel) if !rel.as_os_str().is_empty() => format!("{}: {cmd}", rel.display()),
+        Ok(rel) if !rel.as_os_str().is_empty() => {
+            let rel: Vec<_> = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect();
+            format!("{}: {cmd}", rel.join("/"))
+        }
         _ => cmd,
     };
     if key.len() > KEY_MAX {

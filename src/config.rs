@@ -117,7 +117,6 @@ impl Dirs {
         ensure_private_dir(&self.config)?;
         ensure_private_dir(&self.state)?;
         ensure_private_dir(&self.cache)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
         crate::guest::retain::schedule(self);
         Ok(())
     }
@@ -148,7 +147,7 @@ impl Dirs {
     }
 
     fn fallback_run_dir() -> PathBuf {
-        env::temp_dir().join(format!("proj-{}", rustix::process::getuid().as_raw()))
+        env::temp_dir().join(format!("proj-{}", crate::sys::capacity::user_tag()))
     }
 
     pub fn run_dirs(&self) -> [PathBuf; 2] {
@@ -208,9 +207,8 @@ impl Dirs {
 }
 
 pub fn path_id(p: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let h = blake3::hash(canon.as_os_str().as_bytes());
+    let canon = crate::sys::paths::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let h = blake3::hash(canon.as_os_str().as_encoded_bytes());
     let mut s = trust::hex(&h.as_bytes()[..ID_HEX / 2]);
     s.truncate(ID_HEX);
     s
@@ -251,13 +249,13 @@ pub fn free_bytes(path: &Path) -> io::Result<u64> {
     let mut p = path;
     // the cache dir may not exist yet; measure the filesystem it will live on
     loop {
-        match rustix::fs::statvfs(p) {
-            Ok(st) => return Ok(st.f_bavail.saturating_mul(st.f_frsize)),
-            Err(rustix::io::Errno::NOENT) => match p.parent() {
+        match crate::sys::capacity::avail_bytes(p) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match p.parent() {
                 Some(parent) => p = parent,
                 None => return Err(io::ErrorKind::NotFound.into()),
             },
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
         }
     }
 }
@@ -284,6 +282,11 @@ pub fn ram_cap_for_avail(avail: u64) -> u64 {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn default_ram_cap() -> Option<u64> {
     crate::guest::ramcache::available_memory().map(|m| ram_cap_for_avail(m.avail))
+}
+
+#[cfg(windows)]
+pub fn default_ram_cap() -> Option<u64> {
+    crate::sys::capacity::memory().map(|(avail, _)| ram_cap_for_avail(avail))
 }
 
 // a size such as "8G" for the ram tier
@@ -402,6 +405,7 @@ pub struct GuestCfg {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn a_build_home_expands_tilde_and_rejects_relative_paths() {
         let home = Path::new("/Users/me");
@@ -447,7 +451,6 @@ mod tests {
         assert_eq!(ram_cap_for_avail(0), RAM_DEFAULT_MIN);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn the_default_ram_cap_is_measured_from_this_machine() {
         let cap = default_ram_cap().expect("memory is measurable");

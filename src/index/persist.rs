@@ -11,9 +11,8 @@ use rkyv::{
 };
 use std::{
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -190,11 +189,7 @@ where
 }
 
 fn read_body(path: &Path, kind: FileKind) -> Option<AlignedVec> {
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
+    let mut f = crate::sys::open_nofollow(OpenOptions::new().read(true), path, true).ok()?;
     let md = f.metadata().ok()?;
     if !md.is_file() {
         return None;
@@ -244,19 +239,17 @@ fn write_then_rename(
     hdr: &[u8],
     body: &[u8],
 ) -> io::Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(tmp)?;
+    let mut f = crate::sys::open_nofollow(
+        crate::sys::private_mode(OpenOptions::new().write(true).create(true).truncate(true)),
+        tmp,
+        false,
+    )?;
     f.write_all(hdr)?;
     f.write_all(body)?;
     f.sync_all()?;
     drop(f);
     fs::rename(tmp, path)?;
-    File::open(dir)?.sync_all()
+    crate::sys::sync_dir(dir)
 }
 
 fn domain_byte(d: Domain) -> u8 {
@@ -328,17 +321,13 @@ pub fn mark_clean(index: &Path, tree: &Tree) -> io::Result<()> {
 pub fn take_clean(index: &Path, tree: &Tree) -> bool {
     let p = clean_path(index);
     let mut got = Vec::new();
-    let read = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&p)
+    let read = crate::sys::open_nofollow(OpenOptions::new().read(true), &p, true)
         .and_then(|f| f.take(64).read_to_end(&mut got));
     if read.is_err() {
         return false;
     }
-    let gone = fs::remove_file(&p).is_ok()
-        && p.parent()
-            .is_none_or(|d| File::open(d).and_then(|f| f.sync_all()).is_ok());
+    let gone =
+        fs::remove_file(&p).is_ok() && p.parent().is_none_or(|d| crate::sys::sync_dir(d).is_ok());
     gone && got[..] == clean_stamp(tree)[..]
 }
 

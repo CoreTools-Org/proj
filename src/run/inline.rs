@@ -8,6 +8,7 @@ use super::{
     parse::{self, Kind, Sev, generic},
     shell, spawn_code,
 };
+use crate::sys::proc::{Group, Sig, exit_signal};
 use crate::{
     cloud::buildcache::{self, Wiring},
     config::Dirs,
@@ -31,7 +32,6 @@ use ratatui::{
     text::{Line as TextLine, Span},
     widgets::{Block, BorderType, Padding, Widget},
 };
-use rustix::process::{Pid, Signal, kill_process};
 use std::{
     io::{self, IsTerminal},
     path::{Path, PathBuf},
@@ -143,10 +143,9 @@ pub fn ratio(live: &Live, median_units: Option<u64>) -> Option<f64> {
 }
 
 fn exit_code(st: ExitStatus) -> u8 {
-    use std::os::unix::process::ExitStatusExt;
     let code = st
         .code()
-        .or_else(|| st.signal().map(|s| 128 + s))
+        .or_else(|| exit_signal(&st).map(|s| 128 + s))
         .unwrap_or(1);
     (code & 0xff) as u8
 }
@@ -213,10 +212,10 @@ pub(super) fn passthrough(argv: &[String], env: &[(String, String)]) -> u8 {
             return spawn_code(&e) as u8;
         }
     };
-    let pid = Pid::from_child(&child);
+    let proc = Group::adopt(&child, false);
     let finished = Arc::new(AtomicBool::new(false));
     // the terminal already delivers INT to the shared group; TERM and HUP sent to proj alone are passed on
-    if let Ok(rx) = crate::sys::signal::signals() {
+    if let (Ok(rx), Ok(proc)) = (crate::sys::signals(), proc) {
         let done = finished.clone();
         let _ = thread::Builder::new()
             .name("proj-run-signals".into())
@@ -226,11 +225,11 @@ pub(super) fn passthrough(argv: &[String], env: &[(String, String)]) -> u8 {
                         break;
                     }
                     let sig = match s {
-                        libc::SIGTERM => Signal::TERM,
-                        libc::SIGHUP => Signal::HUP,
+                        crate::sys::sig::TERM => Sig::Term,
+                        crate::sys::sig::HUP => Sig::Hup,
                         _ => continue,
                     };
-                    let _ = kill_process(pid, sig);
+                    let _ = proc.signal(sig);
                 }
             });
     }
@@ -701,7 +700,7 @@ fn spawn_failed(term: &mut Term, argv: &[String], e: &io::Error) -> u8 {
 }
 
 fn forward_signals(h: &RunHandle, interactive: bool) {
-    let Ok(rx) = crate::sys::signal::signals() else {
+    let Ok(rx) = crate::sys::signals() else {
         return;
     };
     let h = h.clone();
@@ -715,8 +714,8 @@ fn forward_signals(h: &RunHandle, interactive: bool) {
                 if interactive {
                     // the terminal delivers INT to the shared group by itself
                     match s {
-                        libc::SIGTERM => h.signal(Signal::TERM),
-                        libc::SIGHUP => h.signal(Signal::HUP),
+                        crate::sys::sig::TERM => h.signal(Sig::Term),
+                        crate::sys::sig::HUP => h.signal(Sig::Hup),
                         _ => {}
                     }
                 } else {

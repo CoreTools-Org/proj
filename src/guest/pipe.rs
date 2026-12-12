@@ -6,11 +6,11 @@ use crate::net::rpc::RpcError;
 use crate::proto::{
     Body, CHUNK_MAX, DeltaOp, Expect, Kind, Meta, Op, RelPath, Reply, ReqId, Version, WireErr,
 };
+use crate::sys::fd::{AsFd, OwnedFd};
 use crossbeam_channel::Sender;
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -1077,8 +1077,30 @@ mod tests {
             sync: false,
             mtime_ns: None,
         };
-        let fd = OwnedFd::from(File::open("/dev/zero").unwrap());
-        (op, Payload::File { fd, len: 1 })
+        (
+            op,
+            Payload::File {
+                fd: one_byte(),
+                len: 1,
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    fn one_byte() -> OwnedFd {
+        OwnedFd::from(File::open("/dev/zero").unwrap())
+    }
+
+    // windows has no /dev/zero: an unlinked one-byte file serves the same read
+    #[cfg(windows)]
+    fn one_byte() -> OwnedFd {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("proj-pipe-{}-{n}", std::process::id()));
+        std::fs::write(&p, [0u8]).unwrap();
+        let f = File::open(&p).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        OwnedFd::from(f)
     }
 
     fn later() -> Instant {

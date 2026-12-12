@@ -88,7 +88,7 @@ fn read_manifest(dir: &Path) -> Manifest {
 }
 
 fn write_plain(path: &Path, data: &[u8]) -> io::Result<()> {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = crate::sys::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent directory"))?;
@@ -431,7 +431,7 @@ mod tests {
         fs::create_dir_all(h.join(".agents/skills")).unwrap();
         let agents = target(&h, Tool::Agents);
         let claude = target(&h, Tool::Claude);
-        std::os::unix::fs::symlink("../../.agents/skills/proj", &claude).unwrap();
+        crate::sys::symlink("../../.agents/skills/proj", &claude).unwrap();
         let p = plan(&h, &Tool::ALL);
         assert_eq!(p.len(), 1, "{p:?}");
         assert_eq!(p[0].dir, agents);
@@ -460,7 +460,7 @@ mod tests {
         fs::create_dir_all(h.join(".claude/skills")).unwrap();
         let other = h.join("dotfiles/proj-skill");
         fs::create_dir_all(&other).unwrap();
-        std::os::unix::fs::symlink(&other, target(&h, Tool::Claude)).unwrap();
+        crate::sys::symlink(&other, target(&h, Tool::Claude)).unwrap();
         let p = plan(&h, &[Tool::Claude]);
         assert_eq!(p[0].dir, target(&h, Tool::Claude));
         assert!(p[0].links.is_empty());

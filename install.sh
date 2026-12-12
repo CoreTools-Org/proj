@@ -135,7 +135,8 @@ install_app() {
 case "$(uname -s)" in
   Darwin) os="apple-darwin" ;;
   Linux) os="unknown-linux-musl" ;;
-  *) die "unsupported OS $(uname -s); proj runs on macOS and Linux" ;;
+  MINGW* | MSYS* | CYGWIN*) die "on Windows, install from PowerShell: irm https://proj.sh/install.ps1 | iex" ;;
+  *) die "unsupported OS $(uname -s); proj runs on macOS, Linux and Windows" ;;
 esac
 
 case "$(uname -m)" in

@@ -559,7 +559,7 @@ pub fn respond<S: Read + Write>(
 mod tests {
     use super::*;
     use crate::proto::{Name, hs::Role};
-    use std::os::unix::net::UnixStream;
+    use crate::sys::ipc::pair;
     use std::thread;
 
     struct Open;
@@ -602,7 +602,7 @@ mod tests {
         guest: Identity,
         mut gate: Box<dyn Gate + Send>,
     ) -> (Side, Side) {
-        let (mut a, mut b) = UnixStream::pair().unwrap();
+        let (mut a, mut b) = pair().unwrap();
         let h = thread::spawn(move || {
             let r = respond(&mut b, &host, &hello(Role::Host, "host"), &mut *gate);
             drop(b);

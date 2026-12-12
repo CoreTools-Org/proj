@@ -8,12 +8,8 @@ use std::{
     cmp::Ordering,
     env,
     ffi::OsStr,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io::{self, Read},
-    os::{
-        fd::AsFd,
-        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -24,7 +20,16 @@ const RELEASES: &str = "https://github.com/CoreTools-Org/proj/releases";
 const TAG_PREFIX: &str = "https://github.com/CoreTools-Org/proj/releases/tag/";
 const INSTALL_URL: &str = "https://proj.sh";
 // the three entries every release archive has, in byte order
-const ARCHIVE_ENTRIES: [&str; 3] = ["LICENSE", "README.md", "proj"];
+#[cfg(unix)]
+const BIN: &str = "proj";
+#[cfg(windows)]
+const BIN: &str = "proj.exe";
+#[cfg(unix)]
+const ARCHIVE_ENTRIES: [&str; 3] = ["LICENSE", "README.md", BIN];
+#[cfg(windows)]
+const ARCHIVE_ENTRIES: [&str; 3] = ["LICENSE", "README.md", BIN];
+// the binary a replaced windows executable is renamed to until the next update can delete it
+const ASIDE_PREFIX: &str = ".proj-old-";
 const APP_ZIP: &str = "Proj-macos.zip";
 const APP_DIR_NAME: &str = "Proj.app";
 const APP_TEAM: &str = "H2X57PJPJ6";
@@ -218,7 +223,12 @@ pub fn release_target(os: &str, arch: &str, translated: bool) -> Result<String, 
     let os = match os {
         "macos" => "apple-darwin",
         "linux" => "unknown-linux-musl",
-        o => return Err(format!("unsupported OS {o}; proj runs on macOS and Linux")),
+        "windows" => "pc-windows-msvc",
+        o => {
+            return Err(format!(
+                "unsupported OS {o}; proj runs on macOS, Linux and Windows"
+            ));
+        }
     };
     let arch = match arch {
         "aarch64" | "arm64" => "aarch64",
@@ -233,8 +243,13 @@ pub fn release_target(os: &str, arch: &str, translated: bool) -> Result<String, 
     Ok(format!("{arch}-{os}"))
 }
 
+// windows releases are zips, which the tar windows ships reads as well
 pub fn archive_name(target: &str) -> String {
-    format!("proj-{target}.tar.gz")
+    if target.ends_with("-windows-msvc") {
+        format!("proj-{target}.zip")
+    } else {
+        format!("proj-{target}.tar.gz")
+    }
 }
 
 // the app zip is universal, so it has no target in its name
@@ -462,7 +477,7 @@ pub fn check_extracted(dir: &Path) -> Result<(), String> {
     if names != ARCHIVE_ENTRIES {
         return Err(format!("unexpected extracted files: {}", names.join(" ")));
     }
-    match fs::symlink_metadata(dir.join("proj")) {
+    match fs::symlink_metadata(dir.join(BIN)) {
         Ok(m) if m.file_type().is_file() => Ok(()),
         _ => Err("archive proj is not a regular file".to_owned()),
     }
@@ -506,10 +521,17 @@ pub fn managed_by(path: &Path) -> Option<&'static str> {
         ("/bin/", "the system package manager"),
         ("/sbin/", "the system package manager"),
     ];
+    const WINDOWS: [(&str, &str); 3] = [
+        (r"\scoop\apps\", "Scoop"),
+        (r"\winget\packages\", "WinGet"),
+        (r"\chocolatey\", "Chocolatey"),
+    ];
     let s = path.to_str()?;
+    let lower = s.to_ascii_lowercase();
     PREFIXES
         .iter()
         .find(|(p, _)| s.starts_with(p))
+        .or_else(|| WINDOWS.iter().find(|(p, _)| lower.contains(p)))
         .map(|(_, n)| *n)
 }
 
@@ -578,8 +600,27 @@ fn tool_error(tool: &str, e: io::Error) -> Coded {
     }
 }
 
+// windows ships curl and a bsdtar that reads zips in System32; whatever else is on PATH may not
+fn tool(name: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let root = env::var_os("SystemRoot").unwrap_or_else(|| "C:/Windows".into());
+        Command::new(
+            Path::new(&root)
+                .join("System32")
+                .join(format!("{name}.exe")),
+        )
+    }
+    #[cfg(unix)]
+    {
+        Command::new(name)
+    }
+}
+
+const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
 fn curl() -> Command {
-    let mut c = Command::new("curl");
+    let mut c = tool("curl");
     c.args([
         "-fsSL",
         "--proto",
@@ -613,11 +654,11 @@ pub fn latest_version() -> Result<String, Coded> {
 
 // the final url of github's releases/latest redirect names the newest release tag
 fn latest_release() -> Result<Release, Coded> {
-    let mut cmd = Command::new("curl");
+    let mut cmd = tool("curl");
     cmd.args([
         "-fsSLI",
         "-o",
-        "/dev/null",
+        NULL_DEVICE,
         "-w",
         "%{url_effective}",
         "--proto",
@@ -660,7 +701,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn create(parent: &Path) -> io::Result<Scratch> {
         let p = parent.join(format!("proj-update-{}", random_hex()?));
-        DirBuilder::new().mode(0o700).create(&p)?;
+        sys::private::create_new_dir(&p)?;
         Ok(Scratch(p))
     }
 }
@@ -686,23 +727,41 @@ impl Drop for Staged {
 }
 
 fn fsync_dir(dir: &Path) -> io::Result<()> {
-    sys::full_fsync(File::open(dir)?.as_fd())
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        sys::full_fsync(File::open(dir)?.as_fd())
+    }
+    #[cfg(windows)]
+    {
+        sys::sync_dir(dir)
+    }
 }
 
 fn stage(dir: &Path, src: &Path) -> io::Result<Staged> {
     if !fs::symlink_metadata(src)?.file_type().is_file() {
         return Err(io::Error::other("archive proj is not a regular file"));
     }
-    let path = dir.join(format!(".proj-update-{}", random_hex()?));
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .open(&path)?;
+    let path = dir.join(format!(
+        ".proj-update-{}{}",
+        random_hex()?,
+        env::consts::EXE_SUFFIX
+    ));
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o755);
+    let mut out = o.open(&path)?;
     let staged = Staged { path, armed: true };
     io::copy(&mut File::open(src)?, &mut out)?;
-    out.set_permissions(fs::Permissions::from_mode(0o755))?;
-    sys::full_fsync(out.as_fd())?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd as _;
+        out.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
+        sys::full_fsync(out.as_fd())?;
+    }
+    #[cfg(windows)]
+    out.sync_all()?;
     Ok(staged)
 }
 
@@ -735,11 +794,41 @@ pub fn replace_binary(
         stage(dir, src).map_err(|e| dest_error(dir, "cannot stage the new binary", e))?;
     fsync_dir(dir).map_err(|e| dest_error(dir, "cannot sync the install directory", e))?;
     verify(&staged.path).map_err(|m| fail(EXIT_FAIL, m))?;
-    fs::rename(&staged.path, target)
+    swap_binary(&staged.path, target, dir)
         .map_err(|e| dest_error(dir, "cannot replace the running binary", e))?;
     staged.armed = false;
     let _ = fsync_dir(dir);
     Ok(())
+}
+
+#[cfg(unix)]
+fn swap_binary(staged: &Path, target: &Path, _dir: &Path) -> io::Result<()> {
+    fs::rename(staged, target)
+}
+
+// a running windows executable can be renamed but not replaced: it moves aside and the next update deletes it
+#[cfg(windows)]
+fn swap_binary(staged: &Path, target: &Path, dir: &Path) -> io::Result<()> {
+    let aside = dir.join(format!("{ASIDE_PREFIX}{}", random_hex()?));
+    fs::rename(target, &aside)?;
+    if let Err(e) = fs::rename(staged, target) {
+        let _ = fs::rename(&aside, target);
+        return Err(e);
+    }
+    Ok(())
+}
+
+// binaries earlier updates moved aside, deleted once the process they belonged to has exited
+fn sweep_aside(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if e.file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(ASIDE_PREFIX))
+        {
+            let _ = fs::remove_file(e.path());
+        }
+    }
 }
 
 fn verify_new_binary(path: &Path, version: &str) -> Result<(), String> {
@@ -775,11 +864,27 @@ fn sha256_file(path: &Path) -> io::Result<String> {
 }
 
 fn dir_writable(dir: &Path) -> bool {
-    rustix::fs::access(
-        dir,
-        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
-    )
-    .is_ok()
+    #[cfg(unix)]
+    {
+        rustix::fs::access(
+            dir,
+            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+        )
+        .is_ok()
+    }
+    // windows has no access check short of trying: a file is created and removed
+    #[cfg(windows)]
+    {
+        let Ok(h) = random_hex() else { return false };
+        let probe = dir.join(format!(".proj-probe-{h}"));
+        let ok = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok();
+        let _ = fs::remove_file(&probe);
+        ok
+    }
 }
 
 fn check_destination(exe: &Path, dir: &Path) -> Result<(), Coded> {
@@ -824,7 +929,7 @@ fn rosetta() -> bool {
 }
 
 fn tar(args: &[&OsStr]) -> Result<Run, Coded> {
-    let run = run_bounded(Command::new("tar").args(args), TAR_TIMEOUT, OUT_CAP)
+    let run = run_bounded(tool("tar").args(args), TAR_TIMEOUT, OUT_CAP)
         .map_err(|e| tool_error("tar", e))?;
     if run.ok {
         Ok(run)
@@ -960,7 +1065,7 @@ fn register_app(app: &Path) {
 
 fn running() -> Result<(PathBuf, Install), Coded> {
     let exe = env::current_exe()
-        .and_then(|p| p.canonicalize())
+        .and_then(|p| sys::paths::canonicalize(&p))
         .map_err(|e| {
             fail(
                 EXIT_FAIL,
@@ -1001,7 +1106,7 @@ fn download_verified(base: &str, asset: &str, scratch: &Path) -> Result<PathBuf,
 }
 
 fn private_dir(path: &Path) -> Result<(), Coded> {
-    DirBuilder::new().mode(0o700).create(path).map_err(|e| {
+    sys::private::create_new_dir(path).map_err(|e| {
         fail(
             EXIT_FAIL,
             format!("cannot create a temporary directory: {e}"),
@@ -1069,20 +1174,26 @@ fn install(
     eprintln!("proj: downloading {archive} ({})", release.tag);
     let archive_path = download_verified(&base, &archive, &scratch.0)?;
 
-    let listing = tar(&[OsStr::new("-tzf"), archive_path.as_os_str()])?;
+    let (list, extract) = if cfg!(windows) {
+        ("-tf", "-xf")
+    } else {
+        ("-tzf", "-xzf")
+    };
+    let listing = tar(&[OsStr::new(list), archive_path.as_os_str()])?;
     check_listing(&String::from_utf8_lossy(&listing.stdout)).map_err(|m| fail(EXIT_FAIL, m))?;
 
     let unpacked = scratch.0.join("x");
     private_dir(&unpacked)?;
     tar(&[
-        OsStr::new("-xzf"),
+        OsStr::new(extract),
         archive_path.as_os_str(),
         OsStr::new("-C"),
         unpacked.as_os_str(),
     ])?;
     check_extracted(&unpacked).map_err(|m| fail(EXIT_FAIL, m))?;
 
-    replace_binary(exe, &unpacked.join("proj"), &|p| {
+    sweep_aside(dir);
+    replace_binary(exe, &unpacked.join(BIN), &|p| {
         verify_new_binary(p, &release.text)
     })?;
     Ok(finish(release, current, json, inst))
@@ -1415,11 +1526,11 @@ mod tests {
     #[test]
     fn checks_the_archive_listing() {
         for ok in [
-            "proj\nLICENSE\nREADME.md\n",
-            "LICENSE\nREADME.md\nproj\n",
-            "./proj\n./LICENSE\n./README.md\n",
+            format!("{BIN}\nLICENSE\nREADME.md\n"),
+            format!("LICENSE\nREADME.md\n{BIN}\n"),
+            format!("./{BIN}\n./LICENSE\n./README.md\n"),
         ] {
-            assert_eq!(check_listing(ok), Ok(()), "{ok:?}");
+            assert_eq!(check_listing(&ok), Ok(()), "{ok:?}");
         }
         for bad in [
             "",
@@ -1505,13 +1616,14 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn scratch_directory_is_private_and_removed() {
         let parent = Scratch::create(&env::temp_dir()).unwrap();
         let path = {
             let inner = Scratch::create(&parent.0).unwrap();
             fs::write(inner.0.join("f"), b"x").unwrap();
-            let mode = fs::metadata(&inner.0).unwrap().permissions().mode() & 0o777;
+            let mode = crate::sys::mode_of(&inner.0) & 0o777;
             assert_eq!(mode, 0o700);
             inner.0.clone()
         };
@@ -1528,8 +1640,8 @@ mod tests {
         fs::write(dir.0.join("extra"), b"x").unwrap();
         assert!(check_extracted(&dir.0).is_err());
         fs::remove_file(dir.0.join("extra")).unwrap();
-        fs::remove_file(dir.0.join("proj")).unwrap();
-        std::os::unix::fs::symlink("/bin/sh", dir.0.join("proj")).unwrap();
+        fs::remove_file(dir.0.join(BIN)).unwrap();
+        crate::sys::symlink("LICENSE", dir.0.join(BIN)).unwrap();
         let err = check_extracted(&dir.0).unwrap_err();
         assert!(err.contains("regular file"), "{err}");
     }
@@ -1543,32 +1655,30 @@ mod tests {
         n
     }
 
+    #[cfg(unix)]
     #[test]
     fn replaces_the_binary_atomically_with_mode_755() {
         let dir = Scratch::create(&env::temp_dir()).unwrap();
         let target = dir.0.join("proj");
         let src = dir.0.join("new");
         fs::write(&target, b"old").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::sys::chmod(&target, 0o700).unwrap();
         fs::write(&src, b"new binary").unwrap();
-        fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+        crate::sys::chmod(&src, 0o600).unwrap();
 
         let seen = std::cell::RefCell::new(None);
         replace_binary(&target, &src, &|staged| {
             assert_eq!(staged.parent(), Some(dir.0.as_path()));
             assert_eq!(fs::read(staged).unwrap(), b"new binary");
             assert_eq!(fs::read(&target).unwrap(), b"old");
-            *seen.borrow_mut() = Some(fs::metadata(staged).unwrap().permissions().mode() & 0o777);
+            *seen.borrow_mut() = Some(crate::sys::mode_of(staged) & 0o777);
             Ok(())
         })
         .unwrap();
 
         assert_eq!(*seen.borrow(), Some(0o755));
         assert_eq!(fs::read(&target).unwrap(), b"new binary");
-        assert_eq!(
-            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
+        assert_eq!(crate::sys::mode_of(&target) & 0o777, 0o755);
         assert_eq!(names(&dir.0), ["new", "proj"]);
     }
 
@@ -1597,7 +1707,7 @@ mod tests {
         assert!(replace_binary(&target, &missing, &never).is_err());
 
         let link = dir.0.join("link");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+        crate::sys::symlink(&target, &link).unwrap();
         assert!(replace_binary(&target, &link, &never).is_err());
 
         assert_eq!(fs::read(&target).unwrap(), b"old");
@@ -1642,7 +1752,7 @@ mod tests {
         fs::create_dir_all(&helpers).unwrap();
         fs::write(helpers.join("proj"), b"x").unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
-        std::os::unix::fs::symlink(helpers.join("proj"), root.join("bin/proj")).unwrap();
+        crate::sys::symlink(helpers.join("proj"), root.join("bin/proj")).unwrap();
 
         let via_link = root.join("bin/proj");
         assert_eq!(host_app(&via_link), None);
@@ -1849,13 +1959,13 @@ mod tests {
         assert!(err.contains("regular file"), "{err}");
 
         let linked = Scratch::create(&env::temp_dir()).unwrap();
-        std::os::unix::fs::symlink("/Applications", linked.0.join("Proj.app")).unwrap();
+        crate::sys::symlink("/Applications", linked.0.join("Proj.app")).unwrap();
         let err = check_extracted_app(&linked.0).unwrap_err();
         assert!(err.contains("not a directory"), "{err}");
 
         let helperlink = Scratch::create(&env::temp_dir()).unwrap();
         make_app(&helperlink.0, false);
-        std::os::unix::fs::symlink(
+        crate::sys::symlink(
             "/bin/sh",
             helperlink.0.join("Proj.app/Contents/Helpers/proj"),
         )
@@ -1915,6 +2025,7 @@ mod tests {
         assert_eq!(names(&dir.0), ["Proj.app"]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_unwritable_directory_is_an_environment_error() {
         let dir = Scratch::create(&env::temp_dir()).unwrap();
@@ -1922,10 +2033,10 @@ mod tests {
         let src = dir.0.join("new");
         fs::write(&target, b"old").unwrap();
         fs::write(&src, b"new").unwrap();
-        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o500)).unwrap();
+        crate::sys::chmod(&dir.0, 0o500).unwrap();
         let writable = dir_writable(&dir.0);
         let result = replace_binary(&target, &src, &|_| Ok(()));
-        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::sys::chmod(&dir.0, 0o700).unwrap();
         if writable {
             // running as root: permissions do not apply
             return;

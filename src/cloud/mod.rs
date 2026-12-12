@@ -5,11 +5,15 @@ pub mod buildcache;
 pub mod dialer;
 pub mod direct;
 pub mod driver;
+pub mod instabox;
 pub mod login;
 pub mod path;
 pub mod push;
 pub mod relay_host;
 pub mod rt;
+pub mod sandbox;
+pub mod secret;
+pub mod session;
 
 use crate::config::{self, Dirs};
 use crate::settings::Source;
@@ -222,8 +226,8 @@ pub(crate) fn random_bytes<const N: usize>() -> [u8; N] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
 
+    #[cfg(unix)]
     fn scratch(tag: &str) -> PathBuf {
         let mut r = [0u8; 6];
         getrandom::fill(&mut r).unwrap();
@@ -363,6 +367,7 @@ mod tests {
         assert_eq!(s.pricing_url(), "https://proj.sh/pricing");
     }
 
+    #[cfg(unix)]
     #[test]
     fn account_is_stored_private_and_round_trips() {
         let base = scratch("acct");
@@ -370,7 +375,7 @@ mod tests {
         assert!(Account::load(&dirs).unwrap().is_none());
         assert!(!Account::remove(&dirs).unwrap());
         account().save(&dirs).unwrap();
-        let mode = fs::metadata(Account::path(&dirs)).unwrap().mode() & 0o777;
+        let mode = crate::sys::mode_of(Account::path(&dirs)) & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(Account::load(&dirs).unwrap(), Some(account()));
         let mut next = account();

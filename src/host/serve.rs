@@ -8,10 +8,10 @@ use crate::proto::{
     Kind, Meta, Msg, Op, RelPath, Reply, ReqId, Seq, VerKey, Want, WireErr,
 };
 use crate::sys;
+use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
+use crate::sys::fs::OFlags;
 use crossbeam_channel::Receiver;
-use rustix::fs::OFlags;
 use std::{
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -679,7 +679,6 @@ mod tests {
     use crate::proto::Name;
     use std::{
         fs,
-        os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
         sync::RwLock,
     };
@@ -956,7 +955,7 @@ mod tests {
         .unwrap();
         let a = RelPath::new("a.txt").unwrap();
         let stat = core.tree().get(&a).unwrap().stat;
-        fs::set_permissions(root.join("a.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+        crate::sys::chmod(root.join("a.txt"), 0o600).unwrap();
         assert!(open_verified(&core, &a, &stat).is_ok());
         fs::write(root.join("a.txt"), "other bytes, longer\n").unwrap();
         assert_eq!(open_verified(&core, &a, &stat).err(), Some(WireErr::Gone));

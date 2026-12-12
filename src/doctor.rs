@@ -22,12 +22,17 @@ const FSKIT_MODULE_ID: &str = "io.macfuse.app.fsmodule.macfuse";
 #[cfg(target_os = "macos")]
 const TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const FINDER_LITTER: &str = ".DS_Store";
+#[cfg(target_os = "linux")]
 const KERNEL_MIN: (u32, u32) = (5, 15);
+#[cfg(target_os = "linux")]
 const PASSTHROUGH_MIN: (u32, u32) = (6, 9);
+#[cfg(target_os = "linux")]
 const WATCHES_MIN: u64 = 524_288;
 const CACHE_FREE_WARN: u64 = 2 << 30;
 const SKEW_WARN_MS: u64 = 1_000;
+#[cfg(target_os = "linux")]
 const CAP_SYS_ADMIN: u32 = 21;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const PROC_MAX: u64 = 1 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,7 +94,8 @@ pub struct Opts {
 
 pub fn run(dirs: &Dirs, o: &Opts) -> Vec<Check> {
     let mut out = Vec::with_capacity(20);
-    if cfg!(target_os = "linux") {
+    #[cfg(target_os = "linux")]
+    {
         out.push(dev_fuse());
         out.push(fusermount());
         let kernel = kernel_version();
@@ -99,11 +105,19 @@ pub fn run(dirs: &Dirs, o: &Opts) -> Vec<Check> {
     }
     #[cfg(target_os = "macos")]
     out.extend(macos_guest(o));
-    if cfg!(any(target_os = "linux", target_os = "macos")) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
         out.push(mount_point(o.mount.as_deref()));
         out.push(stale_mounts());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
+    {
+        let _ = o;
+        out.push(winfsp());
+        out.push(windows_symlinks());
+        out.push(windows_long_paths());
+    }
+    #[cfg(any(target_os = "macos", windows))]
     if let Ok(cwd) = std::env::current_dir() {
         out.push(project_volume(&cwd));
     }
@@ -112,9 +126,8 @@ pub fn run(dirs: &Dirs, o: &Opts) -> Vec<Check> {
     out.push(reflink(&dirs.cache));
     #[cfg(target_os = "macos")]
     out.push(clonefile(&dirs.cache));
-    if cfg!(target_os = "linux") {
-        out.push(inotify_watches());
-    }
+    #[cfg(target_os = "linux")]
+    out.push(inotify_watches());
     out.push(clock_skew(dirs));
     out.push(git());
     out.push(github());
@@ -410,10 +423,12 @@ pub fn render_json(checks: &[Check]) -> String {
     s
 }
 
+#[cfg(target_os = "linux")]
 fn euid_root() -> bool {
     rustix::process::geteuid().is_root()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_small(p: &Path) -> io::Result<String> {
     use std::io::Read;
     let mut s = String::new();
@@ -421,6 +436,7 @@ fn read_small(p: &Path) -> io::Result<String> {
     Ok(s)
 }
 
+#[cfg(target_os = "linux")]
 fn dev_fuse() -> Check {
     const N: &str = "/dev/fuse";
     match fs::OpenOptions::new().read(true).write(true).open(N) {
@@ -446,6 +462,7 @@ fn dev_fuse() -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn find_in_path(bin: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
@@ -458,6 +475,7 @@ fn find_in_path(bin: &str) -> Option<PathBuf> {
         .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file()))
 }
 
+#[cfg(target_os = "linux")]
 fn fusermount() -> Check {
     use std::os::unix::fs::MetadataExt;
     const N: &str = "fusermount3";
@@ -506,10 +524,12 @@ pub fn parse_kernel(release: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+#[cfg(target_os = "linux")]
 fn kernel_version() -> Option<(u32, u32)> {
     parse_kernel(&read_small(Path::new("/proc/sys/kernel/osrelease")).ok()?)
 }
 
+#[cfg(target_os = "linux")]
 fn kernel_check(k: Option<(u32, u32)>) -> Check {
     const N: &str = "kernel";
     match k {
@@ -551,6 +571,7 @@ pub fn parse_cap_eff(status: &str) -> Option<u64> {
     u64::from_str_radix(line.trim(), 16).ok()
 }
 
+#[cfg(target_os = "linux")]
 fn cap_sys_admin(k: Option<(u32, u32)>) -> Check {
     const N: &str = "CAP_SYS_ADMIN";
     let caps = read_small(Path::new("/proc/self/status"))
@@ -571,6 +592,7 @@ fn cap_sys_admin(k: Option<(u32, u32)>) -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn fuse_conf(allow_other: bool) -> Check {
     const N: &str = "fuse.conf";
     if !allow_other {
@@ -598,13 +620,21 @@ fn fuse_conf(allow_other: bool) -> Check {
     }
 }
 
+#[cfg(unix)]
 pub fn is_enotconn(e: &io::Error) -> bool {
     e.raw_os_error() == Some(libc::ENOTCONN)
 }
 
 // a mount whose daemon is gone: linux reports ENOTCONN, macfuse also reports ENXIO (device not configured)
+#[cfg(unix)]
 pub fn is_dead_mount(e: &io::Error) -> bool {
     is_enotconn(e) || (cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::ENXIO))
+}
+
+// winfsp takes a mount down with the process that served it, so none outlives its daemon
+#[cfg(windows)]
+pub fn is_dead_mount(_: &io::Error) -> bool {
+    false
 }
 
 fn unmount_hint(p: &Path) -> String {
@@ -635,7 +665,6 @@ pub fn remove_finder_litter(p: &Path) {
 
 // the same rules join applies before mounting
 pub fn mount_point_problem(p: &Path) -> Option<(Level, String, Option<String>)> {
-    use std::os::unix::fs::MetadataExt;
     match fs::symlink_metadata(p) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) if is_dead_mount(&e) => Some((
@@ -653,7 +682,7 @@ pub fn mount_point_problem(p: &Path) -> Option<(Level, String, Option<String>)> 
             "exists and is not a directory".into(),
             Some("choose an empty directory".into()),
         )),
-        Ok(m) if m.uid() != rustix::process::getuid().as_raw() => Some((
+        Ok(_) if !owned_by_me(p) => Some((
             Level::Fail,
             "is owned by another user".into(),
             Some("choose a directory you own".into()),
@@ -671,8 +700,20 @@ pub fn mount_point_problem(p: &Path) -> Option<(Level, String, Option<String>)> 
     }
 }
 
+fn owned_by_me(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(p).is_ok_and(|m| m.uid() == rustix::process::getuid().as_raw())
+    }
+    #[cfg(windows)]
+    {
+        crate::sys::private::owned_by_me(p)
+    }
+}
+
 // the volume proj host would serve from this directory
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn project_volume(dir: &Path) -> Check {
     const N: &str = "project volume";
     match crate::sys::volume_of(dir) {
@@ -698,6 +739,7 @@ fn project_volume(dir: &Path) -> Check {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn mount_point(p: Option<&Path>) -> Check {
     const N: &str = "mount point";
     let Some(p) = p else {
@@ -768,6 +810,7 @@ pub fn proj_mounts_bsd(listing: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn stale_mounts_report(mounts: Vec<PathBuf>) -> Check {
     const N: &str = "stale mounts";
     let stale: Vec<&PathBuf> = mounts
@@ -793,7 +836,7 @@ fn stale_mounts_report(mounts: Vec<PathBuf>) -> Check {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn stale_mounts() -> Check {
     let Ok(info) = read_small(Path::new("/proc/self/mountinfo")) else {
         return check(
@@ -1160,6 +1203,7 @@ fn reflink(cache: &Path) -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn inotify_watches() -> Check {
     const N: &str = "max_user_watches";
     match read_small(Path::new("/proc/sys/fs/inotify/max_user_watches")).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
@@ -1283,10 +1327,85 @@ fn github_report(found: &crate::git::forge::gh::Detect, env_token: bool) -> Chec
     }
 }
 
+// guests create symlinks, which windows lets an unelevated user make only in developer mode
+#[cfg(windows)]
+fn windows_symlinks() -> Check {
+    use crate::sys::{fd::AsFd, fs};
+    const N: &str = "symlinks";
+    let dir = std::env::temp_dir();
+    let name = format!(".proj-doctor-link-{}", std::process::id());
+    let made = fs::open(
+        &dir,
+        fs::OFlags::RDONLY | fs::OFlags::DIRECTORY,
+        fs::Mode::empty(),
+    )
+    .map_err(io::Error::from)
+    .and_then(|d| {
+        let r = fs::symlinkat("target", d.as_fd(), &name);
+        let _ = fs::unlinkat(d.as_fd(), &name, fs::AtFlags::empty());
+        r.map_err(io::Error::from)
+    });
+    match made {
+        Ok(()) => check(N, Level::Pass, "this account can create symlinks", None),
+        Err(e) => check(
+            N,
+            Level::Warn,
+            format!("cannot create symlinks ({e}): a guest's symlinks are refused on this host"),
+            Some("turn on Developer Mode in Settings > System > For developers".into()),
+        ),
+    }
+}
+
+// proj join mounts through winfsp's native api, so the library must load
+#[cfg(windows)]
+fn winfsp() -> Check {
+    const N: &str = "winfsp";
+    match crate::sys::windows::fsp::version() {
+        Ok((major, minor)) => check(
+            N,
+            Level::Pass,
+            format!("winfsp {major}.{minor} is installed"),
+            None,
+        ),
+        Err(e) => check(
+            N,
+            Level::Fail,
+            format!("proj join cannot mount ({e})"),
+            Some(
+                "install WinFsp from https://winfsp.dev/rel/ (winget install WinFsp.WinFsp)".into(),
+            ),
+        ),
+    }
+}
+
+// proj opens paths beneath the project itself, but git and build tools on the host need long paths enabled
+#[cfg(windows)]
+fn windows_long_paths() -> Check {
+    const N: &str = "long paths";
+    match crate::sys::windows::registry::local_machine_dword(
+        r"SYSTEM\CurrentControlSet\Control\FileSystem",
+        "LongPathsEnabled",
+    ) {
+        Some(1) => check(N, Level::Pass, "enabled", None),
+        _ => check(
+            N,
+            Level::Info,
+            "off: tools on this machine may fail on paths longer than 260 characters",
+            Some(r#"reg add HKLM\SYSTEM\CurrentControlSet\Control\FileSystem /v LongPathsEnabled /t REG_DWORD /d 1 /f"#.into()),
+        ),
+    }
+}
+
 fn trust_files(dir: &Path) -> Check {
     const N: &str = "trust files";
+    #[cfg(unix)]
     let fix = Some(format!(
         "chmod 700 '{0}' && chmod 600 '{0}/{IDENTITY_FILE}' '{0}/{PEERS_FILE}'",
+        dir.display()
+    ));
+    #[cfg(windows)]
+    let fix = Some(format!(
+        "icacls \"{}\" /inheritance:r /grant:r \"%USERNAME%:(OI)(CI)F\" /grant:r \"SYSTEM:(OI)(CI)F\" /T",
         dir.display()
     ));
     match config::check_private_dir(dir) {

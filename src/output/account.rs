@@ -124,6 +124,31 @@ pub fn login_done(out: &Out, email: &str, host: &str) -> String {
     out.lines(&card("Signed in", t.ok, &body, out.width, t, &out.glyphs))
 }
 
+pub fn enrolled(out: &Out, machine: &str, host: &str, ephemeral: bool) -> String {
+    let note = "it is ephemeral: the cloud removes it shortly after its last connection ends";
+    if !out.styled() {
+        return if ephemeral {
+            format!("enrolled machine {machine} on {host}; {note}\n")
+        } else {
+            format!("enrolled machine {machine} on {host}\n")
+        };
+    }
+    let t = &out.theme;
+    let l = out.status_line(
+        Mark::Ok,
+        vec![
+            seg("enrolled machine ", t.text),
+            seg(clean(machine, 64), t.bold),
+            seg(format!(" on {host}"), t.dim),
+        ],
+    );
+    if ephemeral {
+        out.lines(&[l, out.hint_line(note)])
+    } else {
+        out.lines(&[l])
+    }
+}
+
 // `account` is the signed-out account's email, empty when it had none; None when no account was stored
 pub fn logout(out: &Out, account: Option<&str>) -> String {
     let Some(email) = account else {
@@ -951,6 +976,23 @@ mod tests {
             host_online: online,
             created_at: String::new(),
         }
+    }
+
+    #[test]
+    fn an_enrolled_machine_is_reported_as_ephemeral() {
+        let plain = enrolled(&Out::plain(false), "proj-web", "proj.sh", true);
+        assert!(
+            plain.starts_with("enrolled machine proj-web on proj.sh; "),
+            "{plain}"
+        );
+        assert!(plain.contains("ephemeral"), "{plain}");
+        let durable = enrolled(&Out::plain(false), "proj-web", "proj.sh", false);
+        assert_eq!(durable, "enrolled machine proj-web on proj.sh\n");
+        let s = shown(&enrolled(&styled(80), "proj-web", "proj.sh", true));
+        assert!(
+            s.contains("enrolled machine proj-web on proj.sh") && s.contains("ephemeral"),
+            "{s}"
+        );
     }
 
     #[test]

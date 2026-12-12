@@ -6,6 +6,8 @@ use crate::cloud::{
     login::{self, LoginError},
     push,
     relay_host::{self, RelayCfg},
+    sandbox::{self, Choice, UpArgs},
+    secret, session,
 };
 use crate::config::{self, DEFAULT_PORT, Dirs, GuestCfg};
 use crate::crypto::trust::{self, Identity, PeerKey, Trust, TrustEntry};
@@ -33,12 +35,14 @@ use crate::tui::{
 use crate::{bench, doctor, links, skills, update};
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
 use crossbeam_channel::{Receiver, Sender, bounded, select};
+#[cfg(unix)]
+use std::process::Stdio;
 use std::{
     env, fmt, fs,
     io::{self, IsTerminal},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{Command, ExitCode},
     sync::Arc,
     thread,
     time::Duration,
@@ -60,8 +64,8 @@ const CTL_REPLY_TIMEOUT: Duration = Duration::from_secs(4);
 
 const AFTER_HELP: &str = "\
 Typical use:
-  on the Mac, in the project:   proj host
-  on a Linux or macOS guest:    proj join            (pick the host, compare the pairing code)
+  on the host, in the project:  proj host
+  on a Linux, macOS or Windows guest:  proj join     (pick the host, compare the pairing code)
 
 Without a terminal (or with --no-tui) proj prints one status record per line
 (`kind key=value ...`, values percent-escaped) and reads commands from stdin:
@@ -72,7 +76,7 @@ Exit codes: 0 ok, 1 failure, 2 usage, 3 environment (FUSE, mount point, platform
 (`update --check`), 130 interrupted.";
 
 #[derive(Parser, Debug)]
-#[command(name = "proj", version, about = "Two-way code sync for a macOS host and a Linux or macOS FUSE guest", after_help = AFTER_HELP)]
+#[command(name = "proj", version, about = "Two-way code sync between a host and a mounted guest on Linux, macOS or Windows", after_help = AFTER_HELP)]
 pub struct Cli {
     #[arg(
         long,
@@ -83,7 +87,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Print the result as JSON and nothing else (whoami, machines, projects, cache token, config list, links, doctor, status, bench)"
+        help = "Print the result as JSON and nothing else (whoami, machines, projects, cache token, config list, links, sandbox ls, doctor, status, bench)"
     )]
     pub json: bool,
     // no subcommand opens the console on a terminal; without one it is a usage error
@@ -126,7 +130,7 @@ pub enum Cmd {
         cloud: Option<String>,
     },
     #[command(
-        about = "Join a host and mount its project with FUSE (Linux, or macOS with macFUSE 5.5 or later)"
+        about = "Join a host and mount its project (Linux with FUSE, macOS with FSKit or macFUSE 5.5 or later, Windows with WinFsp)"
     )]
     Join {
         #[arg(
@@ -191,6 +195,17 @@ pub enum Cmd {
             help = "Cloud url [default: PROJ_CLOUD_URL, then the config file's server, then https://proj.sh]"
         )]
         url: Option<String>,
+        #[arg(
+            long,
+            help = "Sign in without a browser: read an enrollment key from stdin (or PROJ_ENROLL_TOKEN); the machine is ephemeral"
+        )]
+        enroll_stdin: bool,
+        #[arg(
+            long,
+            value_name = "NAME",
+            help = "Name of this machine in the account [default: this machine's hostname]"
+        )]
+        name: Option<String>,
     },
     #[command(about = "Revoke this machine's cloud sign-in and forget the account")]
     Logout,
@@ -294,6 +309,13 @@ pub enum Cmd {
     Skills {
         #[command(subcommand)]
         cmd: SkillsCmd,
+    },
+    #[command(
+        about = "Run a cloud project in an instabox sandbox box (the instabox key stays on this machine)"
+    )]
+    Sandbox {
+        #[command(subcommand)]
+        cmd: SandboxCmd,
     },
     #[command(about = "Link a directory to a cloud project on this machine")]
     Link {
@@ -431,6 +453,87 @@ pub enum TrustCmd {
         #[arg(value_name = "PROJECT", help = "Project id, name or owner/name")]
         project: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SandboxCmd {
+    #[command(
+        about = "Create a box that mounts a cloud or relay project, or set an existing proj box up again"
+    )]
+    Up {
+        #[arg(
+            value_name = "PROJECT",
+            help = "Project id, name or owner/name [default: the project linked to the current directory]"
+        )]
+        project: Option<String>,
+        #[arg(long, value_name = "NAME", help = "Box name [default: proj-<project>]")]
+        name: Option<String>,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Mount point in the box [default: ~/<project>]"
+        )]
+        mount: Option<String>,
+        #[arg(long, help = "Start new shells in the box in the mount point")]
+        cd: bool,
+        #[arg(long, value_name = "N", requires = "mem_mib", value_parser = clap::value_parser!(u32).range(1..), help = "Virtual CPUs (with --mem-mib; the plan's default size otherwise)")]
+        vcpus: Option<u32>,
+        #[arg(long, value_name = "MIB", requires = "vcpus", value_parser = clap::value_parser!(u32).range(1..), help = "Memory in MiB (with --vcpus)")]
+        mem_mib: Option<u32>,
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            help = "Suspend the box after this long idle (not on the free plan)"
+        )]
+        auto_suspend: Option<u64>,
+        #[arg(
+            long,
+            value_name = "MINUTES",
+            help = "Stop the box after this long (not on the free plan)"
+        )]
+        max_run: Option<u64>,
+    },
+    #[command(about = "List the boxes proj made")]
+    Ls,
+    #[command(
+        about = "Stop proj in a box, then delete, pause or keep the box (asked when on a terminal and no flag is given)"
+    )]
+    Down {
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(long, conflicts_with_all = ["pause", "keep"], help = "Delete the box")]
+        delete: bool,
+        #[arg(long, conflicts_with_all = ["delete", "keep"], help = "Suspend the box")]
+        pause: bool,
+        #[arg(long, conflicts_with_all = ["delete", "pause"], help = "Leave the box running")]
+        keep: bool,
+        #[arg(long, short = 'y', help = "Do not ask for confirmation")]
+        yes: bool,
+    },
+    #[command(about = "Delete a box")]
+    Rm {
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(long, short = 'y', help = "Do not ask for confirmation")]
+        yes: bool,
+    },
+    #[command(about = "Store, remove or check the instabox API key")]
+    Key {
+        #[command(subcommand)]
+        cmd: SandboxKeyCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SandboxKeyCmd {
+    #[command(
+        about = "Store the key (read from stdin or a hidden prompt); it never leaves this machine"
+    )]
+    Set,
+    #[command(about = "Remove the stored key")]
+    Rm,
+    #[command(about = "Show whether a key is set and what it allows")]
+    Status,
 }
 
 #[derive(Subcommand, Debug)]
@@ -645,7 +748,11 @@ pub fn run() -> ExitCode {
                 None => cmd_join(args, headless),
             }
         }
-        Cmd::Login { url } => cmd_login(out, url),
+        Cmd::Login {
+            url,
+            enroll_stdin,
+            name,
+        } => cmd_login(out, url, enroll_stdin, name),
         Cmd::Logout => cmd_logout(out),
         Cmd::Whoami => cmd_whoami(out),
         Cmd::Machines { cmd } => cmd_machines(out, cmd),
@@ -690,6 +797,7 @@ pub fn run() -> ExitCode {
         Cmd::Doctor { mount, allow_other } => cmd_doctor(out, mount, allow_other),
         Cmd::Config { cmd } => cmd_config(out, cmd),
         Cmd::Skills { cmd } => cmd_skills(out, cmd),
+        Cmd::Sandbox { cmd } => cmd_sandbox(out, cmd, headless),
         Cmd::Link { project, path } => cmd_link(out, &project, path),
         Cmd::Unlink { path } => cmd_unlink(out, path),
         Cmd::Links => cmd_links(out),
@@ -722,6 +830,9 @@ fn supports_json(cmd: &Cmd) -> bool {
                 cmd: ConfigCmd::List
             }
             | Cmd::Links
+            | Cmd::Sandbox {
+                cmd: SandboxCmd::Ls
+            }
             | Cmd::Doctor { .. }
             | Cmd::Status
             | Cmd::Bench { .. }
@@ -963,7 +1074,7 @@ fn cmd_host(a: HostArgs, headless: bool) -> Result<u8, Coded> {
 // everything `proj host` does before the session runs; `quiet` keeps stderr clear for a screen that is up
 fn prepare_host(mut a: HostArgs, quiet: bool) -> Result<Prepared, Coded> {
     let raw = a.path.unwrap_or_else(|| PathBuf::from("."));
-    let root = fs::canonicalize(&raw)
+    let root = crate::sys::paths::canonicalize(&raw)
         .map_err(|e| coded(EXIT_USAGE, format!("project root {}: {e}", raw.display())))?;
     if !root.is_dir() {
         return Err(coded(
@@ -1222,6 +1333,54 @@ fn mount_dir_name(project: &Name) -> String {
     }
 }
 
+// a bare drive letter such as "P:" mounts the project as that drive
+#[cfg(windows)]
+fn drive_letter(p: &Path) -> Option<char> {
+    let s = p.to_str()?;
+    let mut c = s.chars();
+    let l = c.next().filter(char::is_ascii_alphabetic)?;
+    (c.next() == Some(':') && c.next().is_none()).then(|| l.to_ascii_uppercase())
+}
+
+// winfsp makes the mount point itself and removes it on unmount, so the path is left absent: an empty dir there goes first
+#[cfg(windows)]
+pub(crate) fn prepare_mount(p: &Path) -> io::Result<PathBuf> {
+    if let Some(l) = drive_letter(p) {
+        if Path::new(&format!("{l}:\\")).exists() {
+            return Err(coded_io(EXIT_ENV, format!("drive {l}: is already in use")));
+        }
+        return Ok(PathBuf::from(format!("{l}:")));
+    }
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        env::current_dir()?.join(p)
+    };
+    if let Some((_, why, fix)) = doctor::mount_point_problem(&abs) {
+        let fix = fix.map(|f| format!(" (fix: {f})")).unwrap_or_default();
+        return Err(coded_io(
+            EXIT_ENV,
+            format!("mount point {} {why}{fix}", abs.display()),
+        ));
+    }
+    let name = abs
+        .file_name()
+        .ok_or_else(|| {
+            coded_io(
+                EXIT_USAGE,
+                format!("{} has no directory name", abs.display()),
+            )
+        })?
+        .to_owned();
+    let parent = abs.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    if abs.exists() {
+        fs::remove_dir(&abs)?;
+    }
+    Ok(crate::sys::paths::canonicalize(parent)?.join(name))
+}
+
+#[cfg(unix)]
 fn prepare_mount(p: &Path) -> io::Result<PathBuf> {
     let abs = if p.is_absolute() {
         p.to_path_buf()
@@ -1246,9 +1405,10 @@ fn prepare_mount(p: &Path) -> io::Result<PathBuf> {
     if !abs.exists() {
         fs::create_dir_all(&abs)?;
     }
-    fs::canonicalize(&abs)
+    crate::sys::paths::canonicalize(&abs)
 }
 
+#[cfg(unix)]
 fn force_unmount(at: &Path) {
     let mut cmd = if cfg!(target_os = "macos") {
         let mut c = Command::new("diskutil");
@@ -1360,17 +1520,17 @@ fn discover_host(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn run_guest(cfg: GuestCfg, bus: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
     crate::guest::run(cfg, bus, cmds)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn run_guest(cfg: GuestCfg, bus: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
     let _ = (cfg, bus, cmds);
     Err(coded_io(
         EXIT_ENV,
-        "proj join mounts with FUSE and runs on Linux or macOS only",
+        "proj join mounts with FUSE and runs on Linux, macOS or Windows only",
     ))
 }
 
@@ -1382,14 +1542,16 @@ fn cmd_join(a: JoinArgs, headless: bool) -> Result<u8, Coded> {
 
 // everything `proj join` does before the session runs; `quiet` keeps stderr clear for a screen that is up
 fn prepare_join(mut a: JoinArgs, quiet: bool) -> Result<Prepared, Coded> {
-    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+    if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(coded(
             EXIT_ENV,
-            "proj join mounts with FUSE and runs on Linux or macOS only",
+            "proj join mounts with FUSE and runs on Linux, macOS or Windows only",
         ));
     }
     #[cfg(target_os = "macos")]
     crate::sys::macos::fskit::probe().map_err(|e| coded(EXIT_ENV, e.to_string()))?;
+    #[cfg(windows)]
+    crate::sys::windows::fsp::probe().map_err(|e| coded(EXIT_ENV, e.to_string()))?;
     let name = config::machine_name(a.name.as_deref()).map_err(|m| coded(EXIT_USAGE, m))?;
     let addr = match &a.connect {
         Some(c) => Some(resolve_addr(c).map_err(|m| coded(EXIT_USAGE, m))?),
@@ -1513,7 +1675,7 @@ fn api_coded(e: ApiError) -> Coded {
 
 fn net_coded(e: NetError) -> Coded {
     match e {
-        NetError::Handshake(m) => coded(EXIT_AUTH, m),
+        NetError::Handshake(m) | NetError::Ended(m) => coded(EXIT_AUTH, m),
         NetError::Io(e) => coded(EXIT_ENV, e.to_string()),
         NetError::KeyMismatch => coded(EXIT_AUTH, "the project host's key does not match"),
         other => coded(EXIT_FAIL, format!("{other:?}")),
@@ -1523,7 +1685,9 @@ fn net_coded(e: NetError) -> Coded {
 fn login_coded(e: LoginError) -> Coded {
     match e {
         LoginError::Api(e) => api_coded(e),
-        LoginError::Denied | LoginError::Expired => coded(EXIT_AUTH, e.to_string()),
+        LoginError::Denied | LoginError::Expired | LoginError::Rejected(_) => {
+            coded(EXIT_AUTH, e.to_string())
+        }
         LoginError::Network(m) => coded(EXIT_ENV, m),
         LoginError::NoEndpoint { .. } | LoginError::Unreachable(_) => {
             coded(EXIT_ENV, e.to_string())
@@ -1548,7 +1712,43 @@ fn open_browser(url: &str) {
     let _ = crate::sys::opener::open_url(url);
 }
 
-fn cmd_login(out: &Out, url: Option<String>) -> Result<u8, Coded> {
+// registers this machine with an enrollment key instead of the browser flow
+fn cmd_enroll(
+    out: &Out,
+    dirs: &Dirs,
+    cfg: &CloudCfg,
+    source: settings::Source,
+    name: Option<&str>,
+    from_stdin: bool,
+    from_env: Option<String>,
+) -> Result<u8, Coded> {
+    let raw = match (from_stdin, from_env) {
+        (false, Some(v)) => v,
+        _ => secret::read_secret("enrollment key (input is hidden): ")
+            .map_err(ctx("cannot read the enrollment key"))?,
+    };
+    let token = login::check_enroll_token(&raw)
+        .map_err(|m| coded(EXIT_USAGE, format!("enrollment key: {m}")))?;
+    let done = out
+        .working("registering this machine", || {
+            login::enroll(dirs, cfg, name, &token)
+        })
+        .map_err(|e| login_coded(login::with_origin(e, cfg, source)))?;
+    out.block(&acct_out::enrolled(
+        out,
+        &done.machine_name,
+        url_host(&cfg.url),
+        done.ephemeral,
+    ));
+    Ok(EXIT_OK)
+}
+
+fn cmd_login(
+    out: &Out,
+    url: Option<String>,
+    enroll_stdin: bool,
+    name: Option<String>,
+) -> Result<u8, Coded> {
     let dirs = setup_dirs()?;
     let central = central()?;
     let (cfg, source) = CloudCfg::resolve(
@@ -1557,6 +1757,20 @@ fn cmd_login(out: &Out, url: Option<String>) -> Result<u8, Coded> {
         central.server(),
     )
     .map_err(|m| coded(EXIT_USAGE, m))?;
+    let env_token = env::var(login::ENROLL_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    if enroll_stdin || env_token.is_some() {
+        return cmd_enroll(
+            out,
+            &dirs,
+            &cfg,
+            source,
+            name.as_deref(),
+            enroll_stdin,
+            env_token,
+        );
+    }
     if let Some(a) = Account::load(&dirs).map_err(ctx("cloud account"))?
         && a.url == cfg.url
     {
@@ -1574,7 +1788,7 @@ fn cmd_login(out: &Out, url: Option<String>) -> Result<u8, Coded> {
         }
     }
     let mut waiting = None;
-    let signed = login::login(&dirs, &cfg, source, None, &mut |dc| {
+    let signed = login::login(&dirs, &cfg, source, name.as_deref(), &mut |dc| {
         out.block(&acct_out::login_card(out, dc));
         open_browser(dc.open_url());
         if out.styled() {
@@ -1728,8 +1942,8 @@ fn cmd_cloud_delete(out: &Out, name: &str, yes: bool) -> Result<u8, Coded> {
 
 fn cmd_cloud_push(out: &Out, name: &str, path: Option<PathBuf>) -> Result<u8, Coded> {
     let raw = path.unwrap_or_else(|| PathBuf::from("."));
-    let root =
-        fs::canonicalize(&raw).map_err(|e| coded(EXIT_USAGE, format!("{}: {e}", raw.display())))?;
+    let root = crate::sys::paths::canonicalize(&raw)
+        .map_err(|e| coded(EXIT_USAGE, format!("{}: {e}", raw.display())))?;
     if !root.is_dir() {
         return Err(coded(
             EXIT_USAGE,
@@ -1853,7 +2067,7 @@ fn cmd_cloud_push(out: &Out, name: &str, path: Option<PathBuf>) -> Result<u8, Co
 
 fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result<u8, Coded> {
     let raw = path.unwrap_or_else(|| PathBuf::from("."));
-    let root = fs::canonicalize(&raw)
+    let root = crate::sys::paths::canonicalize(&raw)
         .map_err(|e| coded(EXIT_USAGE, format!("project root {}: {e}", raw.display())))?;
     if !root.is_dir() {
         return Err(coded(
@@ -1897,7 +2111,11 @@ fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result
             .map_err(api_coded)?,
     };
     let label = format!("{}/{}", url_host(&acct.url), project.name);
+    // a relay project is a session: dropped on every way out, it deletes the project and its link
+    let end = session::EndGuard::new(&dirs, &acct, &root, &project.id);
     record_link(&dirs, &root, &project.id, &project.name, &acct.url);
+    let project_id = project.id.clone();
+    let project_key = sandbox::project_key(&project);
     let proj_name = Name::new(&pname).unwrap_or_else(|_| config::project_name(&root));
     let state_dir = dirs.project_dir(&root);
     config::ensure_private_dir(&state_dir).map_err(ctx("project state directory"))?;
@@ -1939,7 +2157,16 @@ fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result
         r.stop();
         out
     });
-    if let Some(why) = relay.fatal() {
+    let fatal = relay.fatal();
+    drop(end);
+    sandbox::offer_after_host(
+        &Out::detect(false, false),
+        &dirs,
+        &project_id,
+        &project_key,
+        !headless,
+    );
+    if let Some(why) = fatal {
         return Err(coded(EXIT_FAIL, why));
     }
     res?;
@@ -1947,14 +2174,16 @@ fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result
 }
 
 fn cmd_join_cloud(spec: &str, mut a: JoinArgs, headless: bool) -> Result<u8, Coded> {
-    if !cfg!(any(target_os = "linux", target_os = "macos")) {
+    if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(coded(
             EXIT_ENV,
-            "proj join mounts with FUSE and runs on Linux or macOS only",
+            "proj join mounts with FUSE and runs on Linux, macOS or Windows only",
         ));
     }
     #[cfg(target_os = "macos")]
     crate::sys::macos::fskit::probe().map_err(|e| coded(EXIT_ENV, e.to_string()))?;
+    #[cfg(windows)]
+    crate::sys::windows::fsp::probe().map_err(|e| coded(EXIT_ENV, e.to_string()))?;
     let name = config::machine_name(a.name.as_deref()).map_err(|m| coded(EXIT_USAGE, m))?;
     let mount = match &a.mountpoint {
         Some(m) => Some(prepare_mount(m).map_err(Coded::from)?),
@@ -2033,6 +2262,61 @@ fn cmd_join_cloud(spec: &str, mut a: JoinArgs, headless: bool) -> Result<u8, Cod
     };
     drive(&bus, &wake, &cmd_tx, headless, work)?;
     Ok(EXIT_OK)
+}
+
+fn cmd_sandbox(out: &Out, cmd: SandboxCmd, headless: bool) -> Result<u8, Coded> {
+    let dirs = setup_dirs()?;
+    let interactive = !headless;
+    let r = match cmd {
+        SandboxCmd::Up {
+            project,
+            name,
+            mount,
+            cd,
+            vcpus,
+            mem_mib,
+            auto_suspend,
+            max_run,
+        } => sandbox::up(
+            out,
+            &dirs,
+            UpArgs {
+                project,
+                name,
+                mount,
+                cd,
+                vcpus,
+                mem_mib,
+                auto_suspend,
+                max_run,
+            },
+            interactive,
+        ),
+        SandboxCmd::Ls => sandbox::list(out, &dirs),
+        SandboxCmd::Down {
+            name,
+            delete,
+            pause,
+            keep,
+            yes,
+        } => {
+            let flag = [
+                (delete, Choice::Delete),
+                (pause, Choice::Pause),
+                (keep, Choice::Keep),
+            ]
+            .into_iter()
+            .find_map(|(set, c)| set.then_some(c));
+            sandbox::down(out, &dirs, &name, flag, yes, interactive)
+        }
+        SandboxCmd::Rm { name, yes } => sandbox::rm(out, &dirs, &name, yes, interactive),
+        SandboxCmd::Key { cmd } => match cmd {
+            SandboxKeyCmd::Set => sandbox::key_set(out, &dirs),
+            SandboxKeyCmd::Rm => sandbox::key_rm(out, &dirs),
+            SandboxKeyCmd::Status => sandbox::key_status(out, &dirs),
+        },
+    };
+    r.map_err(|f| coded(f.code(), f.into_msg()))
 }
 
 fn cmd_share(out: &Out, project: &str, email: Option<&str>, role: ShareRole) -> Result<u8, Coded> {
@@ -2557,8 +2841,8 @@ fn cmd_skills(out: &Out, cmd: SkillsCmd) -> Result<u8, Coded> {
 
 fn cmd_link(out: &Out, project: &str, path: Option<PathBuf>) -> Result<u8, Coded> {
     let raw = path.unwrap_or_else(|| PathBuf::from("."));
-    let root =
-        fs::canonicalize(&raw).map_err(|e| coded(EXIT_USAGE, format!("{}: {e}", raw.display())))?;
+    let root = crate::sys::paths::canonicalize(&raw)
+        .map_err(|e| coded(EXIT_USAGE, format!("{}: {e}", raw.display())))?;
     if !root.is_dir() {
         return Err(coded(
             EXIT_USAGE,
@@ -2876,8 +3160,13 @@ mod tests {
             .get_about()
             .map(ToString::to_string)
             .expect("join about");
-        assert!(about.contains("Linux") && about.contains("macOS") && about.contains("macFUSE"));
-        assert!(AFTER_HELP.contains("Linux or macOS guest"));
+        assert!(
+            about.contains("Linux")
+                && about.contains("macOS")
+                && about.contains("macFUSE")
+                && about.contains("WinFsp")
+        );
+        assert!(AFTER_HELP.contains("Linux, macOS or Windows guest"));
     }
 
     #[test]
@@ -2945,11 +3234,24 @@ mod tests {
 
     #[test]
     fn parses_the_cloud_account_commands() {
-        assert!(matches!(parse(&["login"]), Cmd::Login { url: None }));
+        assert!(matches!(
+            parse(&["login"]),
+            Cmd::Login {
+                url: None,
+                enroll_stdin: false,
+                name: None
+            }
+        ));
         assert!(matches!(
             parse(&["login", "--url", "http://localhost:3832"]),
-            Cmd::Login { url: Some(_) }
+            Cmd::Login { url: Some(_), .. }
         ));
+        match parse(&["login", "--enroll-stdin", "--name", "box"]) {
+            Cmd::Login {
+                enroll_stdin, name, ..
+            } => assert_eq!((enroll_stdin, name.as_deref()), (true, Some("box"))),
+            other => panic!("{other:?}"),
+        }
         assert!(matches!(parse(&["logout"]), Cmd::Logout));
         assert!(matches!(parse(&["whoami"]), Cmd::Whoami));
         assert!(matches!(parse(&["machines"]), Cmd::Machines { cmd: None }));
@@ -2965,6 +3267,110 @@ mod tests {
             Cli::try_parse_from(["proj", "--no-tui", "dash"])
                 .unwrap()
                 .no_tui
+        );
+    }
+
+    #[test]
+    fn parses_the_sandbox_commands() {
+        match parse(&[
+            "sandbox",
+            "up",
+            "web",
+            "--name",
+            "b",
+            "--cd",
+            "--vcpus",
+            "2",
+            "--mem-mib",
+            "2048",
+        ]) {
+            Cmd::Sandbox {
+                cmd:
+                    SandboxCmd::Up {
+                        project,
+                        name,
+                        cd,
+                        vcpus,
+                        mem_mib,
+                        mount,
+                        ..
+                    },
+            } => {
+                assert_eq!(project.as_deref(), Some("web"));
+                assert_eq!(name.as_deref(), Some("b"));
+                assert_eq!(
+                    (cd, vcpus, mem_mib, mount),
+                    (true, Some(2), Some(2048), None)
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse(&["sandbox", "up"]),
+            Cmd::Sandbox {
+                cmd: SandboxCmd::Up { project: None, .. }
+            }
+        ));
+        assert!(Cli::try_parse_from(["proj", "sandbox", "up", "--vcpus", "2"]).is_err());
+        assert!(Cli::try_parse_from(["proj", "sandbox", "up", "--mem-mib", "512"]).is_err());
+        assert!(
+            Cli::try_parse_from(["proj", "sandbox", "up", "--mount", "~/code", "--cd"]).is_ok()
+        );
+        assert!(matches!(
+            parse(&["sandbox", "ls"]),
+            Cmd::Sandbox {
+                cmd: SandboxCmd::Ls
+            }
+        ));
+        match parse(&["sandbox", "down", "b", "--pause", "-y"]) {
+            Cmd::Sandbox {
+                cmd:
+                    SandboxCmd::Down {
+                        name,
+                        delete,
+                        pause,
+                        keep,
+                        yes,
+                    },
+            } => assert_eq!(
+                (name.as_str(), delete, pause, keep, yes),
+                ("b", false, true, false, true)
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from(["proj", "sandbox", "down", "b", "--delete", "--keep"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["proj", "sandbox", "down"]).is_err());
+        match parse(&["sandbox", "rm", "b", "--yes"]) {
+            Cmd::Sandbox {
+                cmd: SandboxCmd::Rm { name, yes },
+            } => assert_eq!((name.as_str(), yes), ("b", true)),
+            other => panic!("{other:?}"),
+        }
+        for (arg, want) in [("set", 0), ("rm", 1), ("status", 2)] {
+            let got = match parse(&["sandbox", "key", arg]) {
+                Cmd::Sandbox {
+                    cmd: SandboxCmd::Key { cmd },
+                } => match cmd {
+                    SandboxKeyCmd::Set => 0,
+                    SandboxKeyCmd::Rm => 1,
+                    SandboxKeyCmd::Status => 2,
+                },
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(got, want, "{arg}");
+        }
+        assert!(supports_json(&parse(&["sandbox", "ls"])));
+        assert!(!supports_json(&parse(&["sandbox", "up"])));
+        assert!(Cli::try_parse_from(["proj", "sandbox", "exec", "b", "--", "ls"]).is_err());
+    }
+
+    #[test]
+    fn a_rejected_enrollment_key_exits_with_the_auth_code() {
+        assert_eq!(
+            login_coded(LoginError::Rejected("refused".into())).code,
+            EXIT_AUTH
         );
     }
 

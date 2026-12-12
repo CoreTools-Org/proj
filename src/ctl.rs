@@ -1,15 +1,9 @@
 use crate::crypto::trust::check_private_dir;
+use crate::sys::ipc::{self, CtlListener, CtlStream, same_user};
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::Shutdown,
-    os::{
-        fd::AsFd,
-        unix::{
-            fs::{FileTypeExt, PermissionsExt},
-            net::{UnixListener, UnixStream},
-        },
-    },
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -63,20 +57,6 @@ pub struct CtlServer {
     thread: Option<JoinHandle<()>>,
 }
 
-fn my_uid() -> u32 {
-    rustix::process::getuid().as_raw()
-}
-
-fn same_user(c: &UnixStream) -> io::Result<()> {
-    if crate::sys::peer_uid(c.as_fd())? != my_uid() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "control socket peer is a different user",
-        ));
-    }
-    Ok(())
-}
-
 // the first candidate that takes a socket wins; vm shared folders (virtiofs, 9p) refuse unix sockets
 pub fn serve_first(paths: &[PathBuf], handler: Handler) -> io::Result<CtlServer> {
     let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no control socket path");
@@ -102,7 +82,7 @@ pub fn serve(path: &Path, handler: Handler) -> io::Result<CtlServer> {
     spawn(path, l, handler)
 }
 
-fn listen(path: &Path) -> io::Result<UnixListener> {
+fn listen(path: &Path) -> io::Result<CtlListener> {
     let dir = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -110,9 +90,9 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
         )
     })?;
     check_private_dir(dir)?;
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_socket() => {
-            if UnixStream::connect(path).is_ok() {
+    match ipc::is_socket(path) {
+        Ok(true) => {
+            if ipc::connect(path).is_ok() {
                 return Err(io::Error::new(
                     io::ErrorKind::AddrInUse,
                     "another proj host is already running",
@@ -120,7 +100,7 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
             }
             fs::remove_file(path)?;
         }
-        Ok(_) => {
+        Ok(false) => {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "control socket path exists and is not a socket",
@@ -129,15 +109,10 @@ fn listen(path: &Path) -> io::Result<UnixListener> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let l = UnixListener::bind(path)?;
-    if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(path);
-        return Err(e);
-    }
-    Ok(l)
+    ipc::bind(path)
 }
 
-fn spawn(path: &Path, l: UnixListener, handler: Handler) -> io::Result<CtlServer> {
+fn spawn(path: &Path, l: CtlListener, handler: Handler) -> io::Result<CtlServer> {
     let stop = Arc::new(AtomicBool::new(false));
     let s = stop.clone();
     let thread = thread::Builder::new()
@@ -150,7 +125,7 @@ fn spawn(path: &Path, l: UnixListener, handler: Handler) -> io::Result<CtlServer
     })
 }
 
-fn serve_loop(l: UnixListener, handler: Handler, stop: Arc<AtomicBool>) {
+fn serve_loop(l: CtlListener, handler: Handler, stop: Arc<AtomicBool>) {
     for conn in l.incoming() {
         if stop.load(Ordering::Acquire) {
             return;
@@ -164,7 +139,7 @@ fn serve_loop(l: UnixListener, handler: Handler, stop: Arc<AtomicBool>) {
     }
 }
 
-fn handle(c: UnixStream, handler: &Handler) -> io::Result<()> {
+fn handle(c: CtlStream, handler: &Handler) -> io::Result<()> {
     same_user(&c)?;
     c.set_read_timeout(Some(IO_TIMEOUT))?;
     c.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -181,7 +156,7 @@ fn handle(c: UnixStream, handler: &Handler) -> io::Result<()> {
 impl Drop for CtlServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = UnixStream::connect(&self.path);
+        let _ = ipc::connect(&self.path);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -191,7 +166,7 @@ impl Drop for CtlServer {
 
 pub fn request(path: &Path, req: &CtlReq) -> io::Result<String> {
     let line = req.encode()?;
-    let c = UnixStream::connect(path)?;
+    let c = ipc::connect(path)?;
     same_user(&c)?;
     c.set_read_timeout(Some(IO_TIMEOUT))?;
     c.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -205,18 +180,12 @@ pub fn request(path: &Path, req: &CtlReq) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::DirBuilderExt;
 
     #[test]
     fn serve_first_skips_a_dir_that_cannot_hold_the_socket() {
         let base = std::env::temp_dir().join(format!("proj-ctl-{}", std::process::id()));
         let good = base.join("run");
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&good)
-            .unwrap();
-        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::sys::private::create_dir(&good).unwrap();
         let bad = base.join("missing").join("t.sock");
         let ok = good.join("t.sock");
         let srv = serve_first(&[bad.clone(), ok.clone()], Box::new(|_| "pong\n".into())).unwrap();

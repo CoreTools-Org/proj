@@ -2,9 +2,7 @@
 
 use super::ansi;
 use std::{
-    fs,
     io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -44,10 +42,7 @@ pub fn snippet(
     let path = resolve(base, file);
     let mut raw = Vec::new();
     // the path comes from command output: a fifo or device must not block or be read
-    let f = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&path)?;
+    let f = crate::sys::paths::open_read_nonblock(&path)?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -136,6 +131,7 @@ pub fn open_in_editor(base: &Path, file: &str, line: u32, col: Option<u32>) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("proj-jump-{name}-{}", std::process::id()));
@@ -167,6 +163,7 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_fifo_or_directory_is_refused_without_blocking() {
         let d = scratch("special");

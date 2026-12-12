@@ -1,17 +1,24 @@
 // syscalls behind the optional fuse operations
 use super::tree::Special;
+#[cfg(unix)]
 use crate::index::tree::StatKey;
-use crate::proto::{LinkTarget, RelPath};
-use rustix::fs::{AtFlags, Gid, Mode, OFlags, Stat, Uid};
+use crate::proto::LinkTarget;
+#[cfg(unix)]
+use crate::proto::RelPath;
+use crate::sys::fd::BorrowedFd;
+#[cfg(unix)]
+use crate::sys::{
+    fd::AsFd,
+    fs::{Mode, OFlags},
+};
+#[cfg(unix)]
+use rustix::fs::{AtFlags, Gid, Stat, Uid};
 #[cfg(target_os = "linux")]
 use rustix::fs::{FallocateFlags, FileType};
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::{
-    io,
-    os::fd::{AsFd, BorrowedFd},
-    sync::OnceLock,
-};
+#[cfg(unix)]
+use std::{io, sync::OnceLock};
 
 // the modes the kernel forwards: plain allocation, keep size, punch hole, zero range
 #[cfg(target_os = "linux")]
@@ -31,8 +38,7 @@ pub fn fallocate(fd: BorrowedFd<'_>, mode: i32, offset: u64, len: u64) -> Result
     if mode != 0 {
         return Err(libc::EOPNOTSUPP);
     }
-    crate::sys::fs_unix::extend_allocated(fd, offset, len)
-        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
+    crate::sys::fs_unix::extend_allocated(fd, offset, len).map_err(|e| crate::sys::errno::of_io(&e))
 }
 
 // copies inside the kernel, without crossing the fuse channel
@@ -60,6 +66,7 @@ pub fn copy_range(
     Err(libc::EOPNOTSUPP)
 }
 
+#[cfg(unix)]
 pub fn mknod(dir: BorrowedFd<'_>, name: &str, kind: Special, perm: u32) -> Result<(), i32> {
     #[cfg(target_os = "linux")]
     {
@@ -79,11 +86,12 @@ pub fn mknod(dir: BorrowedFd<'_>, name: &str, kind: Special, perm: u32) -> Resul
             Special::None => return Err(libc::EPERM),
         };
         crate::sys::fs_unix::mknod_at(dir, name, u32::from(ty) | (perm & 0o7777))
-            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+            .map_err(|e| crate::sys::errno::of_io(&e))?;
     }
     fix_special_mode(dir, name, perm)
 }
 
+#[cfg(unix)]
 // the daemon's own umask, read once; the kernel already applied the caller's to every mode it sends
 fn umask() -> u32 {
     static M: OnceLock<u32> = OnceLock::new();
@@ -110,35 +118,41 @@ fn read_umask() -> u32 {
     u32::from(old.bits())
 }
 
+#[cfg(unix)]
 // reads the umask now, so the first use cannot land in the middle of other threads creating files
 pub fn init_umask() {
     let _ = umask();
 }
 
+#[cfg(unix)]
 fn masked(perm: u32) -> bool {
     perm & 0o7777 & umask() != 0
 }
 
+#[cfg(unix)]
 // restores the bits the daemon's umask took from a node it just created
 pub fn fix_mode(fd: BorrowedFd<'_>, perm: u32) -> Result<(), i32> {
     if !masked(perm) {
         return Ok(());
     }
-    rustix::fs::fchmod(fd, Mode::from_bits_truncate((perm & 0o7777) as _))
+    crate::sys::fs::fchmod(fd, Mode::from_bits_truncate((perm & 0o7777) as _))
         .map_err(|e| e.raw_os_error())
 }
 
+#[cfg(unix)]
 pub fn mkdir(dir: BorrowedFd<'_>, name: &str, perm: u32) -> Result<(), i32> {
     let mode = Mode::from_bits_truncate((perm & 0o7777) as _);
-    rustix::fs::mkdirat(dir, name, mode).map_err(|e| e.raw_os_error())?;
+    crate::sys::fs::mkdirat(dir, name, mode).map_err(|e| e.raw_os_error())?;
     if !masked(perm) {
         return Ok(());
     }
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::openat(dir, name, flags, Mode::empty()).map_err(|e| e.raw_os_error())?;
+    let fd =
+        crate::sys::fs::openat(dir, name, flags, Mode::empty()).map_err(|e| e.raw_os_error())?;
     fix_mode(fd.as_fd(), perm)
 }
 
+#[cfg(unix)]
 fn fix_special_mode(dir: BorrowedFd<'_>, name: &str, perm: u32) -> Result<(), i32> {
     if !masked(perm) {
         return Ok(());
@@ -149,7 +163,7 @@ fn fix_special_mode(dir: BorrowedFd<'_>, name: &str, perm: u32) -> Result<(), i3
 // an O_PATH handle through procfs never follows a swapped-in symlink and covers fifos and sockets
 #[cfg(target_os = "linux")]
 pub fn chmod_at(dir: BorrowedFd<'_>, name: &str, perm: u32) -> Result<(), i32> {
-    let fd = rustix::fs::openat(
+    let fd = crate::sys::fs::openat(
         dir,
         name,
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -160,11 +174,11 @@ pub fn chmod_at(dir: BorrowedFd<'_>, name: &str, perm: u32) -> Result<(), i32> {
     let at = format!("/proc/self/fd/{}", fd.as_raw_fd());
     match rustix::fs::chmod(at.as_str(), mode) {
         // no procfs: a regular file or directory can still be opened without following
-        Err(rustix::io::Errno::NOENT) => {
+        Err(crate::sys::fs::Errno::NOENT) => {
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            let f = rustix::fs::openat(dir, name, flags, Mode::empty())
+            let f = crate::sys::fs::openat(dir, name, flags, Mode::empty())
                 .map_err(|e| e.raw_os_error())?;
-            rustix::fs::fchmod(&f, mode).map_err(|e| e.raw_os_error())
+            crate::sys::fs::fchmod(&f, mode).map_err(|e| e.raw_os_error())
         }
         r => r.map_err(|e| e.raw_os_error()),
     }
@@ -190,19 +204,23 @@ pub struct LStat {
     pub gid: u32,
 }
 
+#[cfg(unix)]
 // the stat field types differ between architectures
 fn wide<T: TryInto<i64>>(v: T) -> i64 {
     v.try_into().unwrap_or(0)
 }
 
+#[cfg(unix)]
 fn narrow<T: TryInto<u32>>(v: T) -> u32 {
     v.try_into().unwrap_or(u32::MAX)
 }
 
+#[cfg(unix)]
 fn ns(sec: i64, nsec: i64) -> i64 {
     sec.saturating_mul(1_000_000_000).saturating_add(nsec)
 }
 
+#[cfg(unix)]
 fn lstat(st: &Stat) -> LStat {
     LStat {
         size: u64::try_from(wide(st.st_size)).unwrap_or(0),
@@ -217,12 +235,14 @@ fn lstat(st: &Stat) -> LStat {
     }
 }
 
+#[cfg(unix)]
 pub fn stat_fd(fd: BorrowedFd<'_>) -> Result<LStat, i32> {
     rustix::fs::fstat(fd)
         .map(|s| lstat(&s))
         .map_err(|e| e.raw_os_error())
 }
 
+#[cfg(unix)]
 // stats name itself, never what a symlink there points at
 pub fn stat_nofollow_at(dir: BorrowedFd<'_>, name: &str) -> Result<LStat, i32> {
     rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
@@ -232,7 +252,7 @@ pub fn stat_nofollow_at(dir: BorrowedFd<'_>, name: &str) -> Result<LStat, i32> {
 
 // None unless name is a symlink with a target the protocol accepts
 pub fn read_link_at(dir: BorrowedFd<'_>, name: &str) -> Option<LinkTarget> {
-    let s = rustix::fs::readlinkat(dir, name, Vec::new()).ok()?;
+    let s = crate::sys::fs::readlinkat(dir, name, Vec::new()).ok()?;
     LinkTarget::new(s.to_str().ok()?).ok()
 }
 
@@ -241,7 +261,7 @@ pub fn read_link_at(dir: BorrowedFd<'_>, name: &str) -> Option<LinkTarget> {
 fn parent_beneath<'a>(
     root: BorrowedFd<'_>,
     path: &'a RelPath,
-) -> Result<(std::os::fd::OwnedFd, &'a str), i32> {
+) -> Result<(crate::sys::fd::OwnedFd, &'a str), i32> {
     let (dir, name) = path.split_last().ok_or(libc::EINVAL)?;
     let dir = if dir.is_empty() {
         RelPath::root()
@@ -249,14 +269,14 @@ fn parent_beneath<'a>(
         RelPath::new(dir).map_err(|_| libc::EINVAL)?
     };
     let fd = crate::sys::open_beneath(root, &dir, OFlags::RDONLY | OFlags::DIRECTORY)
-        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+        .map_err(|e| crate::sys::errno::of_io(&e))?;
     Ok((fd, name))
 }
 
 #[cfg(target_os = "linux")]
 pub fn stat_beneath(root: BorrowedFd<'_>, path: &RelPath) -> Result<LStat, i32> {
     let fd = crate::sys::open_beneath(root, path, OFlags::PATH | OFlags::NOFOLLOW)
-        .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+        .map_err(|e| crate::sys::errno::of_io(&e))?;
     rustix::fs::fstat(&fd)
         .map(|s| lstat(&s))
         .map_err(|e| e.raw_os_error())
@@ -266,7 +286,7 @@ pub fn stat_beneath(root: BorrowedFd<'_>, path: &RelPath) -> Result<LStat, i32> 
 pub fn stat_beneath(root: BorrowedFd<'_>, path: &RelPath) -> Result<LStat, i32> {
     if path.is_root() {
         let fd = crate::sys::open_beneath(root, path, OFlags::RDONLY | OFlags::DIRECTORY)
-            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+            .map_err(|e| crate::sys::errno::of_io(&e))?;
         return stat_fd(fd.as_fd());
     }
     let (dir, name) = parent_beneath(root, path)?;
@@ -294,7 +314,7 @@ pub fn stat_key_beneath(root: BorrowedFd<'_>, path: &RelPath) -> io::Result<Stat
 #[cfg(target_os = "linux")]
 pub fn read_link_beneath(root: BorrowedFd<'_>, path: &RelPath) -> Option<LinkTarget> {
     let fd = crate::sys::open_beneath(root, path, OFlags::PATH | OFlags::NOFOLLOW).ok()?;
-    let s = rustix::fs::readlinkat(&fd, "", Vec::new()).ok()?;
+    let s = crate::sys::fs::readlinkat(&fd, "", Vec::new()).ok()?;
     LinkTarget::new(s.to_str().ok()?).ok()
 }
 
@@ -304,6 +324,7 @@ pub fn read_link_beneath(root: BorrowedFd<'_>, path: &RelPath) -> Option<LinkTar
     read_link_at(dir.as_fd(), name)
 }
 
+#[cfg(unix)]
 pub fn chown_at(
     dir: BorrowedFd<'_>,
     name: &str,
@@ -325,11 +346,158 @@ pub fn special_of_mode(mode: u32) -> Special {
     }
 }
 
-#[cfg(test)]
+// the windows side of the same operations: the overlay lives on ntfs, reached through the facade
+#[cfg(windows)]
+mod win {
+    use super::{LStat, Special};
+    use crate::{
+        index::tree::StatKey,
+        proto::{LinkTarget, RelPath},
+        sys::{
+            fd::{AsFd, BorrowedFd},
+            fs::{Errno, Mode, OFlags},
+            windows::fs as wfs,
+        },
+    };
+    use std::io;
+
+    fn en(e: Errno) -> i32 {
+        e.raw_os_error()
+    }
+
+    fn lstat(s: &wfs::Stat) -> LStat {
+        LStat {
+            size: s.size,
+            blocks: s.alloc.div_ceil(512),
+            atime_ns: s.atime,
+            mtime_ns: s.mtime,
+            ctime_ns: s.ctime,
+            mode: s.mode,
+            nlink: s.nlink.max(1),
+            uid: 0,
+            gid: 0,
+        }
+    }
+
+    // plain allocation grows the file, keep size only reserves; holes and zero ranges are never asked of a winfsp mount
+    pub fn fallocate(fd: BorrowedFd<'_>, mode: i32, offset: u64, len: u64) -> Result<(), i32> {
+        const KEEP_SIZE: i32 = 1;
+        if mode & !KEEP_SIZE != 0 {
+            return Err(libc::EOPNOTSUPP);
+        }
+        let end = offset.checked_add(len).ok_or(libc::EFBIG)?;
+        if mode & KEEP_SIZE == 0 && wfs::fstat_raw(fd).map_err(en)?.size < end {
+            wfs::ftruncate(fd, end).map_err(en)?;
+        }
+        Ok(())
+    }
+
+    // ntfs has no in-kernel range copy to offer, so the caller copies through the mount
+    pub fn copy_range(
+        _src: BorrowedFd<'_>,
+        _off_in: u64,
+        _dst: BorrowedFd<'_>,
+        _off_out: u64,
+        _len: usize,
+    ) -> Result<usize, i32> {
+        Err(libc::EOPNOTSUPP)
+    }
+
+    // ntfs keeps no fifos or sockets of its own
+    pub fn mknod(_dir: BorrowedFd<'_>, _name: &str, _kind: Special, _perm: u32) -> Result<(), i32> {
+        Err(libc::EPERM)
+    }
+
+    // windows has no umask, so nothing a create asked for is ever taken away
+    pub fn init_umask() {}
+
+    pub fn fix_mode(_fd: BorrowedFd<'_>, _perm: u32) -> Result<(), i32> {
+        Ok(())
+    }
+
+    pub fn mkdir(dir: BorrowedFd<'_>, name: &str, perm: u32) -> Result<(), i32> {
+        crate::sys::fs::mkdirat(dir, name, Mode::from_bits_truncate(perm & 0o7777)).map_err(en)?;
+        if perm & 0o7777 == 0o755 {
+            return Ok(());
+        }
+        chmod_at(dir, name, perm)
+    }
+
+    pub fn chmod_at(dir: BorrowedFd<'_>, name: &str, perm: u32) -> Result<(), i32> {
+        let fd =
+            crate::sys::fs::openat(dir, name, OFlags::RDONLY | OFlags::NOFOLLOW, Mode::empty())
+                .map_err(en)?;
+        crate::sys::fs::fchmod(fd.as_fd(), Mode::from_bits_truncate(perm & 0o7777)).map_err(en)
+    }
+
+    pub fn stat_fd(fd: BorrowedFd<'_>) -> Result<LStat, i32> {
+        wfs::fstat_raw(fd).map(|s| lstat(&s)).map_err(en)
+    }
+
+    pub fn stat_nofollow_at(dir: BorrowedFd<'_>, name: &str) -> Result<LStat, i32> {
+        wfs::statat_raw(dir, name).map(|s| lstat(&s)).map_err(en)
+    }
+
+    fn parent_beneath<'a>(
+        root: BorrowedFd<'_>,
+        path: &'a RelPath,
+    ) -> Result<(crate::sys::fd::OwnedFd, &'a str), i32> {
+        let (dir, name) = path.split_last().ok_or(libc::EINVAL)?;
+        let dir = if dir.is_empty() {
+            RelPath::root()
+        } else {
+            RelPath::new(dir).map_err(|_| libc::EINVAL)?
+        };
+        let fd = crate::sys::open_beneath(root, &dir, OFlags::RDONLY | OFlags::DIRECTORY)
+            .map_err(|e| crate::sys::errno::of_io(&e))?;
+        Ok((fd, name))
+    }
+
+    pub fn stat_beneath(root: BorrowedFd<'_>, path: &RelPath) -> Result<LStat, i32> {
+        if path.is_root() {
+            return stat_fd(root);
+        }
+        let (dir, name) = parent_beneath(root, path)?;
+        stat_nofollow_at(dir.as_fd(), name)
+    }
+
+    pub fn stat_key_beneath(root: BorrowedFd<'_>, path: &RelPath) -> io::Result<StatKey> {
+        if path.is_root() {
+            return crate::sys::stat_key(root);
+        }
+        let (dir, name) =
+            parent_beneath(root, path).map_err(|_| io::Error::from(io::ErrorKind::NotFound))?;
+        crate::sys::stat_key_at(dir.as_fd(), name)
+    }
+
+    pub fn read_link_beneath(root: BorrowedFd<'_>, path: &RelPath) -> Option<LinkTarget> {
+        let (dir, name) = parent_beneath(root, path).ok()?;
+        super::read_link_at(dir.as_fd(), name)
+    }
+
+    // windows files carry no posix owner; only "unchanged" can be honoured
+    pub fn chown_at(
+        _dir: BorrowedFd<'_>,
+        _name: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+    ) -> Result<(), i32> {
+        let changes = uid.is_some_and(|u| u != u32::MAX) || gid.is_some_and(|g| g != u32::MAX);
+        if changes { Err(libc::EPERM) } else { Ok(()) }
+    }
+}
+
+#[cfg(windows)]
+pub use win::{
+    chmod_at, chown_at, copy_range, fallocate, fix_mode, init_umask, mkdir, mknod,
+    read_link_beneath, stat_beneath, stat_fd, stat_key_beneath, stat_nofollow_at,
+};
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::sys::fd::OwnedFd;
     use std::fs;
-    use std::os::fd::OwnedFd;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
 
@@ -354,7 +522,7 @@ mod tests {
     }
 
     fn open_dir(p: &std::path::Path) -> OwnedFd {
-        rustix::fs::open(
+        crate::sys::fs::open(
             p,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
@@ -460,7 +628,7 @@ mod tests {
         let t = tmp("falloc");
         fs::write(t.0.join("f"), b"abc").unwrap();
         let d = open_dir(&t.0);
-        let f = rustix::fs::openat(d.as_fd(), "f", OFlags::RDWR, Mode::empty()).unwrap();
+        let f = crate::sys::fs::openat(d.as_fd(), "f", OFlags::RDWR, Mode::empty()).unwrap();
         fallocate(f.as_fd(), 0, 0, 8192).unwrap();
         assert_eq!(fs::metadata(t.0.join("f")).unwrap().len(), 8192);
         fallocate(f.as_fd(), 0, 0, 10).unwrap();

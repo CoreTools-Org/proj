@@ -1,4 +1,6 @@
 use super::{Core, apply, commit, lock, rules_from_tree, wire};
+use crate::sys::fd::{AsFd, BorrowedFd};
+use crate::sys::fs::{self, Errno, Mode, OFlags, RenameFlags};
 use crate::{
     ignore::{
         repo,
@@ -12,14 +14,9 @@ use crate::{
     sys,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
-use rustix::{
-    fs::{self, Mode, OFlags, RenameFlags},
-    io::Errno,
-};
 use std::{
     fs::File,
     io::{self, Write},
-    os::fd::{AsFd, BorrowedFd},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, Weak,
@@ -80,7 +77,7 @@ impl Content {
     pub(crate) fn sync_dirs(&self, core: &Core, dirs: Vec<RelPath>) -> io::Result<()> {
         let mut left = dirs.into_iter();
         while let Some(dir) = left.next() {
-            let flags = rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY;
+            let flags = crate::sys::fs::OFlags::RDONLY | crate::sys::fs::OFlags::DIRECTORY;
             let r = sys::open_beneath(core.root.as_fd(), &dir, flags)
                 .and_then(|fd| fs::fsync(&fd).map_err(io::Error::from));
             match r {
@@ -271,10 +268,12 @@ impl Content {
             hash: entry.meta.hash.ok_or(WireErr::Invalid)?,
             size: entry.meta.size,
         };
-        let staging = rustix::io::fcntl_dupfd_cloexec(&core.root, 0).map_err(super::wire_errno)?;
+        let staging =
+            crate::sys::fs::fcntl_dupfd_cloexec(&core.root, 0).map_err(super::wire_errno)?;
         let file = commit::Staged::create(core, staging, 0o600).map_err(|e| wire(&e))?;
-        let output =
-            File::from(rustix::io::fcntl_dupfd_cloexec(&file.fd, 0).map_err(super::wire_errno)?);
+        let output = File::from(
+            crate::sys::fs::fcntl_dupfd_cloexec(&file.fd, 0).map_err(super::wire_errno)?,
+        );
         let landed = (self.source)(version, output).map_err(|e| match e.kind() {
             io::ErrorKind::StorageFull => WireErr::TooLarge,
             _ => wire(&e),
@@ -324,7 +323,7 @@ impl Content {
             )
         };
         let result = match rename() {
-            Err(rustix::io::Errno::ACCESS) if original != writable => {
+            Err(crate::sys::fs::Errno::ACCESS) if original != writable => {
                 fs::fchmod(&dir, writable).map_err(super::wire_errno)?;
                 let result = rename();
                 if let Err(err) = fs::fchmod(&dir, original) {
@@ -561,7 +560,7 @@ fn write_durable(path: &Path, body: &[u8]) -> io::Result<()> {
     f.write_all(body)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)?;
-    File::open(dir)?.sync_all()
+    crate::sys::sync_dir(dir)
 }
 
 pub(crate) fn drop_move(index: &Path) -> io::Result<()> {
@@ -582,7 +581,7 @@ fn on_disk(root: BorrowedFd<'_>, p: &RelPath) -> io::Result<Option<StatKey>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    match sys::fs_unix::stat_key_at(fd.as_fd(), name) {
+    match sys::stat_key_at(fd.as_fd(), name) {
         Ok(st) => Ok(Some(st)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),

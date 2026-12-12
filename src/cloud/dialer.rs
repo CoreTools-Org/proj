@@ -14,12 +14,12 @@ use crate::crypto::trust::{
 };
 use crate::net::conn::{Dial, Dialer, NetError, Session, dial_stream};
 use crate::proto::hs::HsHello;
+use crate::sys::ipc::PairStream;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
     fs,
     io::{self, Read},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
     thread,
@@ -93,9 +93,9 @@ pub(crate) fn parse_frame(text: &str) -> Frame {
 
 fn bye_error(reason: &str) -> NetError {
     match reason {
-        "revoked" => NetError::Handshake(MSG_REVOKED),
+        "revoked" => NetError::Ended(MSG_REVOKED),
         "plan" => NetError::Handshake(MSG_PLAN_ENDED),
-        "deleted" => NetError::Handshake(MSG_DELETED),
+        "deleted" => NetError::Ended(MSG_DELETED),
         _ => NetError::Io(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "the server is shutting down",
@@ -105,18 +105,18 @@ fn bye_error(reason: &str) -> NetError {
 
 pub(crate) fn api_error(e: ApiError) -> NetError {
     match e {
-        ApiError::NotSignedIn => NetError::Handshake(MSG_NOT_SIGNED_IN),
+        ApiError::NotSignedIn => NetError::Ended(MSG_NOT_SIGNED_IN),
         ApiError::PlanRequired { .. } => NetError::Handshake(MSG_PLAN),
-        ApiError::NotFound(_) => NetError::Handshake(MSG_NO_PROJECT),
+        ApiError::NotFound(_) => NetError::Ended(MSG_NO_PROJECT),
         e => NetError::Io(io::Error::other(e.to_string())),
     }
 }
 
 pub(crate) fn ws_error(e: WsError) -> NetError {
     match e {
-        WsError::Status(401) => NetError::Handshake(MSG_NOT_SIGNED_IN),
+        WsError::Status(401) => NetError::Ended(MSG_NOT_SIGNED_IN),
         WsError::Status(402) => NetError::Handshake(MSG_PLAN),
-        WsError::Status(403 | 404) => NetError::Handshake(MSG_NO_PROJECT),
+        WsError::Status(403 | 404) => NetError::Ended(MSG_NO_PROJECT),
         WsError::Timeout => NetError::Io(io::ErrorKind::TimedOut.into()),
         e => NetError::Io(io::Error::other(e.to_string())),
     }
@@ -427,7 +427,7 @@ impl CloudDialer {
     }
 
     // the app end of a running path session, and the host key to pin
-    fn open(&self) -> Result<(UnixStream, PeerKey), NetError> {
+    fn open(&self) -> Result<(PairStream, PeerKey), NetError> {
         let info = self.fetch_info()?;
         let pin = PeerKey::from_b64(&info.host_key).ok_or(NetError::Handshake(MSG_HOST_KEY))?;
         if matches!(self.verdict(&pin)?, PinCheck::Mismatch(_)) {
@@ -449,7 +449,7 @@ impl CloudDialer {
             text_tx,
             text_rx,
         } = ports;
-        let (app, drv) = UnixStream::pair().map_err(NetError::Io)?;
+        let (app, drv) = crate::sys::ipc::pair().map_err(NetError::Io)?;
         let (handle, carriers) = driver::channel();
         let _session =
             driver::spawn_session(drv, carriers, PathRole::Guest).map_err(NetError::Io)?;
@@ -557,24 +557,18 @@ mod tests {
     #[test]
     fn server_failures_map_to_fatal_or_retryable_errors() {
         assert!(
-            matches!(ws_error(WsError::Status(401)), NetError::Handshake(m) if m.contains("proj login"))
+            matches!(ws_error(WsError::Status(401)), NetError::Ended(m) if m.contains("proj login"))
         );
         assert!(
             matches!(ws_error(WsError::Status(402)), NetError::Handshake(m) if m.contains("paid plan"))
         );
-        assert!(matches!(
-            ws_error(WsError::Status(404)),
-            NetError::Handshake(_)
-        ));
-        assert!(matches!(
-            ws_error(WsError::Status(403)),
-            NetError::Handshake(_)
-        ));
+        assert!(matches!(ws_error(WsError::Status(404)), NetError::Ended(_)));
+        assert!(matches!(ws_error(WsError::Status(403)), NetError::Ended(_)));
         assert!(matches!(ws_error(WsError::Status(502)), NetError::Io(_)));
         assert!(matches!(ws_error(WsError::Timeout), NetError::Io(_)));
         assert!(matches!(
             api_error(ApiError::NotSignedIn),
-            NetError::Handshake(_)
+            NetError::Ended(_)
         ));
         assert!(matches!(
             api_error(ApiError::PlanRequired {
@@ -586,8 +580,9 @@ mod tests {
             api_error(ApiError::Transport("down".into())),
             NetError::Io(_)
         ));
-        assert!(matches!(bye_error("revoked"), NetError::Handshake(_)));
-        assert!(matches!(bye_error("deleted"), NetError::Handshake(_)));
+        assert!(matches!(bye_error("revoked"), NetError::Ended(_)));
+        assert!(matches!(bye_error("deleted"), NetError::Ended(_)));
+        assert!(matches!(bye_error("plan"), NetError::Handshake(_)));
         assert!(matches!(bye_error("shutdown"), NetError::Io(_)));
     }
 
@@ -639,12 +634,11 @@ mod tests {
 
     impl TmpState {
         fn new() -> Self {
-            use std::os::unix::fs::DirBuilderExt;
             let mut r = [0u8; 8];
             getrandom::fill(&mut r).unwrap();
             let d =
                 std::env::temp_dir().join(format!("proj-pins-{}", crate::crypto::trust::hex(&r)));
-            fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+            crate::sys::private::create_new_dir(&d).unwrap();
             Self(d)
         }
     }
@@ -665,9 +659,9 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_first_key_is_pinned_privately_and_a_matching_key_passes() {
-        use std::os::unix::fs::MetadataExt;
         let t = TmpState::new();
         let pins = Pins::new(&t.0);
         let key = PeerKey([3; 32]);
@@ -677,11 +671,8 @@ mod tests {
         assert_eq!(pins.pinned("p1").unwrap(), Some(key));
         assert_eq!(pins.check("p1", &key).unwrap(), PinCheck::Match);
         let file = t.0.join(PINS_DIR).join("p1");
-        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
-        assert_eq!(
-            fs::metadata(t.0.join(PINS_DIR)).unwrap().mode() & 0o777,
-            0o700
-        );
+        assert_eq!(crate::sys::mode_of(&file) & 0o777, 0o600);
+        assert_eq!(crate::sys::mode_of(t.0.join(PINS_DIR)) & 0o777, 0o700);
         assert_eq!(pins.check("p2", &key).unwrap(), PinCheck::New);
     }
 
@@ -726,20 +717,20 @@ mod tests {
         assert_eq!(pins.check("p2", &old).unwrap(), PinCheck::Match);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_damaged_or_loose_pin_is_an_error_and_bad_ids_never_reach_the_disk() {
-        use std::os::unix::fs::PermissionsExt;
         let t = TmpState::new();
         let pins = Pins::new(&t.0);
         pins.pin("p1", &PeerKey([3; 32])).unwrap();
         let file = t.0.join(PINS_DIR).join("p1");
         fs::write(&file, b"garbage").unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        crate::sys::chmod(&file, 0o600).unwrap();
         assert_eq!(
             pins.pinned("p1").unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        crate::sys::chmod(&file, 0o644).unwrap();
         assert_eq!(
             pins.pinned("p1").unwrap_err().kind(),
             io::ErrorKind::PermissionDenied

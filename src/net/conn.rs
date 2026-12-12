@@ -8,16 +8,13 @@ use crate::proto::{
     frame::{Decoder, Encoder, Frame, FrameError, NOISE_MAX},
     hs::{HsHello, HsMode, Role},
 };
+use crate::sys::ipc::PairStream;
 use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, bounded};
 use socket2::{Domain, Protocol, SockRef, Socket, TcpKeepalive, Type};
 use std::{
     collections::{HashMap, VecDeque},
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::{
-        fd::{AsFd, BorrowedFd},
-        unix::net::UnixStream,
-    },
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -88,6 +85,8 @@ pub struct Closed;
 pub enum NetError {
     Io(io::Error),
     Handshake(&'static str),
+    // the proj cloud server, over its tls connection, ended the session for good: deleted, revoked or signed out
+    Ended(&'static str),
     // a plaintext reject frame: anyone on the path can forge one, so it is never authoritative
     Rejected(Reject),
     UnknownPeer,
@@ -182,21 +181,15 @@ impl LinkInner {
             self.sig.close(CloseReason::Protocol(e), false);
             return Err(Closed);
         }
-        let mut done = 0;
-        while done < t.out.len() {
-            match SockRef::from(&t.sock).send_with_flags(&t.out[done..], SEND_NOWAIT) {
-                Ok(0) => break,
-                Ok(n) => done += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    let _ = t.sock.shutdown(Shutdown::Both);
-                    drop(g);
-                    self.sig.close(CloseReason::Io(e.kind()), false);
-                    return Err(Closed);
-                }
+        let done = match send_now(&t.sock, &t.out) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = t.sock.shutdown(Shutdown::Both);
+                drop(g);
+                self.sig.close(CloseReason::Io(e.kind()), false);
+                return Err(Closed);
             }
-        }
+        };
         if done < t.out.len() {
             t.spill.extend_from_slice(&t.out[done..]);
             let _ = self.kick.try_send(());
@@ -358,10 +351,10 @@ fn closed_ok(r: io::Result<()>, d: Option<Duration>) -> io::Result<()> {
     }
 }
 
-// the byte stream under a session: a tcp connection, or one end of a socketpair that a carrier pumps
+// the byte stream under a session: a tcp connection, or one end of a stream pair that a carrier pumps
 enum Sock {
     Tcp(TcpStream),
-    Unix(UnixStream),
+    Pair(PairStream),
 }
 
 impl From<TcpStream> for Sock {
@@ -370,47 +363,51 @@ impl From<TcpStream> for Sock {
     }
 }
 
-impl From<UnixStream> for Sock {
-    fn from(s: UnixStream) -> Self {
-        Self::Unix(s)
-    }
-}
-
 impl Sock {
     fn try_clone(&self) -> io::Result<Sock> {
         match self {
             Self::Tcp(s) => s.try_clone().map(Sock::Tcp),
-            Self::Unix(s) => s.try_clone().map(Sock::Unix),
+            Self::Pair(s) => s.try_clone().map(Sock::Pair),
         }
     }
 
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.shutdown(how),
-            Self::Unix(s) => s.shutdown(how),
+            Self::Pair(s) => s.shutdown(how),
         }
     }
 
     fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_read_timeout(d),
-            Self::Unix(s) => closed_ok(s.set_read_timeout(d), d),
+            Self::Pair(s) => closed_ok(s.set_read_timeout(d), d),
         }
     }
 
     fn set_write_timeout(&self, d: Option<Duration>) -> io::Result<()> {
         match self {
             Self::Tcp(s) => s.set_write_timeout(d),
-            Self::Unix(s) => closed_ok(s.set_write_timeout(d), d),
+            Self::Pair(s) => closed_ok(s.set_write_timeout(d), d),
         }
     }
 }
 
-impl AsFd for Sock {
-    fn as_fd(&self) -> BorrowedFd<'_> {
+#[cfg(unix)]
+impl std::os::fd::AsFd for Sock {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         match self {
             Self::Tcp(s) => s.as_fd(),
-            Self::Unix(s) => s.as_fd(),
+            Self::Pair(s) => s.as_fd(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl std::os::windows::io::AsSocket for Sock {
+    fn as_socket(&self) -> std::os::windows::io::BorrowedSocket<'_> {
+        match self {
+            Self::Tcp(s) | Self::Pair(s) => s.as_socket(),
         }
     }
 }
@@ -419,7 +416,7 @@ impl Read for &Sock {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         match self {
             Sock::Tcp(s) => (&*s).read(b),
-            Sock::Unix(s) => (&*s).read(b),
+            Sock::Pair(s) => (&*s).read(b),
         }
     }
 }
@@ -428,14 +425,14 @@ impl Write for &Sock {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         match self {
             Sock::Tcp(s) => (&*s).write(b),
-            Sock::Unix(s) => (&*s).write(b),
+            Sock::Pair(s) => (&*s).write(b),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Sock::Tcp(s) => (&*s).flush(),
-            Sock::Unix(s) => (&*s).flush(),
+            Sock::Pair(s) => (&*s).flush(),
         }
     }
 }
@@ -460,10 +457,12 @@ fn tune(s: &Sock) -> io::Result<()> {
                     .with_interval(KEEPALIVE_INTERVAL),
             )
         }
-        Sock::Unix(u) => {
+        Sock::Pair(u) => {
             let r = SockRef::from(u);
             let _ = r.set_send_buffer_size(PATH_BATCH_BYTES);
             let _ = r.set_recv_buffer_size(SOCK_BUF);
+            #[cfg(windows)]
+            u.set_nodelay(true)?;
             Ok(())
         }
     }
@@ -676,8 +675,30 @@ impl Tx {
 
 #[cfg(target_os = "linux")]
 const SEND_NOWAIT: i32 = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 const SEND_NOWAIT: i32 = libc::MSG_DONTWAIT;
+
+// as much of buf as the socket takes without blocking; the writer thread sends the rest
+#[cfg(unix)]
+fn send_now(sock: &Sock, buf: &[u8]) -> io::Result<usize> {
+    let mut done = 0;
+    while done < buf.len() {
+        match SockRef::from(sock).send_with_flags(&buf[done..], SEND_NOWAIT) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
+}
+
+// winsock has no per-call nonblocking send, and the reader shares the socket, so the writer thread sends it all
+#[cfg(windows)]
+fn send_now(_: &Sock, _: &[u8]) -> io::Result<usize> {
+    Ok(0)
+}
 
 struct Writer {
     tx: Arc<Mutex<Tx>>,
@@ -719,7 +740,7 @@ impl Writer {
             t.begin();
             let mut res = Ok(());
             let batch = match t.sock {
-                Sock::Unix(_) => PATH_BATCH_BYTES,
+                Sock::Pair(_) => PATH_BATCH_BYTES,
                 Sock::Tcp(_) => BATCH_BYTES,
             };
             while res.is_ok() && t.plain.len() < batch {
@@ -1114,12 +1135,12 @@ pub fn dial(addr: SocketAddr, id: &Identity, how: Dial, me: &HsHello) -> Result<
 
 // dials over one end of a socketpair; the other end is pumped to the host by a carrier
 pub fn dial_stream(
-    s: UnixStream,
+    s: PairStream,
     id: &Identity,
     how: Dial,
     me: &HsHello,
 ) -> Result<Session, NetError> {
-    dial_sock(Sock::Unix(s), id, how, me)
+    dial_sock(Sock::Pair(s), id, how, me)
 }
 
 fn dial_sock(s: Sock, id: &Identity, how: Dial, me: &HsHello) -> Result<Session, NetError> {
@@ -1137,12 +1158,12 @@ fn dial_sock(s: Sock, id: &Identity, how: Dial, me: &HsHello) -> Result<Session,
 
 // the host side of a socketpair: the gate decides who may connect, and the mode used is returned with the session
 pub fn accept_stream(
-    s: UnixStream,
+    s: PairStream,
     id: &Identity,
     me: &HsHello,
     gate: &mut dyn Gate,
 ) -> Result<(Session, HsMode), NetError> {
-    let s = Sock::Unix(s);
+    let s = Sock::Pair(s);
     let mut io = Timed::new(&s, HS_TIMEOUT, None);
     let (est, hello) = noise::respond(&mut io, id, me, gate).map_err(hs_err)?;
     let mode = est.mode;
@@ -2108,7 +2129,7 @@ pub(crate) mod tests {
 
     fn serve_stream<G: Gate + Send + 'static>(
         host: Identity,
-        b: UnixStream,
+        b: PairStream,
         mut gate: G,
     ) -> Accepted {
         thread::spawn(move || accept_stream(b, &host, &hello(Role::Host), &mut gate))
@@ -2116,7 +2137,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_session_runs_over_a_socketpair_in_both_directions() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = crate::sys::ipc::pair().unwrap();
         let host = Identity::generate().unwrap();
         let guest = Identity::generate().unwrap();
         let pin = host.public;
@@ -2170,7 +2191,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_wrong_pin_over_a_socketpair_is_refused_as_a_plaintext_key_mismatch() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = crate::sys::ipc::pair().unwrap();
         let host = Identity::generate().unwrap();
         let guest = Identity::generate().unwrap();
         let wrong = Identity::generate().unwrap().public;
@@ -2182,7 +2203,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_gate_that_refuses_pairing_refuses_it_over_a_socketpair() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = crate::sys::ipc::pair().unwrap();
         let host = Identity::generate().unwrap();
         let guest = Identity::generate().unwrap();
         let t = serve_stream(host, b, NoPair);
@@ -2196,7 +2217,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_dialer_that_reaches_a_non_host_is_refused() {
-        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = crate::sys::ipc::pair().unwrap();
         let (x, y) = (Identity::generate().unwrap(), Identity::generate().unwrap());
         let pin = x.public;
         let t = thread::spawn(move || {

@@ -11,12 +11,12 @@ use crate::proto::{
     Op, PROTO, Push, RelPath, Reply, Version, WireErr,
 };
 use crate::sys;
+use crate::sys::fd::{AsFd, BorrowedFd};
+use crate::sys::fs::{Mode, OFlags};
 use crossbeam_channel::{TryRecvError, bounded, unbounded};
-use rustix::fs::{Mode, OFlags};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
-    os::fd::{AsFd, BorrowedFd},
     path::Path,
     sync::{
         Condvar, Mutex,
@@ -89,7 +89,7 @@ fn hook_skip(j: &Job) -> HookSkip {
 
 // walks the tree with the rules a host would use, so what is uploaded is what a host would sync
 pub fn plan(root: &Path) -> io::Result<Plan> {
-    let root = std::fs::canonicalize(root)?;
+    let root = crate::sys::paths::canonicalize(root)?;
     let mut rules = Rules::new(&[]);
     if root.join(".git").symlink_metadata().is_ok() {
         repo::register(&mut rules, &root, &RelPath::root());
@@ -607,7 +607,7 @@ fn upload_within(
 ) -> io::Result<Report> {
     let hook_samples = plan.hook_samples;
     let up = Uploader::start(sess)?;
-    let root_fd = rustix::fs::open(
+    let root_fd = crate::sys::fs::open(
         root,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
@@ -899,6 +899,7 @@ mod tests {
         assert_eq!(o, Outcome::Done, "transient Busy still succeeds");
     }
 
+    #[cfg(unix)]
     #[test]
     fn hook_samples_and_hook_directories_are_left_out_and_real_hooks_are_not() {
         let job = |p: &str, kind: Kind| Job {
@@ -946,8 +947,9 @@ mod tests {
         use crate::host::local::{LocalClient, LocalErr};
         use crate::net::conn::{CloseReason, Dial, In, accept_stream, dial_stream};
         use crate::proto::hs::{HsHello, HsMode, Role};
+        use crate::sys::ipc::pair;
         use std::fs;
-        use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+        #[cfg(unix)]
         use std::path::PathBuf;
         use std::process::Command;
 
@@ -983,7 +985,7 @@ mod tests {
         }
 
         fn guest(e: &Engine) -> Session {
-            let (a, b) = UnixStream::pair().unwrap();
+            let (a, b) = pair().unwrap();
             let (host, me) = (Identity::generate().unwrap(), Identity::generate().unwrap());
             let (host_key, key) = (host.public, me.public);
             let name = Name::new("pusher").unwrap();
@@ -1026,7 +1028,7 @@ mod tests {
             times: usize,
         ) -> (Session, std::sync::Arc<AtomicUsize>) {
             let back = guest(e);
-            let (a, b) = UnixStream::pair().unwrap();
+            let (a, b) = pair().unwrap();
             let (relay, me) = (Identity::generate().unwrap(), Identity::generate().unwrap());
             let (relay_key, key) = (relay.public, me.public);
             let hello = HsHello {
@@ -1141,7 +1143,13 @@ mod tests {
         fn walk(root: &Path, at: &Path, out: &mut Vec<String>) {
             for e in fs::read_dir(at).unwrap() {
                 let p = e.unwrap().path();
-                out.push(p.strip_prefix(root).unwrap().to_str().unwrap().to_owned());
+                let rel = p
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .replace('\\', "/");
+                out.push(rel);
                 if p.symlink_metadata().unwrap().is_dir() {
                     walk(root, &p, out);
                 }
@@ -1374,6 +1382,7 @@ mod tests {
             e.stop().unwrap();
         }
 
+        #[cfg(unix)]
         #[test]
         fn a_dangerous_config_and_a_real_hook_are_refused_alone_and_listed() {
             let s = tmp();
@@ -1382,7 +1391,7 @@ mod tests {
             git(&src, &["config", "core.fsmonitor", "touch /tmp/pwn"]);
             let hook = src.join(".git/hooks/pre-commit");
             fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
-            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::sys::chmod(&hook, 0o755).unwrap();
             let (t, e, r) = push(&src);
             let dst: PathBuf = t.0.join("root");
             assert_eq!(r.refused, [".git/config", ".git/hooks/pre-commit"]);

@@ -1,8 +1,8 @@
 use super::cache::{io_errno, lock, pread_full};
 use crate::proto::Hash32;
+use crate::sys::fd::BorrowedFd;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io;
-use std::os::fd::BorrowedFd;
 use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{self, Relaxed, SeqCst},
@@ -604,6 +604,13 @@ impl MemSampler for SysSampler {
             }
         };
         parse_vm_stat(&run("/usr/bin/vm_stat", &[])?, total)
+    }
+}
+
+#[cfg(windows)]
+impl MemSampler for SysSampler {
+    fn sample(&mut self) -> Option<MemSample> {
+        crate::sys::capacity::memory().map(|(avail, total)| MemSample { avail, total })
     }
 }
 

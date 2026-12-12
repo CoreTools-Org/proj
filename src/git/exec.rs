@@ -1,9 +1,8 @@
 use super::GitError;
+use crate::sys::proc::{Group, Sig, exit_signal};
 use crossbeam_channel::{Receiver, bounded};
-use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
     io::{ErrorKind, Read, Write},
-    os::unix::process::{CommandExt, ExitStatusExt},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, PoisonError,
@@ -79,12 +78,6 @@ fn drain(r: Option<impl Read + Send + 'static>) -> (Buf, Receiver<()>) {
     (buf, rx)
 }
 
-fn signal(pid: u32, sig: Signal) {
-    if let Some(p) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
-        let _ = kill_process_group(p, sig);
-    }
-}
-
 fn take(buf: &Buf, done: &Receiver<()>) -> Vec<u8> {
     // a daemon that inherited the pipe must not hold the result back
     let _ = done.recv_timeout(DRAIN_WAIT);
@@ -98,16 +91,23 @@ pub fn run(
     limit: Option<Duration>,
     cancel: &AtomicBool,
 ) -> Result<Output, GitError> {
-    cmd.process_group(0)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    Group::isolate(cmd);
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| GitError::Spawn(e.to_string()))?;
-    let pid = child.id();
+    let group = match Group::adopt(&child, true) {
+        Ok(g) => g,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GitError::Spawn(e.to_string()));
+        }
+    };
     if let (Some(data), Some(mut si)) = (stdin, child.stdin.take()) {
         thread::spawn(move || {
             let _ = si.write_all(&data);
@@ -133,18 +133,18 @@ pub fn run(
                 stop = Some(GitError::Timeout);
             }
             if stop.is_some() {
-                signal(pid, Signal::TERM);
+                let _ = group.signal(Sig::Term);
                 term_at = Instant::now();
             }
         } else if !killed && term_at.elapsed() >= TERM_GRACE {
-            signal(pid, Signal::KILL);
+            let _ = group.kill_group();
             killed = true;
         }
         thread::sleep(nap);
         nap = (nap * 2).min(NAP_MAX);
     };
     if stop.is_some() {
-        signal(pid, Signal::KILL);
+        let _ = group.kill_group();
     }
     let stdout = take(&out, &out_done);
     let stderr = take(&err, &err_done);
@@ -153,7 +153,7 @@ pub fn run(
     }
     let code = status
         .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+        .unwrap_or_else(|| 128 + exit_signal(&status).unwrap_or(0));
     Ok(Output {
         code,
         stdout,
@@ -189,6 +189,7 @@ mod tests {
         assert_eq!(o.stdout.len(), 1 << 20);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_signal_death_maps_to_128_plus_the_signal() {
         let no = AtomicBool::new(false);

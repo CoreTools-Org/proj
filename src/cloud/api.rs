@@ -292,12 +292,34 @@ impl fmt::Debug for NewCacheToken {
 pub struct Registered {
     pub machine_id: String,
     pub token: String,
+    // set when an enrollment key registered it: the server deletes it after its last connection ends
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+// answer of POST /v1/enrollments; the key is shown once
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+pub struct Enrollment {
+    pub token: String,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub expires_in: u64,
+}
+
+impl fmt::Debug for Enrollment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Enrollment")
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for Registered {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Registered")
             .field("machine_id", &self.machine_id)
+            .field("ephemeral", &self.ephemeral)
             .finish_non_exhaustive()
     }
 }
@@ -347,7 +369,7 @@ pub struct ProjectPatch {
     pub host_machine_id: Option<String>,
 }
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -531,9 +553,14 @@ impl Api {
         self.get("/v1/machines/challenge")
     }
 
-    // authenticated with the device flow session token; the server swaps it for a machine token
+    // authenticated with the device flow session token or an enrollment key; the server swaps it for a machine token
     pub fn register_machine(&self, spec: &MachineSpec) -> Result<Registered, ApiError> {
         self.post("/v1/machines", spec)
+    }
+
+    // a one-time key that lets another machine register without a browser; the machine it makes is ephemeral
+    pub fn create_enrollment(&self, label: &str) -> Result<Enrollment, ApiError> {
+        self.post("/v1/enrollments", &json!({ "label": label }))
     }
 
     pub fn me(&self) -> Result<Me, ApiError> {
@@ -594,6 +621,15 @@ impl Api {
 
     pub fn delete_project(&self, id: &str) -> Result<Value, ApiError> {
         self.delete(&format!("/v1/projects/{}", enc(id)))
+    }
+
+    // for ending a session on the way out: the global timeout would hold the process for 30 s
+    pub fn delete_project_within(&self, id: &str, limit: Duration) -> Result<Value, ApiError> {
+        let rb = self.auth(
+            self.agent
+                .delete(self.url(&format!("/v1/projects/{}", enc(id)))),
+        );
+        self.finish(rb.config().timeout_global(Some(limit)).build().call())
     }
 
     pub fn connect(&self, id: &str) -> Result<ConnectInfo, ApiError> {

@@ -3,10 +3,10 @@ use crate::{
     proto::{Kind, Name, RelPath},
 };
 use crossbeam_channel::Sender;
+use fd::{AsFd, BorrowedFd, OwnedFd};
 use rustc_hash::FxHashMap;
 use std::{
     io,
-    os::fd::{BorrowedFd, OwnedFd},
     path::Path,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -15,13 +15,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod capacity;
+pub mod errno;
+pub mod fd;
+pub mod fs;
 #[cfg(unix)]
 pub mod fs_unix;
+#[cfg(windows)]
+pub mod fs_windows;
+pub mod ipc;
 pub mod opener;
+pub mod paths;
+pub mod private;
+pub mod proc;
 #[cfg(unix)]
 pub mod signal;
+pub mod tty;
 #[cfg(unix)]
 pub use signal::signals;
+#[cfg(windows)]
+pub use windows::signal::signals;
 
 #[cfg(target_os = "macos")]
 pub mod macos {
@@ -37,12 +50,70 @@ pub mod linux {
     pub mod inotify;
 }
 
+#[cfg(windows)]
+pub mod windows {
+    pub mod dir;
+    pub mod errno;
+    pub mod fs;
+    pub mod fsp;
+    pub mod meta;
+    pub mod nt;
+    pub mod registry;
+    pub mod signal;
+    pub mod volume;
+    pub mod watch;
+}
+
+#[cfg(unix)]
+use fs_unix as fs_impl;
 #[cfg(unix)]
 pub use fs_unix::{
-    Swap, clone_at, exchange_checked, fdatasync, fsync, full_fsync, lower_thread_priority,
-    open_beneath_mode, peer_uid, probe_fold, rename_noreplace, same_bytes, same_version,
-    stat_key_at,
+    SWAP_MOVES, clone_at, exchange_checked, fdatasync, fsync, full_fsync, lower_thread_priority,
+    move_over_checked, open_beneath_mode, peer_uid, probe_fold, rename_noreplace, stat_key_at,
 };
+#[cfg(windows)]
+use fs_windows as fs_impl;
+#[cfg(windows)]
+pub use fs_windows::{
+    SWAP_MOVES, clone_at, exchange_checked, fdatasync, fsync, full_fsync, lower_thread_priority,
+    move_over_checked, open_beneath_mode, probe_fold, rename_noreplace, stat_key_at,
+};
+
+// the signal numbers proj handles; windows console events arrive as these too
+pub mod sig {
+    #[cfg(unix)]
+    pub const INT: i32 = libc::SIGINT;
+    #[cfg(unix)]
+    pub const TERM: i32 = libc::SIGTERM;
+    #[cfg(unix)]
+    pub const HUP: i32 = libc::SIGHUP;
+    #[cfg(windows)]
+    pub const INT: i32 = 2;
+    #[cfg(windows)]
+    pub const TERM: i32 = 15;
+    #[cfg(windows)]
+    pub const HUP: i32 = 1;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Swap {
+    Committed,
+    Raced,
+}
+
+// ctime is excluded: the exchange itself bumps ctime on both inodes
+pub fn same_version(a: &StatKey, b: &StatKey) -> bool {
+    a.dev == b.dev
+        && a.ino == b.ino
+        && a.size == b.size
+        && a.mtime_ns == b.mtime_ns
+        && a.mode == b.mode
+}
+
+// the bytes are those of `b`: a chmod alone changes the version but not the content
+pub fn same_bytes(a: &StatKey, b: &StatKey) -> bool {
+    a.dev == b.dev && a.ino == b.ino && a.size == b.size && a.mtime_ns == b.mtime_ns
+}
 
 #[derive(Clone, Debug)]
 pub struct DirEntryPlus {
@@ -74,6 +145,17 @@ struct Echo {
     tmp: String,
     left: u8,
     until: Instant,
+}
+
+#[cfg(windows)]
+fn is_aside(tmp: &str) -> bool {
+    tmp.strip_prefix(crate::proto::path::TMP_PREFIX)
+        .is_some_and(|rest| rest.starts_with(fs_windows::ASIDE))
+}
+
+#[cfg(unix)]
+fn is_aside(_: &str) -> bool {
+    false
 }
 
 // the committer's renames from its own temp names: a watcher drops exactly these, nothing else
@@ -118,7 +200,7 @@ impl Echoes {
         let Some(e) = m.get_mut(path) else {
             return false;
         };
-        if e.tmp != tmp || e.until <= Instant::now() {
+        if (e.tmp != tmp && !is_aside(tmp)) || e.until <= Instant::now() {
             return false;
         }
         e.left = e.left.saturating_sub(1);
@@ -206,7 +288,14 @@ pub fn start_watcher_echoes(
             root, tx, accept, echoes,
         )?))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        let _ = resume;
+        Ok(Box::new(windows::watch::DirWatcher::start(
+            root, tx, accept, echoes,
+        )?))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (root, resume, tx, accept, echoes);
         Err(io::Error::new(
@@ -215,6 +304,9 @@ pub fn start_watcher_echoes(
         ))
     }
 }
+
+#[cfg(windows)]
+pub use windows::volume::volume_of;
 
 // (filesystem type, on a local disk, case sensitive) of the volume holding path
 #[cfg(target_os = "macos")]
@@ -278,7 +370,11 @@ pub fn copy_xattrs(from: BorrowedFd<'_>, to: BorrowedFd<'_>) -> io::Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        windows::meta::copy_meta(from, to)
+    }
+    #[cfg(target_os = "linux")]
     {
         // linux caps a name list and a value at 64 KiB each
         const XATTR_MAX: usize = 1 << 16;
@@ -308,14 +404,14 @@ pub fn spelled_at(dir: BorrowedFd<'_>, name: &str) -> io::Result<bool> {
         return Ok(true);
     }
     // the slow path also settles hard links, whose stored name may be another link's
-    let d = rustix::fs::openat(
+    let d = fs::openat(
         dir,
         ".",
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
+        fs::OFlags::RDONLY | fs::OFlags::DIRECTORY | fs::OFlags::CLOEXEC,
+        fs::Mode::empty(),
     )?;
     let mut ents = Vec::new();
-    read_dir_plus(std::os::fd::AsFd::as_fd(&d), &mut ents)?;
+    read_dir_plus(d.as_fd(), &mut ents)?;
     Ok(ents.iter().any(|e| e.name.as_str() == name))
 }
 
@@ -328,13 +424,9 @@ pub fn read_dir_plus(dir: BorrowedFd<'_>, out: &mut Vec<DirEntryPlus>) -> io::Re
     {
         linux::dir::read_dir_plus(dir, out)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
-        let _ = (dir, out);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "read_dir_plus is not available on this platform",
-        ))
+        windows::dir::read_dir_plus(dir, out)
     }
 }
 
@@ -350,30 +442,73 @@ pub(crate) fn read_dir_plus_current(
     {
         linux::dir::read_dir_plus_current(dir, out)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
     {
-        read_dir_plus(dir, out)
+        windows::dir::read_dir_plus_current(dir, out)
     }
 }
 
-pub fn open_beneath(
-    root: BorrowedFd<'_>,
-    p: &RelPath,
-    flags: rustix::fs::OFlags,
-) -> io::Result<OwnedFd> {
-    fs_unix::open_beneath(root, p, flags)
+// every entry name in dir, the internal temp names included
+pub fn read_names(dir: BorrowedFd<'_>, out: &mut Vec<String>) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        for ent in rustix::fs::Dir::read_from(dir)?.flatten() {
+            if let Ok(n) = ent.file_name().to_str()
+                && n != "."
+                && n != ".."
+            {
+                out.push(n.to_owned());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        windows::dir::names(dir, out)
+    }
 }
 
+pub fn open_beneath(root: BorrowedFd<'_>, p: &RelPath, flags: fs::OFlags) -> io::Result<OwnedFd> {
+    fs_impl::open_beneath(root, p, flags)
+}
+
+#[cfg(unix)]
 pub fn exchange(dir: BorrowedFd<'_>, a: &str, b: &str) -> io::Result<()> {
     fs_unix::exchange(dir, a, b)
 }
 
 pub fn clone_or_copy(src: BorrowedFd<'_>, dst: BorrowedFd<'_>) -> io::Result<()> {
-    fs_unix::clone_or_copy(src, dst)
+    fs_impl::clone_or_copy(src, dst)
 }
 
 pub fn stat_key(fd: BorrowedFd<'_>) -> io::Result<StatKey> {
-    fs_unix::stat_key(fd)
+    fs_impl::stat_key(fd)
+}
+
+// the key of what `path` names now; `follow` resolves a final link as stat does, otherwise as lstat
+pub fn stat_key_path(path: &Path, follow: bool) -> io::Result<StatKey> {
+    if follow {
+        let fd = fs::open(path, fs::OFlags::RDONLY, fs::Mode::empty())?;
+        return stat_key(fd.as_fd());
+    }
+    match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(d), Some(n)) if !d.as_os_str().is_empty() => {
+            let d = fs::open(
+                d,
+                fs::OFlags::RDONLY | fs::OFlags::DIRECTORY,
+                fs::Mode::empty(),
+            )?;
+            stat_key_at(d.as_fd(), n)
+        }
+        _ => {
+            let fd = fs::open(
+                path,
+                fs::OFlags::RDONLY | fs::OFlags::NOFOLLOW,
+                fs::Mode::empty(),
+            )?;
+            stat_key(fd.as_fd())
+        }
+    }
 }
 
 pub(crate) const S_IFMT: u32 = 0o170_000;
@@ -390,6 +525,7 @@ pub fn kind_of_mode(mode: u32) -> Option<Kind> {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn ts_ns(sec: i64, nsec: i64) -> i64 {
     sec.saturating_mul(1_000_000_000).saturating_add(nsec)
 }
@@ -410,4 +546,182 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 // true when path lies strictly inside one of dirs
 pub(crate) fn strictly_under(path: &RelPath, dirs: &[RelPath]) -> bool {
     dirs.iter().any(|d| path != d && path.starts_with(d))
+}
+
+// a std open that never follows a final link; nonblock keeps a fifo from stalling the open on unix
+pub fn open_nofollow(
+    o: &mut std::fs::OpenOptions,
+    p: &Path,
+    nonblock: bool,
+) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let extra = if nonblock { libc::O_NONBLOCK } else { 0 };
+        o.custom_flags(libc::O_NOFOLLOW | extra).open(p)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _ = nonblock;
+        let f = o
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(p)?;
+        let (attrs, tag) = windows::fs::attr_tag(f.as_fd())?;
+        if windows::fs::is_link(attrs, tag) {
+            return Err(fs::Errno::LOOP.into());
+        }
+        Ok(f)
+    }
+}
+
+// owner-only on unix; on windows the private directory holding the file already restricts it
+pub fn private_mode(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::OpenOptionsExt::mode(o, 0o600)
+    }
+    #[cfg(windows)]
+    {
+        o
+    }
+}
+
+// makes a rename inside dir durable
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(windows)]
+    {
+        let d = fs::open(
+            dir,
+            fs::OFlags::RDONLY | fs::OFlags::DIRECTORY,
+            fs::Mode::empty(),
+        )?;
+        Ok(fs::fsync(d.as_fd())?)
+    }
+}
+
+// a symlink for tests; windows makes a directory link when the target is a directory now
+#[cfg(test)]
+pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        let link = link.as_ref();
+        let target = std::path::PathBuf::from(target.as_ref().to_string_lossy().replace('/', "\\"));
+        let resolved = link
+            .parent()
+            .map_or_else(|| target.clone(), |p| p.join(&target));
+        if resolved.is_dir() {
+            std::os::windows::fs::symlink_dir(&target, link)
+        } else {
+            std::os::windows::fs::symlink_file(&target, link)
+        }
+    }
+}
+
+// a chmod for tests: mode bits on unix, $LXMOD and the read-only attribute on windows
+#[cfg(test)]
+pub fn chmod(p: impl AsRef<Path>, mode: u32) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+    }
+    #[cfg(windows)]
+    {
+        let fd = fs::open(p.as_ref(), fs::OFlags::RDONLY, fs::Mode::empty())?;
+        Ok(fs::fchmod(fd.as_fd(), fs::Mode::from_bits_truncate(mode))?)
+    }
+}
+
+#[cfg(test)]
+pub fn mode_of(p: impl AsRef<Path>) -> u32 {
+    stat_key_path(p.as_ref(), true).map_or(0, |k| k.mode & 0o7777)
+}
+
+// ntfs keeps times in 100 ns ticks; a requested time lands rounded down to what the filesystem stores
+#[cfg(windows)]
+pub const MTIME_RES_NS: i64 = 100;
+#[cfg(unix)]
+pub const MTIME_RES_NS: i64 = 1;
+
+pub fn stored_mtime(ns: i64) -> i64 {
+    ns - ns.rem_euclid(MTIME_RES_NS)
+}
+
+// the same file through a new read-only handle, whatever it is named now
+#[cfg(windows)]
+pub fn reopen_read(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_GENERIC_READ;
+    Ok(windows::fs::reopen(
+        fd,
+        FILE_GENERIC_READ,
+        windows_sys::Wdk::Storage::FileSystem::FILE_OPEN_REPARSE_POINT,
+    )?)
+}
+
+// an exclusive lock on a directory, held for as long as the guard lives
+pub struct DirLock {
+    #[cfg(windows)]
+    _file: OwnedFd,
+}
+
+// windows locks byte ranges of files, never a directory, so the lock lives on a file inside it
+#[cfg(windows)]
+pub const DIR_LOCK_FILE: &str = ".proj-dir.lock";
+
+// would-block when another holder has it; on unix the lock is the directory's own flock
+pub fn lock_dir(dir: BorrowedFd<'_>) -> io::Result<DirLock> {
+    #[cfg(unix)]
+    {
+        fs::flock(dir, fs::FlockOperation::NonBlockingLockExclusive)?;
+        Ok(DirLock {})
+    }
+    #[cfg(windows)]
+    {
+        let f = fs::openat(
+            dir,
+            DIR_LOCK_FILE,
+            fs::OFlags::RDWR | fs::OFlags::CREATE | fs::OFlags::NOFOLLOW,
+            fs::Mode::from_bits_truncate(0o600),
+        )?;
+        fs::flock(f.as_fd(), fs::FlockOperation::NonBlockingLockExclusive)?;
+        Ok(DirLock { _file: f })
+    }
+}
+
+// a second name for the file `from` names, as linkat does without following a final link
+pub fn link_at(
+    from_dir: BorrowedFd<'_>,
+    from: &str,
+    to_dir: BorrowedFd<'_>,
+    to: &str,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        Ok(rustix::fs::linkat(
+            from_dir,
+            from,
+            to_dir,
+            to,
+            rustix::fs::AtFlags::empty(),
+        )?)
+    }
+    #[cfg(windows)]
+    {
+        let f = fs::openat(
+            from_dir,
+            from,
+            fs::OFlags::RDONLY | fs::OFlags::NOFOLLOW,
+            fs::Mode::empty(),
+        )?;
+        Ok(windows::fs::link_handle(f.as_fd(), to_dir, to)?)
+    }
 }

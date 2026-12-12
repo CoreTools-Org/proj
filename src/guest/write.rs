@@ -14,10 +14,10 @@ use crate::proto::{
     Notice, NoticeKind, Op, RelPath, Reply, Version, WireErr,
 };
 use crate::sys;
+use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crate::tui::{feed::Entry, now_ms};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use rustc_hash::FxHashMap;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -190,7 +190,8 @@ fn trusted(m: Option<&Mark>, cur: &StatKey) -> bool {
 
 // an mtime set on the staging copy stands for the commit only while nothing was written after it
 fn stamped(st: &Staged, stat: &StatKey) -> Option<i64> {
-    st.want_mtime.filter(|m| *m == stat.mtime_ns)
+    st.want_mtime
+        .filter(|m| sys::stored_mtime(*m) == stat.mtime_ns)
 }
 
 fn commit_deadline(size: u64) -> Instant {
@@ -203,7 +204,7 @@ fn fetch_deadline(size: u64) -> Instant {
 
 fn overwrite(fd: BorrowedFd<'_>, data: &[u8]) -> Result<(), i32> {
     pwrite_all(fd, data, 0).map_err(|e| io_errno(&e))?;
-    rustix::fs::ftruncate(fd, data.len() as u64).map_err(|e| e.raw_os_error())
+    crate::sys::fs::ftruncate(fd, data.len() as u64).map_err(|e| e.raw_os_error())
 }
 
 #[derive(Default)]
@@ -489,7 +490,7 @@ impl Writer {
                     self.parked_done();
                 }
                 if o.trunc {
-                    rustix::fs::ftruncate(&*st.fd, 0).map_err(|e| e.raw_os_error())?;
+                    crate::sys::fs::ftruncate(&*st.fd, 0).map_err(|e| e.raw_os_error())?;
                     st.synced = None;
                 }
                 if st.deferred {
@@ -1090,7 +1091,8 @@ impl Writer {
                         meta.perm = p;
                     }
                     if let Some(m) = st.want_mtime
-                        && sys::stat_key(st.fd.as_fd()).is_ok_and(|k| k.mtime_ns == m)
+                        && sys::stat_key(st.fd.as_fd())
+                            .is_ok_and(|k| k.mtime_ns == sys::stored_mtime(m))
                     {
                         meta.mtime_ns = m;
                     }
@@ -1242,7 +1244,7 @@ impl Writer {
             None => false,
         };
         if !restored {
-            let _ = rustix::fs::ftruncate(&*st.fd, 0);
+            let _ = crate::sys::fs::ftruncate(&*st.fd, 0);
         }
         self.say(NoticeKind::Refused, &st.path);
         Refusal {
@@ -1529,7 +1531,7 @@ impl Writer {
                     st.refused = true;
                     st.base_ref = None;
                     st.synced = None;
-                    let _ = rustix::fs::ftruncate(&*st.fd, 0);
+                    let _ = crate::sys::fs::ftruncate(&*st.fd, 0);
                 }
                 Err(e)
             }
@@ -2526,15 +2528,15 @@ mod tests {
     }
 
     fn set_mtime(fd: &OwnedFd, ns: i64) {
-        let t = rustix::fs::Timespec {
+        let t = crate::sys::fs::Timespec {
             tv_sec: ns.div_euclid(1_000_000_000),
             tv_nsec: ns.rem_euclid(1_000_000_000) as _,
         };
-        let ts = rustix::fs::Timestamps {
+        let ts = crate::sys::fs::Timestamps {
             last_access: t,
             last_modification: t,
         };
-        rustix::fs::futimens(fd, &ts).unwrap();
+        crate::sys::fs::futimens(fd, &ts).unwrap();
     }
 
     fn attrs(v: Version, perm: u16, mtime_ns: i64) -> Option<Result<Flushed, Refusal>> {

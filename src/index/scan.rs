@@ -4,16 +4,16 @@ use crate::ignore::{
     rules::{Class, Rules},
 };
 use crate::proto::{Change, FILE_MAX, Hash32, IndexId, Kind, LinkTarget, Meta, Name, RelPath};
+use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
+use crate::sys::fs::{Mode, OFlags};
 use crate::sys::{self, DirEntryPlus};
 use rustc_hash::FxHashSet;
-use rustix::fs::{Mode, OFlags};
 use std::{
     cell::Cell,
     collections::VecDeque,
     fs::File,
     io::{self, Read},
     num::NonZeroUsize,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::Path,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock,
@@ -136,7 +136,7 @@ fn walk(
     tree: &mut Tree,
     mut out: Option<&mut Vec<Change>>,
 ) -> io::Result<()> {
-    let root_fd = rustix::fs::open(root, DIR_FLAGS, Mode::empty())?;
+    let root_fd = crate::sys::fs::open(root, DIR_FLAGS, Mode::empty())?;
     let rfd = root_fd.as_fd();
     let dev = sys::stat_key(rfd)?.dev;
     let (start, node) = if dir.is_root() {
@@ -367,7 +367,12 @@ impl Walk<'_> {
         match sys::open_beneath(parent.as_fd(), &rel, DIR_FLAGS) {
             Ok(fd) => Some(fd),
             // too many open directories along deep paths: reopen from the root instead
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+            Err(e)
+                if matches!(
+                    crate::sys::fs::Errno::from_io_error(&e),
+                    Some(crate::sys::fs::Errno::MFILE | crate::sys::fs::Errno::NFILE)
+                ) =>
+            {
                 sys::open_beneath(self.rfd, path, DIR_FLAGS).ok()
             }
             Err(_) => None,
@@ -477,8 +482,10 @@ fn is_gone(e: &io::Error) -> bool {
     matches!(
         e.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-    ) || e.raw_os_error() == Some(libc::ELOOP)
-        || e.raw_os_error() == Some(libc::ENOTDIR)
+    ) || matches!(
+        crate::sys::fs::Errno::from_io_error(e),
+        Some(crate::sys::fs::Errno::LOOP | crate::sys::fs::Errno::NOTDIR)
+    )
 }
 
 fn emit(out: &mut Option<&mut Vec<Change>>, changes: impl IntoIterator<Item = Change>) {
@@ -526,12 +533,12 @@ fn read_one(fd: BorrowedFd<'_>, dev: u64, class: Class) -> Raw {
 }
 
 fn read_link(dir: BorrowedFd<'_>, name: &Name) -> Option<LinkTarget> {
-    let target = rustix::fs::readlinkat(dir, name.as_str(), Vec::new()).ok()?;
+    let target = crate::sys::fs::readlinkat(dir, name.as_str(), Vec::new()).ok()?;
     LinkTarget::new(target.to_str().ok()?).ok()
 }
 
 fn read_rule(dir: BorrowedFd<'_>) -> Option<Vec<u8>> {
-    let fd = rustix::fs::openat(
+    let fd = crate::sys::fs::openat(
         dir,
         ".gitignore",
         FILE_FLAGS | OFlags::NOFOLLOW,
@@ -741,7 +748,8 @@ pub fn hash_fd(fd: OwnedFd, size: u64) -> io::Result<Hash32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::HashMap, fs, os::unix::fs::symlink};
+    use crate::sys::symlink;
+    use std::{collections::HashMap, fs};
 
     fn rp(s: &str) -> RelPath {
         RelPath::new(s).unwrap()
@@ -1017,7 +1025,7 @@ mod tests {
 
     // one directory at a time, each reopened from the root: the shape of the walk before it was parallel
     fn reference_walk(root: &Path, rules: &mut Rules, tree: &mut Tree) {
-        let root_fd = rustix::fs::open(root, DIR_FLAGS, Mode::empty()).unwrap();
+        let root_fd = crate::sys::fs::open(root, DIR_FLAGS, Mode::empty()).unwrap();
         let rfd = root_fd.as_fd();
         let dev = sys::stat_key(rfd).unwrap().dev;
         let mut level = vec![(RelPath::root(), ROOT, Class::Synced)];

@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+* Windows support, native and without WSL. `proj host` runs on Windows 10 and 11: the engine opens every path beneath
+  the project root through NT handle-relative opens that refuse reparse points, replaces files with POSIX-semantics
+  renames guarded against a concurrent writer, keeps POSIX modes in the WSL-compatible `$LXMOD` attribute and watches
+  the tree with `ReadDirectoryChangesExW`, pairing a delete and create of the same file id into a rename.
+* `proj join` mounts on Windows through WinFsp's native file system API (not its FUSE layer), loaded from the
+  installed WinFsp at run time. The mount point is a directory that does not exist yet or a free drive letter such as
+  `P:`; host changes reach Explorer and editors as change notifications, and symlinks are real NTFS symlinks.
+* Private files, sockets and processes use Windows primitives: owner-only protected DACLs, AF_UNIX control sockets
+  that check the peer's user SID, job objects for build tasks (Ctrl-Break, then termination) and a console control
+  handler for Ctrl-C.
+* Releases ship `proj-x86_64-pc-windows-msvc.zip` and `proj-aarch64-pc-windows-msvc.zip` with a static C runtime.
+  `irm https://proj.sh/install.ps1 | iex` installs `proj.exe` to `~\.local\bin` with the same SHA-256 and archive
+  checks as `install.sh` and adds it to the user `PATH`, and `proj update` replaces a running `proj.exe` by moving it
+  aside first. Copies managed by Scoop, winget or Chocolatey are left to their package manager.
+* `proj doctor` on Windows checks WinFsp, symlink creation (Developer Mode) and long path support.
+* Relay projects are sessions. proj Cloud deletes a relay project, with its members and invites, when its host quits
+  (`proj host --cloud` deletes it on the way out) or has been disconnected for two minutes, so a project hosted from a
+  laptop no longer lingers in `proj projects` and the dashboard. `proj host --cloud NAME` creates it again next time.
+* `proj sandbox` provisions instabox sandboxes from this machine with your own instabox API key, which stays local
+  (`proj sandbox key set`, or `INSTABOX_API_KEY`). `proj sandbox up PROJECT` creates a box, installs proj, signs it in
+  with a single-use enrollment key from proj Cloud and runs `proj join` as a systemd service with the project at
+  `~/<project>` (`--mount`, `--cd`, `--name`, `--vcpus`/`--mem-mib`). `ls`, `down` (delete, pause or keep the box) and
+  `rm` manage them.
+* `proj login --enroll-stdin` (or `PROJ_ENROLL_TOKEN`) signs a machine in with an enrollment key instead of the device
+  flow. Such a machine is ephemeral: proj Cloud deletes it two minutes after its last connection ends.
+* A guest `utimes` with nanoseconds now rides in the first commit on file systems that store coarser timestamps,
+  instead of being dropped when the stored time differs from the requested one.
+
 ## 0.3.0
 
 * Proj.app, a native macOS app, ships with each release as `Proj-macos.zip` (universal, Developer ID signed, notarized;

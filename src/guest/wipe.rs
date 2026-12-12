@@ -1,23 +1,18 @@
 // nothing is followed, locked directories are opened on the way down, other devices are left alone
+#[cfg(unix)]
 use super::fsops;
 use crate::config::{Dirs, write_private};
 use crate::crypto::trust::{PeerKey, now_unix};
-use rustix::{
-    fs::{
-        AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat, fchmod, flock, fstat, openat,
-        statat, unlinkat,
-    },
-    io::Errno,
-};
 use std::{
-    ffi::{CStr, CString, OsStr},
+    ffi::OsStr,
     io,
-    os::{
-        fd::{AsFd, OwnedFd},
-        unix::ffi::OsStrExt,
-    },
     path::{Component, Path, PathBuf},
 };
+
+#[cfg(unix)]
+pub use unix_walk::{device_of, is_mounted_over, wipe_host_dir};
+#[cfg(windows)]
+pub use win_walk::{device_of, is_mounted_over, wipe_host_dir};
 
 pub const MARKER: &str = "session.live";
 
@@ -112,42 +107,6 @@ pub fn marker_present(state: &Path) -> bool {
     std::fs::symlink_metadata(state.join(MARKER)).is_ok()
 }
 
-// stat field widths differ by platform
-#[allow(clippy::unnecessary_cast)]
-fn dev_of(st: &Stat) -> u64 {
-    st.st_dev as u64
-}
-
-// the directory's own permission bits with the owner's rwx added
-#[allow(clippy::unnecessary_cast)]
-fn perm_of(st: &Stat) -> u32 {
-    (st.st_mode as u32 & 0o7777) | 0o700
-}
-
-fn same_node(a: &Stat, b: &Stat) -> bool {
-    a.st_dev == b.st_dev && a.st_ino == b.st_ino
-}
-
-pub fn device_of(at: &Path) -> Option<u64> {
-    rustix::fs::stat(at).ok().map(|s| dev_of(&s))
-}
-
-// an uninspectable path counts as mounted, since a dead mount answers with an error
-pub fn is_mounted_over(at: &Path, before: Option<u64>) -> bool {
-    let own = match rustix::fs::stat(at) {
-        Ok(s) => s,
-        Err(Errno::NOENT | Errno::NOTDIR) => return false,
-        Err(_) => return true,
-    };
-    match before {
-        Some(dev) => dev_of(&own) != dev,
-        None => match rustix::fs::stat(at.join("..")) {
-            Ok(up) => dev_of(&up) != dev_of(&own),
-            Err(_) => true,
-        },
-    }
-}
-
 fn refuse(target: &Path, why: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -182,192 +141,447 @@ fn check_target(root: &Path, fpr: &str, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn names_in(dir: &OwnedFd) -> io::Result<Vec<CString>> {
-    let mut out = Vec::new();
-    for e in Dir::read_from(dir)? {
-        let e = e?;
-        let n = e.file_name();
-        if n != c"." && n != c".." {
-            out.push(n.to_owned());
-        }
-    }
-    Ok(out)
-}
+#[cfg(unix)]
+mod unix_walk {
+    use super::{Failure, Summary, check_target, fsops, refuse};
+    use rustix::{
+        fs::{
+            AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat, fchmod, flock, fstat,
+            openat, statat, unlinkat,
+        },
+        io::Errno,
+    };
+    use std::{
+        ffi::{CStr, CString, OsStr},
+        io,
+        os::{
+            fd::{AsFd, OwnedFd},
+            unix::ffi::OsStrExt,
+        },
+        path::{Path, PathBuf},
+    };
 
-fn file_bytes(st: &Stat) -> u64 {
-    if FileType::from_raw_mode(st.st_mode).is_file() {
-        u64::try_from(st.st_size).unwrap_or(0)
-    } else {
-        0
-    }
-}
-
-struct Walker {
-    // the device of the root; a directory on any other one is not entered
-    dev: u64,
-    rel: PathBuf,
-    sum: Summary,
-}
-
-impl Walker {
-    fn fail(&mut self, error: impl Into<io::Error>) -> bool {
-        self.sum.failures.push(Failure {
-            path: self.rel.clone(),
-            error: error.into(),
-        });
-        false
+    // stat field widths differ by platform
+    #[allow(clippy::unnecessary_cast)]
+    pub(super) fn dev_of(st: &Stat) -> u64 {
+        st.st_dev as u64
     }
 
-    fn unlink(&mut self, parent: &OwnedFd, name: &CStr, flags: AtFlags, bytes: u64) -> bool {
-        match unlinkat(parent, name, flags) {
-            Ok(()) => {
-                self.sum.removed += 1;
-                self.sum.bytes += bytes;
-                true
-            }
-            Err(Errno::NOENT) => true,
-            Err(e) => self.fail(e),
-        }
+    // the directory's own permission bits with the owner's rwx added
+    #[allow(clippy::unnecessary_cast)]
+    fn perm_of(st: &Stat) -> u32 {
+        (st.st_mode as u32 & 0o7777) | 0o700
     }
 
-    // opens a directory without following links, first making it listable and writable for its owner
-    fn open_dir(&mut self, parent: &OwnedFd, name: &CStr, st: &Stat) -> Option<OwnedFd> {
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let opened = match openat(parent, name, flags, Mode::empty()) {
-            Err(Errno::ACCESS) => name
-                .to_str()
-                .map_err(|_| Errno::INVAL)
-                .and_then(|n| {
-                    fsops::chmod_at(parent.as_fd(), n, perm_of(st))
-                        .map_err(Errno::from_raw_os_error)
-                })
-                .and_then(|()| openat(parent, name, flags, Mode::empty())),
-            r => r,
+    fn same_node(a: &Stat, b: &Stat) -> bool {
+        a.st_dev == b.st_dev && a.st_ino == b.st_ino
+    }
+
+    pub fn device_of(at: &Path) -> Option<u64> {
+        rustix::fs::stat(at).ok().map(|s| dev_of(&s))
+    }
+
+    // an uninspectable path counts as mounted, since a dead mount answers with an error
+    pub fn is_mounted_over(at: &Path, before: Option<u64>) -> bool {
+        let own = match rustix::fs::stat(at) {
+            Ok(s) => s,
+            Err(Errno::NOENT | Errno::NOTDIR) => return false,
+            Err(_) => return true,
         };
-        let fd = match opened {
+        match before {
+            Some(dev) => dev_of(&own) != dev,
+            None => match rustix::fs::stat(at.join("..")) {
+                Ok(up) => dev_of(&up) != dev_of(&own),
+                Err(_) => true,
+            },
+        }
+    }
+
+    fn names_in(dir: &OwnedFd) -> io::Result<Vec<CString>> {
+        let mut out = Vec::new();
+        for e in Dir::read_from(dir)? {
+            let e = e?;
+            let n = e.file_name();
+            if n != c"." && n != c".." {
+                out.push(n.to_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    fn file_bytes(st: &Stat) -> u64 {
+        if FileType::from_raw_mode(st.st_mode).is_file() {
+            u64::try_from(st.st_size).unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    pub(super) struct Walker {
+        // the device of the root; a directory on any other one is not entered
+        pub(super) dev: u64,
+        pub(super) rel: PathBuf,
+        pub(super) sum: Summary,
+    }
+
+    impl Walker {
+        fn fail(&mut self, error: impl Into<io::Error>) -> bool {
+            self.sum.failures.push(Failure {
+                path: self.rel.clone(),
+                error: error.into(),
+            });
+            false
+        }
+
+        fn unlink(&mut self, parent: &OwnedFd, name: &CStr, flags: AtFlags, bytes: u64) -> bool {
+            match unlinkat(parent, name, flags) {
+                Ok(()) => {
+                    self.sum.removed += 1;
+                    self.sum.bytes += bytes;
+                    true
+                }
+                Err(Errno::NOENT) => true,
+                Err(e) => self.fail(e),
+            }
+        }
+
+        // opens a directory without following links, first making it listable and writable for its owner
+        fn open_dir(&mut self, parent: &OwnedFd, name: &CStr, st: &Stat) -> Option<OwnedFd> {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let opened = match openat(parent, name, flags, Mode::empty()) {
+                Err(Errno::ACCESS) => name
+                    .to_str()
+                    .map_err(|_| Errno::INVAL)
+                    .and_then(|n| {
+                        fsops::chmod_at(parent.as_fd(), n, perm_of(st))
+                            .map_err(Errno::from_raw_os_error)
+                    })
+                    .and_then(|()| openat(parent, name, flags, Mode::empty())),
+                r => r,
+            };
+            let fd = match opened {
+                Ok(fd) => fd,
+                Err(e) => {
+                    self.fail(e);
+                    return None;
+                }
+            };
+            let cur = match fstat(&fd) {
+                Ok(c) => c,
+                Err(e) => {
+                    self.fail(e);
+                    return None;
+                }
+            };
+            if !same_node(&cur, st) {
+                self.fail(io::Error::other("replaced while it was being wiped"));
+                return None;
+            }
+            let mode = Mode::from_raw_mode(cur.st_mode);
+            if mode & Mode::RWXU != Mode::RWXU
+                && let Err(e) = fchmod(&fd, mode | Mode::RWXU)
+            {
+                self.fail(e);
+                return None;
+            }
+            Some(fd)
+        }
+
+        // true when the directory is empty afterwards; everything that could not go is recorded and skipped
+        pub(super) fn clear(&mut self, dir: &OwnedFd) -> bool {
+            let names = match names_in(dir) {
+                Ok(n) => n,
+                Err(e) => return self.fail(e),
+            };
+            let mut empty = true;
+            for n in &names {
+                empty &= self.entry(dir, n);
+            }
+            empty
+        }
+
+        pub(super) fn entry(&mut self, parent: &OwnedFd, name: &CStr) -> bool {
+            self.rel.push(OsStr::from_bytes(name.to_bytes()));
+            let gone = self.entry_inner(parent, name);
+            self.rel.pop();
+            gone
+        }
+
+        fn entry_inner(&mut self, parent: &OwnedFd, name: &CStr) -> bool {
+            let st = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(Errno::NOENT) => return true,
+                Err(e) => return self.fail(e),
+            };
+            if !FileType::from_raw_mode(st.st_mode).is_dir() {
+                return self.unlink(parent, name, AtFlags::empty(), file_bytes(&st));
+            }
+            if dev_of(&st) != self.dev {
+                self.sum.other_devices.push(self.rel.clone());
+                return false;
+            }
+            let Some(fd) = self.open_dir(parent, name, &st) else {
+                return false;
+            };
+            let empty = self.clear(&fd);
+            drop(fd);
+            empty && self.unlink(parent, name, AtFlags::REMOVEDIR, 0)
+        }
+    }
+
+    // `target` must be `<root>/<fpr>`; the exclusive lock refuses a cache another proj process holds
+    pub fn wipe_host_dir(root: &Path, fpr: &str, target: &Path) -> io::Result<Summary> {
+        check_target(root, fpr, target)?;
+        let root_fd = match crate::sys::fs::open(
+            root,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
             Ok(fd) => fd,
-            Err(e) => {
-                self.fail(e);
-                return None;
-            }
+            Err(Errno::NOENT) => return Ok(Summary::default()),
+            Err(e) => return Err(e.into()),
         };
-        let cur = match fstat(&fd) {
-            Ok(c) => c,
-            Err(e) => {
-                self.fail(e);
-                return None;
-            }
-        };
-        if !same_node(&cur, st) {
-            self.fail(io::Error::other("replaced while it was being wiped"));
-            return None;
-        }
-        let mode = Mode::from_raw_mode(cur.st_mode);
-        if mode & Mode::RWXU != Mode::RWXU
-            && let Err(e) = fchmod(&fd, mode | Mode::RWXU)
-        {
-            self.fail(e);
-            return None;
-        }
-        Some(fd)
-    }
-
-    // true when the directory is empty afterwards; everything that could not go is recorded and skipped
-    fn clear(&mut self, dir: &OwnedFd) -> bool {
-        let names = match names_in(dir) {
-            Ok(n) => n,
-            Err(e) => return self.fail(e),
-        };
-        let mut empty = true;
-        for n in &names {
-            empty &= self.entry(dir, n);
-        }
-        empty
-    }
-
-    fn entry(&mut self, parent: &OwnedFd, name: &CStr) -> bool {
-        self.rel.push(OsStr::from_bytes(name.to_bytes()));
-        let gone = self.entry_inner(parent, name);
-        self.rel.pop();
-        gone
-    }
-
-    fn entry_inner(&mut self, parent: &OwnedFd, name: &CStr) -> bool {
-        let st = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        let name =
+            CString::new(fpr).map_err(|_| refuse(target, "the host fingerprint is not hex"))?;
+        let st = match statat(&root_fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => st,
-            Err(Errno::NOENT) => return true,
-            Err(e) => return self.fail(e),
+            Err(Errno::NOENT) => return Ok(Summary::default()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut w = Walker {
+            dev: dev_of(&fstat(&root_fd)?),
+            rel: target.to_path_buf(),
+            sum: Summary::default(),
         };
         if !FileType::from_raw_mode(st.st_mode).is_dir() {
-            return self.unlink(parent, name, AtFlags::empty(), file_bytes(&st));
+            w.entry_inner(&root_fd, name.as_c_str());
+            return Ok(w.sum);
         }
-        if dev_of(&st) != self.dev {
-            self.sum.other_devices.push(self.rel.clone());
-            return false;
+        if dev_of(&st) != w.dev {
+            w.sum.other_devices.push(target.to_path_buf());
+            return Ok(w.sum);
         }
-        let Some(fd) = self.open_dir(parent, name, &st) else {
-            return false;
+        let Some(fd) = w.open_dir(&root_fd, name.as_c_str(), &st) else {
+            return Ok(w.sum);
         };
-        let empty = self.clear(&fd);
-        drop(fd);
-        empty && self.unlink(parent, name, AtFlags::REMOVEDIR, 0)
+        if let Err(e) = flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+            return Err(if e == Errno::WOULDBLOCK {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("{} is in use by another proj process", target.display()),
+                )
+            } else {
+                e.into()
+            });
+        }
+        if w.clear(&fd) {
+            w.unlink(&root_fd, name.as_c_str(), AtFlags::REMOVEDIR, 0);
+        }
+        Ok(w.sum)
     }
 }
 
-// `target` must be `<root>/<fpr>`; the exclusive lock refuses a cache another proj process holds
-pub fn wipe_host_dir(root: &Path, fpr: &str, target: &Path) -> io::Result<Summary> {
-    check_target(root, fpr, target)?;
-    let root_fd = match rustix::fs::open(
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(Errno::NOENT) => return Ok(Summary::default()),
-        Err(e) => return Err(e.into()),
+// the same walk on windows: nothing followed, other volumes left alone, the read-only attribute cleared before a delete
+#[cfg(windows)]
+mod win_walk {
+    use super::{Failure, Summary, check_target};
+    use crate::sys::{
+        self, DirLock,
+        fd::{AsFd, BorrowedFd, OwnedFd},
+        fs::{AtFlags, Errno, Mode, OFlags, openat, unlinkat},
+        kind_of_mode,
     };
-    let name = CString::new(fpr).map_err(|_| refuse(target, "the host fingerprint is not hex"))?;
-    let st = match statat(&root_fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => st,
-        Err(Errno::NOENT) => return Ok(Summary::default()),
-        Err(e) => return Err(e.into()),
-    };
-    let mut w = Walker {
-        dev: dev_of(&fstat(&root_fd)?),
-        rel: target.to_path_buf(),
-        sum: Summary::default(),
-    };
-    if !FileType::from_raw_mode(st.st_mode).is_dir() {
-        w.entry_inner(&root_fd, name.as_c_str());
-        return Ok(w.sum);
-    }
-    if dev_of(&st) != w.dev {
-        w.sum.other_devices.push(target.to_path_buf());
-        return Ok(w.sum);
-    }
-    let Some(fd) = w.open_dir(&root_fd, name.as_c_str(), &st) else {
-        return Ok(w.sum);
-    };
-    if let Err(e) = flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-        return Err(if e == Errno::WOULDBLOCK {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("{} is in use by another proj process", target.display()),
-            )
-        } else {
-            e.into()
-        });
-    }
-    if w.clear(&fd) {
-        w.unlink(&root_fd, name.as_c_str(), AtFlags::REMOVEDIR, 0);
-    }
-    Ok(w.sum)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
+    use crate::{index::tree::StatKey, proto::Kind};
     use std::{
+        io,
+        path::{Path, PathBuf},
+    };
+
+    pub fn device_of(at: &Path) -> Option<u64> {
+        sys::stat_key_path(at, true).ok().map(|k| k.dev)
+    }
+
+    // an uninspectable path counts as mounted, since a dead mount answers with an error
+    pub fn is_mounted_over(at: &Path, before: Option<u64>) -> bool {
+        let own = match sys::stat_key_path(at, true) {
+            Ok(k) => k,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        match before {
+            Some(dev) => own.dev != dev,
+            None => match at.parent().map(|p| sys::stat_key_path(p, true)) {
+                Some(Ok(up)) => up.dev != own.dev,
+                _ => true,
+            },
+        }
+    }
+
+    struct Walker {
+        dev: u64,
+        rel: PathBuf,
+        sum: Summary,
+    }
+
+    impl Walker {
+        fn fail(&mut self, error: impl Into<io::Error>) -> bool {
+            self.sum.failures.push(Failure {
+                path: self.rel.clone(),
+                error: error.into(),
+            });
+            false
+        }
+
+        fn unlink(
+            &mut self,
+            parent: BorrowedFd<'_>,
+            name: &str,
+            flags: AtFlags,
+            bytes: u64,
+        ) -> bool {
+            match unlinkat(parent, name, flags) {
+                Ok(()) => {
+                    self.sum.removed += 1;
+                    self.sum.bytes += bytes;
+                    true
+                }
+                Err(Errno::NOENT) => true,
+                Err(e) => self.fail(e),
+            }
+        }
+
+        fn open_dir(
+            &mut self,
+            parent: BorrowedFd<'_>,
+            name: &str,
+            st: &StatKey,
+        ) -> Option<OwnedFd> {
+            let fd = match openat(
+                parent,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    self.fail(e);
+                    return None;
+                }
+            };
+            match sys::stat_key(fd.as_fd()) {
+                Ok(cur) if cur.dev == st.dev && cur.ino == st.ino => Some(fd),
+                Ok(_) => {
+                    self.fail(io::Error::other("replaced while it was being wiped"));
+                    None
+                }
+                Err(e) => {
+                    self.fail(e);
+                    None
+                }
+            }
+        }
+
+        fn clear(&mut self, dir: BorrowedFd<'_>) -> bool {
+            let mut names = Vec::new();
+            if let Err(e) = sys::read_names(dir, &mut names) {
+                return self.fail(e);
+            }
+            let mut empty = true;
+            for n in &names {
+                self.rel.push(n);
+                empty &= self.entry(dir, n);
+                self.rel.pop();
+            }
+            empty
+        }
+
+        fn entry(&mut self, parent: BorrowedFd<'_>, name: &str) -> bool {
+            let st = match sys::stat_key_at(parent, name) {
+                Ok(st) => st,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+                Err(e) => return self.fail(e),
+            };
+            if kind_of_mode(st.mode) != Some(Kind::Dir) {
+                let bytes = if kind_of_mode(st.mode) == Some(Kind::File) {
+                    st.size
+                } else {
+                    0
+                };
+                return self.unlink(parent, name, AtFlags::empty(), bytes);
+            }
+            if st.dev != self.dev {
+                self.sum.other_devices.push(self.rel.clone());
+                return false;
+            }
+            let Some(fd) = self.open_dir(parent, name, &st) else {
+                return false;
+            };
+            let empty = self.clear(fd.as_fd());
+            drop(fd);
+            empty && self.unlink(parent, name, AtFlags::REMOVEDIR, 0)
+        }
+    }
+
+    // `target` must be `<root>/<fpr>`; the directory lock refuses a cache another proj process holds
+    pub fn wipe_host_dir(root: &Path, fpr: &str, target: &Path) -> io::Result<Summary> {
+        check_target(root, fpr, target)?;
+        let root_fd =
+            match crate::sys::fs::open(root, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Ok(Summary::default()),
+                Err(e) => return Err(e.into()),
+            };
+        let st = match sys::stat_key_at(root_fd.as_fd(), fpr) {
+            Ok(st) => st,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Summary::default()),
+            Err(e) => return Err(e),
+        };
+        let mut w = Walker {
+            dev: sys::stat_key(root_fd.as_fd())?.dev,
+            rel: target.to_path_buf(),
+            sum: Summary::default(),
+        };
+        if kind_of_mode(st.mode) != Some(Kind::Dir) {
+            w.entry(root_fd.as_fd(), fpr);
+            return Ok(w.sum);
+        }
+        if st.dev != w.dev {
+            w.sum.other_devices.push(target.to_path_buf());
+            return Ok(w.sum);
+        }
+        let Some(fd) = w.open_dir(root_fd.as_fd(), fpr, &st) else {
+            return Ok(w.sum);
+        };
+        let lock: DirLock = match sys::lock_dir(fd.as_fd()) {
+            Ok(l) => l,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || Errno::from_io_error(&e) == Some(Errno::AGAIN) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!("{} is in use by another proj process", target.display()),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let empty = w.clear(fd.as_fd());
+        drop(lock);
+        drop(fd);
+        if empty {
+            w.unlink(root_fd.as_fd(), fpr, AtFlags::REMOVEDIR, 0);
+        }
+        Ok(w.sum)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::unix_walk::{Walker, dev_of};
+    use super::*;
+    use rustix::fs::{FlockOperation, Mode, OFlags, flock, fstat};
+    use std::{
+        ffi::CString,
         fs,
         os::unix::fs::{PermissionsExt, symlink},
         sync::atomic::{AtomicU32, Ordering},
@@ -555,7 +769,7 @@ mod tests {
         let (root, target) = t.host(FPR);
         fs::create_dir_all(&target).unwrap();
         put(&target.join("keep"), b"x", 0o644);
-        let held = rustix::fs::open(
+        let held = crate::sys::fs::open(
             &target,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
@@ -580,7 +794,7 @@ mod tests {
         fs::create_dir_all(target.join("sub")).unwrap();
         put(&target.join("sub/f"), b"x", 0o644);
         put(&target.join("plain"), b"y", 0o644);
-        let fd = rustix::fs::open(
+        let fd = crate::sys::fs::open(
             &target,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
@@ -609,7 +823,7 @@ mod tests {
         fs::create_dir_all(target.join("a")).unwrap();
         put(&target.join("a/f"), b"x", 0o644);
         put(&target.join("b"), b"y", 0o644);
-        let fd = rustix::fs::open(
+        let fd = crate::sys::fs::open(
             &target,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
@@ -697,5 +911,67 @@ mod tests {
         assert!(is_mounted_over(&dir, Some(dev ^ 1)));
         assert!(!is_mounted_over(&t.path("absent"), Some(dev)));
         assert_eq!(device_of(&t.path("absent")), None);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod win_tests {
+    use super::*;
+    use std::fs;
+
+    const FPR: &str = "00112233aabbccdd";
+
+    fn scratch(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("proj-wipe-win-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        crate::sys::paths::canonicalize(&p).unwrap()
+    }
+
+    #[test]
+    fn a_host_dir_goes_whole_and_nothing_outside_it_is_touched() {
+        let root = scratch("whole");
+        let outside = scratch("outside");
+        fs::write(outside.join("keep"), b"x").unwrap();
+        let target = root.join(FPR);
+        fs::create_dir_all(target.join("a/b")).unwrap();
+        fs::write(target.join("a/b/f"), b"12345").unwrap();
+        fs::write(target.join("ro"), b"r").unwrap();
+        let mut p = fs::metadata(target.join("ro")).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(target.join("ro"), p).unwrap();
+        crate::sys::symlink(&outside, target.join("link")).unwrap();
+        let sum = wipe_host_dir(&root, FPR, &target).unwrap();
+        assert!(sum.is_clean(), "{:?}", sum.problem());
+        assert!(!target.exists());
+        assert_eq!(sum.bytes, 6);
+        assert_eq!(fs::read(outside.join("keep")).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_held_directory_lock_refuses_the_wipe() {
+        let root = scratch("held");
+        let target = root.join(FPR);
+        fs::create_dir_all(&target).unwrap();
+        let fd = crate::sys::fs::open(
+            &target,
+            crate::sys::fs::OFlags::RDONLY | crate::sys::fs::OFlags::DIRECTORY,
+            crate::sys::fs::Mode::empty(),
+        )
+        .unwrap();
+        let _held = crate::sys::lock_dir(crate::sys::fd::AsFd::as_fd(&fd)).unwrap();
+        let e = wipe_host_dir(&root, FPR, &target).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_fingerprint_child_of_the_root_is_ever_wiped() {
+        let root = scratch("refuse");
+        assert!(wipe_host_dir(&root, FPR, &root.join("other")).is_err());
+        assert!(wipe_host_dir(&root, "not-hex", &root.join("not-hex")).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

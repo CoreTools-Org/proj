@@ -12,7 +12,9 @@ use super::fuse::{
 #[cfg(target_os = "linux")]
 use super::fuse::{Config, MountOption, Session, SessionACL};
 use super::gitindex::{self, Shown};
-use super::inject::{Act, Injector};
+use super::inject::Act;
+#[cfg(unix)]
+use super::inject::Injector;
 use super::prefetch::{Hint, Prefetch};
 use super::tree::{
     DETACHED, Effect, GDomain, GNode, GTree, NodeId, ROOT, Refuse, Special, Synth, Vis, dir_meta,
@@ -30,10 +32,11 @@ use crate::proto::{
     Notice, NoticeKind, PathError, RelPath, Seq, TEXT_MAX, VerKey, Version,
 };
 use crate::sys;
+use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
+use crate::sys::fs::{AtFlags, Mode, OFlags, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT};
 use crate::tui::GitUi;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use rustc_hash::{FxHashMap, FxHashSet};
-use rustix::fs::{AtFlags, Mode, OFlags, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT};
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 use std::{
@@ -41,7 +44,6 @@ use std::{
     collections::VecDeque,
     ffi::OsStr,
     io,
-    os::fd::{AsFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
@@ -54,7 +56,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(super) const TTL: Duration = Duration::from_secs(86_400);
 // overlay files can change size behind a passthrough handle, so their attributes are kept short
 pub(super) const LOCAL_TTL: Duration = Duration::from_secs(1);
@@ -79,7 +81,7 @@ const CAP_SYS_ADMIN: u32 = 21;
 #[cfg(target_os = "linux")]
 const KEEP_SIZE: i32 = libc::FALLOC_FL_KEEP_SIZE;
 // the fuse protocol keeps linux's mode bits and macos has no libc name for this one
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 const KEEP_SIZE: i32 = 1;
 const S_IFMT: u32 = 0o170_000;
 const S_IFREG: u32 = 0o100_000;
@@ -276,6 +278,7 @@ pub struct Core {
     pub prefetch: Prefetch,
     pub rules: RwLock<Rules>,
     pub(crate) initial_rules: OnceLock<InitialRules>,
+    #[cfg(unix)]
     pub inj: OnceLock<Arc<Injector>>,
     pub inval: OnceLock<Inval>,
     pub overlay: OwnedFd,
@@ -368,10 +371,10 @@ fn stamps(mtime_ns: i64) -> Timestamps {
 }
 
 fn eio(e: &io::Error) -> Errno {
-    en(e.raw_os_error().unwrap_or(libc::EIO))
+    en(crate::sys::errno::of_io(e))
 }
 
-fn erx(e: rustix::io::Errno) -> Errno {
+fn erx(e: crate::sys::fs::Errno) -> Errno {
     en(e.raw_os_error())
 }
 
@@ -429,7 +432,7 @@ fn ttl_of(n: &GNode) -> Duration {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn synced_ttl() -> Duration {
     TTL
 }
@@ -524,13 +527,13 @@ fn has_cap_sys_admin() -> bool {
 }
 
 fn remove_at(dir: BorrowedFd<'_>, name: &str, depth: usize) {
-    match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => return,
-        Err(rustix::io::Errno::ISDIR | rustix::io::Errno::PERM) if depth < DEPTH_MAX => {}
+    match crate::sys::fs::unlinkat(dir, name, AtFlags::empty()) {
+        Ok(()) | Err(crate::sys::fs::Errno::NOENT) => return,
+        Err(crate::sys::fs::Errno::ISDIR | crate::sys::fs::Errno::PERM) if depth < DEPTH_MAX => {}
         Err(_) => return,
     }
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    if let Ok(sub) = rustix::fs::openat(dir, name, flags, Mode::empty()) {
+    if let Ok(sub) = crate::sys::fs::openat(dir, name, flags, Mode::empty()) {
         let mut ents = Vec::new();
         if sys::read_dir_plus(sub.as_fd(), &mut ents).is_ok() {
             for e in &ents {
@@ -538,7 +541,7 @@ fn remove_at(dir: BorrowedFd<'_>, name: &str, depth: usize) {
             }
         }
     }
-    let _ = rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR);
+    let _ = crate::sys::fs::unlinkat(dir, name, AtFlags::REMOVEDIR);
 }
 
 // true once the node moved on, learned a hash or is gone; false if none of that happens by the deadline
@@ -595,7 +598,7 @@ fn resolve_node(
                     return Ok(v);
                 }
             }
-            Err(libc::ESTALE) => {
+            Err(crate::sys::errno::ESTALE) => {
                 if !await_ver_change(tree, id, key.ver, deadline) {
                     return Err(Errno::ESTALE);
                 }
@@ -639,7 +642,7 @@ impl Core {
             let deadline = start + WAIT + Duration::from_millis(v.size >> 12);
             match self.cache.fetch_whole(&v.hash, &at, v.size, deadline) {
                 Ok(_) => break,
-                Err(libc::ESTALE) if Instant::now() < deadline => {
+                Err(crate::sys::errno::ESTALE) if Instant::now() < deadline => {
                     (v, at) = self.replaced(id, v, deadline).ok_or(Errno::ESTALE)?;
                 }
                 Err(e) => return Err(en(e)),
@@ -782,9 +785,9 @@ impl Core {
         else {
             return;
         };
-        let Some(len) = rustix::fs::fstat(&fd)
+        let Some(len) = fsops::stat_fd(fd.as_fd())
             .ok()
-            .and_then(|st| usize::try_from(st.st_size).ok())
+            .and_then(|st| usize::try_from(st.size).ok())
             .filter(|&l| l <= TEXT_MAX)
         else {
             return;
@@ -1038,7 +1041,7 @@ impl Core {
                 last_access: timespec(None),
                 last_modification: timespec(Some(TimeOrNow::SpecificTime(systime(m)))),
             };
-            rustix::fs::futimens(&*fd, &ts).map_err(erx)?;
+            crate::sys::fs::futimens(&*fd, &ts).map_err(erx)?;
         }
         Ok(())
     }
@@ -1193,16 +1196,16 @@ impl Core {
     // overlay directory for a relative dir path, created on demand; never follows symlinks
     pub fn overlay_dir(&self, dir: &str, create: bool) -> io::Result<OwnedFd> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut cur = rustix::fs::openat(&self.overlay, ".", flags, Mode::empty())?;
+        let mut cur = crate::sys::fs::openat(&self.overlay, ".", flags, Mode::empty())?;
         for c in dir.split('/').filter(|c| !c.is_empty()) {
-            let next = match rustix::fs::openat(&cur, c, flags, Mode::empty()) {
+            let next = match crate::sys::fs::openat(&cur, c, flags, Mode::empty()) {
                 Ok(fd) => fd,
-                Err(rustix::io::Errno::NOENT) if create => {
-                    match rustix::fs::mkdirat(&cur, c, Mode::from_bits_truncate(0o755)) {
-                        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(crate::sys::fs::Errno::NOENT) if create => {
+                    match crate::sys::fs::mkdirat(&cur, c, Mode::from_bits_truncate(0o755)) {
+                        Ok(()) | Err(crate::sys::fs::Errno::EXIST) => {}
                         Err(e) => return Err(e.into()),
                     }
-                    rustix::fs::openat(&cur, c, flags, Mode::empty())?
+                    crate::sys::fs::openat(&cur, c, flags, Mode::empty())?
                 }
                 Err(e) => return Err(e.into()),
             };
@@ -1242,7 +1245,7 @@ impl Core {
             OFlags::RDONLY | OFlags::DIRECTORY,
         ) {
             Ok(fd) => sys::read_dir_plus(fd.as_fd(), &mut ents).is_ok(),
-            Err(e) => matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)),
+            Err(e) => matches!(crate::sys::errno::of_io(&e), libc::ENOENT | libc::ENOTDIR),
         };
         if !ok {
             return;
@@ -1482,7 +1485,7 @@ impl Core {
             if let Some((dir, nm)) = path.split_last()
                 && let Ok(d) = self.overlay_dir(dir, false)
             {
-                let _ = rustix::fs::unlinkat(&d, nm, AtFlags::REMOVEDIR);
+                let _ = crate::sys::fs::unlinkat(&d, nm, AtFlags::REMOVEDIR);
             }
         } else {
             self.remove_overlay(&path);
@@ -1565,7 +1568,8 @@ impl Core {
             if let Some((d, nm)) = path.split_last()
                 && let Ok(dfd) = self.overlay_dir(d, false)
             {
-                let _ = rustix::fs::utimensat(&dfd, nm, &stamps(*mtime), AtFlags::SYMLINK_NOFOLLOW);
+                let _ =
+                    crate::sys::fs::utimensat(&dfd, nm, &stamps(*mtime), AtFlags::SYMLINK_NOFOLLOW);
             }
         }
         for (path, _) in &dirs {
@@ -1587,7 +1591,7 @@ impl Core {
         let (dir, name) = path.split_last().ok_or(libc::EINVAL)?;
         let d = self
             .overlay_dir(dir, true)
-            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))?;
+            .map_err(|e| crate::sys::errno::of_io(&e))?;
         match meta.kind {
             Kind::Dir => match fsops::mkdir(d.as_fd(), name, u32::from(meta.perm)) {
                 Ok(()) | Err(libc::EEXIST) => Ok(()),
@@ -1595,7 +1599,7 @@ impl Core {
             },
             Kind::Symlink => {
                 let l = meta.link.as_ref().ok_or(libc::EIO)?;
-                rustix::fs::symlinkat(l.as_str(), &d, name).map_err(|e| e.raw_os_error())
+                crate::sys::fs::symlinkat(l.as_str(), &d, name).map_err(|e| e.raw_os_error())
             }
             Kind::File => {
                 // the host no longer serves an ignored path, so only bytes already on the guest can move
@@ -1623,9 +1627,13 @@ impl Core {
                     | OFlags::WRONLY
                     | OFlags::NOFOLLOW
                     | OFlags::CLOEXEC;
-                let out =
-                    rustix::fs::openat(&d, tmp.as_str(), flags, Mode::from_bits_truncate(0o600))
-                        .map_err(|e| e.raw_os_error())?;
+                let out = crate::sys::fs::openat(
+                    &d,
+                    tmp.as_str(),
+                    flags,
+                    Mode::from_bits_truncate(0o600),
+                )
+                .map_err(|e| e.raw_os_error())?;
                 let src = staged
                     .as_ref()
                     .map(|f| f.as_fd())
@@ -1633,19 +1641,20 @@ impl Core {
                 let r = fsops::fix_mode(out.as_fd(), u32::from(meta.perm))
                     .and_then(|()| match src {
                         Some(s) => sys::clone_or_copy(s, out.as_fd())
-                            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO)),
+                            .map_err(|e| crate::sys::errno::of_io(&e)),
                         None => Ok(()),
                     })
                     .and_then(|()| {
                         let ts = stamps(meta.mtime_ns);
-                        rustix::fs::futimens(&out, &ts).map_err(|e| e.raw_os_error())
+                        crate::sys::fs::futimens(&out, &ts).map_err(|e| e.raw_os_error())
                     });
                 drop(out);
                 let r = r.and_then(|()| {
-                    rustix::fs::renameat(&d, tmp.as_str(), &d, name).map_err(|e| e.raw_os_error())
+                    crate::sys::fs::renameat(&d, tmp.as_str(), &d, name)
+                        .map_err(|e| e.raw_os_error())
                 });
                 if r.is_err() {
-                    let _ = rustix::fs::unlinkat(&d, tmp.as_str(), AtFlags::empty());
+                    let _ = crate::sys::fs::unlinkat(&d, tmp.as_str(), AtFlags::empty());
                 }
                 r
             }
@@ -1926,6 +1935,12 @@ fn fopen(io: &Io) -> FopenFlags {
     }
 }
 
+// winfsp caches by volume, not by open, and drops a file's pages when the guest invalidates it
+#[cfg(windows)]
+fn fopen(_io: &Io) -> FopenFlags {
+    FopenFlags::empty()
+}
+
 // fskit does not drop a kept page cache on invalidation, so it is never kept across opens
 #[cfg(target_os = "macos")]
 fn fopen(io: &Io) -> FopenFlags {
@@ -1992,6 +2007,13 @@ impl GuestFs {
                 .inj
                 .get()
                 .is_some_and(|i| i.recognises(req.pid(), &act))
+    }
+
+    // no injector runs on windows: host changes reach it as change notifications, never as requests
+    #[cfg(windows)]
+    #[inline]
+    fn is_inj(&self, _req: &Request, _act: Act<'_>) -> bool {
+        false
     }
 
     fn add_handle(&self, h: Handle) -> u64 {
@@ -2365,7 +2387,7 @@ impl GuestFs {
                     }
                     return serve_blob(&b, offset, len, reply);
                 }
-                Err(e @ (libc::ESTALE | libc::EIO)) if Instant::now() < deadline => {
+                Err(e @ (crate::sys::errno::ESTALE | libc::EIO)) if Instant::now() < deadline => {
                     (old, at, err) = (v, path, e);
                 }
                 Err(e) => return reply.error(en(e)),
@@ -2469,7 +2491,7 @@ impl GuestFs {
         };
         match res {
             Ok(b) => serve_blob(&b, offset, len, reply),
-            Err(e @ (libc::ESTALE | libc::EIO)) => {
+            Err(e @ (crate::sys::errno::ESTALE | libc::EIO)) => {
                 self.read_newer(node, v, path, offset, want, e, reply, swap)
             }
             Err(e) => reply.error(en(e)),
@@ -2515,7 +2537,7 @@ impl GuestFs {
         };
         let (path, trunc, staging, old) = (o.path, o.trunc, o.staging, o.base);
         let (sid, fd) = match self.core.writer.open_for_write(o) {
-            Err(libc::ESTALE) if staging.is_none() => {
+            Err(crate::sys::errno::ESTALE) if staging.is_none() => {
                 let m = self.newer_meta(id, old).ok_or(Errno::ESTALE)?;
                 let base = match m.version() {
                     Some(v) => Some(v),
@@ -2703,7 +2725,7 @@ impl GuestFs {
             GDomain::Local => {
                 let (dir, nm) = path.split_last().ok_or(Errno::EINVAL)?;
                 let d = self.core.overlay_dir(dir, true).map_err(|e| eio(&e))?;
-                rustix::fs::symlinkat(target.as_str(), &d, nm).map_err(erx)?;
+                crate::sys::fs::symlinkat(target.as_str(), &d, nm).map_err(erx)?;
                 let k = sys::stat_key_at(d.as_fd(), nm).map_err(|e| eio(&e))?;
                 meta_from_key(&k, Some(target)).ok_or(Errno::EIO)?
             }
@@ -2735,7 +2757,7 @@ impl GuestFs {
                     | OFlags::RDWR
                     | OFlags::NOFOLLOW
                     | OFlags::CLOEXEC;
-                let fd = rustix::fs::openat(
+                let fd = crate::sys::fs::openat(
                     &d,
                     name.as_str(),
                     flags,
@@ -2743,7 +2765,7 @@ impl GuestFs {
                 )
                 .map_err(erx)?;
                 if let Err(e) = fsops::fix_mode(fd.as_fd(), u32::from(perm)) {
-                    let _ = rustix::fs::unlinkat(&d, name.as_str(), AtFlags::empty());
+                    let _ = crate::sys::fs::unlinkat(&d, name.as_str(), AtFlags::empty());
                     return Err(en(e));
                 }
                 let k = sys::stat_key(fd.as_fd()).map_err(|e| eio(&e))?;
@@ -2908,7 +2930,7 @@ impl GuestFs {
             });
             match got {
                 Ok(()) => {}
-                Err(libc::ENOENT | libc::ESTALE) => {
+                Err(libc::ENOENT | crate::sys::errno::ESTALE) => {
                     if !self.await_replaced(id, old, &path, deadline) {
                         return;
                     }
@@ -2963,7 +2985,7 @@ impl GuestFs {
                 .fetch_whole(&ver.hash, path, ver.size, deadline)
             {
                 Ok(b) => return Ok((ver, Some(b))),
-                Err(libc::ENOENT | libc::ESTALE) => {}
+                Err(libc::ENOENT | crate::sys::errno::ESTALE) => {}
                 Err(_) => return Ok((ver, None)),
             }
             let mut next = None;
@@ -3194,8 +3216,8 @@ impl GuestFs {
                 } else {
                     AtFlags::empty()
                 };
-                match rustix::fs::unlinkat(&d, nm, flags) {
-                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                match crate::sys::fs::unlinkat(&d, nm, flags) {
+                    Ok(()) | Err(crate::sys::fs::Errno::NOENT) => {}
                     Err(e) => return Err(erx(e)),
                 }
             }
@@ -3233,8 +3255,14 @@ impl GuestFs {
         }
         let name = name.to_str().ok_or(Errno::ENOENT)?;
         let newname = name_of(newname)?;
+        #[cfg(unix)]
         if flags.contains(RenameFlags::RENAME_EXCHANGE) {
             return self.do_exchange(parent, name, newparent, &newname);
+        }
+        // ntfs cannot swap two names in one step, and linux answers an unsupported flag the same way
+        #[cfg(windows)]
+        if flags.contains(RenameFlags::RENAME_EXCHANGE) {
+            return Err(Errno::EINVAL);
         }
         self.core.load_local(newparent);
         let existing = self
@@ -3345,7 +3373,7 @@ impl GuestFs {
             (GDomain::Local, GDomain::Local) => {
                 let sd = self.core.overlay_dir(fdir, false).map_err(|e| eio(&e))?;
                 let dd = self.core.overlay_dir(tdir, true).map_err(|e| eio(&e))?;
-                rustix::fs::renameat(&sd, fname, &dd, tname).map_err(erx)?;
+                crate::sys::fs::renameat(&sd, fname, &dd, tname).map_err(erx)?;
                 None
             }
             (GDomain::Synced, GDomain::Synced) => {
@@ -3467,7 +3495,7 @@ impl GuestFs {
                     Ok(_) => {}
                     Err(e) if !e.refused && e.errno == libc::ENOENT => {}
                     Err(e) => {
-                        let _ = rustix::fs::unlinkat(&dd, tname, AtFlags::empty());
+                        let _ = crate::sys::fs::unlinkat(&dd, tname, AtFlags::empty());
                         return self.core.finish(p.sid, Err(e));
                     }
                 }
@@ -3502,11 +3530,11 @@ impl GuestFs {
         let Ok(sd) = self.core.overlay_dir(fdir, false) else {
             return;
         };
-        if rustix::fs::statat(&sd, fname, AtFlags::SYMLINK_NOFOLLOW).is_err() {
+        if sys::stat_key_at(sd.as_fd(), fname).is_err() {
             return;
         }
         if let Ok(dd) = self.core.overlay_dir(tdir, true) {
-            let _ = rustix::fs::renameat(&sd, fname, &dd, tname);
+            let _ = crate::sys::fs::renameat(&sd, fname, &dd, tname);
         }
     }
 
@@ -3525,7 +3553,7 @@ impl GuestFs {
     ) -> Result<(), Errno> {
         if kind == Kind::Symlink {
             let l = link.ok_or(Errno::EIO)?;
-            return rustix::fs::symlinkat(l.as_str(), dd, tname).map_err(erx);
+            return crate::sys::fs::symlinkat(l.as_str(), dd, tname).map_err(erx);
         }
         let tmp = format!(
             "{}mv{}",
@@ -3534,7 +3562,7 @@ impl GuestFs {
         );
         let flags =
             OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let out = rustix::fs::openat(
+        let out = crate::sys::fs::openat(
             dd,
             tmp.as_str(),
             flags,
@@ -3558,9 +3586,9 @@ impl GuestFs {
             },
         });
         drop(out);
-        let r = r.and_then(|()| rustix::fs::renameat(dd, tmp.as_str(), dd, tname).map_err(erx));
+        let r = r.and_then(|()| crate::sys::fs::renameat(dd, tmp.as_str(), dd, tname).map_err(erx));
         if r.is_err() {
-            let _ = rustix::fs::unlinkat(dd, tmp.as_str(), AtFlags::empty());
+            let _ = crate::sys::fs::unlinkat(dd, tmp.as_str(), AtFlags::empty());
         }
         r
     }
@@ -3681,11 +3709,11 @@ impl GuestFs {
             .core
             .overlay_dir(fdir, false)
             .ok()
-            .filter(|sd| rustix::fs::statat(sd, fname, AtFlags::SYMLINK_NOFOLLOW).is_ok());
+            .filter(|sd| sys::stat_key_at(sd.as_fd(), fname).is_ok());
         // the guest-only part moves as a whole and the synced entries are copied in beside it
         let made_root = match &sd {
             Some(sd) => {
-                rustix::fs::renameat(sd, fname, &dd, tname).map_err(erx)?;
+                crate::sys::fs::renameat(sd, fname, &dd, tname).map_err(erx)?;
                 false
             }
             None => match fsops::mkdir(dd.as_fd(), tname, u32::from(mv.perm)) {
@@ -3719,15 +3747,15 @@ impl GuestFs {
                     } else {
                         AtFlags::empty()
                     };
-                    let _ = rustix::fs::unlinkat(&fd, n, fl);
+                    let _ = crate::sys::fs::unlinkat(&fd, n, fl);
                 }
             }
             match &sd {
                 Some(sd) => {
-                    let _ = rustix::fs::renameat(&dd, tname, sd, fname);
+                    let _ = crate::sys::fs::renameat(&dd, tname, sd, fname);
                 }
                 None if made_root => {
-                    let _ = rustix::fs::unlinkat(&dd, tname, AtFlags::REMOVEDIR);
+                    let _ = crate::sys::fs::unlinkat(&dd, tname, AtFlags::REMOVEDIR);
                 }
                 None => {}
             }
@@ -3810,12 +3838,12 @@ impl GuestFs {
             Kind::File => {
                 let fd = sys::open_beneath(self.core.overlay.as_fd(), &src, OFlags::RDONLY)
                     .map_err(|e| eio(&e))?;
-                let st = rustix::fs::fstat(&fd).map_err(erx)?;
-                *bytes = bytes.saturating_add(u64::try_from(st.st_size).unwrap_or(0));
+                let st = fsops::stat_fd(fd.as_fd()).map_err(Errno::from_i32)?;
+                *bytes = bytes.saturating_add(st.size);
                 if *bytes > MOVE_BYTES {
                     return Err(Errno::EXDEV);
                 }
-                let perm = (st.st_mode & 0o7777) as u16;
+                let perm = (st.mode & 0o7777) as u16;
                 self.core
                     .writer
                     .rename(RenameReq {
@@ -3888,7 +3916,7 @@ impl GuestFs {
         let dd = res.and_then(|()| {
             let sd = self.core.overlay_dir(fdir, false).map_err(|e| eio(&e))?;
             let dd = self.core.overlay_dir(tdir, true).map_err(|e| eio(&e))?;
-            rustix::fs::renameat(&sd, fname, &dd, tname).map_err(erx)?;
+            crate::sys::fs::renameat(&sd, fname, &dd, tname).map_err(erx)?;
             Ok(dd)
         });
         let dd = match dd {
@@ -3914,10 +3942,10 @@ impl GuestFs {
                 } else {
                     AtFlags::empty()
                 };
-                let _ = rustix::fs::unlinkat(&fd, nm, fl);
+                let _ = crate::sys::fs::unlinkat(&fd, nm, fl);
             }
         }
-        let _ = rustix::fs::unlinkat(&dd, tname, AtFlags::REMOVEDIR);
+        let _ = crate::sys::fs::unlinkat(&dd, tname, AtFlags::REMOVEDIR);
         let mut fx = vec![Effect::InvalInode(mv.src.0), Effect::InvalInode(mv.dst.0)];
         {
             let mut t = self.core.tw();
@@ -3942,6 +3970,7 @@ impl GuestFs {
     }
 
     // renameat2(RENAME_EXCHANGE) swaps two overlay names in place; the host has no such operation
+    #[cfg(unix)]
     fn do_exchange(
         &self,
         parent: NodeId,
@@ -3973,14 +4002,14 @@ impl GuestFs {
         let (tdir, tname) = to.split_last().ok_or(Errno::EBUSY)?;
         let sd = self.core.overlay_dir(fdir, false).map_err(|e| eio(&e))?;
         let dd = self.core.overlay_dir(tdir, false).map_err(|e| eio(&e))?;
-        let xchg = rustix::fs::RenameFlags::EXCHANGE;
-        rustix::fs::renameat_with(&sd, fname, &dd, tname, xchg).map_err(erx)?;
+        let xchg = crate::sys::fs::RenameFlags::EXCHANGE;
+        crate::sys::fs::renameat_with(&sd, fname, &dd, tname, xchg).map_err(erx)?;
         if !self
             .core
             .tw()
             .exchange((a, parent, &nm), (b, newparent, newname))
         {
-            let _ = rustix::fs::renameat_with(&sd, fname, &dd, tname, xchg);
+            let _ = crate::sys::fs::renameat_with(&sd, fname, &dd, tname, xchg);
             return Err(Errno::EINVAL);
         }
         Ok(())
@@ -4005,11 +4034,11 @@ impl GuestFs {
                 let (ddir, dname) = path.split_last().ok_or(Errno::EINVAL)?;
                 let sd = self.core.overlay_dir(sdir, false).map_err(|e| eio(&e))?;
                 let dd = self.core.overlay_dir(ddir, true).map_err(|e| eio(&e))?;
-                rustix::fs::linkat(&sd, sname, &dd, dname, AtFlags::empty()).map_err(erx)?;
+                sys::link_at(sd.as_fd(), sname, dd.as_fd(), dname).map_err(|e| eio(&e))?;
                 let mut t = self.core.tw();
                 if !t.add_link(id, newparent, name) {
                     drop(t);
-                    let _ = rustix::fs::unlinkat(&dd, dname, AtFlags::empty());
+                    let _ = crate::sys::fs::unlinkat(&dd, dname, AtFlags::empty());
                     return Err(Errno::ENOENT);
                 }
                 t.add_lookup(id);
@@ -4140,17 +4169,17 @@ impl GuestFs {
             _ => return Err(Errno::ENOENT),
         };
         if let Some(sz) = size {
-            rustix::fs::ftruncate(fd, sz).map_err(erx)?;
+            crate::sys::fs::ftruncate(fd, sz).map_err(erx)?;
         }
         if let Some(m) = mode {
-            rustix::fs::fchmod(fd, Mode::from_bits_truncate((m & 0o7777) as _)).map_err(erx)?;
+            crate::sys::fs::fchmod(fd, Mode::from_bits_truncate((m & 0o7777) as _)).map_err(erx)?;
         }
         if atime.is_some() || mtime.is_some() {
             let ts = Timestamps {
                 last_access: timespec(atime),
                 last_modification: timespec(mtime),
             };
-            rustix::fs::futimens(fd, &ts).map_err(erx)?;
+            crate::sys::fs::futimens(fd, &ts).map_err(erx)?;
         }
         Ok(())
     }
@@ -4216,12 +4245,14 @@ impl GuestFs {
                 }
                 if let Some(sz) = size {
                     match handle.as_deref().map(|h| &h.src) {
-                        Some(Src::Local { fd }) => rustix::fs::ftruncate(fd, sz).map_err(erx)?,
+                        Some(Src::Local { fd }) => {
+                            crate::sys::fs::ftruncate(fd, sz).map_err(erx)?
+                        }
                         _ => {
                             let fd =
                                 sys::open_beneath(self.core.overlay.as_fd(), &path, OFlags::WRONLY)
                                     .map_err(|e| eio(&e))?;
-                            rustix::fs::ftruncate(&fd, sz).map_err(erx)?;
+                            crate::sys::fs::ftruncate(&fd, sz).map_err(erx)?;
                         }
                     }
                 }
@@ -4230,7 +4261,8 @@ impl GuestFs {
                         last_access: timespec(atime),
                         last_modification: timespec(mtime),
                     };
-                    rustix::fs::utimensat(&d, name, &ts, AtFlags::SYMLINK_NOFOLLOW).map_err(erx)?;
+                    crate::sys::fs::utimensat(&d, name, &ts, AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(erx)?;
                 }
                 self.core.refresh_local(id)
             }
@@ -4247,7 +4279,7 @@ impl GuestFs {
                         _ => staging.and_then(|s| self.core.writer.staging_fd(s)),
                     };
                     match fd {
-                        Some(fd) => rustix::fs::ftruncate(&*fd, sz).map_err(erx)?,
+                        Some(fd) => crate::sys::fs::ftruncate(&*fd, sz).map_err(erx)?,
                         // held locally and folded into the commit of the write that follows
                         None if sz == 0 => {
                             let o = OpenW {
@@ -4275,7 +4307,7 @@ impl GuestFs {
                                 staging: None,
                             };
                             let (sid, fd) = self.core.writer.open_for_write(o).map_err(en)?;
-                            let t = rustix::fs::ftruncate(&*fd, sz).map_err(erx);
+                            let t = crate::sys::fs::ftruncate(&*fd, sz).map_err(erx);
                             let f = t.and_then(|()| {
                                 self.core.finish(id, self.core.writer.flush(sid, false))
                             });
@@ -4375,7 +4407,7 @@ impl GuestFs {
                                         systime(m.mtime_ns),
                                     ))),
                                 };
-                                rustix::fs::futimens(&*fd, &ts).map_err(erx)?;
+                                crate::sys::fs::futimens(&*fd, &ts).map_err(erx)?;
                             }
                         }
                         // a newer host save supersedes a time-only change; a refusal would stick to the inode as a writeback error
@@ -4402,6 +4434,9 @@ impl Filesystem for GuestFs {
             | InitFlags::FUSE_ATOMIC_O_TRUNC
             | InitFlags::FUSE_MAX_PAGES
             | InitFlags::FUSE_EXPLICIT_INVAL_DATA;
+        // winfsp negotiates no fuse capabilities
+        #[cfg(windows)]
+        let base = InitFlags::empty();
         // flags that change how the kernel invalidates data or symlinks stay off where no notification is guaranteed
         #[cfg(target_os = "macos")]
         let base = InitFlags::FUSE_ASYNC_READ
@@ -4423,7 +4458,7 @@ impl Filesystem for GuestFs {
             && cfg
                 .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)
                 .is_ok();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         let wb = false;
         // without writeback cache a read-only handle never holds dirty pages
         self.noflush = !wb;
@@ -4435,6 +4470,9 @@ impl Filesystem for GuestFs {
         // sizes follow attribute replies only once the startup self-test has shown they do
         #[cfg(target_os = "macos")]
         super::inject::SIZES_FROM_ATTRS.store(false, Relaxed);
+        // winfsp takes a file's size from every reply's file info
+        #[cfg(windows)]
+        super::inject::SIZES_FROM_ATTRS.store(true, Relaxed);
         self.core.passthrough.store(self.pass, Relaxed);
         let _ = cfg.set_max_write(IO_MAX).or_else(|n| cfg.set_max_write(n));
         let _ = cfg
@@ -4580,7 +4618,7 @@ impl Filesystem for GuestFs {
     ) {
         self.core.ctr.op(Op::Setattr);
         let act = Act::Setattr(ino.0, fh.is_none_or(|f| f.0 == INJ_FH));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let inj = self.is_inj(req, act);
         // the self-test's truncate is answered as an injected one: the reply, not a truncate, sets the size
         #[cfg(target_os = "macos")]
@@ -5212,7 +5250,7 @@ impl Filesystem for GuestFs {
                                 fetched = b;
                                 &fetched
                             }
-                            Err(e @ (libc::ESTALE | libc::EIO)) => {
+                            Err(e @ (crate::sys::errno::ESTALE | libc::EIO)) => {
                                 return self
                                     .read_newer(h.node, *ver, path, offset, want, e, reply, sw);
                             }
@@ -5567,6 +5605,7 @@ impl Filesystem for GuestFs {
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         self.core.ctr.op(Op::Other);
         let files = self.core.t().files();
+        #[cfg(unix)]
         match rustix::fs::fstatvfs(&self.core.overlay) {
             Ok(s) => reply.statfs(
                 s.f_blocks,
@@ -5579,6 +5618,23 @@ impl Filesystem for GuestFs {
                 s.f_frsize as u32,
             ),
             Err(e) => reply.error(erx(e)),
+        }
+        #[cfg(windows)]
+        match crate::sys::capacity::space_fd(self.core.overlay.as_fd()) {
+            Ok((total, free, avail)) => {
+                const UNIT: u64 = 4096;
+                reply.statfs(
+                    total / UNIT,
+                    free / UNIT,
+                    avail / UNIT,
+                    files,
+                    0,
+                    UNIT as u32,
+                    255,
+                    UNIT as u32,
+                )
+            }
+            Err(e) => reply.error(eio(&e)),
         }
     }
 
@@ -5929,7 +5985,13 @@ impl Mounted {
         let Some(bg) = self.bg.take() else {
             return Ok(());
         };
-        match bg.umount_and_join() {
+        #[cfg(unix)]
+        let done = bg.umount_and_join();
+        #[cfg(windows)]
+        let done = bg
+            .unmount()
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())));
+        match done {
             Ok(()) => Ok(()),
             #[cfg(target_os = "linux")]
             Err(_) if lazy_unmount(&self.path) => Ok(()),
@@ -5966,6 +6028,23 @@ fn unescape_mountinfo(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// winfsp takes a mount point down with the process that served it, so none is ever left behind
+#[cfg(windows)]
+pub fn clear_stale(_at: &Path) {}
+
+// the mount point must not exist yet: winfsp makes it a link to the volume and removes it again on unmount
+#[cfg(windows)]
+pub fn mount(core: Arc<Core>, at: &Path, allow_other: bool) -> io::Result<Mounted> {
+    let bg = super::fuse::mount(GuestFs::new(core.clone()), at, allow_other)?;
+    let inval = Inval(bg.notifier(), Arc::default());
+    let _ = core.inval.set(inval.clone());
+    Ok(Mounted {
+        bg: Some(bg),
+        inval,
+        path: at.to_path_buf(),
+    })
+}
+
 // a proj mount listed in mountinfo at this path
 #[cfg(target_os = "linux")]
 fn proj_mounted_at(at: &Path) -> bool {
@@ -5992,7 +6071,7 @@ pub fn clear_stale(at: &Path) {
         Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => true,
         _ => {
             proj_mounted_at(at)
-                && rustix::fs::statfs(at).is_err_and(|e| e == rustix::io::Errno::NOTCONN)
+                && rustix::fs::statfs(at).is_err_and(|e| e == crate::sys::fs::Errno::NOTCONN)
         }
     };
     if stale {
@@ -6190,7 +6269,9 @@ mod tests {
     #[test]
     fn a_gone_answer_is_stale_unless_a_newer_entry_arrives() {
         let (tree, id) = tree_with(pending_meta(7), 5);
-        let got = resolve_node(&tree, id, Instant::now(), |_, _, _, _| Err(libc::ESTALE));
+        let got = resolve_node(&tree, id, Instant::now(), |_, _, _, _| {
+            Err(crate::sys::errno::ESTALE)
+        });
         assert_eq!(got, Err(Errno::ESTALE));
 
         let mut asked = Vec::new();
@@ -6198,7 +6279,7 @@ mod tests {
             asked.push(key.ver);
             if key.ver == 5 {
                 host_entry(&tree, pending_meta(8), 6);
-                return Err(libc::ESTALE);
+                return Err(crate::sys::errno::ESTALE);
             }
             Ok(version(5, 8))
         });
@@ -6414,7 +6495,7 @@ mod tests {
         let tree = Arc::new(RwLock::new(GTree::new()));
         let view: Arc<dyn TreeView> = tree.clone();
         let prefetch = Prefetch::start(cache.clone(), view).unwrap();
-        let overlay = rustix::fs::open(
+        let overlay = crate::sys::fs::open(
             base.join("overlay").as_path(),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
@@ -6428,6 +6509,7 @@ mod tests {
             prefetch,
             rules: RwLock::new(Rules::new(&[])),
             initial_rules: OnceLock::new(),
+            #[cfg(unix)]
             inj: OnceLock::new(),
             inval: OnceLock::new(),
             overlay,

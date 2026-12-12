@@ -1088,8 +1088,10 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     use gh::tests::{Dir, fake_gh};
 
+    #[cfg(unix)]
     fn pick_of(program: &Path, d: &Dir) -> Option<(Box<dyn Forge>, BackendInfo)> {
         pick_with(
             "git@github.com:o/r.git",
@@ -1099,6 +1101,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_signed_in_gh_is_preferred_and_anything_else_falls_back_to_the_rest_client() {
         let d = Dir::new();
@@ -1135,6 +1138,7 @@ mod tests {
         assert_eq!(info.host, "github.com");
     }
 
+    #[cfg(unix)]
     #[test]
     fn an_enterprise_host_needs_gh_signed_in_there_or_gh_host() {
         let none = env_of(&[]);
@@ -1151,6 +1155,7 @@ mod tests {
         assert_eq!(f.backend(), Backend::Rest);
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_worker_announces_its_backend_first_and_answers_hub_requests_through_gh() {
         let d = Dir::new();

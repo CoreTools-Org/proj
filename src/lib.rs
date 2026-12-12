@@ -4,7 +4,6 @@ pub mod bench;
 pub mod cli;
 pub mod cloud;
 pub mod config;
-#[cfg(unix)]
 pub mod ctl;
 pub mod delta;
 pub mod doctor;

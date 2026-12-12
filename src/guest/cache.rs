@@ -9,15 +9,14 @@ use crate::proto::{
     Want, WireErr,
 };
 use crate::sys;
+use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
+use crate::sys::fs::Errno;
+use crate::sys::fs::{AtFlags, Mode, OFlags};
 use rustc_hash::FxHashMap;
-use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags};
-use rustix::io::Errno;
 use std::collections::BTreeMap;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
@@ -195,7 +194,7 @@ pub fn wire_errno(e: WireErr) -> i32 {
         WireErr::Busy => libc::EBUSY,
         WireErr::Io => libc::EIO,
         WireErr::Denied => libc::EACCES,
-        WireErr::Gone => libc::ESTALE,
+        WireErr::Gone => crate::sys::errno::ESTALE,
         WireErr::GitClaimed => libc::EBUSY,
     }
 }
@@ -224,7 +223,7 @@ pub fn rpc_errno(e: &RpcError) -> i32 {
 }
 
 pub(crate) fn io_errno(e: &io::Error) -> i32 {
-    e.raw_os_error().unwrap_or(libc::EIO)
+    crate::sys::errno::of_io(e)
 }
 
 fn os(e: Errno) -> i32 {
@@ -254,7 +253,7 @@ fn wait_until<'a, T>(
 
 pub(crate) fn pwrite_all(fd: BorrowedFd<'_>, mut data: &[u8], mut off: u64) -> io::Result<()> {
     while !data.is_empty() {
-        match rustix::io::pwrite(fd, data, off) {
+        match crate::sys::fs::pwrite(fd, data, off) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => {
                 data = data.get(n..).unwrap_or_default();
@@ -270,7 +269,7 @@ pub(crate) fn pwrite_all(fd: BorrowedFd<'_>, mut data: &[u8], mut off: u64) -> i
 pub(crate) fn pread_full(fd: BorrowedFd<'_>, buf: &mut [u8], off: u64) -> io::Result<usize> {
     let mut n = 0;
     while let Some(rest) = buf.get_mut(n..).filter(|r| !r.is_empty()) {
-        match rustix::io::pread(fd, rest, off + n as u64) {
+        match crate::sys::fs::pread(fd, rest, off + n as u64) {
             Ok(0) => break,
             Ok(k) => n += k,
             Err(Errno::INTR) => {}
@@ -511,7 +510,7 @@ impl TmpBlob {
 impl Drop for TmpBlob {
     fn drop(&mut self) {
         if self.live {
-            let _ = rustix::fs::unlinkat(&*self.dir, self.name.as_str(), AtFlags::empty());
+            let _ = crate::sys::fs::unlinkat(&*self.dir, self.name.as_str(), AtFlags::empty());
         }
     }
 }
@@ -665,6 +664,7 @@ impl Inner {
 struct Shared {
     dir: PathBuf,
     _root: OwnedFd,
+    _lock: crate::sys::DirLock,
     tmp: Arc<OwnedFd>,
     shards: Vec<OwnedFd>,
     cap: u64,
@@ -774,7 +774,7 @@ impl Shared {
 
     fn new_tmp(&self) -> Result<TmpBlob, i32> {
         let name = self.tmp_name();
-        let fd = rustix::fs::openat(
+        let fd = crate::sys::fs::openat(
             &*self.tmp,
             name.as_str(),
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -823,9 +823,11 @@ impl Shared {
         // the staging file is anonymous here, so a copy-on-write clone stands in for linking it
         #[cfg(target_os = "macos")]
         let linked = sys::fs_unix::clone_fd_at(fd, self.tmp.as_fd(), name.as_str());
+        #[cfg(windows)]
+        let linked = sys::windows::fs::link_handle(fd, self.tmp.as_fd(), name.as_str());
         let t = match linked {
             Ok(()) => {
-                let own = rustix::fs::openat(
+                let own = crate::sys::fs::openat(
                     &*self.tmp,
                     name.as_str(),
                     OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -857,7 +859,7 @@ impl Shared {
 
     fn open_blob(&self, h: &Hash32) -> Result<OwnedFd, i32> {
         let name = hex(h);
-        rustix::fs::openat(
+        crate::sys::fs::openat(
             self.shard(h)?,
             hex_str(&name),
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -868,7 +870,7 @@ impl Shared {
 
     fn rename_in(&self, t: &mut TmpBlob, h: &Hash32) -> Result<(), i32> {
         let name = hex(h);
-        rustix::fs::renameat(&*self.tmp, t.name.as_str(), self.shard(h)?, hex_str(&name))
+        crate::sys::fs::renameat(&*self.tmp, t.name.as_str(), self.shard(h)?, hex_str(&name))
             .map_err(os)?;
         t.live = false;
         Ok(())
@@ -927,7 +929,7 @@ impl Shared {
                     self.ram_drop(&[*h]);
                     let name = hex(h);
                     if let Ok(dir) = self.shard(h) {
-                        let _ = rustix::fs::unlinkat(dir, hex_str(&name), AtFlags::empty());
+                        let _ = crate::sys::fs::unlinkat(dir, hex_str(&name), AtFlags::empty());
                     }
                 }
                 return None;
@@ -992,7 +994,7 @@ impl Shared {
                     }
                     (gen_seen, remote) = self.remote.newer(gen_seen, deadline)?;
                 }
-                Err(RpcError::Wire(WireErr::Gone)) => return Err(libc::ESTALE),
+                Err(RpcError::Wire(WireErr::Gone)) => return Err(crate::sys::errno::ESTALE),
                 Err(_) => return Err(libc::EIO),
             }
         }
@@ -1094,7 +1096,7 @@ impl Shared {
         let name = self.tmp_name();
         sys::fs_unix::clone_fd_at(src, self.tmp.as_fd(), name.as_str()).ok()?;
         let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        match rustix::fs::openat(&*self.tmp, name.as_str(), flags, Mode::empty()) {
+        match crate::sys::fs::openat(&*self.tmp, name.as_str(), flags, Mode::empty()) {
             Ok(fd) => Some(TmpBlob {
                 dir: self.tmp.clone(),
                 name,
@@ -1104,7 +1106,7 @@ impl Shared {
                 borrowed: false,
             }),
             Err(_) => {
-                let _ = rustix::fs::unlinkat(&*self.tmp, name.as_str(), AtFlags::empty());
+                let _ = crate::sys::fs::unlinkat(&*self.tmp, name.as_str(), AtFlags::empty());
                 None
             }
         }
@@ -1131,7 +1133,7 @@ impl Shared {
         let mode = Mode::from_bits_truncate(0o600);
         #[cfg(target_os = "linux")]
         {
-            match rustix::fs::openat(
+            match crate::sys::fs::openat(
                 &*self.tmp,
                 ".",
                 OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC,
@@ -1159,8 +1161,8 @@ impl Shared {
         );
         let flags =
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let fd = rustix::fs::openat(&*self.tmp, name.as_str(), flags, mode).map_err(os)?;
-        rustix::fs::unlinkat(&*self.tmp, name.as_str(), AtFlags::empty()).map_err(os)?;
+        let fd = crate::sys::fs::openat(&*self.tmp, name.as_str(), flags, mode).map_err(os)?;
+        crate::sys::fs::unlinkat(&*self.tmp, name.as_str(), AtFlags::empty()).map_err(os)?;
         Ok(fd)
     }
 
@@ -1182,7 +1184,7 @@ impl Shared {
         let tmp = self.new_tmp()?;
         let mut st = FillState::default();
         if size >= RANGE_FILE_MIN {
-            rustix::fs::ftruncate(&*tmp.fd, size).map_err(os)?;
+            crate::sys::fs::ftruncate(&*tmp.fd, size).map_err(os)?;
             let n = size.div_ceil(UNIT);
             let words = usize::try_from(n.div_ceil(64)).map_err(|_| libc::EFBIG)?;
             st.ranges = Some(Ranges {
@@ -1338,7 +1340,7 @@ impl Shared {
         let name = hex(h);
         let dir = self.shard(h)?;
         let create = || {
-            rustix::fs::openat(
+            crate::sys::fs::openat(
                 dir,
                 hex_str(&name),
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -1352,14 +1354,14 @@ impl Shared {
                     return Ok(());
                 }
                 // only one fill per hash runs, so a name nobody published is a leftover
-                let _ = rustix::fs::unlinkat(dir, hex_str(&name), AtFlags::empty());
+                let _ = crate::sys::fs::unlinkat(dir, hex_str(&name), AtFlags::empty());
                 create().map_err(os)?
             }
             Err(e) => return Err(os(e)),
         };
         if let Err(e) = pwrite_all(fd.as_fd(), data, 0) {
             drop(fd);
-            let _ = rustix::fs::unlinkat(dir, hex_str(&name), AtFlags::empty());
+            let _ = crate::sys::fs::unlinkat(dir, hex_str(&name), AtFlags::empty());
             return Err(io_errno(&e));
         }
         Ok(())
@@ -1821,7 +1823,7 @@ impl Shared {
                 let name = hex(h);
                 let Ok(dir) = self.shard(h) else { continue };
                 let aside = self.tmp_name();
-                match rustix::fs::renameat(dir, hex_str(&name), &*self.tmp, aside.as_str()) {
+                match crate::sys::fs::renameat(dir, hex_str(&name), &*self.tmp, aside.as_str()) {
                     Ok(()) => doomed.push(aside),
                     Err(Errno::NOENT) => {}
                     Err(_) => continue,
@@ -1854,7 +1856,7 @@ impl Shared {
             self.ram_drop(&gone);
         }
         for name in &doomed {
-            let _ = rustix::fs::unlinkat(&*self.tmp, name.as_str(), AtFlags::empty());
+            let _ = crate::sys::fs::unlinkat(&*self.tmp, name.as_str(), AtFlags::empty());
         }
         freed
     }
@@ -1880,11 +1882,11 @@ impl Shared {
 }
 
 fn subdir(parent: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
-    match rustix::fs::mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
+    match crate::sys::fs::mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
         Ok(()) | Err(Errno::EXIST) => {}
         Err(e) => return Err(e.into()),
     }
-    Ok(rustix::fs::openat(
+    Ok(crate::sys::fs::openat(
         parent,
         name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -1896,15 +1898,15 @@ fn sweep(dir: &OwnedFd) -> io::Result<()> {
     let mut ents = Vec::new();
     sys::read_dir_plus(dir.as_fd(), &mut ents)?;
     for e in ents {
-        let _ = rustix::fs::unlinkat(dir, e.name.as_str(), AtFlags::empty());
+        let _ = crate::sys::fs::unlinkat(dir, e.name.as_str(), AtFlags::empty());
     }
     Ok(())
 }
 
 fn auto_cap(root: &OwnedFd, used: u64) -> u64 {
-    match rustix::fs::fstatvfs(root) {
-        Ok(v) => {
-            let room = v.f_bavail.saturating_mul(v.f_frsize).saturating_add(used);
+    match crate::sys::capacity::avail_bytes_fd(root.as_fd()) {
+        Ok(avail) => {
+            let room = avail.saturating_add(used);
             // on a filesystem smaller than the usual floor the cap stays well inside it, or fills would hit ENOSPC
             (room / 5).clamp(CAP_MIN.min(room / 2), CAP_MAX)
         }
@@ -2082,16 +2084,13 @@ pub struct BlobCache {
 
 impl BlobCache {
     pub fn open(cfg: &CacheConfig, remote: Arc<RemoteSlot>) -> io::Result<Self> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&cfg.dir)?;
-        let root = rustix::fs::open(
+        crate::sys::private::create_dir(&cfg.dir)?;
+        let root = crate::sys::fs::open(
             cfg.dir.as_path(),
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
-        rustix::fs::flock(&root, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+        let lock = crate::sys::lock_dir(root.as_fd()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "the blob cache is in use by another proj process",
@@ -2127,7 +2126,7 @@ impl BlobCache {
                 match keep {
                     Some(k) => found.push(k),
                     None => {
-                        let _ = rustix::fs::unlinkat(dir, e.name.as_str(), AtFlags::empty());
+                        let _ = crate::sys::fs::unlinkat(dir, e.name.as_str(), AtFlags::empty());
                     }
                 }
             }
@@ -2154,6 +2153,7 @@ impl BlobCache {
         let s = Shared {
             dir: cfg.dir.clone(),
             _root: root,
+            _lock: lock,
             tmp: Arc::new(tmp),
             shards,
             cap,
@@ -2426,8 +2426,7 @@ impl BlobCache {
 
     // on a full disk a passthrough write may have been cut short unseen; such a file must not commit
     pub fn room_for(&self, size: u64) -> bool {
-        rustix::fs::fstatvfs(&*self.s.tmp)
-            .is_ok_and(|v| v.f_bavail.saturating_mul(v.f_frsize) >= size)
+        crate::sys::capacity::avail_bytes_fd(self.s.tmp.as_fd()).is_ok_and(|avail| avail >= size)
     }
 
     pub fn adopt(&self, fd: BorrowedFd<'_>, v: Version, path: Option<&RelPath>) -> Result<(), i32> {
@@ -3046,18 +3045,21 @@ mod tests {
 
         let mut stale = key_of(&small);
         stale.ver += 1;
-        assert_eq!(c.resolve(&small.path, stale, true, dl()), Err(libc::ESTALE));
+        assert_eq!(
+            c.resolve(&small.path, stale, true, dl()),
+            Err(crate::sys::errno::ESTALE)
+        );
         let mut resized = key_of(&small);
         resized.size += 1;
         assert_eq!(
             c.resolve(&small.path, resized, true, dl()),
-            Err(libc::ESTALE)
+            Err(crate::sys::errno::ESTALE)
         );
         let mut elsewhere = key_of(&small);
         elsewhere.index += 1;
         assert_eq!(
             c.resolve(&small.path, elsewhere, true, dl()),
-            Err(libc::ESTALE)
+            Err(crate::sys::errno::ESTALE)
         );
         assert_eq!(names(&d.0.join("tmp")), 0);
     }
@@ -3134,8 +3136,8 @@ mod tests {
                 }),
                 Err(libc::EIO),
                 Err(libc::EIO),
-                Err(libc::ESTALE),
-                Err(libc::ESTALE),
+                Err(crate::sys::errno::ESTALE),
+                Err(crate::sys::errno::ESTALE),
                 Ok(Version {
                     hash: hash_of(&last.data),
                     size: 10

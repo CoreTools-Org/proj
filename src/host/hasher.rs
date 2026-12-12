@@ -2,11 +2,10 @@ use super::{Core, hash_verified_paced, lock};
 use crate::index::tree::{Domain, Entry, HashJob};
 use crate::proto::{BATCH_MAX, Hash32, Kind, Name, RelPath, Seq};
 use crate::sys;
+use crate::sys::{fd::AsFd, fs::OFlags};
 use rustc_hash::FxHashSet;
-use rustix::fs::OFlags;
 use std::{
     collections::VecDeque,
-    os::fd::AsFd,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},

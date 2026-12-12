@@ -1,11 +1,11 @@
 // finds what can be run in a project from its files alone: cargo, package.json scripts, make targets, gradle, go and bazel
 
 use super::{frust, history::task_key};
+use crate::sys::proc::Group;
 use crossbeam_channel::bounded;
 use std::{
     fs,
     io::Read,
-    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -50,9 +50,14 @@ fn is_dir(p: &Path) -> bool {
     fs::metadata(p).is_ok_and(|m| m.is_dir())
 }
 
+// a label in forward slashes on every platform
 fn rel(root: &Path, dir: &Path) -> String {
     match dir.strip_prefix(root) {
-        Ok(r) if !r.as_os_str().is_empty() => r.display().to_string(),
+        Ok(r) if !r.as_os_str().is_empty() => r
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/"),
         _ => String::new(),
     }
 }
@@ -321,9 +326,16 @@ fn make_tasks(m: &mut Maker, unit: &Path) {
     }
 }
 
+// the wrapper gradle writes for this platform: a batch file on windows
+const GRADLEW: &str = if cfg!(windows) {
+    "gradlew.bat"
+} else {
+    "gradlew"
+};
+
 fn gradle_prog(unit: &Path) -> Option<String> {
-    if is_file(&unit.join("gradlew")) {
-        return Some(unit.join("gradlew").display().to_string());
+    if is_file(&unit.join(GRADLEW)) {
+        return Some(unit.join(GRADLEW).display().to_string());
     }
     [
         "build.gradle",
@@ -435,15 +447,22 @@ fn capture(argv: &[String], cwd: &Path) -> Option<String> {
 
 // in its own process group, so a timeout also ends whatever it started that still holds the pipe
 fn capture_within(argv: &[String], cwd: &Path, limit: Duration) -> Option<String> {
-    let mut child = Command::new(argv.first()?)
-        .args(&argv[1..])
+    let mut cmd = Command::new(argv.first()?);
+    cmd.args(&argv[1..])
         .current_dir(cwd)
-        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    Group::isolate(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let group = match Group::adopt(&child, true) {
+        Ok(g) => g,
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    };
     let mut pipe = child.stdout.take()?;
     let (tx, rx) = bounded::<String>(1);
     thread::Builder::new()
@@ -460,12 +479,7 @@ fn capture_within(argv: &[String], cwd: &Path, limit: Duration) -> Option<String
             Some(t)
         }
         Err(_) => {
-            if let Some(pid) = i32::try_from(child.id())
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-            {
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-            }
+            let _ = group.kill_group();
             let _ = child.kill();
             let _ = child.wait();
             None
@@ -819,14 +833,14 @@ mod tests {
             "others",
             &[
                 ("go.mod", "module x\n"),
-                ("gradlew", "#!/bin/sh\n"),
+                (GRADLEW, "#!/bin/sh\n"),
                 ("MODULE.bazel", "module(name = \"x\")\n"),
             ],
         );
         let t = detect(&root);
         assert_eq!(names(&t, "go"), vec!["build", "test"]);
         assert_eq!(names(&t, "gradle"), vec!["build", "test", "assemble"]);
-        assert!(t.iter().find(|x| x.group == "gradle").unwrap().argv[0].ends_with("/gradlew"));
+        assert!(t.iter().find(|x| x.group == "gradle").unwrap().argv[0].ends_with(GRADLEW));
         assert_eq!(names(&t, "bazel"), vec!["build //...", "test //..."]);
         let _ = fs::remove_dir_all(&root);
     }

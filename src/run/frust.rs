@@ -4,8 +4,6 @@ use crate::{cloud::buildcache, settings};
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -15,9 +13,7 @@ pub const LABEL: &str = "frust";
 
 // the first executable file called `name` in the PATH-style list
 pub fn find_in(name: &str, path: &OsStr) -> Option<PathBuf> {
-    env::split_paths(path)
-        .map(|d| d.join(name))
-        .find(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+    env::split_paths(path).find_map(|d| crate::sys::paths::executable_in(&d, name))
 }
 
 fn path_var() -> OsString {
@@ -108,6 +104,11 @@ pub fn wanted(root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn exe(n: &str) -> String {
+        format!("{n}{}", env::consts::EXE_SUFFIX)
+    }
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
@@ -118,9 +119,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         for n in names {
-            let p = dir.join(n);
+            let p = dir.join(exe(n));
             fs::write(&p, "#!/bin/sh\n").unwrap();
-            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         }
         dir
     }
@@ -129,7 +131,10 @@ mod tests {
     fn a_fake_fcargo_and_fclippy_on_the_given_path_are_detected() {
         let dir = bin_dir("detect", &["fcargo", "fclippy"]);
         assert!(available_in(dir.as_os_str()));
-        assert_eq!(find_in("fcargo", dir.as_os_str()), Some(dir.join("fcargo")));
+        assert_eq!(
+            find_in("fcargo", dir.as_os_str()),
+            Some(dir.join(exe("fcargo")))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -139,7 +144,8 @@ mod tests {
         assert!(!available_in(only.as_os_str()));
         let plain = only.join("fclippy");
         fs::write(&plain, "x").unwrap();
-        fs::set_permissions(&plain, fs::Permissions::from_mode(0o644)).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&plain, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
         assert!(!available_in(only.as_os_str()));
         assert!(!available_in(OsStr::new("")));
         let _ = fs::remove_dir_all(&only);

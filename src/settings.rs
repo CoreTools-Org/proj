@@ -9,7 +9,6 @@ use crate::crypto::trust;
 use std::{
     env, fs,
     io::{self, Read},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::Once,
 };
@@ -729,17 +728,14 @@ pub fn prefs_of(s: &Settings) -> UiPrefs {
 
 // 0700 directory, 0600 file, replaced atomically; a symlinked file is written through
 pub fn write_file(path: &Path, data: &[u8]) -> io::Result<()> {
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = crate::sys::paths::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "config path has no directory")
     })?;
     let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "config path has no file name")
     })?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+    crate::sys::private::create_dir(dir)?;
     trust::write_atomic(dir, name, data)
 }
 
@@ -758,7 +754,6 @@ pub fn env_url() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
 
     fn scratch(tag: &str) -> PathBuf {
         let mut r = [0u8; 6];
@@ -1023,6 +1018,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_file_is_written_private_and_atomically() {
         let base = scratch("write");
@@ -1030,11 +1026,8 @@ mod tests {
         let mut s = Settings::default();
         s.set("ui.motion", "off").unwrap();
         s.save(&path).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
-        assert_eq!(
-            fs::metadata(path.parent().unwrap()).unwrap().mode() & 0o777,
-            0o700
-        );
+        assert_eq!(crate::sys::mode_of(&path) & 0o777, 0o600);
+        assert_eq!(crate::sys::mode_of(path.parent().unwrap()) & 0o777, 0o700);
         assert_eq!(Settings::load(&path).unwrap().motion(), Motion::Off);
         s.set("ui.motion", "reduced").unwrap();
         s.save(&path).unwrap();
@@ -1054,7 +1047,7 @@ mod tests {
         let real = base.join("real.toml");
         let link = base.join(FILE);
         fs::write(&real, "").unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        crate::sys::symlink(&real, &link).unwrap();
         let mut s = Settings::default();
         s.set("updates.check", "true").unwrap();
         s.save(&link).unwrap();

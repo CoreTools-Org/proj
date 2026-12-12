@@ -10,15 +10,15 @@ use crate::index::persist;
 use crate::index::scan::{SCANNED_DIRS, SCANNED_ENTRIES};
 use crate::net::conn::{CloseReason, Session};
 use crate::proto::{Bye, Change, Hello, Meta, Msg, Name, RelPath, Seq, WireErr, hs::Role};
+use crate::sys::fd::{AsFd, OwnedFd};
+use crate::sys::fs::{FlockOperation, Mode, OFlags};
 use crate::sys::{self, WatchEvent};
 use crate::tui::{ConnState, LoadProgress, PeerView, UiBus};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use rustc_hash::FxHashMap;
-use rustix::fs::{FlockOperation, Mode, OFlags};
 use std::{
     collections::VecDeque,
     io,
-    os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
@@ -241,20 +241,20 @@ fn lock_state_dir(dir: &Path) -> io::Result<OwnedFd> {
     loop {
         ensure_private_dir(dir)?;
         let path = dir.join(LOCK_FILE);
-        let fd = rustix::fs::open(
+        let fd = crate::sys::fs::open(
             &path,
             OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_bits_truncate(0o600),
         )?;
-        match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
+        match crate::sys::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {
-                let held = rustix::fs::fstat(&fd)?;
-                let named = rustix::fs::lstat(&path).ok();
-                if named.is_some_and(|n| n.st_dev == held.st_dev && n.st_ino == held.st_ino) {
+                let held = sys::stat_key(fd.as_fd())?;
+                let named = sys::stat_key_path(&path, false).ok();
+                if named.is_some_and(|n| n.dev == held.dev && n.ino == held.ino) {
                     return Ok(fd);
                 }
             }
-            Err(rustix::io::Errno::WOULDBLOCK) => {}
+            Err(crate::sys::fs::Errno::WOULDBLOCK) => {}
             Err(e) => return Err(e.into()),
         }
         if Instant::now() >= deadline {
@@ -304,9 +304,9 @@ impl Engine {
                 },
             },
         };
-        let root_path = std::fs::canonicalize(&cfg.root)?;
+        let root_path = crate::sys::paths::canonicalize(&cfg.root)?;
 
-        let root_fd = rustix::fs::open(
+        let root_fd = crate::sys::fs::open(
             &root_path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
@@ -935,13 +935,13 @@ pub(crate) mod tests {
 
     #[test]
     fn a_lazy_batch_read_preserves_a_read_only_parent() {
-        use std::{io::Write, os::unix::fs::PermissionsExt};
+        use std::io::Write;
 
         let t = tmp();
         let root = t.0.join("root");
         let dir = root.join("dir");
         std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        crate::sys::chmod(&dir, 0o555).unwrap();
         let (_, mut meta) = lazy_file("dir", b"");
         meta.kind = Kind::Dir;
         meta.hash = None;
@@ -963,23 +963,18 @@ pub(crate) mod tests {
             matches!(reply, Ok(Reply::Blobs { items }) if items.len() == 1 && items[0].1.is_ok())
         );
         assert_eq!(std::fs::read(dir.join("file")).unwrap(), b"data");
-        assert_eq!(
-            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
-            0o555
-        );
+        assert_eq!(crate::sys::mode_of(&dir) & 0o777, 0o555);
         drop(c);
         e.stop().unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::chmod(&dir, 0o755).unwrap();
     }
 
     #[test]
     fn lazy_open_lists_metadata_beneath_an_unreadable_directory() {
-        use std::os::unix::fs::PermissionsExt;
-
         let t = tmp();
         let private = t.0.join("root/private");
         std::fs::create_dir_all(private.join("sub")).unwrap();
-        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o0)).unwrap();
+        crate::sys::chmod(&private, 0o0).unwrap();
         let entries = [("private", 0), ("private/sub", 0o755)].map(|(path, perm)| {
             let (path, mut meta) = lazy_file(path, b"");
             meta.kind = Kind::Dir;
@@ -992,7 +987,7 @@ pub(crate) mod tests {
             Lazy::Seed(entries.to_vec()),
             Arc::new(|_, _| panic!("opening a project must not fetch a blob")),
         );
-        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::chmod(&private, 0o755).unwrap();
         let e = result.unwrap();
         let snapshot = e.snapshot();
         assert_eq!(snapshot.len(), 2);
@@ -2144,7 +2139,7 @@ pub(crate) mod tests {
         let root = t.0.join("root");
         std::fs::create_dir_all(root.join("d")).unwrap();
         std::fs::create_dir_all(root.join("e")).unwrap();
-        std::os::unix::fs::symlink("a", root.join("l")).unwrap();
+        crate::sys::symlink("a", root.join("l")).unwrap();
         let e = Engine::start_lazy(
             lazy_cfg(&t),
             Lazy::Seed(files.clone()),
@@ -2220,11 +2215,11 @@ pub(crate) mod tests {
         let e = Engine::start(cfg(&t, None)).unwrap();
         let lock = std::fs::File::open(t.0.join("state").join(LOCK_FILE)).unwrap();
         assert!(matches!(
-            rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive),
-            Err(rustix::io::Errno::WOULDBLOCK)
+            crate::sys::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive),
+            Err(crate::sys::fs::Errno::WOULDBLOCK)
         ));
         e.stop().unwrap();
-        rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        crate::sys::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
         drop(lock);
         Engine::start(cfg(&t, None)).unwrap().stop().unwrap();
     }

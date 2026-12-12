@@ -62,6 +62,8 @@ pub enum LoginError {
     NoEndpoint { path: &'static str, status: u16 },
     // the connection failed (refused, DNS, TLS); carries the transport error
     Unreachable(String),
+    // the server refused the credential it was given
+    Rejected(String),
     Local(String),
 }
 
@@ -78,7 +80,9 @@ impl fmt::Display for LoginError {
                 )
             }
             LoginError::Unreachable(m) => write!(f, "cannot reach the server: {m}"),
-            LoginError::Network(m) | LoginError::Local(m) => f.write_str(m),
+            LoginError::Network(m) | LoginError::Rejected(m) | LoginError::Local(m) => {
+                f.write_str(m)
+            }
         }
     }
 }
@@ -285,6 +289,11 @@ pub fn registration_proof(
     Some(STANDARD.encode(mac.finalize().into_bytes()))
 }
 
+fn load_identity(dirs: &Dirs) -> Result<Identity, LoginError> {
+    Identity::load_or_create(dirs.trust_dir())
+        .map_err(|e| LoginError::Local(format!("cannot load this machine's identity: {e}")))
+}
+
 // device flow, machine registration with this machine's noise key, then cloud.json
 pub fn login(
     dirs: &Dirs,
@@ -293,19 +302,80 @@ pub fn login(
     name: Option<&str>,
     show: &mut dyn FnMut(&DeviceCode),
 ) -> Result<Account, LoginError> {
-    let id = Identity::load_or_create(dirs.trust_dir())
-        .map_err(|e| LoginError::Local(format!("cannot load this machine's identity: {e}")))?;
-    let mut spec = machine_spec(&id, name)?;
+    let id = load_identity(dirs)?;
+    let spec = machine_spec(&id, name)?;
     let session = device_login(cfg, show).map_err(|e| with_origin(e, cfg, source))?;
-    let api = Api::new(cfg, Some(session));
+    register(dirs, cfg, &id, spec, session).map(|(account, _)| account)
+}
+
+pub const ENROLL_ENV: &str = "PROJ_ENROLL_TOKEN";
+const ENROLL_PREFIX: &str = "pje_";
+const ENROLL_MAX: usize = 512;
+
+// the shape of an enrollment key; the error never repeats the input
+pub fn check_enroll_token(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if !t.starts_with(ENROLL_PREFIX)
+        || t.len() > ENROLL_MAX
+        || !t.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(format!(
+            "that is not an enrollment key; it starts with {ENROLL_PREFIX}"
+        ));
+    }
+    Ok(t.to_owned())
+}
+
+#[derive(Debug)]
+pub struct Enrolled {
+    pub account: Account,
+    pub machine_name: String,
+    // the server deletes the machine shortly after its last connection ends
+    pub ephemeral: bool,
+}
+
+// registers this machine with an enrollment key instead of the browser flow
+pub fn enroll(
+    dirs: &Dirs,
+    cfg: &CloudCfg,
+    name: Option<&str>,
+    token: &str,
+) -> Result<Enrolled, LoginError> {
+    let id = load_identity(dirs)?;
+    let spec = machine_spec(&id, name)?;
+    let machine_name = spec.name.clone();
+    let refused = |e| match e {
+        LoginError::Api(ApiError::NotSignedIn) => LoginError::Rejected(
+            "the enrollment key was refused; it may have expired or been used already".into(),
+        ),
+        other => other,
+    };
+    let (account, ephemeral) = register(dirs, cfg, &id, spec, token.to_owned()).map_err(refused)?;
+    Ok(Enrolled {
+        account,
+        machine_name,
+        ephemeral,
+    })
+}
+
+// challenge, proof and registration with `bearer` (a device flow session or an enrollment key), then cloud.json
+fn register(
+    dirs: &Dirs,
+    cfg: &CloudCfg,
+    id: &Identity,
+    mut spec: MachineSpec,
+    bearer: String,
+) -> Result<(Account, bool), LoginError> {
+    let api = Api::new(cfg, Some(bearer));
     let ch = api.machine_challenge()?;
     spec.proof = Some(
-        registration_proof(&id, &ch.challenge, &ch.server_key).ok_or_else(|| {
+        registration_proof(id, &ch.challenge, &ch.server_key).ok_or_else(|| {
             LoginError::Network("the server sent a malformed registration challenge".into())
         })?,
     );
     spec.challenge = Some(ch.challenge);
     let reg = api.register_machine(&spec)?;
+    let ephemeral = reg.ephemeral;
     let mut account = Account {
         url: cfg.url.clone(),
         machine_id: reg.machine_id,
@@ -324,7 +394,7 @@ pub fn login(
             .save(dirs)
             .map_err(|e| LoginError::Local(format!("cannot store the account: {e}")))?;
     }
-    Ok(account)
+    Ok((account, ephemeral))
 }
 
 #[derive(Debug)]
@@ -594,6 +664,33 @@ mod tests {
         );
         assert!(registration_proof(&client, &good, &STANDARD.encode([1u8; 5])).is_none());
         assert!(registration_proof(&client, &good, &STANDARD.encode([0u8; 32])).is_none());
+    }
+
+    #[test]
+    fn enrollment_keys_are_checked_without_echoing_them() {
+        assert_eq!(check_enroll_token(" pje_abc123\n").unwrap(), "pje_abc123");
+        let long = format!("pje_{}", "x".repeat(600));
+        for bad in ["", "ibk_abc", "pje_a b", "pje_\u{e9}", long.as_str()] {
+            let e = check_enroll_token(bad).unwrap_err();
+            assert!(e.contains("starts with pje_"), "{e}");
+            assert!(bad.len() < 6 || !e.contains(bad), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_refused_enrollment_key_is_named_as_such() {
+        let e = LoginError::Rejected("the enrollment key was refused".into());
+        assert!(e.to_string().contains("enrollment key"));
+    }
+
+    #[test]
+    fn registered_reads_the_ephemeral_flag() {
+        use crate::cloud::api::Registered;
+        let r: Registered =
+            serde_json::from_str(r#"{"machine_id":"m","token":"t","ephemeral":true}"#).unwrap();
+        assert!(r.ephemeral);
+        let r: Registered = serde_json::from_str(r#"{"machine_id":"m","token":"t"}"#).unwrap();
+        assert!(!r.ephemeral);
     }
 
     #[test]

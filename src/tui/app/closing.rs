@@ -417,16 +417,8 @@ impl Closing {
 
 // the quick, bounded housekeeping of this machine's proj files; never touches user data
 fn tidy(dirs: &Dirs) -> usize {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
-        let s = crate::guest::retain::tidy(dirs);
-        s.sockets + s.scratch
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = dirs;
-        0
-    }
+    let s = crate::guest::retain::tidy(dirs);
+    s.sockets + s.scratch
 }
 
 // the background steps in order; each reports as it ends

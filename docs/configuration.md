@@ -190,15 +190,21 @@ These talk to proj cloud and need `proj login`. `proj login` picks the server fr
 | Command | What it does |
 |---|---|
 | `proj login [--url URL]` | Device sign-in: prints a code and a link (and opens it when it can), then registers this machine's key. Stores `cloud.json` (0600) in the config directory |
+| `proj login --enroll-stdin [--name NAME]` | Signs in with a single-use enrollment key read from stdin (or `PROJ_ENROLL_TOKEN`) instead of the device flow; `proj sandbox up` uses it inside a sandbox. The machine is ephemeral: the server deletes it two minutes after its last connection ends |
 | `proj logout` | Revokes this machine on the server and removes `cloud.json` |
 | `proj whoami` | Account, plan and usage |
 | `proj machines [revoke ID]` | Lists machines (current one starred) or revokes one by id, id prefix or name |
 | `proj projects` | Lists owned and shared projects |
-| `proj cloud create NAME [--relay]` | Creates a cloud project, or a relay project hosted from one of your machines |
+| `proj cloud create NAME [--relay]` | Creates a cloud project, or a relay project hosted from one of your machines. A relay project is a session: the server deletes it two minutes after its host disconnects, or when it was never hosted |
 | `proj cloud delete NAME [-y]` | Deletes a project after you type its name |
 | `proj cloud push NAME [PATH]` | Creates (or reuses) a cloud project and uploads a tree, honouring `.gitignore` exactly like a host. It is an ordinary guest session over the cloud transport, so the server's compare-and-set, ignore and git rules apply, it needs no mount and no FUSE, and existing files with other content are reported, never overwritten. `.git` is attempted; if the project refuses it the rest is skipped and counted |
-| `proj host --cloud [NAME] [PATH]` | Hosts PATH (default `.`) as the relay project NAME (default: the directory name), creating it if missing. Put PATH after NAME, or before `--cloud`. Guests are the members the server lists; viewers are read-only; a plan going read-only re-attaches guests read-only. Pairing, mDNS and `--listen` do not apply |
+| `proj host --cloud [NAME] [PATH]` | Hosts PATH (default `.`) as the relay project NAME (default: the directory name), creating it if missing. Put PATH after NAME, or before `--cloud`. Guests are the members the server lists; viewers are read-only; a plan going read-only re-attaches guests read-only. Pairing, mDNS and `--listen` do not apply. When the session ends the relay project is deleted, with its members and invites, and its directory link is removed; on a terminal, proj then asks what to do with the sandboxes joined to it |
 | `proj join --cloud PROJECT [MOUNTPOINT]` | Mounts a cloud or relay project by id, name or `owner/name`. Viewers get a read-only mount. Relay projects upgrade to a direct peer-to-peer path when the network allows and fall back to the relay without dropping the session |
+| `proj sandbox key set\|rm\|status` | Stores the instabox API key in a private `instabox.key` in the config directory (read from a hidden prompt or stdin), removes it, or validates it and shows the account and sizes. `INSTABOX_API_KEY` overrides the file; the key never goes to proj Cloud |
+| `proj sandbox up [PROJECT] [--name N] [--mount PATH] [--cd] [--vcpus N --mem-mib M] [--auto-suspend S] [--max-run M]` | Creates an instabox box (or re-enrolls a box proj made, with `--name`), installs proj at this version, signs it in with a single-use enrollment key and runs `proj join --cloud PROJECT` as the `proj-join` systemd service with the mount at `~/<project>` by default. PROJECT defaults to the project linked to the current directory |
+| `proj sandbox ls [--json]` | Lists the boxes proj made, with state and project; exits 6 when there are none |
+| `proj sandbox down NAME [--delete\|--pause\|--keep] [-y]` | Stops `proj-join` in the box, so its ephemeral machine disconnects, then deletes, pauses or keeps the box; asks on a terminal, keeps it otherwise |
+| `proj sandbox rm NAME [-y]` | Deletes a box after confirmation |
 | `proj share PROJECT [EMAIL] [--role viewer\|editor]` | Lists members, or shares (default viewer). An address without an account gets an invitation valid for 7 days |
 | `proj unshare PROJECT EMAIL` | Removes access |
 | `proj cache token [create NAME \| revoke ID]` | Lists, creates (shown once) or revokes build cache tokens |
