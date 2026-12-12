@@ -2303,11 +2303,10 @@ pub(crate) mod tests {
             .unwrap();
         let before = std::fs::read(state.join(INDEX_FILE)).unwrap();
         let c = e.local().unwrap();
-        assert!(matches!(lazy_fetch(&c, "big/c"), Ok(Reply::Blob { .. })));
-        assert!(matches!(
-            c.call(rename_op("big", "moved")),
-            Ok(Reply::Done { .. })
-        ));
+        let first = lazy_fetch(&c, "big/c");
+        assert!(matches!(first, Ok(Reply::Blob { .. })), "{first:?}");
+        let renamed = c.call(rename_op("big", "moved"));
+        assert!(matches!(renamed, Ok(Reply::Done { .. })), "{renamed:?}");
         drop(c);
         e.stop().unwrap();
 
