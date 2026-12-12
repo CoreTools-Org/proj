@@ -1310,26 +1310,28 @@ mod tests {
         let (mut g_r, mut g_w) = p.app_g.into_split();
         let (mut h_r, mut h_w) = p.app_h.into_split();
         let (up_tx, down_tx) = (up.clone(), down.clone());
-        tokio::spawn(async move {
+        // the write halves come back so neither side reaches eof, and closes the session, mid-transfer
+        let send_up = tokio::spawn(async move {
             g_w.write_all(&up_tx).await.unwrap();
             g_w
         });
-        tokio::spawn(async move {
+        let send_down = tokio::spawn(async move {
             h_w.write_all(&down_tx).await.unwrap();
             h_w
         });
         let mut got_up = vec![0u8; up.len()];
         let mut got_down = vec![0u8; down.len()];
-        timeout(WAIT, async {
+        let (mut g_w, _h_w) = timeout(WAIT, async {
             h_r.read_exact(&mut got_up).await.unwrap();
             g_r.read_exact(&mut got_down).await.unwrap();
+            (send_up.await.unwrap(), send_down.await.unwrap())
         })
         .await
         .unwrap();
         assert!(got_up == up);
         assert!(got_down == down);
         // closing is symmetric: both ends see eof once either app side is done
-        drop((g_r, h_r));
+        g_w.shutdown().await.unwrap();
         assert_eq!(
             timeout(WAIT, p.jg).await.unwrap().unwrap(),
             CloseCause::Normal
