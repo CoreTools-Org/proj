@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1
 
 * Windows support, native and without WSL. `proj host` runs on Windows 10 and 11: the engine opens every path beneath
   the project root through NT handle-relative opens that refuse reparse points, replaces files with POSIX-semantics
