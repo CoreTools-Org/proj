@@ -42,6 +42,7 @@ struct RootView: View {
             switch sheet {
             case .host: HostSheet()
             case .join: JoinSheet()
+            case .sandbox: NewSandboxSheet()
             case .update: UpdateSheet()
             }
         }
@@ -70,6 +71,7 @@ private struct SectionRouter: View {
             case .overview: OverviewScreen()
             case .projects: ProjectsScreen()
             case .machines: MachinesScreen()
+            case .sandboxes: SandboxesScreen()
             case .health: HealthScreen()
             case .account: AccountScreen()
             case .settings: SettingsView()
@@ -89,6 +91,8 @@ extension ProjStore {
             if projects.isStale(after: Metrics.Polling.staleAfter) { await refreshCloud() }
         case .machines:
             if machines.isStale(after: Metrics.Polling.staleAfter) { await refreshCloud() }
+        case .sandboxes:
+            if sandboxKey.isStale(after: Metrics.Polling.staleAfter) { await refreshSandboxes() }
         case .health:
             if doctor.isStale(after: Metrics.Polling.staleAfter) { await refreshDoctor() }
             await refreshModule()

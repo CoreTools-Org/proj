@@ -41,6 +41,7 @@ extension ProjStore {
         Task {
             await self.pollStatus()
             await self.refreshLinks()
+            await self.refreshCloud()
         }
     }
 

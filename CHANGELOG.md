@@ -29,6 +29,10 @@
   flow. Such a machine is ephemeral: proj Cloud deletes it two minutes after its last connection ends.
 * A guest `utimes` with nanoseconds now rides in the first commit on file systems that store coarser timestamps,
   instead of being dropped when the stored time differs from the requested one.
+* Proj.app has a Sandboxes screen: it stores or removes the instabox key through `proj sandbox key` (the key goes to the CLI on stdin
+  and lives in the CLI's private config file, shared with the command line), lists boxes, creates them with a project
+  picker and size options, and stops, pauses or deletes them. Project cards gain a Sandbox button and say that a relay
+  project is removed when its host stops, and the project list refreshes when a hosting session ends.
 
 ## 0.3.0
 

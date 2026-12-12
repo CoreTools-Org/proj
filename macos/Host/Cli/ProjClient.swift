@@ -6,17 +6,19 @@ struct ProjClient: Sendable {
         static let quick: TimeInterval = 8
         static let network: TimeInterval = 25
         static let slow: TimeInterval = 45
+        static let provision: TimeInterval = 900
     }
 
     // exit codes that still carry a usable JSON body
     private static let notRunning: Int32 = 5
     private static let doctorFailed: Int32 = 3
     private static let updateAvailable: Int32 = 10
+    private static let noMatch: Int32 = 6
 
     let binary: URL
 
-    func execute(_ arguments: [String], timeout: TimeInterval) async throws -> ProcessResult {
-        let result = await ProcessRunner.run(binary: binary, arguments: arguments, timeout: timeout)
+    func execute(_ arguments: [String], input: Data? = nil, timeout: TimeInterval) async throws -> ProcessResult {
+        let result = await ProcessRunner.run(binary: binary, arguments: arguments, input: input, timeout: timeout)
         let command = arguments.first ?? ""
         if let launchError = result.launchError { throw CliError.launchFailed(launchError) }
         if result.timedOut { throw CliError.timedOut(command: command) }
@@ -24,8 +26,8 @@ struct ProjClient: Sendable {
     }
 
     @discardableResult
-    func perform(_ arguments: [String], timeout: TimeInterval = Timeout.network) async throws -> String {
-        let result = try await execute(arguments, timeout: timeout)
+    func perform(_ arguments: [String], input: Data? = nil, timeout: TimeInterval = Timeout.network) async throws -> String {
+        let result = try await execute(arguments, input: input, timeout: timeout)
         guard result.status == 0 else {
             throw CliError.failed(code: result.status, message: result.failureText)
         }
@@ -139,5 +141,36 @@ struct ProjClient: Sendable {
 
     func revokeMachine(id: String) async throws {
         try await perform(["machines", "revoke", "--", id])
+    }
+
+    func sandboxes() async throws -> [SandboxBox] {
+        try await json([Lossy<SandboxBox>].self, ["sandbox", "ls", "--json"], timeout: Timeout.network).compactMap(\.value)
+    }
+
+    // exit 6 means no key is stored; any other failure (a rejected key, no network) surfaces as an error
+    func sandboxKeyStatus() async throws -> SandboxKeyState {
+        let result = try await execute(["sandbox", "key", "status"], timeout: Timeout.network)
+        if result.status == Self.noMatch { return .absent }
+        guard result.status == 0 else {
+            throw CliError.failed(code: result.status, message: result.failureText)
+        }
+        return .valid(SandboxKeyInfo(output: result.output))
+    }
+
+    // the key goes to the CLI on stdin so it never appears in a process listing
+    func sandboxKeySet(_ key: String) async throws {
+        try await perform(["sandbox", "key", "set"], input: Data((key + "\n").utf8), timeout: Timeout.network)
+    }
+
+    func sandboxKeyRemove() async throws {
+        try await perform(["sandbox", "key", "rm"], timeout: Timeout.quick)
+    }
+
+    func sandboxUp(_ request: SandboxRequest) async throws {
+        try await perform(request.arguments, timeout: Timeout.provision)
+    }
+
+    func sandboxDown(name: String, choice: SandboxChoice) async throws {
+        try await perform(["sandbox", "down", choice.flag, "--yes", "--", name], timeout: Timeout.slow)
     }
 }

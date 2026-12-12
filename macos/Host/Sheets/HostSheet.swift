@@ -40,7 +40,7 @@ struct HostSheet: View {
                             isOn: $request.advertise
                         )
                     case .cloud:
-                        SettingsFormRow("Project name", detail: "Defaults to the folder name. A relay project is created if it does not exist.") {
+                        SettingsFormRow("Project name", detail: "Defaults to the folder name. A relay project is a session: it is created if needed and removed when you stop hosting.") {
                             TextField(request.folder?.lastPathComponent ?? "name", text: $request.cloudName)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: Metrics.Control.fieldWidth)

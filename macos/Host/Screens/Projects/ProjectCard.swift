@@ -50,6 +50,12 @@ struct ProjectCard: View {
                     }
                     .buttonStyle(.proj())
                     .disabled(store.isBusy("link-\(project.id)"))
+                    Button {
+                        store.openSandbox(for: project)
+                    } label: {
+                        Label("Sandbox", systemImage: "shippingbox")
+                    }
+                    .buttonStyle(.proj())
                     Spacer(minLength: 0)
                     if project.isOwner {
                         Button {
@@ -89,6 +95,7 @@ struct ProjectCard: View {
         if !project.isOwner, !project.ownerEmail.isEmpty { parts.append("Shared by \(project.ownerEmail)") }
         if project.storageBytes > 0 { parts.append(Format.bytes(project.storageBytes)) }
         if let created = Format.date(iso: project.createdAt) { parts.append("Created \(created.formatted(date: .abbreviated, time: .omitted))") }
+        if project.isRelay { parts.append("Removed when its host stops") }
         return parts.isEmpty ? "No files stored" : parts.joined(separator: "  \u{00B7}  ")
     }
 

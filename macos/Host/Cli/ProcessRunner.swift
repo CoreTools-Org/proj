@@ -39,13 +39,15 @@ private final class Collector: @unchecked Sendable {
 private final class OneShot: @unchecked Sendable {
     private let process = Process()
     private let timeout: TimeInterval
+    private let input: Data?
     private let lock = NSLock()
     private var didTimeOut = false
 
     private static let killGrace: TimeInterval = 2
 
-    init(binary: URL, arguments: [String], timeout: TimeInterval) {
+    init(binary: URL, arguments: [String], input: Data?, timeout: TimeInterval) {
         self.timeout = timeout
+        self.input = input
         process.executableURL = binary
         process.arguments = arguments
         process.environment = ChildEnvironment.make()
@@ -55,13 +57,22 @@ private final class OneShot: @unchecked Sendable {
     func run() -> ProcessResult {
         let stdout = Pipe()
         let stderr = Pipe()
-        process.standardInput = FileHandle.nullDevice
+        let stdin = input.map { _ in Pipe() }
+        process.standardInput = stdin ?? FileHandle.nullDevice
         process.standardOutput = stdout
         process.standardError = stderr
         do {
             try process.run()
         } catch {
             return ProcessResult(status: -1, stdout: Data(), stderr: Data(), timedOut: false, launchError: error.localizedDescription)
+        }
+
+        if let input, let stdin {
+            let handle = stdin.fileHandleForWriting
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? handle.write(contentsOf: input)
+                try? handle.close()
+            }
         }
 
         let group = DispatchGroup()
@@ -102,10 +113,11 @@ private final class OneShot: @unchecked Sendable {
 }
 
 enum ProcessRunner {
-    static func run(binary: URL, arguments: [String], timeout: TimeInterval) async -> ProcessResult {
+    // `input` is written to the child's stdin and closed; nil gives it an empty stdin
+    static func run(binary: URL, arguments: [String], input: Data? = nil, timeout: TimeInterval) async -> ProcessResult {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(returning: OneShot(binary: binary, arguments: arguments, timeout: timeout).run())
+                continuation.resume(returning: OneShot(binary: binary, arguments: arguments, input: input, timeout: timeout).run())
             }
         }
     }

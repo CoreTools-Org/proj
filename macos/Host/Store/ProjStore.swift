@@ -6,6 +6,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
     case overview
     case projects
     case machines
+    case sandboxes
     case health
     case account
     case settings
@@ -13,7 +14,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
     var id: String { rawValue }
 
     // the sidebar lists these; settings has its own footer row
-    static let primary: [AppSection] = [.overview, .projects, .machines, .health, .account]
+    static let primary: [AppSection] = [.overview, .projects, .machines, .sandboxes, .health, .account]
 
     var title: String {
         switch self {
@@ -21,6 +22,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .overview: "Overview"
         case .projects: "Projects"
         case .machines: "Machines"
+        case .sandboxes: "Sandboxes"
         case .health: "Health"
         case .account: "Account"
         }
@@ -32,6 +34,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .overview: "rectangle.on.rectangle"
         case .projects: "folder"
         case .machines: "desktopcomputer"
+        case .sandboxes: "shippingbox"
         case .health: "checkmark.shield"
         case .account: "person.crop.circle"
         }
@@ -41,6 +44,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
 enum AppSheet: String, Identifiable {
     case host
     case join
+    case sandbox
     case update
 
     var id: String { rawValue }
@@ -81,6 +85,9 @@ final class ProjStore {
     var account = Remote<AccountState>()
     var projects = Remote<[CloudProject]>()
     var machines = Remote<[Machine]>()
+    var sandboxes = Remote<[SandboxBox]>()
+    var sandboxKey = Remote<SandboxKeyState>()
+    var sandboxPreset = SandboxRequest()
     var links = Remote<[DirectoryLink]>()
     var doctor = Remote<[DoctorCheck]>()
     var config = Remote<[ConfigEntry]>()
