@@ -709,13 +709,13 @@ async fn guest_loop(p: Params, handle: PathHandle, mut sig: Signals) {
 }
 
 // tells the server which carrier the session is on, for the dashboard
-async fn report(handle: PathHandle, tx: mpsc::Sender<String>) {
-    let mut w = handle.watch();
+async fn report(mut w: watch::Receiver<PathStatus>, tx: mpsc::Sender<String>) {
     let mut last = None;
     loop {
-        let st = *w.borrow();
-        if st.via != last {
-            last = st.via;
+        let st = *w.borrow_and_update();
+        let sample = st.via.map(|via| (via, st.rtt_us));
+        if sample != last {
+            last = sample;
             if let Some(via) = st.via {
                 let name = if via == CarrierId::Direct {
                     "direct"
@@ -723,7 +723,7 @@ async fn report(handle: PathHandle, tx: mpsc::Sender<String>) {
                     "relay"
                 };
                 let msg = json!({ "t": "path", "via": name, "rtt_us": st.rtt_us.unwrap_or(0) });
-                if let Err(TrySendError::Closed(_)) = tx.try_send(msg.to_string()) {
+                if tx.send(msg.to_string()).await.is_err() {
                     return;
                 }
             }
@@ -848,7 +848,7 @@ pub async fn run(p: Params, handle: PathHandle, sig: Signals) {
     let h = handle.clone();
     match p.role {
         PathRole::Guest => {
-            let rep = tokio::spawn(report(handle.clone(), sig.tx.clone()));
+            let rep = tokio::spawn(report(handle.watch(), sig.tx.clone()));
             tokio::select! {
                 () = guest_loop(p, handle, sig) => {}
                 () = ended(&h) => {}
@@ -869,6 +869,29 @@ mod tests {
     use super::*;
 
     const TX: [u8; 12] = *b"0123456789ab";
+
+    #[tokio::test]
+    async fn the_dashboard_gets_fresh_round_trips_on_the_same_relay() {
+        let (status, rx) = watch::channel(PathStatus::default());
+        let (tx, mut reports) = mpsc::channel(1);
+        let task = tokio::spawn(report(rx, tx));
+        for rtt in [2_300_000, 40_000] {
+            status.send_replace(PathStatus {
+                via: Some(CarrierId::Relay),
+                relay_up: true,
+                rtt_us: Some(rtt),
+                ..PathStatus::default()
+            });
+            let text = timeout(Duration::from_secs(1), reports.recv())
+                .await
+                .expect("missing path update")
+                .unwrap();
+            let msg: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(msg, json!({"t":"path", "via":"relay", "rtt_us":rtt}));
+        }
+        drop(status);
+        task.await.unwrap();
+    }
 
     // a binding success response carrying `attrs`, each already encoded (type, len, body, padding)
     fn response(txid: &[u8; 12], attrs: &[Vec<u8>]) -> Vec<u8> {

@@ -3,7 +3,7 @@
 use crate::cloud::{
     path::{
         Act, CLOSE_NORMAL, CLOSE_TIMEOUT, CarrierId, DATA_HEAD, Delivery, Ev, PathCore, PathRole,
-        PathStatus, SEG_DATA_MAX, SEG_MAX, supersedes,
+        PathStatus, SEG_DATA_MAX, SEG_MAX, UNACKED_CAP, supersedes,
     },
     rt,
 };
@@ -49,6 +49,44 @@ type Segs = mpsc::Sender<Vec<u8>>;
 type DataTx = mpsc::UnboundedSender<(Vec<u8>, OwnedSemaphorePermit)>;
 type CtlQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
 
+// the replay cap is much larger than the amount a slow websocket can drain in one round trip
+struct WebSocketWindow {
+    limit: usize,
+    base_rtt: Option<Duration>,
+    since: Option<Instant>,
+    delivered: usize,
+}
+
+impl WebSocketWindow {
+    fn new() -> Self {
+        Self {
+            limit: 8 * SEG_DATA_MAX,
+            base_rtt: None,
+            since: None,
+            delivered: 0,
+        }
+    }
+
+    fn acknowledge(&mut self, now: Instant, bytes: usize, rtt_us: Option<u64>) {
+        if let Some(us) = rtt_us {
+            let rtt = Duration::from_micros(us);
+            self.base_rtt = Some(self.base_rtt.map_or(rtt, |old| old.min(rtt)));
+        }
+        let elapsed = now.duration_since(*self.since.get_or_insert(now));
+        self.delivered += bytes;
+        if elapsed < Duration::from_millis(25) {
+            return;
+        }
+        // allow a round trip of data plus headroom for scheduling and delayed acks
+        let rtt = self.base_rtt.unwrap_or(Duration::from_millis(50));
+        let target = rtt + rtt / 4 + Duration::from_millis(40);
+        let bytes = self.delivered as f64 * target.as_secs_f64() / elapsed.as_secs_f64();
+        self.limit = (bytes as usize).clamp(4 * SEG_DATA_MAX, UNACKED_CAP);
+        self.delivered = 0;
+        self.since = Some(now);
+    }
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -59,6 +97,7 @@ pub struct SegTx {
     budget: Arc<Semaphore>,
     ctl: CtlQueue,
     wake: mpsc::Sender<()>,
+    window: Option<WebSocketWindow>,
 }
 
 impl SegTx {
@@ -158,6 +197,7 @@ impl Link {
                     budget: budget.clone(),
                     ctl: ctl.clone(),
                     wake: wake_tx,
+                    window: None,
                 },
                 rx: in_rx,
             },
@@ -274,6 +314,27 @@ struct Driver {
 }
 
 impl Driver {
+    fn can_read_app(&self) -> bool {
+        let tx = self.slots[self.core.active().idx()].tx.as_ref();
+        !self.paused
+            && tx
+                .and_then(|t| t.window.as_ref())
+                .is_none_or(|w| self.core.unacked_len() < w.limit)
+    }
+
+    fn receive(&mut self, c: CarrierId, seg: Vec<u8>) {
+        let before = self.core.unacked_len();
+        self.feed(Ev::Seg(c, seg));
+        let taken = before.saturating_sub(self.core.unacked_len());
+        if taken > 0
+            && self.core.active() == c
+            && let Some(tx) = &mut self.slots[c.idx()].tx
+            && let Some(window) = &mut tx.window
+        {
+            window.acknowledge(Instant::now(), taken, self.core.status().rtt_us);
+        }
+    }
+
     fn feed(&mut self, ev: Ev) {
         self.run_events(VecDeque::from([ev]));
     }
@@ -479,7 +540,7 @@ pub async fn run(app: UnixStream, carriers: Carriers, role: PathRole) -> CloseCa
             Some(i) = evt_rx.recv() => match i {
                 In::Seg(c, epoch, seg) => {
                     if d.slots[c.idx()].epoch == epoch && d.slots[c.idx()].tx.is_some() {
-                        d.feed(Ev::Seg(c, seg));
+                        d.receive(c, seg);
                     }
                 }
                 In::Down(c, epoch) => {
@@ -497,7 +558,7 @@ pub async fn run(app: UnixStream, carriers: Carriers, role: PathRole) -> CloseCa
                 }
             },
             (c, p) = room(want) => d.granted(c, p),
-            r = app_r.read(&mut buf), if !d.paused && !eof => match r {
+            r = app_r.read(&mut buf), if !eof && d.can_read_app() => match r {
                 Ok(n) if n > 0 => d.feed(Ev::App(buf[..n].to_vec())),
                 _ => {
                     eof = true;
@@ -608,12 +669,13 @@ where
 {
     let (mut sink, mut stream) = ws.split();
     let (
-        link,
+        mut link,
         LinkPorts {
             out: mut seg_out_rx,
             inn: seg_in_tx,
         },
     ) = Link::open();
+    link.tx.window = Some(WebSocketWindow::new());
     let (txt_out_tx, mut txt_out_rx) = mpsc::unbounded_channel::<String>();
     let (txt_in_tx, txt_in_rx) = mpsc::channel::<String>(TEXT_QUEUE);
     let (done_tx, mut done_rx) = oneshot::channel::<()>();
@@ -622,7 +684,7 @@ where
         while let Some(m) = stream.next().await {
             match m {
                 Ok(Message::Binary(b)) => {
-                    if b.len() > SEG_MAX || seg_in_tx.send(b.to_vec()).await.is_err() {
+                    if b.len() > SEG_MAX || seg_in_tx.send(b.into()).await.is_err() {
                         return;
                     }
                 }
@@ -696,7 +758,8 @@ pub async fn ws_connect(url: &str, bearer: &str) -> Result<WsPorts, WsError> {
     let auth = HeaderValue::from_str(&format!("Bearer {bearer}"))
         .map_err(|_| WsError::Other("token contains invalid characters".into()))?;
     req.headers_mut().insert(AUTHORIZATION, auth);
-    match timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(req)).await {
+    let connect = tokio_tungstenite::connect_async_with_config(req, None, true);
+    match timeout(WS_CONNECT_TIMEOUT, connect).await {
         Err(_) => Err(WsError::Timeout),
         Ok(Err(tungstenite::Error::Http(resp))) => Err(WsError::Status(resp.status().as_u16())),
         Ok(Err(e)) => Err(WsError::Other(e.to_string())),
@@ -711,6 +774,23 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     const WAIT: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn websocket_window_tracks_delivery_without_treating_queue_delay_as_distance() {
+        let mut w = WebSocketWindow::new();
+        let now = Instant::now();
+        w.acknowledge(now, SEG_DATA_MAX, Some(40_000));
+        w.acknowledge(
+            now + Duration::from_millis(100),
+            9 * SEG_DATA_MAX,
+            Some(2_300_000),
+        );
+        assert!((8 * SEG_DATA_MAX..=10 * SEG_DATA_MAX).contains(&w.limit));
+        w.acknowledge(now + Duration::from_millis(150), UNACKED_CAP, Some(40_000));
+        assert_eq!(w.limit, UNACKED_CAP);
+        w.acknowledge(now + Duration::from_secs(2), 1, Some(40_000));
+        assert_eq!(w.limit, 4 * SEG_DATA_MAX);
+    }
 
     fn pattern(n: usize) -> Vec<u8> {
         let mut v = vec![0; n];
@@ -871,10 +951,15 @@ mod tests {
         read: Arc<AtomicUsize>,
     ) -> (OwnedWriteHalf, usize) {
         let mut ahead = 0;
-        for c in data.chunks(chunk) {
-            w.write_all(c).await.unwrap();
-            let n = written.fetch_add(c.len(), Ordering::SeqCst) + c.len();
-            ahead = ahead.max(n.saturating_sub(read.load(Ordering::SeqCst)));
+        for mut c in data.chunks(chunk) {
+            // a carrier can stall halfway through a large write
+            while !c.is_empty() {
+                let sent = w.write(c).await.unwrap();
+                assert!(sent > 0);
+                let n = written.fetch_add(sent, Ordering::SeqCst) + sent;
+                ahead = ahead.max(n.saturating_sub(read.load(Ordering::SeqCst)));
+                c = &c[sent..];
+            }
         }
         (w, ahead)
     }

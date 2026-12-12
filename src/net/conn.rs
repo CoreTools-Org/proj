@@ -30,6 +30,8 @@ const CTL_CAP: usize = 1_024;
 const BULK_CAP: usize = 512;
 const INBOX_CAP: usize = 4_096;
 const BATCH_BYTES: usize = 1 << 20;
+// keep bulk data near the priority queues until the path driver has room
+const PATH_BATCH_BYTES: usize = 4 * CHUNK_MAX;
 const SOCK_BUF: usize = 4 << 20;
 const RD_BUF: usize = 1 << 20;
 const KEEPALIVE: Duration = Duration::from_secs(15);
@@ -460,7 +462,7 @@ fn tune(s: &Sock) -> io::Result<()> {
         }
         Sock::Unix(u) => {
             let r = SockRef::from(u);
-            let _ = r.set_send_buffer_size(SOCK_BUF);
+            let _ = r.set_send_buffer_size(PATH_BATCH_BYTES);
             let _ = r.set_recv_buffer_size(SOCK_BUF);
             Ok(())
         }
@@ -716,7 +718,11 @@ impl Writer {
             }
             t.begin();
             let mut res = Ok(());
-            while res.is_ok() && t.plain.len() < BATCH_BYTES {
+            let batch = match t.sock {
+                Sock::Unix(_) => PATH_BATCH_BYTES,
+                Sock::Tcp(_) => BATCH_BYTES,
+            };
+            while res.is_ok() && t.plain.len() < batch {
                 match ctl.try_recv() {
                     Ok(o) => {
                         res = t.put(o, &shared);
