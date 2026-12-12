@@ -518,8 +518,25 @@ pub fn main() -> u8 {
     let sh = env::var("SHELL")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
+        .unwrap_or_else(default_shell);
     run(vec![sh])
+}
+
+#[cfg(unix)]
+fn default_shell() -> String {
+    "/bin/sh".into()
+}
+
+// without SHELL (set by git bash), the newest powershell present, then the command interpreter
+#[cfg(windows)]
+fn default_shell() -> String {
+    let path = env::var_os("PATH").unwrap_or_default();
+    ["pwsh", "powershell"]
+        .iter()
+        .find_map(|n| env::split_paths(&path).find_map(|d| crate::sys::paths::executable_in(&d, n)))
+        .map(|p| p.display().to_string())
+        .or_else(|| env::var("ComSpec").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "cmd.exe".into())
 }
 
 #[cfg(test)]

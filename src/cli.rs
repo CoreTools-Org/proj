@@ -1700,6 +1700,27 @@ fn account(dirs: &Dirs) -> Result<Account, Coded> {
     cloud::require_account(dirs).map_err(api_coded)
 }
 
+// the editor value may carry arguments (`code --wait`), so a shell splits it
+#[cfg(unix)]
+fn editor_command(editor: &str, path: &Path) -> Command {
+    let mut c = Command::new("sh");
+    c.arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(path);
+    c
+}
+
+// cmd splits the editor value the way a windows user typed it; /s keeps the outer quotes as the whole line
+#[cfg(windows)]
+fn editor_command(editor: &str, path: &Path) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new("cmd");
+    c.args(["/d", "/s", "/c"])
+        .raw_arg(format!("\"{editor} \"{}\"\"", path.display()));
+    c
+}
+
 // scheme and path stripped, for labels
 fn url_host(url: &str) -> &str {
     url.split("://").nth(1).unwrap_or(url).trim_end_matches('/')
@@ -2715,12 +2736,8 @@ fn cmd_config(out: &Out, cmd: ConfigCmd) -> Result<u8, Coded> {
                 .iter()
                 .filter_map(|k| env::var(k).ok())
                 .find(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "vi".into());
-            let status = Command::new("sh")
-                .arg("-c")
-                .arg(format!("{editor} \"$1\""))
-                .arg("sh")
-                .arg(&path)
+                .unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "vi" }.into());
+            let status = editor_command(&editor, &path)
                 .status()
                 .map_err(|e| coded(EXIT_ENV, format!("cannot run the editor '{editor}': {e}")))?;
             if !status.success() {
