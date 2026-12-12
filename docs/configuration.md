@@ -270,7 +270,7 @@ Installed build tools (cargo, rustc, rustfmt, rustdoc, npm, pnpm, yarn, bun, go,
 
 ## Central config file
 
-An optional TOML file of per-machine defaults. Location, on macOS and Linux: `$XDG_CONFIG_HOME/proj/config.toml`, default `~/.config/proj/config.toml` (this is not the macOS Application Support directory). When `PROJ_HOME` is set it is `$PROJ_HOME/config/config.toml`. `proj config path` prints it.
+An optional TOML file of per-machine defaults. Location, on macOS and Linux: `$XDG_CONFIG_HOME/proj/config.toml`, default `~/.config/proj/config.toml` (this is not the macOS Application Support directory); on Windows `%APPDATA%\proj\config.toml`. When `PROJ_HOME` is set it is `$PROJ_HOME/config/config.toml`. `proj config path` prints it.
 
 Precedence everywhere: command-line flag, then the project's `.proj`, then this file, then the built-in default. For a boolean flag such as `--allow-other` the file can only turn the behaviour on; the flag cannot turn it off.
 
@@ -432,13 +432,13 @@ The `status` command and `proj status` print a full report: `session`, then one 
 
 ## Directories and files
 
-| | macOS | Linux and others |
-|---|---|---|
-| config | `~/Library/Application Support/proj` | `$XDG_CONFIG_HOME/proj` (default `~/.config/proj`) |
-| state | `~/Library/Application Support/proj/state` | `$XDG_STATE_HOME/proj` (default `~/.local/state/proj`) |
-| cache | `~/Library/Caches/proj` | `$XDG_CACHE_HOME/proj` (default `~/.cache/proj`) |
+| | macOS | Linux and others | Windows |
+|---|---|---|---|
+| config | `~/Library/Application Support/proj` | `$XDG_CONFIG_HOME/proj` (default `~/.config/proj`) | `%APPDATA%\proj` |
+| state | `~/Library/Application Support/proj/state` | `$XDG_STATE_HOME/proj` (default `~/.local/state/proj`) | `%LOCALAPPDATA%\proj\state` |
+| cache | `~/Library/Caches/proj` | `$XDG_CACHE_HOME/proj` (default `~/.cache/proj`) | `%LOCALAPPDATA%\proj\cache` |
 
-When `PROJ_HOME` is set to an absolute path, the three are `$PROJ_HOME/config`, `$PROJ_HOME/state` and `$PROJ_HOME/cache` instead. This keeps separate identities apart on one machine, for example a host and a guest under test. `XDG_*` variables are used only when they hold absolute paths, and `HOME` must be absolute.
+When `PROJ_HOME` is set to an absolute path, the three are `$PROJ_HOME/config`, `$PROJ_HOME/state` and `$PROJ_HOME/cache` instead. This keeps separate identities apart on one machine, for example a host and a guest under test. `XDG_*` variables are used only when they hold absolute paths, and `HOME` must be absolute. On Windows the folders come from the shell's known folders (Roaming and Local AppData, and the user profile for `~`), so PowerShell, cmd and Git Bash agree whatever `HOME` holds, and the `XDG_*` variables are not read.
 
 Every directory proj creates has mode 0700, and private files have mode 0600. proj refuses to use any of these directories, or a trust file, that is owned by another user or accessible to group or others.
 
@@ -475,8 +475,8 @@ On a macOS guest the overlay for ignored paths is `state/hosts/<fpr>/overlay.noi
 | `PROJ_BUILD_HOME` | build time | Bakes a default `PROJ_HOME` into the binary (an absolute path or one starting with `~/`), so a development build keeps its own identity and config; a runtime `PROJ_HOME` still wins, and `proj update` refuses to replace such a build |
 | `PROJ_CLOUD_URL` | `login` | Cloud url, below `--url` and above the config file's `server` |
 | `VISUAL`, `EDITOR` | `config edit` | The editor |
-| `HOME` | all commands | Base for the default directories; must be absolute |
-| `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` | all commands, not macOS | Override the default directory locations |
+| `HOME` | all commands, not Windows | Base for the default directories; must be absolute. On Windows only git's global excludes lookup reads it, as git does, falling back to the user profile |
+| `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` | all commands, not macOS or Windows | Override the default directory locations |
 | `XDG_CONFIG_HOME` | host | Also locates git's default global excludes file, `$XDG_CONFIG_HOME/git/ignore` |
 | `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL` | host | Which git config files proj reads for `core.excludesFile` when the `git` command cannot be run |
 | `NO_COLOR`, `COLORTERM`, `TERM` | `host`, `join` | Colour depth of the terminal interface; `TERM=dumb` selects the line protocol |

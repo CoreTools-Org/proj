@@ -115,3 +115,43 @@ pub fn executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
             .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()))
     }
 }
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug)]
+pub enum Known {
+    Profile,
+    RoamingAppData,
+    LocalAppData,
+}
+
+// a shell known folder: the same answer from powershell, cmd, git bash and a service, whatever HOME says
+#[cfg(windows)]
+pub fn known_folder(which: Known) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{
+            FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT,
+            SHGetKnownFolderPath,
+        },
+    };
+    let id = match which {
+        Known::Profile => &FOLDERID_Profile,
+        Known::RoamingAppData => &FOLDERID_RoamingAppData,
+        Known::LocalAppData => &FOLDERID_LocalAppData,
+    };
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // safety: id is a known folder guid and raw receives a string the shell allocates.
+    let hr =
+        unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut raw) };
+    let path = (hr >= 0 && !raw.is_null()).then(|| {
+        // safety: on success raw is a nul-terminated utf-16 string.
+        let len = unsafe { (0..).take_while(|&i| *raw.add(i) != 0).count() };
+        // safety: raw holds len units before its terminator.
+        let units = unsafe { std::slice::from_raw_parts(raw, len) };
+        PathBuf::from(std::ffi::OsString::from_wide(units))
+    });
+    // safety: the shell allocated raw with the com allocator, and it is freed once, null included.
+    unsafe { CoTaskMemFree(raw.cast()) };
+    path.filter(|p| p.is_absolute())
+}

@@ -676,6 +676,13 @@ pub fn path_from(
     home.map(|h| h.join(".config").join("proj").join(FILE))
 }
 
+// on windows the config file sits with the other proj settings in roaming app data
+#[cfg(windows)]
+pub fn config_path() -> io::Result<PathBuf> {
+    Ok(config::Dirs::discover()?.config.join(FILE))
+}
+
+#[cfg(unix)]
 pub fn config_path() -> io::Result<PathBuf> {
     let home = config::abs_env("HOME");
     path_from(

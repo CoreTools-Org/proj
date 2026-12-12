@@ -190,10 +190,11 @@ pub fn ask_folder(
 // the home directory as ~, then cut in the middle so the folder name stays
 pub fn short_path(p: &Path, max: usize) -> String {
     let full = p.to_string_lossy().into_owned();
-    let home = crate::config::abs_env("HOME").map(|h| h.to_string_lossy().into_owned());
+    let home = crate::config::user_home().map(|h| h.to_string_lossy().into_owned());
+    let sep = std::path::MAIN_SEPARATOR;
     let text = match home {
         Some(h) if full == h => "~".to_owned(),
-        Some(h) if full.starts_with(&format!("{h}/")) => format!("~{}", &full[h.len()..]),
+        Some(h) if full.starts_with(&format!("{h}{sep}")) => format!("~{}", &full[h.len()..]),
         _ => full,
     };
     crate::tui::widgets::mid_trunc(&crate::tui::view::clean(&text, 400), max)

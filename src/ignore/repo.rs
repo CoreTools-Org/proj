@@ -621,10 +621,14 @@ fn excludes_file_with(run: GitRun, wt_abs: &Path, common: Option<&Path>) -> Opti
     }
 }
 
+// git's own rule: HOME when set, and on windows the user profile otherwise
 fn home() -> Option<PathBuf> {
-    env::var_os("HOME")
+    let set = env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
+        .map(PathBuf::from);
+    #[cfg(windows)]
+    let set = set.or_else(crate::config::user_home);
+    set
 }
 
 fn xdg_config() -> Option<PathBuf> {

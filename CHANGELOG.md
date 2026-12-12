@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+* On Windows, proj no longer needs `HOME`: from PowerShell or cmd, where it is unset, every command failed with "cannot
+  locate the proj directories". The config file lives in `%APPDATA%\proj` and state and cache in
+  `%LOCALAPPDATA%\proj`, taken from the shell's known folders, so PowerShell, cmd and Git Bash share one identity.
+
 ## 0.3.1
 
 * Windows support, native and without WSL. `proj host` runs on Windows 10 and 11: the engine opens every path beneath

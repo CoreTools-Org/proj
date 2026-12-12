@@ -60,14 +60,30 @@ pub fn expand_build_home(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
 // PROJ_HOME wins over the build-time home
 pub(crate) fn proj_home() -> Option<PathBuf> {
     abs_env("PROJ_HOME")
-        .or_else(|| BUILD_HOME.and_then(|raw| expand_build_home(raw, abs_env("HOME").as_deref())))
+        .or_else(|| BUILD_HOME.and_then(|raw| expand_build_home(raw, user_home().as_deref())))
+}
+
+// the user's home: HOME on unix, the profile folder on windows, where HOME is a git bash convention
+pub(crate) fn user_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        abs_env("HOME")
+    }
+    #[cfg(windows)]
+    {
+        crate::sys::paths::known_folder(crate::sys::paths::Known::Profile)
+    }
 }
 
 pub(crate) fn home() -> io::Result<PathBuf> {
-    abs_env("HOME").ok_or_else(|| {
+    user_home().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "HOME is not set to an absolute path",
+            if cfg!(windows) {
+                "the user profile folder is unknown"
+            } else {
+                "HOME is not set to an absolute path"
+            },
         )
     })
 }
@@ -99,7 +115,27 @@ impl Dirs {
         })
     }
 
-    #[cfg(not(target_os = "macos"))]
+    // roaming settings, machine-local state and cache, as windows apps keep them
+    #[cfg(windows)]
+    fn platform(_home: &Path) -> io::Result<Self> {
+        use crate::sys::paths::{Known, known_folder};
+        let missing = |what: &str| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the {what} folder is unknown"),
+            )
+        };
+        let roaming =
+            known_folder(Known::RoamingAppData).ok_or_else(|| missing("roaming app data"))?;
+        let local = known_folder(Known::LocalAppData).ok_or_else(|| missing("local app data"))?;
+        Ok(Self {
+            config: roaming.join("proj"),
+            state: local.join("proj").join("state"),
+            cache: local.join("proj").join("cache"),
+        })
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     fn platform(home: &Path) -> io::Result<Self> {
         let xdg = |key: &str, fallback: &str| {
             abs_env(key)

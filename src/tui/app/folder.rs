@@ -40,7 +40,7 @@ pub struct FolderAsk {
 // `~` and `~/rest` expand to the home folder; anything else is taken as typed
 pub fn expand(text: &str) -> PathBuf {
     let t = text.trim();
-    match (t.strip_prefix("~/"), crate::config::abs_env("HOME")) {
+    match (t.strip_prefix("~/"), crate::config::user_home()) {
         (Some(rest), Some(h)) => h.join(rest),
         (None, Some(h)) if t == "~" => h,
         _ => PathBuf::from(t),
