@@ -149,14 +149,14 @@ mod mac {
         .unwrap();
         drop(tagged);
 
-        let hk = run_proj(&bin, &hh, &["key", "show"]);
+        let hk = run_proj(&bin, &hh, &["key", "show", "--export"]);
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|l| l.local_addr())
             .unwrap()
             .port();
         let name = format!("proj-macos-it-{}", std::process::id());
         let script = format!(
-            "{gbin} trust add {hk} --role host --name h >/dev/null && {gbin} key show && read _ && \
+            "{gbin} trust add {hk} --role host --name h >/dev/null && {gbin} key show --export && read _ && \
              mkdir -p /mnt/p && exec {gbin} --no-tui join /mnt/p --connect host.docker.internal:{port} --host h"
         );
         let mut args = vec![
@@ -189,7 +189,7 @@ mod mac {
         let mut guest = Kill(child, Some(name.clone()));
         let mut gin: ChildStdin = guest.0.stdin.take().unwrap();
         let grx = lines(&mut guest.0);
-        let gk = wait_for(&grx, "the guest key", |l| l.len() == 44);
+        let gk = wait_for(&grx, "the guest key", |l| l.starts_with("proj-pub3:"));
         run_proj(
             &bin,
             &hh,

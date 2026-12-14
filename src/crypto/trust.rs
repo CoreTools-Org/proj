@@ -637,6 +637,7 @@ mod tests {
         d
     }
 
+    #[cfg(unix)]
     fn entry(n: u8, role: Role, name: &str, added_unix: u64) -> TrustEntry {
         let public = test_keys(n);
         TrustEntry {

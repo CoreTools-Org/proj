@@ -420,6 +420,10 @@ pub fn machine_name(arg: Option<&str>) -> Result<Name, String> {
     Ok(Name::new(&short).unwrap_or_else(|_| static_name("proj")))
 }
 
+// what a padded session calls with the folder its project got in the base
+#[cfg(windows)]
+pub type MountHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
 pub struct GuestCfg {
     pub mount: PathBuf,
     pub dialer: Arc<dyn Dialer>,
@@ -440,7 +444,7 @@ pub struct GuestCfg {
     pub base: Option<Arc<crate::guest::base::Base>>,
     // told where a padded project shows once it is mounted there, which only the base's table decides
     #[cfg(windows)]
-    pub on_mount: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    pub on_mount: Option<MountHook>,
 }
 
 #[cfg(test)]

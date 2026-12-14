@@ -2783,6 +2783,18 @@ fn machines_and_jobs_are_pages_five_and_six_and_show_the_sessions_fleet() {
         },
         t0,
     );
+    // a page that asks a session must not find the real ones of whoever runs the tests
+    struct Idle;
+    impl crate::remote::console::Wire for Idle {
+        fn ask(
+            &self,
+            _: &serde_json::Value,
+            _: &[serde_json::Value],
+        ) -> std::io::Result<Vec<serde_json::Value>> {
+            Ok(Vec::new())
+        }
+    }
+    app.views.jobs = crate::tui::views::jobs::JobsView::with_wire(std::sync::Arc::new(Idle), t0);
     seed(&mut app, fleet_snap(), t0);
     app.begin(t0);
     drain(&mut app);

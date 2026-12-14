@@ -2616,7 +2616,7 @@ fn run_join(
         record_link(&j.dirs, &mount, &h.project_id, name, url);
     }
     #[cfg(windows)]
-    let on_mount: Option<Arc<dyn Fn(&Path) + Send + Sync>> = match (&h.link, padded) {
+    let on_mount: Option<crate::config::MountHook> = match (&h.link, padded) {
         (Some((name, url)), true) => {
             let (dirs, id, name, url) = (
                 j.dirs.clone(),

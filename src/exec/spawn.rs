@@ -457,6 +457,7 @@ pub fn resize(_master: &File, _rows: u16, _cols: u16) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::Read;
 
     pub(crate) fn scratch(tag: &str) -> PathBuf {

@@ -333,26 +333,31 @@ impl Tree {
     // `s` to every process seen and every one below the leader or them now that has left the leader's
     // process group, which the group signal does not reach
     pub fn signal(&self, s: Sig) {
-        if s == Sig::Kill {
-            return self.kill();
+        match s {
+            Sig::Kill => self.kill(),
+            #[cfg(unix)]
+            _ => self.signal_around_the_group(s),
+            #[cfg(windows)]
+            _ => {}
         }
-        #[cfg(unix)]
-        {
-            let live = self.live();
-            let roots: Vec<u32> = live.iter().map(|p| p.pid).collect();
-            self.remember(Procs::now().below(&roots));
-            let sig = unix::signal_of(s);
-            let in_group = |p: &Proc| {
-                i32::try_from(p.pid)
-                    .ok()
-                    .and_then(rustix::process::Pid::from_raw)
-                    .and_then(|pid| rustix::process::getpgid(Some(pid)).ok())
-                    .is_some_and(|g| u32::try_from(g.as_raw_nonzero().get()) == Ok(self.leader.pid))
-            };
-            let seen: Vec<Proc> = super::lock(&self.seen).iter().copied().collect();
-            for p in seen.into_iter().filter(|p| !in_group(p)) {
-                signal_seen(p, sig);
-            }
+    }
+
+    #[cfg(unix)]
+    fn signal_around_the_group(&self, s: Sig) {
+        let live = self.live();
+        let roots: Vec<u32> = live.iter().map(|p| p.pid).collect();
+        self.remember(Procs::now().below(&roots));
+        let sig = unix::signal_of(s);
+        let in_group = |p: &Proc| {
+            i32::try_from(p.pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+                .and_then(|pid| rustix::process::getpgid(Some(pid)).ok())
+                .is_some_and(|g| u32::try_from(g.as_raw_nonzero().get()) == Ok(self.leader.pid))
+        };
+        let seen: Vec<Proc> = super::lock(&self.seen).iter().copied().collect();
+        for p in seen.into_iter().filter(|p| !in_group(p)) {
+            signal_seen(p, sig);
         }
     }
 

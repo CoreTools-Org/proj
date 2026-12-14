@@ -1495,7 +1495,7 @@ impl Table {
         self.spawner.stop();
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn tracked(&self, job: JobId) -> usize {
         self.sh
             .lock()

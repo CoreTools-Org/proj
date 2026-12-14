@@ -478,16 +478,22 @@ impl Signaller for LanSig {
             return crate::net::conn::bridge_tcp(tcp);
         }
         let session = offer.session;
-        let (opened, link) = {
-            let mut st = lock(&self.sh.st);
-            (st.opened.remove(&session), st.link.clone())
+        // the session stays opened until its splice is in, so segments arriving meanwhile wait early
+        let (secret, link) = {
+            let st = lock(&self.sh.st);
+            (
+                st.opened.get(&session).map(|o| o.offer.secret),
+                st.link.clone(),
+            )
         };
-        let (Some(opened), Some(link)) = (opened, link) else {
+        let (Some(secret), Some(link)) = (secret, link) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "the session is not set up any more",
             ));
         };
+        #[cfg(all(test, unix))]
+        tests::setting_up();
         let weak = Arc::downgrade(&self.sh);
         let ended = Box::new(move || {
             if let Some(sh) = weak.upgrade() {
@@ -496,7 +502,7 @@ impl Signaller for LanSig {
         });
         let (app, sp) = splice::open(
             session,
-            opened.offer.secret,
+            secret,
             role,
             Arc::new(LinkOut(link)),
             self.sh.upgrade,
@@ -507,9 +513,17 @@ impl Signaller for LanSig {
             sp.close();
             return Err(io::Error::other("the peer node stopped"));
         }
+        let Some(opened) = st.opened.remove(&session) else {
+            sp.close();
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the session is not set up any more",
+            ));
+        };
         st.splices.insert(session, sp.clone());
-        drop(st);
+        // under the lock, so nothing delivered from now on overtakes what came early
         opened.early.flush(&sp);
+        drop(st);
         Ok(app)
     }
 
@@ -1214,20 +1228,19 @@ impl Signaller for HostSig {
             }
         });
         let (app, sp) = splice::open(session, offer.secret, role, out, sh.upgrade, ended)?;
-        let early = {
-            let mut st = lock(&sh.st);
-            match st.sessions.get_mut(&session) {
-                Some(s) => {
-                    s.local = Some(sp.clone());
-                    std::mem::take(&mut s.early)
-                }
-                None => {
-                    sp.close();
-                    return Err(io::Error::new(io::ErrorKind::NotFound, "the session ended"));
-                }
+        let mut st = lock(&sh.st);
+        match st.sessions.get_mut(&session) {
+            Some(s) => {
+                s.local = Some(sp.clone());
+                // under the lock, so a segment relayed from now on cannot overtake the early ones
+                std::mem::take(&mut s.early).flush(&sp);
             }
-        };
-        early.flush(&sp);
+            None => {
+                sp.close();
+                return Err(io::Error::new(io::ErrorKind::NotFound, "the session ended"));
+            }
+        }
+        drop(st);
         Ok(app)
     }
 
@@ -1314,7 +1327,20 @@ pub(crate) mod tests {
         peer::{Cmd, Cwd, JobEvent, Limits, SpawnReq},
     };
     use crossbeam_channel::Receiver;
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
     use std::thread::{self, JoinHandle};
+
+    thread_local! {
+        static SETTING_UP: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    // runs in `stream` between reading the session and putting its splice in
+    pub(super) fn setting_up() {
+        if let Some(f) = SETTING_UP.with(|h| h.borrow_mut().take()) {
+            f();
+        }
+    }
 
     fn name(s: &str) -> Name {
         Name::new(s).unwrap()
@@ -1735,6 +1761,51 @@ pub(crate) mod tests {
             host.hub.spliced_bytes() > 0,
             "the session ran through the host"
         );
+    }
+
+    #[test]
+    fn segments_reaching_the_target_while_it_sets_its_splice_up_are_kept() {
+        let host = Lan::new();
+        let (a, b) = (Guest::join(&host, "a"), Guest::join(&host, "b"));
+        let (ra, rb) = (a.events(), b.events());
+        let all = [a.key(), b.key()];
+        presence_of(&ra, &all, None);
+        presence_of(&rb, &all, None);
+        let offer = a.lan.open(&b.key(), live_wait()).unwrap();
+        let theirs = offers(&rb, Duration::from_secs(2)).pop().unwrap();
+        let (caller, target, hub) = (a.lan.clone(), b.lan.clone(), host.hub.clone());
+        let session = theirs.session;
+        let (tx, rx) = bounded(1);
+        let before = hub.spliced_bytes();
+        let held = move || {
+            lock(&target.sh.st)
+                .opened
+                .get(&session)
+                .map_or(0, |o| o.early.bytes)
+        };
+        SETTING_UP.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                let app = caller.stream(&offer, PathRole::Guest).unwrap();
+                // the caller's opening crosses the hub and reaches the target before its splice is in
+                eventually("the caller's first segment", || {
+                    hub.spliced_bytes() > before
+                });
+                let until = Instant::now() + Duration::from_secs(2);
+                while held() == 0 && Instant::now() < until {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                tx.send(app).unwrap();
+            }));
+        });
+        let theirs_app = b.lan.stream(&theirs, PathRole::Host).unwrap();
+        let app = rx.recv().unwrap();
+        (&app).write_all(b"ping").unwrap();
+        theirs_app
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut got = [0u8; 4];
+        (&theirs_app).read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ping");
     }
 
     #[test]

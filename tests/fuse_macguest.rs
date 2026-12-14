@@ -455,8 +455,8 @@ mod mac {
         }
         let _unmount = Unmount(mnt.clone());
 
-        let hk = run_proj(&bin, &hh, &["key", "show"]);
-        let gk = run_proj(&bin, &gh, &["key", "show"]);
+        let hk = run_proj(&bin, &hh, &["key", "show", "--export"]);
+        let gk = run_proj(&bin, &gh, &["key", "show", "--export"]);
         let host_fpr = run_proj(&bin, &hh, &["key", "show", "--fingerprint"]);
         run_proj(
             &bin,

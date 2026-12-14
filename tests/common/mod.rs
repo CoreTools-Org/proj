@@ -391,7 +391,7 @@ impl World {
         let host_home = tmp.0.join("host-home");
         fs::create_dir_all(&proj).unwrap();
         populate(&proj);
-        let host_key = run_proj(&bin, &host_home, &["key", "show"]);
+        let host_key = run_proj(&bin, &host_home, &["key", "show", "--export"]);
         let addr = format!("127.0.0.1:{}", free_port());
         Self {
             bin,
@@ -407,7 +407,7 @@ impl World {
     pub fn guest(&mut self, label: &str) -> Guest {
         let home = self.tmp.0.join(format!("{label}-home"));
         let mnt = self.tmp.0.join(format!("{label}-mnt"));
-        let gk = run_proj(&self.bin, &home, &["key", "show"]);
+        let gk = run_proj(&self.bin, &home, &["key", "show", "--export"]);
         run_proj(
             &self.bin,
             &self.host_home,

@@ -442,9 +442,9 @@ mod linux {
         let _unmount = Unmount(mnt.clone());
         write_project(&proj);
 
-        let hk = run_proj(&bin, &host_home, &["key", "show"]);
-        let gk = run_proj(&bin, &guest_home, &["key", "show"]);
-        assert_eq!(hk.len(), 44, "host key {hk:?}");
+        let hk = run_proj(&bin, &host_home, &["key", "show", "--export"]);
+        let gk = run_proj(&bin, &guest_home, &["key", "show", "--export"]);
+        assert!(hk.starts_with("proj-pub3:"), "host key {hk:?}");
         assert_ne!(hk, gk);
         run_proj(
             &bin,

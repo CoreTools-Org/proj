@@ -782,7 +782,7 @@ impl Dialer for CloudDialer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::trust::{PeerKey, test_keys};
+    use crate::crypto::trust::test_keys;
     use serde_json::json;
 
     #[test]
@@ -1008,12 +1008,16 @@ mod tests {
             io::ErrorKind::InvalidData
         );
         // a bare x25519 key from before protocol 3 is not a pin
-        fs::write(&file, PeerKey([3; 32]).to_b64()).unwrap();
+        fs::write(&file, crate::crypto::trust::PeerKey([3; 32]).to_b64()).unwrap();
         assert_eq!(
             pins.pinned("p1").unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        fs::write(t.0.join(PINS_DIR).join("p2"), PeerKey([3; 32]).to_b64()).unwrap();
+        fs::write(
+            t.0.join(PINS_DIR).join("p2"),
+            crate::crypto::trust::PeerKey([3; 32]).to_b64(),
+        )
+        .unwrap();
         assert_eq!(pins.pinned("p2").unwrap(), None);
         crate::sys::chmod(&file, 0o644).unwrap();
         assert_eq!(

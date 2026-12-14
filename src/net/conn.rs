@@ -1826,6 +1826,7 @@ pub(crate) mod tests {
     }
 
     // a guest-side and a host-side session over tcp between these two identities
+    #[cfg(unix)]
     pub(crate) fn pair_between(host: &Identity, guest: &Identity) -> (Session, Session) {
         let (a, b) = tcp_pair();
         let b2 = b.try_clone().unwrap();

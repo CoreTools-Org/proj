@@ -164,7 +164,7 @@ impl Io {
     }
 
     // an io whose lines land in `out` and whose input comes from `input`, for running ops in tests
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn pair(input: Receiver<Value>) -> (Self, Receiver<String>, Sender<()>) {
         let (tx, rx) = bounded(OUT_QUEUE);
         let (gone_tx, gone) = bounded(0);

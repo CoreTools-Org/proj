@@ -1816,7 +1816,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(out, "one\ntwo\n");
+        assert_eq!(out, "one\ntwo\n", "{ev:?}");
         assert!(matches!(ev.last(), Some(Event::Exit { code: Some(0), .. })));
     }
 
