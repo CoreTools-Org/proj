@@ -28,6 +28,8 @@ pub const RESP_MAX: u64 = 1 << 20;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 // how long a stopping server lets open streams write their last line before it closes them
 const SAY_GOODBYE: Duration = Duration::from_millis(500);
+// how long a finished stream waits for its reader to notice the hang-up
+const READER_GRACE: Duration = Duration::from_millis(500);
 // going online or offline makes several cloud calls of up to 30 s each plus two waits on the host loop,
 // so the client waits longer than that rather than report a failure for a host that did go online
 pub const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -515,15 +517,26 @@ fn serve_json(
     }
     drop(gone_tx);
     drop(out_rx);
-    let _ = sock.shutdown(Shutdown::Both);
+    ipc::hang_up(&sock);
+    // a reader still blocked after the hang-up is left to end when the client closes
     if let Ok(r) = reader {
-        let _ = r.join();
+        join_within(r, READER_GRACE);
     }
     // an op that ended is joined; one still blocked in a call finishes on its own and finds the client gone
     if let Ok(w) = worker
         && (ended || w.is_finished())
     {
         let _ = w.join();
+    }
+}
+
+fn join_within(t: JoinHandle<()>, grace: Duration) {
+    let until = std::time::Instant::now() + grace;
+    while !t.is_finished() && std::time::Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if t.is_finished() {
+        let _ = t.join();
     }
 }
 
@@ -580,7 +593,7 @@ impl Drop for CtlServer {
             }
         }
         for c in live {
-            let _ = c.sock.shutdown(Shutdown::Both);
+            ipc::hang_up(&c.sock);
             let _ = c.thread.join();
         }
         let _ = fs::remove_file(&self.path);

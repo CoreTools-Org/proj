@@ -50,6 +50,11 @@ mod unix {
     pub fn connect(p: &Path) -> io::Result<CtlStream> {
         UnixStream::connect(p)
     }
+
+    // ends the connection both ways and wakes any thread blocked reading or writing it
+    pub fn hang_up(c: &CtlStream) {
+        let _ = c.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 #[cfg(windows)]
@@ -165,6 +170,19 @@ mod win {
         let s = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         s.connect(&SockAddr::unix(p)?)?;
         Ok(CtlStream(s))
+    }
+
+    // a shutdown does not wake a recv or send already blocked on another thread here, so those are
+    // cancelled too; any call started after the shutdown fails at once
+    pub fn hang_up(c: &CtlStream) {
+        let _ = c.0.shutdown(Shutdown::Both);
+        // safety: the socket is open for as long as `c` is borrowed and no overlapped struct is named.
+        unsafe {
+            windows_sys::Win32::System::IO::CancelIoEx(
+                c.0.as_raw_socket() as HANDLE,
+                std::ptr::null(),
+            );
+        }
     }
 
     pub fn is_socket(p: &Path) -> io::Result<bool> {

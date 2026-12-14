@@ -2547,6 +2547,12 @@ shell = ["make clean && make"]
         let l = Policy::parse(&text, Path::new("/c/exec-policy.toml")).unwrap();
         assert!(l.warnings.is_empty());
         let mut want = Policy::default();
+        // the example spells out the unix default; windows adds its own system variables to the default
+        want.env.pass = [
+            "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_*", "TZ", "TMPDIR", "TERM",
+        ]
+        .map(String::from)
+        .to_vec();
         want.set_name(test_keys(7).id(), Name::new("laptop").unwrap());
         want.set_mode(Some(test_keys(7).id()), Mode::AllowList);
         for a in ["cargo build **", "cargo test **", "git status"] {

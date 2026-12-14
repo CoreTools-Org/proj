@@ -1426,6 +1426,7 @@ pub(crate) mod tests {
         pub(crate) id: Arc<Identity>,
         lan: LanSig,
         link: Link,
+        events: Receiver<SigEvent>,
         pump: Option<JoinHandle<()>>,
     }
 
@@ -1434,6 +1435,9 @@ pub(crate) mod tests {
             let id = Arc::new(Identity::generate().unwrap());
             let g = host.session(&id, who);
             let lan = LanSig::new(id.id(), name(who), None, false);
+            // started before it attaches, as a guest's node is, so no presence comes before anyone hears it
+            let (tx, events) = crossbeam_channel::unbounded();
+            lan.start(tx).unwrap();
             lan.attach(g.link.clone());
             let (l, inbox) = (lan.clone(), g.inbox);
             let pump = thread::spawn(move || {
@@ -1450,6 +1454,7 @@ pub(crate) mod tests {
                 id,
                 lan,
                 link: g.link,
+                events,
                 pump: Some(pump),
             }
         }
@@ -1459,9 +1464,7 @@ pub(crate) mod tests {
         }
 
         fn events(&self) -> Receiver<SigEvent> {
-            let (tx, rx) = crossbeam_channel::unbounded();
-            self.lan.start(tx).unwrap();
-            rx
+            self.events.clone()
         }
     }
 

@@ -5558,11 +5558,15 @@ mod tests {
         let base = tmp.join("proj-resolve-base");
         assert_eq!(resolve_base(&base).unwrap(), base);
         let dotted = tmp.join("a").join("..").join("proj-resolve-base");
+        #[cfg(unix)]
         assert_eq!(
             resolve_base(&dotted).unwrap(),
             dotted,
             "a missing parent is kept as spelled"
         );
+        // win32 drops `a\..` by its text before looking, so the parent is the temp directory itself
+        #[cfg(windows)]
+        assert_eq!(resolve_base(&dotted).unwrap(), base);
         let rel = resolve_base(Path::new("proj-resolve-rel")).unwrap();
         assert!(rel.is_absolute());
         assert_eq!(rel.file_name().unwrap(), "proj-resolve-rel");
@@ -5668,7 +5672,7 @@ mod tests {
             );
             assert_eq!(
                 resolve_base(p).unwrap().parent().unwrap(),
-                env::current_dir().unwrap().canonicalize().unwrap()
+                crate::sys::paths::canonicalize(env::current_dir().unwrap()).unwrap()
             );
         }
         assert_eq!(dir(r"..\..\x").unwrap(), ".._.._x");

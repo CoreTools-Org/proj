@@ -178,6 +178,17 @@ fn open_append(p: &Path) -> io::Result<File> {
     o.append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW);
+    // append-only access lacks the attribute read that metadata and the rotation check need
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_WRITE_DATA,
+        };
+        std::os::windows::fs::OpenOptionsExt::access_mode(
+            &mut o,
+            (FILE_GENERIC_WRITE & !FILE_WRITE_DATA) | FILE_READ_ATTRIBUTES,
+        );
+    }
     o.open(p)
 }
 

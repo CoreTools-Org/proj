@@ -3399,11 +3399,14 @@ mod tests {
             exact
         );
         assert_eq!(fs::read(&exact).unwrap(), b"new text");
-        assert!(matches!(
-            b.shared
-                .get("note", &Dest::At(out.join("missing").join("..")), false),
-            Err(Error::BadName(_))
-        ));
+        let up = b
+            .shared
+            .get("note", &Dest::At(out.join("missing").join("..")), false);
+        #[cfg(unix)]
+        assert!(matches!(up, Err(Error::BadName(_))), "{up:?}");
+        // win32 resolves `missing\..` by its text to `out`, where note.txt is already
+        #[cfg(windows)]
+        assert!(matches!(up, Err(Error::Exists(_))), "{up:?}");
 
         put(&a, "a\\b", b"backslash");
         assert!(matches!(
