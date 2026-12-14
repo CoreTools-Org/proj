@@ -3,6 +3,7 @@ import SwiftUI
 struct SheetScaffold<Content: View>: View {
     let title: String
     let confirmTitle: String
+    let cancelTitle: String
     let canConfirm: Bool
     let confirm: () -> Void
     let content: Content
@@ -12,12 +13,14 @@ struct SheetScaffold<Content: View>: View {
     init(
         title: String,
         confirmTitle: String,
+        cancelTitle: String = "Cancel",
         canConfirm: Bool,
         confirm: @escaping () -> Void,
         @ViewBuilder content: () -> Content
     ) {
         self.title = title
         self.confirmTitle = confirmTitle
+        self.cancelTitle = cancelTitle
         self.canConfirm = canConfirm
         self.confirm = confirm
         self.content = content()
@@ -32,7 +35,7 @@ struct SheetScaffold<Content: View>: View {
             content
             HStack(spacing: Metrics.Spacing.s) {
                 Spacer(minLength: 0)
-                Button("Cancel") { dismiss() }
+                Button(cancelTitle) { dismiss() }
                     .buttonStyle(.proj())
                     .keyboardShortcut(.cancelAction)
                 Button(confirmTitle, action: confirm)

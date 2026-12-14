@@ -1149,17 +1149,10 @@ impl BuildsView {
             Some(l) => (format!("{} this run", counts(l.cache.as_slice())), t.text),
             None => match env.runs.last(&task.id).filter(|s| !s.cache.is_empty()) {
                 Some(s) => (format!("{} last run", counts(s.cache.as_slice())), t.text),
-                None => {
-                    let tools = env.runs.cache_tools();
-                    (
-                        if tools.is_empty() {
-                            "no cache tools detected".to_owned()
-                        } else {
-                            format!("wired: {}", tools.join(", "))
-                        },
-                        t.dim,
-                    )
-                }
+                None => (
+                    cache_idle_text(env.runs.cache_off(), &env.runs.cache_tools()),
+                    t.dim,
+                ),
             },
         };
         let rate = env
@@ -1830,6 +1823,17 @@ impl View for BuildsView {
     }
 }
 
+// what the cache line says when nothing has run yet: off by default, else what is wired
+fn cache_idle_text(off: bool, tools: &[&str]) -> String {
+    if off {
+        "off (opt-in): proj config set build_cache.enabled true".to_owned()
+    } else if tools.is_empty() {
+        "no cache tools detected".to_owned()
+    } else {
+        format!("wired: {}", tools.join(", "))
+    }
+}
+
 // the share of cache lookups that hit over the last day's runs of the listed tasks; None without any lookup
 fn cache_hit_today(runs: &RunManager, tasks: &[Task]) -> Option<f64> {
     let since = now_secs().saturating_sub(DAY_SECS);
@@ -2212,6 +2216,14 @@ mod tests {
         v.on_run_event(&RunEvent::CacheEnv(Err("plan".into())));
         assert_eq!(v.notices, vec!["build cache off: plan".to_owned()]);
         let _ = fs::remove_dir_all(&f.dir);
+    }
+
+    #[test]
+    fn the_cache_line_says_off_when_the_cache_is_not_enabled() {
+        assert!(cache_idle_text(true, &[]).starts_with("off (opt-in)"));
+        assert!(cache_idle_text(true, &["go"]).starts_with("off (opt-in)"));
+        assert_eq!(cache_idle_text(false, &[]), "no cache tools detected");
+        assert_eq!(cache_idle_text(false, &["go", "nx"]), "wired: go, nx");
     }
 
     #[test]

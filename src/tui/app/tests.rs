@@ -139,8 +139,9 @@ fn host_snap(pairing: bool) -> UiSnapshot {
             s.pairing = Some(PairPrompt {
                 peer: 7,
                 name: Name::new("g").unwrap(),
-                sas: *b"ABCDEFGH",
+                sas: Some(*b"ABCDEFGH"),
                 expires_ms: crate::tui::now_ms() + 100_000,
+                relay: None,
             });
         }
     });
@@ -228,7 +229,7 @@ fn the_chrome_at_80x24_is_header_tabs_rule_content_and_footer() {
         r[1]
     );
     assert!(
-        r[1].contains("1 Home") && r[1].contains("2 Sync") && r[1].contains("6 Help"),
+        r[1].contains("1 Home") && r[1].contains("2 Sync") && r[1].contains("8 Help"),
         "{:?}",
         r[1]
     );
@@ -1018,7 +1019,8 @@ fn the_phase_cap_exits_anyway_and_names_what_did_not_finish() {
 
 #[test]
 fn a_pairing_request_overlays_the_git_view_and_a_answers_it() {
-    let t0 = Instant::now();
+    // a card takes answers only once it has been up a moment, so this one came up a while ago
+    let t0 = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
     let mut app = make(
         Opts {
             session: true,
@@ -1045,7 +1047,7 @@ fn a_pairing_request_overlays_the_git_view_and_a_answers_it() {
     assert!(
         drain(&mut app)
             .iter()
-            .any(|c| matches!(c, Cmd::Ui(UiCmd::Accept(7))))
+            .any(|c| matches!(c, Cmd::Ui(UiCmd::Accept(7, None))))
     );
     app.key(key('5'), t0);
     assert_eq!(
@@ -2714,4 +2716,181 @@ fn the_compact_bar_keeps_the_current_tab_and_the_project_and_the_project_climbs_
         (Route::Overview, Some("site")),
         "the project segment climbs to the project's overview"
     );
+}
+
+// a session whose peer node published two machines and a running job here
+fn fleet_snap() -> UiSnapshot {
+    use crate::remote::fleet::{Fleet, MachineRow};
+    let m = |n: u8, name: &str, this: bool| MachineRow {
+        key: [n; 32],
+        machine_id: format!("m{n}"),
+        name: name.to_owned(),
+        fpr: format!("{n:016x}"),
+        this,
+        online: true,
+        stale: false,
+        role: "editor".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        cpus: Some(4),
+        cpu_free_milli: Some(500),
+        mem_total: Some(8 << 30),
+        mem_avail: Some(2 << 30),
+        jobs_running: Some(1),
+        jobs_max: Some(4),
+        exec_mode: Some("ask".into()),
+        exec_you: !this,
+        pty: true,
+        ephemeral: false,
+        sandbox: false,
+        via: "lan".into(),
+    };
+    let mut s = host_snap(false);
+    s.fleet = Fleet {
+        live: true,
+        machines: vec![m(1, "workstation", true), m(2, "vm-1", false)],
+        here: vec![crate::output::remote::JobRow {
+            machine: "m1".into(),
+            name: "workstation".into(),
+            job: "0a1b2c3d4e5f6071".into(),
+            cmd: r#"["/usr/bin/cargo","test"]"#.into(),
+            label: None,
+            caller: format!("{:016x}", 2),
+            state: "running".into(),
+            code: None,
+            signal: None,
+            reason: None,
+            elapsed_ms: None,
+            created_ms: crate::tui::now_ms(),
+            pty: false,
+            first: 0,
+            end: 0,
+        }],
+        ..Fleet::default()
+    };
+    s
+}
+
+#[test]
+fn machines_and_jobs_are_pages_five_and_six_and_show_the_sessions_fleet() {
+    let t0 = Instant::now();
+    let mut app = make(
+        Opts {
+            session: true,
+            start: Route::Sync,
+            root: Some(tmp("fleet")),
+            ..Opts::default()
+        },
+        t0,
+    );
+    seed(&mut app, fleet_snap(), t0);
+    app.begin(t0);
+    drain(&mut app);
+    let mut t = term(130, 36);
+    app.key(key('5'), t0);
+    assert_eq!(app.route(), Route::Machines);
+    paint(&mut app, &mut t, t0);
+    let s = rows(&t).join("\n");
+    assert!(
+        s.contains("5 Machines") && s.contains("workstation (this)") && s.contains("vm-1"),
+        "{s}"
+    );
+    assert!(
+        s.contains("cargo test") && s.contains("by vm-1"),
+        "who runs what: {s}"
+    );
+    app.key(code_of(KeyCode::Enter), t0);
+    assert_eq!(
+        app.route(),
+        Route::Jobs,
+        "enter on a machine opens the jobs page"
+    );
+    paint(&mut app, &mut t, t0);
+    let s = rows(&t).join("\n");
+    assert!(
+        s.contains("6 Jobs") && s.contains("cargo test") && s.contains("running"),
+        "{s}"
+    );
+    app.key(key('8'), t0);
+    assert_eq!(app.route(), Route::Help);
+    app.go(Route::Machines, None, t0);
+    app.key(key(']'), t0);
+    assert_eq!(
+        app.route(),
+        Route::Jobs,
+        "the next tab after machines is jobs"
+    );
+}
+
+fn code_of(c: KeyCode) -> KeyEvent {
+    KeyEvent::new(c, KeyModifiers::NONE)
+}
+
+#[test]
+fn an_exec_request_from_another_machine_is_answered_from_the_machines_page() {
+    use crate::exec::policy::Reply;
+    let t0 = Instant::now();
+    let mut app = make(
+        Opts {
+            session: true,
+            start: Route::Sync,
+            root: Some(tmp("exec-ask")),
+            ..Opts::default()
+        },
+        t0,
+    );
+    seed(&mut app, fleet_snap(), t0);
+    app.begin(t0);
+    app.go(Route::Machines, None, t0);
+    drain(&mut app);
+    let mut s = fleet_snap();
+    s.exec_asks.push(crate::tui::ExecPrompt {
+        id: 3,
+        caller: Name::new("vm-1").unwrap(),
+        fpr: [2; 8],
+        role: crate::proto::hs::Ceiling::Editor,
+        cmd: crate::tui::ExecCmd::Argv(vec!["cargo".into(), "build".into()]),
+        cwd: "the project root".into(),
+        env: Vec::new(),
+        pty: false,
+        stdin: false,
+        limits: String::new(),
+        expires_ms: crate::tui::now_ms() + 100_000,
+        truncated: false,
+    });
+    app.snapshot(s, t0);
+    let mut t = term(130, 36);
+    paint(&mut app, &mut t, t0);
+    let shown = rows(&t).join("\n");
+    assert!(
+        shown.contains("vm-1") && shown.contains("cargo build"),
+        "the request shows over the page: {shown}"
+    );
+    // a card takes no answer until it has been up for a moment
+    std::thread::sleep(Duration::from_millis(1100));
+    app.key(key('6'), t0);
+    assert_eq!(
+        app.route(),
+        Route::Machines,
+        "digits do not leave a pending request"
+    );
+    let answer = |app: &mut App, c: char| {
+        app.key(key(c), t0);
+        drain(app).into_iter().find_map(|c| match c {
+            Cmd::Ui(UiCmd::Exec(id, r)) => Some((id, r)),
+            _ => None,
+        })
+    };
+    assert_eq!(answer(&mut app, 'a'), Some((3, Reply::Allow)));
+    assert_eq!(answer(&mut app, 'A'), Some((3, Reply::AllowRemember)));
+    assert_eq!(answer(&mut app, 'r'), Some((3, Reply::Reject)));
+    assert_eq!(answer(&mut app, 'd'), Some((3, Reply::RejectForever)));
+    app.key(
+        KeyEvent {
+            kind: KeyEventKind::Repeat,
+            ..key('a')
+        },
+        t0,
+    );
+    assert!(drain(&mut app).is_empty(), "a held key answers nothing");
 }

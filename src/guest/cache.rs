@@ -13,12 +13,12 @@ use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crate::sys::fs::Errno;
 use crate::sys::fs::{AtFlags, Mode, OFlags};
 use rustc_hash::FxHashMap;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -40,12 +40,19 @@ const UNIT: u64 = RANGE_UNIT as u64;
 const LRU_FILE: &str = "lru.bin";
 const HEX: &[u8; 16] = b"0123456789abcdef";
 const LANDERS: usize = 4;
+// chunk writes queued for the landing thread before the network reader waits: a few MiB at most
+const LAND_QUEUE: usize = 64;
 const LAND_SPLIT: usize = 16;
 // one FetchMany reply is a single frame the host builds before sending, so a part stays small
 const VER_PART_BYTES: u64 = 1 << 20;
+// from here a file is filled in range units as it is read, unless an older version serves as a delta base
+const RANGE_FILL_MIN: u64 = 8 << 20;
 const VER_PART_ITEMS: usize = 512;
+// parts of one listing in flight at once, so their round trips overlap
+const PART_WINDOW: usize = 4;
 
 pub type Done = Box<dyn FnOnce(Result<Reply, RpcError>) + Send>;
+type LandJob = Box<dyn FnOnce() + Send>;
 
 // the request surface the guest data path needs; Rpc is the real one, tests use fakes
 pub trait Remote: Send + Sync {
@@ -294,13 +301,25 @@ pub(crate) fn read_len(fd: BorrowedFd<'_>, len: u64, cap: u64) -> Result<Vec<u8>
 }
 
 pub(crate) fn hash_fd(fd: BorrowedFd<'_>, len: u64) -> Result<Hash32, i32> {
-    let mut h = blake3::Hasher::new();
     // big blobs are hashed on all cores; below the cutoff threading costs more than it saves
-    let par = len >= PAR_HASH_MIN;
+    hash_fd_while(fd, len, len >= PAR_HASH_MIN, &|| true)?.ok_or(libc::EIO)
+}
+
+// None once go returns false between reads
+fn hash_fd_while(
+    fd: BorrowedFd<'_>,
+    len: u64,
+    par: bool,
+    go: &dyn Fn() -> bool,
+) -> Result<Option<Hash32>, i32> {
+    let mut h = blake3::Hasher::new();
     let cap = if par { PAR_BUF } else { IO_BUF };
     let mut buf = vec![0u8; usize::try_from(len).unwrap_or(cap).clamp(1, cap)];
     let mut off = 0u64;
     while off < len {
+        if !go() {
+            return Ok(None);
+        }
         let want = (buf.len() as u64).min(len - off) as usize;
         let b = buf.get_mut(..want).ok_or(libc::EIO)?;
         if pread_full(fd, b, off).map_err(|e| io_errno(&e))? != want {
@@ -313,7 +332,7 @@ pub(crate) fn hash_fd(fd: BorrowedFd<'_>, len: u64) -> Result<Hash32, i32> {
         }
         off += want as u64;
     }
-    Ok(*h.finalize().as_bytes())
+    Ok(Some(*h.finalize().as_bytes()))
 }
 
 fn copy_range(
@@ -529,6 +548,8 @@ struct Slot {
 struct Progress {
     got: AtomicU64,
     hash: Mutex<Option<Hash32>>,
+    // a write failed: got stops short, so the fill can never land
+    failed: AtomicBool,
 }
 
 impl Progress {
@@ -564,6 +585,8 @@ struct Fill {
     st: Mutex<FillState>,
     cv: Condvar,
     batch: bool,
+    // filled in range units on demand, never by one whole stream
+    ranged: bool,
     // generation of the link the last request for it went out on
     link: AtomicU64,
 }
@@ -651,6 +674,26 @@ impl Inner {
         *self.pins.entry(*h).or_insert(0) += 1;
     }
 
+    // blobs not hashed since startup, most recently used first
+    fn unverified(&self) -> Vec<Hash32> {
+        self.lru
+            .values()
+            .rev()
+            .filter(|h| self.slots.get(*h).is_some_and(|s| !s.checked))
+            .copied()
+            .collect()
+    }
+
+    // the cached older version of path a fill of h this size can be fetched as a delta against
+    fn delta_base(&self, path: &RelPath, h: &Hash32, size: u64) -> Option<Hash32> {
+        if !(DELTA_MIN..=DELTA_CAP).contains(&size) {
+            return None;
+        }
+        let o = *self.recent.get(path)?;
+        let s = self.slots.get(&o)?;
+        (o != *h && s.size > 0 && s.size <= DELTA_CAP).then_some(o)
+    }
+
     fn unpin(&mut self, h: &Hash32) {
         if let Some(n) = self.pins.get_mut(h) {
             *n = n.saturating_sub(1);
@@ -675,41 +718,82 @@ struct Shared {
     pid: u32,
     // the memory tier in front of blobs/, set once when the session enables it
     ram: OnceLock<Arc<RamCache>>,
+    lander: Lander,
 }
 
-struct FillSink {
-    fill: Arc<Fill>,
-    p: Arc<Progress>,
-    got: u64,
-    marks: bool,
-    hasher: Option<Box<blake3::Hasher>>,
+// writes, hashes and publishes streamed fills in arrival order, so the network reader only hands bytes over
+struct Lander {
+    tx: crossbeam_channel::Sender<LandJob>,
+    thread: std::thread::ThreadId,
 }
 
-impl FillSink {
-    fn new(fill: Arc<Fill>, p: Arc<Progress>, marks: bool) -> Self {
-        Self {
-            fill,
-            p,
-            got: 0,
-            marks,
-            hasher: Some(Box::new(blake3::Hasher::new())),
+impl Lander {
+    fn start() -> io::Result<Self> {
+        let (tx, rx) = crossbeam_channel::bounded::<LandJob>(LAND_QUEUE);
+        let h = std::thread::Builder::new()
+            .name("proj-land".into())
+            .spawn(move || {
+                for job in rx.iter() {
+                    job();
+                }
+            })?;
+        Ok(Self {
+            tx,
+            thread: h.thread().id(),
+        })
+    }
+
+    // waits while the queue is full, which holds the reader back instead of buffering without bound
+    fn run(&self, job: LandJob) {
+        if let Err(e) = self.tx.send(job) {
+            (e.0)();
+        }
+    }
+
+    // returns once every job queued before it has run
+    fn flush(&self) {
+        if std::thread::current().id() == self.thread {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if self
+            .tx
+            .send(Box::new(move || {
+                let _ = tx.send(());
+            }))
+            .is_ok()
+        {
+            let _ = rx.recv();
         }
     }
 }
 
-impl ChunkSink for FillSink {
-    fn chunk(&mut self, _off: u64, data: &[u8], last: bool) -> io::Result<()> {
-        let end = self
-            .got
-            .checked_add(data.len() as u64)
-            .filter(|&e| e <= self.fill.size)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-        let fd = self.fill.fd().map_err(io::Error::from_raw_os_error)?;
-        pwrite_all(fd, data, self.got)?;
+// the part of a stream sink that runs on the landing thread, one chunk after another
+struct FillWriter {
+    fill: Arc<Fill>,
+    p: Arc<Progress>,
+    marks: bool,
+    hasher: Option<Box<blake3::Hasher>>,
+}
+
+impl FillWriter {
+    fn write(&mut self, at: u64, data: &[u8], last: bool) {
+        if self.p.failed.load(Ordering::Acquire) {
+            return;
+        }
+        let end = at + data.len() as u64;
+        let wrote = self
+            .fill
+            .fd()
+            .map_err(io::Error::from_raw_os_error)
+            .and_then(|fd| pwrite_all(fd, data, at));
+        if wrote.is_err() {
+            self.p.failed.store(true, Ordering::Release);
+            return;
+        }
         if let Some(h) = self.hasher.as_mut() {
             h.update(data);
         }
-        self.got = end;
         self.p.got.store(end, Ordering::Release);
         if last && let Some(h) = self.hasher.take() {
             *lock(&self.p.hash) = Some(*h.finalize().as_bytes());
@@ -723,7 +807,50 @@ impl ChunkSink for FillSink {
                 self.fill.cv.notify_all();
             }
         }
-        Ok(())
+    }
+}
+
+struct FillSink {
+    size: u64,
+    got: u64,
+    p: Arc<Progress>,
+    w: Arc<Mutex<FillWriter>>,
+    land: crossbeam_channel::Sender<LandJob>,
+}
+
+impl FillSink {
+    fn new(s: &Shared, fill: Arc<Fill>, p: Arc<Progress>, marks: bool) -> Self {
+        Self {
+            size: fill.size,
+            got: 0,
+            p: p.clone(),
+            w: Arc::new(Mutex::new(FillWriter {
+                fill,
+                p,
+                marks,
+                hasher: Some(Box::new(blake3::Hasher::new())),
+            })),
+            land: s.lander.tx.clone(),
+        }
+    }
+}
+
+impl ChunkSink for FillSink {
+    // bounds are checked here; the bytes are copied to the landing thread, which writes and hashes them in order
+    fn chunk(&mut self, _off: u64, data: &[u8], last: bool) -> io::Result<()> {
+        if self.p.failed.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Other.into());
+        }
+        let end = self
+            .got
+            .checked_add(data.len() as u64)
+            .filter(|&e| e <= self.size)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+        let at = std::mem::replace(&mut self.got, end);
+        let (w, data) = (self.w.clone(), data.to_vec());
+        self.land
+            .send(Box::new(move || lock(&w).write(at, &data, last)))
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
     }
 }
 
@@ -919,24 +1046,11 @@ impl Shared {
             },
         };
         if !checked {
-            // a torn or tampered blob is dropped so the caller fetches it again
             if hash_fd(fd.as_fd(), size).ok() != Some(*h) {
-                let mut g = lock(&self.inner);
-                g.unpin(h);
-                if g.slots.get(h).is_some_and(|s| !s.checked) {
-                    g.remove(h);
-                    drop(g);
-                    self.ram_drop(&[*h]);
-                    let name = hex(h);
-                    if let Ok(dir) = self.shard(h) {
-                        let _ = crate::sys::fs::unlinkat(dir, hex_str(&name), AtFlags::empty());
-                    }
-                }
+                self.drop_unchecked(h, true);
                 return None;
             }
-            if let Some(s) = lock(&self.inner).slots.get_mut(h) {
-                s.checked = true;
-            }
+            self.mark_checked(h);
         }
         Some(BlobRef {
             s: self.clone(),
@@ -946,6 +1060,52 @@ impl Shared {
             complete: true,
             epoch,
         })
+    }
+
+    // a torn or tampered blob is dropped so the caller fetches it again
+    fn drop_unchecked(&self, h: &Hash32, unpin: bool) {
+        let mut g = lock(&self.inner);
+        if unpin {
+            g.unpin(h);
+        }
+        if g.slots.get(h).is_some_and(|s| !s.checked) {
+            g.remove(h);
+            drop(g);
+            self.ram_drop(&[*h]);
+            let name = hex(h);
+            if let Ok(dir) = self.shard(h) {
+                let _ = crate::sys::fs::unlinkat(dir, hex_str(&name), AtFlags::empty());
+            }
+        }
+    }
+
+    fn mark_checked(&self, h: &Hash32) {
+        if let Some(s) = lock(&self.inner).slots.get_mut(h) {
+            s.checked = true;
+        }
+    }
+
+    // the same check get() makes, ahead of time on a background thread; a blob that changed meanwhile is left to get()
+    fn verify_idle(&self, h: &Hash32, stop: &AtomicBool) {
+        let (size, fd) = {
+            let g = lock(&self.inner);
+            let Some(s) = g.slots.get(h).filter(|s| !s.checked) else {
+                return;
+            };
+            (s.size, s.fd.upgrade())
+        };
+        let fd = match fd {
+            Some(f) => f,
+            None => match self.open_blob(h) {
+                Ok(f) => Arc::new(f),
+                Err(_) => return,
+            },
+        };
+        match hash_fd_while(fd.as_fd(), size, false, &|| !stop.load(Ordering::Relaxed)) {
+            Ok(None) => {}
+            Ok(Some(got)) if got == *h => self.mark_checked(h),
+            _ => self.drop_unchecked(h, false),
+        }
     }
 
     fn publish_tmp(&self, mut t: TmpBlob, path: Option<&RelPath>) -> Result<(), i32> {
@@ -1000,6 +1160,79 @@ impl Shared {
         }
     }
 
+    // every op asked with up to `window` in flight on the live link, each reply handed to got, which may queue more;
+    // one the link could not take or dropped is asked again with call, which waits for a fresh link
+    fn call_window<T>(
+        &self,
+        mut queue: VecDeque<(T, Op)>,
+        window: usize,
+        deadline: Instant,
+        got: &mut impl FnMut(T, Result<Reply, i32>, &mut Queue<T>),
+    ) {
+        let remote = self.remote.current();
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Reply, RpcError>)>();
+        let mut flying: Flying<T> = FxHashMap::default();
+        let mut next = 0usize;
+        loop {
+            while flying.len() < window.max(1)
+                && let Some((t, op)) = queue.pop_front()
+            {
+                let k = next;
+                next += 1;
+                let sent = remote.as_ref().map(|r| {
+                    let tx = tx.clone();
+                    let done: Done = Box::new(move |res| {
+                        let _ = tx.send((k, res));
+                    });
+                    r.submit(op.clone(), done)
+                });
+                match sent {
+                    Some(Ok(id)) => {
+                        flying.insert(k, (t, op, id));
+                    }
+                    _ => {
+                        let r = self.call(op, deadline);
+                        got(t, r, &mut queue);
+                    }
+                }
+            }
+            if flying.is_empty() {
+                return;
+            }
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok((k, res)) => {
+                    let Some((t, op, _)) = flying.remove(&k) else {
+                        continue;
+                    };
+                    let r = match res {
+                        Ok(reply) => Ok(reply),
+                        Err(RpcError::Closed) => self.call(op, deadline),
+                        Err(RpcError::Wire(WireErr::Gone)) => Err(crate::sys::errno::ESTALE),
+                        Err(_) => Err(libc::EIO),
+                    };
+                    got(t, r, &mut queue);
+                }
+                // past the deadline: what is still out is cancelled and nothing more is asked
+                Err(_) => {
+                    let mut late: Vec<_> = flying.drain().collect();
+                    late.sort_unstable_by_key(|(k, _)| *k);
+                    let mut rest = VecDeque::new();
+                    for (_, (t, _, id)) in late {
+                        if let Some(r) = remote.as_ref() {
+                            r.cancel(id);
+                        }
+                        got(t, Err(libc::EIO), &mut rest);
+                    }
+                    rest.append(&mut queue);
+                    for (t, _) in rest {
+                        got(t, Err(libc::EIO), &mut VecDeque::new());
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     // stores the bytes of a version-addressed reply only if they hash to what the host claims
     fn land_ver(
         &self,
@@ -1018,19 +1251,22 @@ impl Shared {
         })
     }
 
-    // one FetchMany for a part; the host may answer only a prefix when the reply frame fills up
-    fn many_ver(
-        &self,
-        part: &[(RelPath, VerKey)],
-        deadline: Instant,
-    ) -> Result<Vec<Result<Version, i32>>, i32> {
-        let op = Op::FetchMany {
+    fn many_ver_op(part: &[(RelPath, VerKey)]) -> Op {
+        Op::FetchMany {
             items: part
                 .iter()
                 .map(|(p, k)| (p.clone(), Want::Ver(*k)))
                 .collect(),
-        };
-        let Reply::Blobs { items } = self.call(op, deadline)? else {
+        }
+    }
+
+    // the reply to a part's FetchMany; the host may answer only a prefix when the reply frame fills up
+    fn many_ver(
+        &self,
+        part: &[(RelPath, VerKey)],
+        reply: Result<Reply, i32>,
+    ) -> Result<Vec<Result<Version, i32>>, i32> {
+        let Reply::Blobs { items } = reply? else {
             return Err(libc::EIO);
         };
         if items.len() > part.len() {
@@ -1167,7 +1403,7 @@ impl Shared {
     }
 
     fn join(self: &Arc<Self>, h: &Hash32) -> Result<Join, i32> {
-        let (path, size) = {
+        let (path, size, ranged) = {
             let mut g = lock(&self.inner);
             if g.slots.contains_key(h) {
                 return Ok(Join::Cached);
@@ -1176,14 +1412,17 @@ impl Shared {
                 g.pin(h);
                 return Ok(Join::Wait(f));
             }
-            g.hints.get(h).cloned().ok_or(libc::EIO)?
+            let (path, size) = g.hints.get(h).cloned().ok_or(libc::EIO)?;
+            let ranged = size >= RANGE_FILE_MIN
+                || (size >= RANGE_FILL_MIN && g.delta_base(&path, h, size).is_none());
+            (path, size, ranged)
         };
         if size > FILE_MAX {
             return Err(libc::EFBIG);
         }
         let tmp = self.new_tmp()?;
         let mut st = FillState::default();
-        if size >= RANGE_FILE_MIN {
+        if ranged {
             crate::sys::fs::ftruncate(&*tmp.fd, size).map_err(os)?;
             let n = size.div_ceil(UNIT);
             let words = usize::try_from(n.div_ceil(64)).map_err(|_| libc::EFBIG)?;
@@ -1205,6 +1444,7 @@ impl Shared {
             st: Mutex::new(st),
             cv: Condvar::new(),
             batch: false,
+            ranged,
             link: AtomicU64::new(0),
         });
         let mut g = lock(&self.inner);
@@ -1268,6 +1508,12 @@ impl Shared {
                     self.unpin(h);
                     // a failed or slow prefetch batch is not this reader's failure: fresh wait, own fetch
                     if fill.batch {
+                        // a batch the host never answers would hold its fill forever; the retry leads its own
+                        let mut g = lock(&self.inner);
+                        if g.fills.get(h).is_some_and(|f| Arc::ptr_eq(f, &fill)) {
+                            g.fills.remove(h);
+                        }
+                        drop(g);
                         if !redialed {
                             deadline = redial(deadline);
                             redialed = true;
@@ -1316,6 +1562,7 @@ impl Shared {
                 st: Mutex::new(FillState::default()),
                 cv: Condvar::new(),
                 batch: true,
+                ranged: false,
                 link: AtomicU64::new(0),
             });
             g.fills.insert(*h, fill.clone());
@@ -1326,7 +1573,15 @@ impl Shared {
 
     // never lets bytes reach blobs/ unless they hash to what the fill was registered for
     fn land_one(&self, fill: &Arc<Fill>, data: &[u8]) -> bool {
-        let r = if data.len() as u64 != fill.size || blake3::hash(data).as_bytes() != &fill.h {
+        // a fill a reader gave up on may have a fetch of its own by now, which owns the final name
+        let ours = lock(&self.inner)
+            .fills
+            .get(&fill.h)
+            .is_some_and(|f| Arc::ptr_eq(f, fill));
+        let r = if !ours
+            || data.len() as u64 != fill.size
+            || blake3::hash(data).as_bytes() != &fill.h
+        {
             Err(libc::EIO)
         } else {
             self.write_final(&fill.h, data)
@@ -1376,7 +1631,7 @@ impl Shared {
             };
             return self.complete(fill, r);
         }
-        if fill.size >= RANGE_FILE_MIN {
+        if fill.ranged {
             return;
         }
         if let Some(old) = self.delta_base(fill) {
@@ -1387,15 +1642,7 @@ impl Shared {
     }
 
     fn delta_base(self: &Arc<Self>, fill: &Fill) -> Option<BlobRef> {
-        if fill.size < DELTA_MIN || fill.size > DELTA_CAP {
-            return None;
-        }
-        let old = {
-            let g = lock(&self.inner);
-            let o = *g.recent.get(&fill.path)?;
-            let s = g.slots.get(&o)?;
-            (o != fill.h && s.size > 0 && s.size <= DELTA_CAP).then_some(o)?
-        };
+        let old = lock(&self.inner).delta_base(&fill.path, &fill.h, fill.size)?;
         self.get(&old)
     }
 
@@ -1431,7 +1678,7 @@ impl Shared {
         loop {
             fill.link.store(gen_seen, Ordering::Release);
             let p = Arc::new(Progress::default());
-            let sink = Box::new(FillSink::new(fill.clone(), p.clone(), marks));
+            let sink = Box::new(FillSink::new(self, fill.clone(), p.clone(), marks));
             let op = Op::Fetch {
                 path: fill.path.clone(),
                 want: Some(Want::Hash(fill.h)),
@@ -1439,7 +1686,10 @@ impl Shared {
                 range: None,
             };
             match remote.call_stream(op, sink, long) {
-                Ok(reply) => return self.land(fill, &p, reply, old),
+                Ok(reply) => {
+                    self.lander.flush();
+                    return self.land(fill, &p, reply, old);
+                }
                 Err(RpcError::Closed) => {
                     if !redialed {
                         deadline = redial(deadline);
@@ -1464,7 +1714,7 @@ impl Shared {
             let (gen_seen, remote) = cur;
             fill.link.store(gen_seen, Ordering::Release);
             let p = Arc::new(Progress::default());
-            let sink = Box::new(FillSink::new(fill.clone(), p.clone(), true));
+            let sink = Box::new(FillSink::new(self, fill.clone(), p.clone(), true));
             let op = Op::Fetch {
                 path: fill.path.clone(),
                 want: Some(Want::Hash(fill.h)),
@@ -1472,11 +1722,15 @@ impl Shared {
                 range: None,
             };
             let (s, f) = (self.clone(), fill.clone());
+            // queued behind the fill's own chunk writes, so it sees all of them
             let done: Done = Box::new(move |r: Result<Reply, RpcError>| {
-                let r = r
-                    .map_err(|e| fill_errno(&e))
-                    .and_then(|reply| s.land(&f, &p, reply, None));
-                s.complete(&f, r);
+                let ls = s.clone();
+                s.lander.run(Box::new(move || {
+                    let r = r
+                        .map_err(|e| fill_errno(&e))
+                        .and_then(|reply| ls.land(&f, &p, reply, None));
+                    ls.complete(&f, r);
+                }));
             });
             match remote.submit_stream(op, sink, done) {
                 Ok(_) => return,
@@ -1839,9 +2093,7 @@ impl Shared {
                     .fills
                     .iter()
                     .filter(|(h, f)| {
-                        f.size >= RANGE_FILE_MIN
-                            && !g.pins.contains_key(*h)
-                            && Arc::strong_count(f) == 1
+                        f.ranged && !g.pins.contains_key(*h) && Arc::strong_count(f) == 1
                     })
                     .map(|(h, _)| *h)
                     .collect();
@@ -2080,6 +2332,63 @@ impl Drop for Pin {
 
 pub struct BlobCache {
     s: Arc<Shared>,
+    _verifier: Option<Verifier>,
+}
+
+// what was handed to the landing thread is on disk before the cache is let go
+impl Drop for BlobCache {
+    fn drop(&mut self) {
+        self.s.lander.flush();
+    }
+}
+
+// requests waiting for a place in the window
+type Queue<T> = VecDeque<(T, Op)>;
+
+// requests of a window that have been sent and not answered, by position
+type Flying<T> = FxHashMap<usize, (T, Op, ReqId)>;
+
+// hashes the blobs found on disk at startup, most recently used first, so opens find them verified
+struct Verifier {
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Verifier {
+    fn start(s: &Arc<Shared>) -> Option<Self> {
+        let todo = lock(&s.inner).unverified();
+        if todo.is_empty() {
+            return None;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (weak, st) = (Arc::downgrade(s), stop.clone());
+        let join = std::thread::Builder::new()
+            .name("proj-verify".into())
+            .spawn(move || {
+                super::prefetch::lower_priority();
+                for h in todo {
+                    if st.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let Some(s) = weak.upgrade() else { return };
+                    s.verify_idle(&h, &st);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            join: Some(join),
+        })
+    }
+}
+
+impl Drop for Verifier {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
 }
 
 impl BlobCache {
@@ -2163,8 +2472,11 @@ impl BlobCache {
             names: AtomicU64::new(0),
             pid: std::process::id(),
             ram: OnceLock::new(),
+            lander: Lander::start()?,
         };
-        Ok(Self { s: Arc::new(s) })
+        let s = Arc::new(s);
+        let _verifier = Verifier::start(&s);
+        Ok(Self { s, _verifier })
     }
 
     // turns the memory tier on with this cap; a second call returns the tier already running
@@ -2250,7 +2562,7 @@ impl BlobCache {
             return Ok(r);
         }
         self.note(h, path, size);
-        if size >= RANGE_FILE_MIN {
+        if size >= RANGE_FILL_MIN {
             let mut off = 0;
             while off < size {
                 let r = self.s.fetch(h, off, RANGE_UNIT, false, deadline)?;
@@ -2286,6 +2598,16 @@ impl BlobCache {
 
     pub fn contains(&self, h: &Hash32) -> bool {
         lock(&self.s.inner).slots.contains_key(h)
+    }
+
+    // whether get() would hand out the blob: a verified one is answered under the lock without opening its file
+    pub fn has_verified(&self, h: &Hash32) -> bool {
+        let checked = lock(&self.s.inner).slots.get(h).map(|s| s.checked);
+        match checked {
+            Some(true) => true,
+            Some(false) => self.s.get(h).is_some(),
+            None => false,
+        }
     }
 
     // cached, or a fill for it is already on its way
@@ -2339,19 +2661,30 @@ impl BlobCache {
         items: &[(RelPath, Seq)],
         deadline: Instant,
     ) -> Result<Vec<Option<Hash32>>, i32> {
+        let parts: Vec<_> = items.chunks(BATCH_MAX).collect();
+        let mut got: Vec<Option<Result<Vec<Option<Hash32>>, i32>>> =
+            parts.iter().map(|_| None).collect();
+        let queue = parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| {
+                let op = Op::Hashes {
+                    index,
+                    items: part.to_vec(),
+                };
+                (i, op)
+            })
+            .collect();
+        self.s
+            .call_window(queue, PART_WINDOW, deadline, &mut |i, r, _| {
+                got[i] = Some(r.and_then(|reply| match reply {
+                    Reply::Hashes { items } if items.len() == parts[i].len() => Ok(items),
+                    _ => Err(libc::EIO),
+                }));
+            });
         let mut out = Vec::with_capacity(items.len());
-        for part in items.chunks(BATCH_MAX) {
-            let op = Op::Hashes {
-                index,
-                items: part.to_vec(),
-            };
-            let Reply::Hashes { items: got } = self.s.call(op, deadline)? else {
-                return Err(libc::EIO);
-            };
-            if got.len() != part.len() {
-                return Err(libc::EIO);
-            }
-            out.extend(got);
+        for r in got {
+            out.extend(r.unwrap_or(Err(libc::EIO))?);
         }
         Ok(out)
     }
@@ -2362,11 +2695,11 @@ impl BlobCache {
         items: &[(RelPath, VerKey)],
         deadline: Instant,
     ) -> Vec<(RelPath, Result<Version, i32>)> {
-        let mut out = Vec::with_capacity(items.len());
-        let mut rest = items;
-        while !rest.is_empty() {
+        let mut parts = VecDeque::new();
+        let mut a = 0;
+        while a < items.len() {
             let (mut n, mut bytes) = (0, 0u64);
-            for (_, k) in rest {
+            for (_, k) in &items[a..] {
                 let full = n >= VER_PART_ITEMS || bytes.saturating_add(k.size) > VER_PART_BYTES;
                 if n > 0 && full {
                     break;
@@ -2374,28 +2707,33 @@ impl BlobCache {
                 n += 1;
                 bytes = bytes.saturating_add(k.size);
             }
-            let Some((part, tail)) = rest.split_at_checked(n) else {
-                break;
-            };
-            match self.s.many_ver(part, deadline) {
-                // an early stop leaves the unanswered items for the next round
-                Ok(results) if !results.is_empty() => {
-                    let done = results.len();
-                    out.extend(part.iter().zip(results).map(|((p, _), r)| (p.clone(), r)));
-                    rest = rest.get(done..).unwrap_or_default();
-                }
-                Ok(_) => {
-                    out.extend(part.iter().map(|(p, _)| (p.clone(), Err(libc::EIO))));
-                    rest = tail;
-                }
-                Err(e) => {
-                    out.extend(part.iter().map(|(p, _)| (p.clone(), Err(e))));
-                    rest = tail;
-                }
-            }
+            parts.push_back(((a, a + n), Shared::many_ver_op(&items[a..a + n])));
+            a += n;
         }
-        out.extend(rest.iter().map(|(p, _)| (p.clone(), Err(libc::EIO))));
-        out
+        let mut got: Vec<Option<Result<Version, i32>>> = items.iter().map(|_| None).collect();
+        let s = &self.s;
+        s.call_window(parts, PART_WINDOW, deadline, &mut |(a, b), r, more| {
+            let part = &items[a..b];
+            match s.many_ver(part, r) {
+                // an early stop leaves the unanswered items for another request
+                Ok(results) if !results.is_empty() => {
+                    let done = a + results.len();
+                    for (slot, r) in got[a..done].iter_mut().zip(results) {
+                        *slot = Some(r);
+                    }
+                    if done < b {
+                        more.push_back(((done, b), Shared::many_ver_op(&items[done..b])));
+                    }
+                }
+                Ok(_) => got[a..b].fill(Some(Err(libc::EIO))),
+                Err(e) => got[a..b].fill(Some(Err(e))),
+            }
+        });
+        items
+            .iter()
+            .zip(got)
+            .map(|((p, _), r)| (p.clone(), r.unwrap_or(Err(libc::EIO))))
+            .collect()
     }
 
     // an anonymous O_TMPFILE on the cache filesystem: nothing is left on disk once the last fd closes
@@ -2578,6 +2916,28 @@ mod tests {
         files: Mutex<Vec<HostFile>>,
         // a FetchMany reply stops after this many items, as a full reply frame does
         many_limit: Mutex<Option<usize>>,
+        streamed: Mutex<Vec<Op>>,
+        // submitted requests wait here for the test to answer them, as a host with them all in flight
+        windowed: std::sync::atomic::AtomicBool,
+        queued: Mutex<Vec<(Op, Done)>>,
+    }
+
+    impl Fake {
+        // answers whatever is queued until done, each batch in reverse so replies arrive out of order
+        fn serve_queued(&self, done: &dyn Fn() -> bool) -> usize {
+            let mut most = 0;
+            let end = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                assert!(Instant::now() < end, "requests never finished");
+                let batch: Vec<_> = lock(&self.queued).drain(..).collect();
+                most = most.max(batch.len());
+                for (op, d) in batch.into_iter().rev() {
+                    d(self.call(op, dl()));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            most
+        }
     }
 
     impl Fake {
@@ -2653,16 +3013,22 @@ mod tests {
         ) -> Result<Reply, RpcError> {
             Err(RpcError::Closed)
         }
-        fn submit(&self, _op: Op, _done: Done) -> Result<ReqId, RpcError> {
-            Err(RpcError::Closed)
+        fn submit(&self, op: Op, done: Done) -> Result<ReqId, RpcError> {
+            if !self.windowed.load(Ordering::SeqCst) {
+                return Err(RpcError::Closed);
+            }
+            let mut q = lock(&self.queued);
+            q.push((op, done));
+            Ok(q.len() as ReqId)
         }
         fn submit_stream(
             &self,
-            _op: Op,
+            op: Op,
             sink: Box<dyn ChunkSink>,
             done: Done,
         ) -> Result<ReqId, RpcError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            lock(&self.streamed).push(op);
             if let Some(b) = lock(&self.inline).clone() {
                 done(Ok(Reply::Blob {
                     meta: file_meta(b.len() as u64),
@@ -2825,9 +3191,180 @@ mod tests {
         assert_eq!(a.join().unwrap().unwrap(), &data[..4096]);
         assert_eq!(b.join().unwrap().unwrap(), &data[150_000..154_096]);
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        // the reply is landed off the reader, after the chunk writes queued ahead of it
+        c.s.lander.flush();
         assert!(c.contains(&h));
         assert_eq!(std::fs::read(blob_path(&d.0, &h)).unwrap(), data);
         assert_eq!(names(&d.0.join("tmp")), 0);
+    }
+
+    #[test]
+    fn a_mid_size_file_is_read_by_range_units_unless_an_older_version_is_a_delta_base() {
+        let d = tmpdir("mid-range");
+        let fake = Arc::new(Fake::default());
+        let c = Arc::new(open(&d, 1 << 30, &fake));
+        let path = RelPath::new("mid.bin").unwrap();
+        let size = RANGE_FILL_MIN + UNIT + 5;
+        assert!(size < RANGE_FILE_MIN);
+        let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let h = hash_of(&data);
+        // a read far into the file waits for its own unit, not for a stream to get there
+        let off = RANGE_FILL_MIN + 100;
+        let reader = {
+            let (c, path) = (c.clone(), path.clone());
+            std::thread::spawn(move || {
+                let r = c.fetch_at(&h, &path, size, off, 4096, dl())?;
+                let mut b = vec![0; 4096];
+                let n = r.read_at(&mut b, off)?;
+                b.truncate(n);
+                Ok::<_, i32>((b, r.is_complete()))
+            })
+        };
+        let u = off / UNIT;
+        wait_for(|| lock(&fake.parked).len() == 2);
+        let asked: Vec<_> = lock(&fake.streamed)
+            .iter()
+            .map(|op| match op {
+                Op::Fetch { range, .. } => *range,
+                _ => panic!("unexpected op"),
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            vec![
+                Some((u * UNIT, RANGE_UNIT)),
+                Some(((u + 1) * UNIT, (size - (u + 1) * UNIT) as u32)),
+            ]
+        );
+        let (mut sink, done) = lock(&fake.parked).remove(0);
+        let unit = &data[(u * UNIT) as usize..((u + 1) * UNIT) as usize];
+        let mut at = 0;
+        for part in unit.chunks(CHUNK_MAX) {
+            at += part.len();
+            sink.chunk(0, part, at == unit.len()).unwrap();
+        }
+        drop(sink);
+        done(Ok(Reply::Blob {
+            meta: file_meta(size),
+            body: Body::Stream { len: UNIT },
+        }));
+        let (got, complete) = reader.join().unwrap().unwrap();
+        assert!(!complete);
+        assert_eq!(got, &data[off as usize..off as usize + 4096]);
+
+        // with the file's older version cached, the fill stays one fetch so it can come as a delta
+        let old: Vec<u8> = vec![1; (DELTA_MIN + 1) as usize];
+        c.insert_bytes(&hash_of(&old), &old, Some(&path)).unwrap();
+        let newer = hash_of(b"newer version");
+        c.note(&newer, &path, size);
+        let Join::Lead(fill) = c.s.join(&newer).unwrap() else {
+            panic!("expected a new fill");
+        };
+        assert!(!fill.ranged && lock(&fill.st).ranges.is_none());
+        let other = RelPath::new("other.bin").unwrap();
+        let fresh = hash_of(b"no base");
+        c.note(&fresh, &other, size);
+        let Join::Lead(fill) = c.s.join(&fresh).unwrap() else {
+            panic!("expected a new fill");
+        };
+        assert!(fill.ranged && lock(&fill.st).ranges.is_some());
+    }
+
+    #[test]
+    fn blobs_found_at_startup_are_verified_in_the_background_and_a_tampered_one_is_dropped() {
+        let d = tmpdir("verify-bg");
+        let fake = Arc::new(Fake::default());
+        let good = vec![5u8; 300_000];
+        let bad = vec![6u8; 1000];
+        let (hg, hb) = (hash_of(&good), hash_of(&bad));
+        {
+            let c = open(&d, 1 << 30, &fake);
+            c.insert_bytes(&hg, &good, None).unwrap();
+            c.insert_bytes(&hb, &bad, None).unwrap();
+            c.save().unwrap();
+        }
+        // same size, other bytes: only hashing can tell
+        std::fs::write(blob_path(&d.0, &hb), vec![7u8; 1000]).unwrap();
+        let c = open(&d, 1 << 30, &fake);
+        wait_for(|| {
+            let g = lock(&c.s.inner);
+            g.slots.get(&hg).is_some_and(|s| s.checked) && !g.slots.contains_key(&hb)
+        });
+        assert!(!blob_path(&d.0, &hb).exists());
+        assert!(!c.has_verified(&hb));
+        // a verified blob is answered under the lock: no get(), so no lru touch and no pin
+        let tick = lock(&c.s.inner).tick;
+        assert!(c.has_verified(&hg));
+        let g = lock(&c.s.inner);
+        assert_eq!(g.tick, tick);
+        assert!(g.pins.is_empty());
+    }
+
+    #[test]
+    fn startup_blobs_are_verified_most_recently_used_first() {
+        let mut g = Inner::default();
+        let hs: Vec<Hash32> = (0..4u8).map(|i| hash_of(&[i])).collect();
+        for h in &hs {
+            g.add(*h, 1, None);
+        }
+        for h in &hs[..3] {
+            g.slots.get_mut(h).unwrap().checked = false;
+        }
+        g.touch(&hs[0]);
+        assert_eq!(g.unverified(), vec![hs[0], hs[2], hs[1]]);
+    }
+
+    #[test]
+    fn stream_chunks_land_off_the_reader_in_order_and_a_full_queue_holds_the_reader_back() {
+        let d = tmpdir("land");
+        let fake = Arc::new(Fake::default());
+        let c = Arc::new(open(&d, 1 << 30, &fake));
+        let n = LAND_QUEUE + 8;
+        let data: Vec<u8> = (0..n * CHUNK_MAX).map(|i| (i % 251) as u8).collect();
+        let (h, size) = (hash_of(&data), data.len() as u64);
+        let path = RelPath::new("s.bin").unwrap();
+        let reader = {
+            let (c, path) = (c.clone(), path.clone());
+            std::thread::spawn(move || {
+                let r = c.fetch_at(&h, &path, size, 0, 4096, dl())?;
+                let mut b = vec![0; 4096];
+                let got = r.read_at(&mut b, 0)?;
+                b.truncate(got);
+                Ok::<_, i32>(b)
+            })
+        };
+        wait_for(|| lock(&fake.parked).len() == 1);
+        let (mut sink, done) = lock(&fake.parked).pop().unwrap();
+        let fill = lock(&c.s.inner).fills.get(&h).cloned().unwrap();
+        // the landing thread is held, so whatever the reader hands over waits in the queue
+        let (hold, held) = crossbeam_channel::bounded::<()>(0);
+        c.s.lander.run(Box::new(move || {
+            let _ = held.recv();
+        }));
+        sink.chunk(0, &data[..CHUNK_MAX], false).unwrap();
+        assert_eq!(lock(&fill.st).mark, 0);
+        let feeder = {
+            let data = data.clone();
+            std::thread::spawn(move || {
+                for (i, part) in data.chunks(CHUNK_MAX).enumerate().skip(1) {
+                    sink.chunk((i * CHUNK_MAX) as u64, part, i + 1 == n)
+                        .unwrap();
+                }
+                drop(sink);
+                done(Ok(Reply::Blob {
+                    meta: file_meta(size),
+                    body: Body::Stream { len: size },
+                }));
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!feeder.is_finished());
+        assert!(!c.contains(&h));
+        hold.send(()).unwrap();
+        feeder.join().unwrap();
+        assert_eq!(reader.join().unwrap().unwrap(), &data[..4096]);
+        wait_for(|| c.contains(&h));
+        assert_eq!(std::fs::read(blob_path(&d.0, &h)).unwrap(), data);
     }
 
     #[test]
@@ -2880,6 +3417,27 @@ mod tests {
         let mut result = vec![0; data.len()];
         assert_eq!(pread_full(fd, &mut result, base).unwrap(), data.len());
         assert_eq!(result, data);
+    }
+
+    #[test]
+    fn a_reader_of_a_batch_the_host_never_answers_leads_its_own_fetch() {
+        let d = tmpdir("stuck-batch");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        let data = b"sibling bytes".to_vec();
+        let (h, size) = (hash_of(&data), data.len() as u64);
+        let path = RelPath::new("s.txt").unwrap();
+        // the burst went out and its reply never comes
+        let batch = c.begin_batch(&[(path.clone(), h, size)]);
+        assert_eq!(batch.len(), 1);
+        *lock(&fake.inline) = Some(data.clone());
+        let soon = Instant::now() + Duration::from_millis(100);
+        let r = c.fetch_at(&h, &path, size, 0, size as u32, soon).unwrap();
+        assert_eq!(r.read_all(1 << 20).unwrap(), data);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 1);
+        // the burst answering late lands nothing over the reader's own fetch
+        assert_eq!(batch.land(vec![(path, Ok((h, Bytes(data.clone()))))]), 0);
+        assert_eq!(std::fs::read(blob_path(&d.0, &h)).unwrap(), data);
     }
 
     #[test]
@@ -3223,6 +3781,54 @@ mod tests {
         );
         assert!(c.pull_hashes(FAKE_INDEX, &[], dl()).unwrap().is_empty());
         assert_eq!(fake.rounds.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn listing_parts_are_in_flight_together_and_land_in_order() {
+        let d = tmpdir("window");
+        let fake = Arc::new(Fake::default());
+        fake.windowed.store(true, Ordering::SeqCst);
+        let c = Arc::new(open(&d, 1 << 30, &fake));
+        let mut files: Vec<HostFile> = (0..3u64)
+            .map(|i| host_file(&format!("f{i}"), i + 1, format!("body {i}").as_bytes()))
+            .collect();
+        files[0].known = Some([1; 32]);
+        files[2].known = Some([3; 32]);
+        *lock(&fake.files) = files.clone();
+
+        let ask: Vec<(RelPath, Seq)> = (0..3 * BATCH_MAX + 5)
+            .map(|i| (files[i % 3].path.clone(), files[i % 3].ver))
+            .collect();
+        let pull = {
+            let (c, ask) = (c.clone(), ask.clone());
+            std::thread::spawn(move || c.pull_hashes(FAKE_INDEX, &ask, dl()))
+        };
+        wait_for(|| lock(&fake.queued).len() == PART_WINDOW);
+        assert_eq!(fake.serve_queued(&|| pull.is_finished()), PART_WINDOW);
+        let got = pull.join().unwrap().unwrap();
+        let want: Vec<_> = (0..ask.len()).map(|i| files[i % 3].known).collect();
+        assert_eq!(got, want);
+
+        // a short reply asks again for the rest of its part, wherever it is in the window
+        *lock(&fake.many_limit) = Some(VER_PART_ITEMS / 2);
+        let many: Vec<HostFile> = (0..3 * VER_PART_ITEMS as u64)
+            .map(|i| host_file(&format!("m{i}"), i + 1, format!("many {i}").as_bytes()))
+            .collect();
+        *lock(&fake.files) = many.clone();
+        let items: Vec<_> = many.iter().map(|f| (f.path.clone(), key_of(f))).collect();
+        let fetch = {
+            let (c, items) = (c.clone(), items.clone());
+            std::thread::spawn(move || c.fetch_many_ver(&items, dl()))
+        };
+        wait_for(|| lock(&fake.queued).len() == 3);
+        fake.serve_queued(&|| fetch.is_finished());
+        let out = fetch.join().unwrap();
+        assert_eq!(out.len(), many.len());
+        for ((p, r), f) in out.iter().zip(&many) {
+            assert_eq!(p, &f.path);
+            assert_eq!(r.map(|v| v.hash), Ok(hash_of(&f.data)));
+        }
+        assert_eq!(fake.rounds.load(Ordering::SeqCst), 4 + 6);
     }
 
     #[test]
@@ -3589,6 +4195,11 @@ mod tests {
             wait_for(|| c.waiting(&h) > 0);
             std::thread::sleep(Duration::from_millis(400));
             c.remote().set(None);
+            // a lost link fails every request still on it, as the rpc's fail_all does
+            let lost: Vec<_> = lock(&first.parked).drain(..).collect();
+            for (_, done) in lost {
+                done(Err(RpcError::Closed));
+            }
             drop(batch);
             std::thread::sleep(Duration::from_millis(300));
             c.remote().set(Some(next.clone() as Arc<dyn Remote>));

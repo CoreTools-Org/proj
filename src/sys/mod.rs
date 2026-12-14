@@ -25,6 +25,7 @@ pub mod fs_unix;
 pub mod fs_windows;
 pub mod ipc;
 pub mod opener;
+pub mod pad_table;
 pub mod paths;
 pub mod private;
 pub mod proc;
@@ -671,6 +672,17 @@ pub fn reopen_read(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
 pub struct DirLock {
     #[cfg(windows)]
     _file: OwnedFd,
+    #[cfg(unix)]
+    held: OwnedFd,
+}
+
+// a child forked while the lock is held keeps its own copy of the open description until it execs, so closing
+// the descriptor would not release the flock: unlock explicitly
+#[cfg(unix)]
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        let _ = fs::flock(&self.held, fs::FlockOperation::Unlock);
+    }
 }
 
 // windows locks byte ranges of files, never a directory, so the lock lives on a file inside it
@@ -682,7 +694,9 @@ pub fn lock_dir(dir: BorrowedFd<'_>) -> io::Result<DirLock> {
     #[cfg(unix)]
     {
         fs::flock(dir, fs::FlockOperation::NonBlockingLockExclusive)?;
-        Ok(DirLock {})
+        Ok(DirLock {
+            held: dir.try_clone_to_owned()?,
+        })
     }
     #[cfg(windows)]
     {

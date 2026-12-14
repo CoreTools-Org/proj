@@ -29,6 +29,8 @@ lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "s
 fastcdc = "5.0.0"
 snow = { version = "0.10.0", default-features = false, features = ["std", "use-chacha20poly1305", "ring-accelerated", "use-blake2", "use-curve25519", "use-getrandom"] }
 zeroize = { version = "1.9.2", features = ["derive"] }
+ml-kem = { version = "0.3.4", features = ["zeroize", "getrandom"] }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["zeroize"] }
 getrandom = "0.4.3"
 similar = "3.2.1"
 rkyv = "0.8.18"
@@ -60,6 +62,7 @@ toml = "0.9"
 
 [dev-dependencies]
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+ml-kem = { version = "0.3.4", features = ["hazmat"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["fs", "process", "thread"] }

@@ -6,6 +6,8 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
     case overview
     case projects
     case machines
+    case jobs
+    case shared
     case sandboxes
     case health
     case account
@@ -14,7 +16,7 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
     var id: String { rawValue }
 
     // the sidebar lists these; settings has its own footer row
-    static let primary: [AppSection] = [.overview, .projects, .machines, .sandboxes, .health, .account]
+    static let primary: [AppSection] = [.overview, .projects, .machines, .jobs, .shared, .sandboxes, .health, .account]
 
     var title: String {
         switch self {
@@ -22,6 +24,8 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .overview: "Overview"
         case .projects: "Projects"
         case .machines: "Machines"
+        case .jobs: "Jobs"
+        case .shared: "Shared"
         case .sandboxes: "Sandboxes"
         case .health: "Health"
         case .account: "Account"
@@ -34,6 +38,8 @@ enum AppSection: String, CaseIterable, Identifiable, Hashable {
         case .overview: "rectangle.on.rectangle"
         case .projects: "folder"
         case .machines: "desktopcomputer"
+        case .jobs: "terminal"
+        case .shared: "tray.and.arrow.up"
         case .sandboxes: "shippingbox"
         case .health: "checkmark.shield"
         case .account: "person.crop.circle"
@@ -85,6 +91,14 @@ final class ProjStore {
     var account = Remote<AccountState>()
     var projects = Remote<[CloudProject]>()
     var machines = Remote<[Machine]>()
+    var remoteProject: String?
+    var liveNodes = Remote<LiveView>()
+    var remoteJobs = Remote<[RemoteJob]>()
+    var sharedFiles = Remote<[SharedFile]>()
+    var sharedUsage = Remote<SharedUsage>()
+    var sharedDownloads: [String: String] = [:]
+    var execPolicy = Remote<ExecPolicy>()
+    var execAudit = Remote<[AuditEntry]>()
     var sandboxes = Remote<[SandboxBox]>()
     var sandboxKey = Remote<SandboxKeyState>()
     var sandboxPreset = SandboxRequest()
@@ -123,6 +137,7 @@ final class ProjStore {
     @ObservationIgnored var launchBegan = ContinuousClock.now
     @ObservationIgnored var activationObserver: NSObjectProtocol?
     @ObservationIgnored var doctorRerunQueued = false
+    @ObservationIgnored var remoteScopes: [String: String] = [:]
 
     init() {}
 

@@ -757,7 +757,7 @@ impl Worker {
                 }
             }
             let mut fx = Vec::new();
-            let mut t = self.tree.write().unwrap_or_else(|e| e.into_inner());
+            let mut t = super::fs::tree_write(&self.tree);
             // a truncate begun after the version was shown has returned: the kernel's size is that version's
             if let Some((node, gen_)) = begun
                 && let Some(n) = t.get_mut(node)

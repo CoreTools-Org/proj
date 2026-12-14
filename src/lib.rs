@@ -7,17 +7,24 @@ pub mod config;
 pub mod ctl;
 pub mod delta;
 pub mod doctor;
+pub mod exec;
 pub mod git;
 pub mod links;
 pub mod merge;
 pub mod output;
+pub mod peer;
+pub mod project_ctx;
 pub mod proto;
+pub mod remote;
 pub mod run;
 pub mod settings;
 pub mod skills;
 
 pub mod crypto {
+    pub mod approvals;
+    pub mod kem;
     pub mod noise;
+    pub mod shared;
     pub mod trust;
 }
 

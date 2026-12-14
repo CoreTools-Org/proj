@@ -44,6 +44,7 @@ use std::{
     collections::VecDeque,
     ffi::OsStr,
     io,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
@@ -67,6 +68,8 @@ pub(super) const IO_MAX: u32 = 1 << 20;
 const BACKGROUND_MAX: u16 = 64;
 const STALE_TRIES: u32 = 100;
 const STALE_STEP: Duration = Duration::from_millis(10);
+// a tree writer that bypasses `tree_write` does not ring, so a wait re-checks at least this often
+const STALE_BEAT: Duration = Duration::from_millis(50);
 const RESOLVE_TRIES: u32 = 4;
 const VIEW_MAX: u64 = 256 << 20;
 const EAGER_GIT_MAX: u64 = 64 << 10;
@@ -74,8 +77,9 @@ const EAGER_TRIES: usize = 4;
 const VIEWS_MAX: usize = 64;
 // guard verdicts on .git files kept per version and path
 const VERDICTS_MAX: usize = 4096;
+// a cold open blocks its worker for a round trip, so there are enough of them for a burst of opens
 #[cfg(target_os = "linux")]
-const WORKERS: usize = 8;
+const WORKERS: usize = 32;
 #[cfg(target_os = "linux")]
 const CAP_SYS_ADMIN: u32 = 21;
 #[cfg(target_os = "linux")]
@@ -544,10 +548,95 @@ fn remove_at(dir: BorrowedFd<'_>, name: &str, depth: usize) {
     let _ = crate::sys::fs::unlinkat(dir, name, AtFlags::REMOVEDIR);
 }
 
+// rung once per tree write; a waiter reads the epoch before it checks the tree, so a write in between is never missed
+struct TreeBell {
+    epoch: AtomicU64,
+    waiters: AtomicU32,
+    gate: Mutex<()>,
+    cv: Condvar,
+}
+
+static TREE_BELL: TreeBell = TreeBell::new();
+
+impl TreeBell {
+    const fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            waiters: AtomicU32::new(0),
+            gate: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(SeqCst)
+    }
+
+    fn ring(&self) {
+        self.epoch.fetch_add(1, SeqCst);
+        if self.waiters.load(SeqCst) > 0 {
+            // a waiter between its epoch check and its wait holds the gate, so the notify cannot slip past it
+            drop(lock(&self.gate));
+            self.cv.notify_all();
+        }
+    }
+
+    // returns once the epoch has moved past `seen`, or at `until`
+    fn wait_past(&self, seen: u64, until: Instant) {
+        self.waiters.fetch_add(1, SeqCst);
+        let mut g = lock(&self.gate);
+        while self.epoch.load(SeqCst) == seen {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            g = self
+                .cv
+                .wait_timeout(g, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        drop(g);
+        self.waiters.fetch_sub(1, SeqCst);
+    }
+}
+
+// a write guard on a guest tree that rings the bell when it is released
+pub struct TreeWrite<'a>(RwLockWriteGuard<'a, GTree>);
+
+impl Deref for TreeWrite<'_> {
+    type Target = GTree;
+    fn deref(&self) -> &GTree {
+        &self.0
+    }
+}
+
+impl DerefMut for TreeWrite<'_> {
+    fn deref_mut(&mut self) -> &mut GTree {
+        &mut self.0
+    }
+}
+
+impl Drop for TreeWrite<'_> {
+    fn drop(&mut self) {
+        TREE_BELL.ring();
+    }
+}
+
+pub(super) fn tree_write(tree: &RwLock<GTree>) -> TreeWrite<'_> {
+    TreeWrite(tree.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+// waits for the next tree write, at most one beat; callers hold no tree lock and re-check their condition after
+fn tree_wait(seen: u64, until: Instant) {
+    TREE_BELL.wait_past(seen, until.min(Instant::now() + STALE_BEAT));
+}
+
 // true once the node moved on, learned a hash or is gone; false if none of that happens by the deadline
 fn await_ver_change(tree: &RwLock<GTree>, id: NodeId, ver: Seq, deadline: Instant) -> bool {
     let until = deadline.min(Instant::now() + STALE_STEP * STALE_TRIES);
     loop {
+        let seen = TREE_BELL.epoch();
         {
             let t = tree.read().unwrap_or_else(|e| e.into_inner());
             match t.get(id) {
@@ -558,7 +647,7 @@ fn await_ver_change(tree: &RwLock<GTree>, id: NodeId, ver: Seq, deadline: Instan
         if Instant::now() >= until {
             return false;
         }
-        std::thread::sleep(STALE_STEP);
+        tree_wait(seen, until);
     }
 }
 
@@ -587,7 +676,7 @@ fn resolve_node(
         };
         match resolve(&path, key, key.size <= INLINE_MAX as u64, deadline) {
             Ok(v) => {
-                let mut t = tree.write().unwrap_or_else(|e| e.into_inner());
+                let mut t = tree_write(tree);
                 if t.learn_hash(id, key.ver, v.hash) {
                     return Ok(v);
                 }
@@ -653,19 +742,24 @@ impl Core {
 
     // the host's change that made a fetch of old gone is on its way: the version that replaced it
     fn replaced(&self, id: NodeId, old: Version, deadline: Instant) -> Option<(Version, RelPath)> {
-        for _ in 0..STALE_TRIES {
+        let until = Instant::now() + STALE_STEP * STALE_TRIES;
+        loop {
+            let seen = TREE_BELL.epoch();
             let (held, path) = {
                 let t = self.t();
                 let n = t.get(id).filter(|n| n.meta.kind == Kind::File)?;
                 (n.meta.version(), t.rel_path(id)?)
             };
             match held {
-                Some(v) if v == old => std::thread::sleep(STALE_STEP),
+                Some(v) if v == old => {}
                 Some(v) => return Some((v, path)),
                 None => return self.version_or_new(id, deadline).ok()?.map(|v| (v, path)),
             }
+            if Instant::now() >= until {
+                return None;
+            }
+            tree_wait(seen, until);
         }
-        None
     }
 
     // waits for any other step on this node's staged copy, so each one sees the state the last left
@@ -685,8 +779,8 @@ impl Core {
         self.tree.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn tw(&self) -> RwLockWriteGuard<'_, GTree> {
-        self.tree.write().unwrap_or_else(|e| e.into_inner())
+    pub fn tw(&self) -> TreeWrite<'_> {
+        tree_write(&self.tree)
     }
 
     pub fn rules(&self) -> RwLockReadGuard<'_, Rules> {
@@ -2330,15 +2424,19 @@ impl GuestFs {
 
     // the host replaced a version before it could be fetched; its change is already on the way, so wait for the tree
     fn newer_meta(&self, id: NodeId, old: Option<Version>) -> Option<Meta> {
-        for _ in 0..STALE_TRIES {
+        let until = Instant::now() + STALE_STEP * STALE_TRIES;
+        loop {
+            let seen = TREE_BELL.epoch();
             match self.core.t().get(id) {
                 Some(n) if n.meta.version() != old => return Some(n.meta.clone()),
                 Some(_) => {}
                 None => return None,
             }
-            std::thread::sleep(STALE_STEP);
+            if Instant::now() >= until {
+                return None;
+            }
+            tree_wait(seen, until);
         }
-        None
     }
 
     // another version under a size the kernel already has, or after bytes of this one, would tear the read, so it fails
@@ -2403,7 +2501,9 @@ impl GuestFs {
         at: &RelPath,
     ) -> Option<(Option<Version>, RelPath)> {
         let deadline = Instant::now() + WAIT;
-        for _ in 0..STALE_TRIES {
+        let until = Instant::now() + STALE_STEP * STALE_TRIES;
+        loop {
+            let seen = TREE_BELL.epoch();
             let (node, path, moved, held) = {
                 let t = self.core.t();
                 let n = t.get(id)?;
@@ -2430,9 +2530,11 @@ impl GuestFs {
             if moved || cur != Some(old) {
                 return Some((cur, path));
             }
-            std::thread::sleep(STALE_STEP);
+            if Instant::now() >= until {
+                return None;
+            }
+            tree_wait(seen, until);
         }
-        None
     }
 
     // page cache and i_size belong to the inode, so a cached handle must serve the version they describe
@@ -2902,12 +3004,10 @@ impl GuestFs {
                 if !small {
                     return;
                 }
-                let held = n.meta.version().is_some_and(|v| {
-                    self.core
-                        .cache
-                        .get(&v.hash)
-                        .is_some_and(|b| b.is_complete())
-                });
+                let held = n
+                    .meta
+                    .version()
+                    .is_some_and(|v| self.core.cache.has_verified(&v.hash));
                 if held {
                     return;
                 }
@@ -2949,6 +3049,7 @@ impl GuestFs {
         deadline: Instant,
     ) -> bool {
         loop {
+            let seen = TREE_BELL.epoch();
             {
                 let t = self.core.t();
                 match t.get(id) {
@@ -2962,7 +3063,7 @@ impl GuestFs {
             if Instant::now() >= deadline {
                 return false;
             }
-            std::thread::sleep(STALE_STEP);
+            tree_wait(seen, deadline);
         }
     }
 
@@ -2989,7 +3090,9 @@ impl GuestFs {
                 Err(_) => return Ok((ver, None)),
             }
             let mut next = None;
-            for _ in 0..STALE_TRIES {
+            let until = Instant::now() + STALE_STEP * STALE_TRIES;
+            loop {
+                let seen = TREE_BELL.epoch();
                 let held = match self.core.t().get(id) {
                     Some(n) if n.attached() && n.vis != Vis::PendingDelete => n.meta.version(),
                     // replaced by a newer inode: ESTALE makes the kernel walk the path to it
@@ -3007,7 +3110,10 @@ impl GuestFs {
                     next = cur;
                     break;
                 }
-                std::thread::sleep(STALE_STEP);
+                if Instant::now() >= until {
+                    break;
+                }
+                tree_wait(seen, until);
             }
             match next {
                 Some(v) if v.size <= EAGER_GIT_MAX => ver = v,
@@ -4914,14 +5020,7 @@ impl Filesystem for GuestFs {
                 n.read_ver.is_some() || n.edited,
             )
         };
-        let cached = |v: Option<Version>| {
-            v.is_some_and(|v| {
-                self.core
-                    .cache
-                    .get(&v.hash)
-                    .is_some_and(|b| b.is_complete())
-            })
-        };
+        let cached = |v: Option<Version>| v.is_some_and(|v| self.core.cache.has_verified(&v.hash));
         let path = match path {
             Some(p) => p,
             // the name was replaced while the kernel opened it: the found inode still reads its own content, as a local file would
@@ -5823,6 +5922,36 @@ pub struct Mounted {
     bg: Option<BackgroundSession>,
     inval: Inval,
     path: PathBuf,
+    // a project folder on a padded base rather than a volume of its own
+    #[cfg(windows)]
+    attached: Option<Attached>,
+}
+
+// how long a detach waits for calls already inside the project before it reports the folder still busy
+#[cfg(windows)]
+const DETACH_WAIT: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+struct Attached {
+    base: Arc<super::base::Base>,
+    slot: Option<u64>,
+}
+
+#[cfg(windows)]
+impl Attached {
+    fn detach(&mut self) -> io::Result<()> {
+        match self.slot.take() {
+            Some(s) => self.base.detach(s, DETACH_WAIT),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let _ = self.detach();
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5981,7 +6110,19 @@ impl Mounted {
         self.bg.as_ref().map(|b| b.backend().into())
     }
 
+    // where the project shows: the mount point, or its folder on a padded base
+    #[cfg(windows)]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn unmount(mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        if let Some(mut a) = self.attached.take() {
+            return a
+                .detach()
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", self.path.display())));
+        }
         let Some(bg) = self.bg.take() else {
             return Ok(());
         };
@@ -6042,6 +6183,29 @@ pub fn mount(core: Arc<Core>, at: &Path, allow_other: bool) -> io::Result<Mounte
         bg: Some(bg),
         inval,
         path: at.to_path_buf(),
+        attached: None,
+    })
+}
+
+// the project shows as a folder of a mounted padded base; detaching it frees the folder and the core
+#[cfg(windows)]
+pub fn mount_in(
+    core: Arc<Core>,
+    base: &Arc<super::base::Base>,
+    project: &Name,
+) -> io::Result<Mounted> {
+    let (slot, folder, notifier) =
+        base.attach(project.as_str(), Box::new(GuestFs::new(core.clone())))?;
+    let inval = Inval(notifier, Arc::default());
+    let _ = core.inval.set(inval.clone());
+    Ok(Mounted {
+        bg: None,
+        inval,
+        path: base.path().join(folder),
+        attached: Some(Attached {
+            base: base.clone(),
+            slot: Some(slot),
+        }),
     })
 }
 
@@ -6307,6 +6471,79 @@ mod tests {
         let (tree, id) = tree_with(dir_meta(0o755), 5);
         let got = resolve_node(&tree, id, soon(), |_, _, _, _| panic!("asked the host"));
         assert_eq!(got, Err(Errno::EINVAL));
+    }
+
+    #[test]
+    fn a_ring_wakes_a_waiter_that_read_the_epoch_before_it() {
+        let bell = Arc::new(TreeBell::new());
+        let seen = bell.epoch();
+        let waiter = {
+            let bell = bell.clone();
+            std::thread::spawn(move || {
+                let t0 = Instant::now();
+                bell.wait_past(seen, t0 + Duration::from_secs(30));
+                t0.elapsed()
+            })
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        bell.ring();
+        assert!(waiter.join().unwrap() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_ring_between_the_epoch_read_and_the_wait_is_not_lost() {
+        let bell = TreeBell::new();
+        let seen = bell.epoch();
+        bell.ring();
+        let t0 = Instant::now();
+        bell.wait_past(seen, t0 + Duration::from_secs(30));
+        assert!(t0.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_wait_nobody_rings_for_ends_at_its_deadline() {
+        let bell = TreeBell::new();
+        let t0 = Instant::now();
+        bell.wait_past(bell.epoch(), t0 + Duration::from_millis(30));
+        assert!(t0.elapsed() >= Duration::from_millis(30));
+    }
+
+    #[test]
+    fn a_released_tree_write_rings_the_bell() {
+        let (tree, _) = tree_with(pending_meta(7), 5);
+        let before = TREE_BELL.epoch();
+        drop(tree_write(&tree));
+        assert!(TREE_BELL.epoch() > before);
+    }
+
+    #[test]
+    fn await_ver_change_returns_when_the_host_replaces_the_version() {
+        let (tree, id) = tree_with(pending_meta(7), 5);
+        let got = std::thread::scope(|s| {
+            let waiter = s.spawn(|| await_ver_change(&tree, id, 5, soon()));
+            std::thread::sleep(Duration::from_millis(100));
+            let up = Change::Upsert {
+                path: path(),
+                meta: pending_meta(8),
+                ver: 6,
+            };
+            tree_write(&tree).apply(&up, &mut Vec::new());
+            waiter.join().unwrap()
+        });
+        assert!(got);
+    }
+
+    #[test]
+    fn await_ver_change_gives_up_at_its_deadline_when_nothing_changes() {
+        let (tree, id) = tree_with(pending_meta(7), 5);
+        let t0 = Instant::now();
+        assert!(!await_ver_change(
+            &tree,
+            id,
+            5,
+            t0 + Duration::from_millis(60)
+        ));
+        assert!(t0.elapsed() >= Duration::from_millis(60));
     }
 
     // the host as a script: each op is logged as "verb path" and answered as the plan for that name says

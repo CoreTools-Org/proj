@@ -360,14 +360,11 @@ impl Content {
             if !content.promoted.swap(false, Ordering::AcqRel) {
                 return Ok(());
             }
-            (
-                persist::snapshot_index(&tree, None),
-                content.take_unsynced(),
-            )
+            (persist::snap_index(&tree, None), content.take_unsynced())
         };
         content
             .sync_dirs(core, dirs)
-            .and_then(|()| persist::write_index(&content.index, &snapshot))
+            .and_then(|()| persist::write_index(&content.index, &snapshot.into_disk()))
             .map_err(|e| {
                 content.promoted.store(true, Ordering::Release);
                 wire(&e)

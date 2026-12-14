@@ -3,26 +3,38 @@
 use super::{
     Account, DEFAULT_URL,
     api::{ApiError, ProjectSummary},
+    dialer::{CloudDialer, PinSlot, Pins, account_tag, check_id},
     instabox::{
         self, ApiKey, CreateMachine, ExecOut, ExecReq, InstaError, Instabox, KeySource, Machine,
         TEMPLATE,
     },
     require_account, secret,
+    uplink::{self, RunningHost},
 };
 use crate::{
     cli::{EXIT_AUTH, EXIT_ENV, EXIT_FAIL, EXIT_NO_MATCH, EXIT_OK, EXIT_USAGE},
-    config::Dirs,
+    config::{self, Dirs},
+    crypto::{
+        approvals::parse_ceiling,
+        trust::{EXPORT_PREFIX, Identity, PeerKey, PublicKeys},
+    },
+    ctl::{self, CtlReq},
     links,
+    net::conn::{CloseReason, Dial, Dialer, In},
     output::{
         Mark, Out,
         sandbox::{self as view, BoxRow, KeyStatus},
+    },
+    proto::{
+        Bye, Bytes, Hello, Msg, Name, PROTO,
+        hs::{Ceiling, HsHello, PairStep, Role},
     },
 };
 use std::{
     collections::{BTreeMap, HashMap},
     env,
     io::{self, BufRead, Write},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const SERVICE: &str = "proj-join.service";
@@ -32,6 +44,10 @@ const META_PROJECT: &str = "proj_project";
 // a relay project gets a new id every session, so a box is tied to its project by owner and name
 const META_PROJECT_KEY: &str = "proj_project_key";
 const META_SERVER: &str = "proj_server";
+// the box registers scoped to its project and edits it; the server caps this at the caller's own role
+const BOX_ROLE: &str = "editor";
+// how long the creating machine waits for the host to take its vouch
+const VOUCH_WAIT: Duration = Duration::from_secs(30);
 const OP_LIMIT: Duration = Duration::from_secs(300);
 const SETUP_TIMEOUT: u32 = 600;
 const MOUNT_WAIT_SECS: u32 = 90;
@@ -301,7 +317,15 @@ pub fn serves(m: &Machine, project_id: &str, key: &str) -> bool {
         && (m.meta(META_PROJECT) == Some(project_id) || m.meta(META_PROJECT_KEY) == Some(key))
 }
 
-// everything the setup script and the unit file are rendered from
+// the relay host key the box pins before it signs in, so it joins with no code to compare
+pub struct HostPin<'a> {
+    pub account: &'a str,
+    pub machine: &'a str,
+    // the host's proj-pub3: line, as this machine verified it
+    pub key: &'a str,
+}
+
+// everything the setup scripts and the unit file are rendered from
 pub struct Setup<'a> {
     pub box_name: &'a str,
     pub version: &'a str,
@@ -311,6 +335,10 @@ pub struct Setup<'a> {
     pub home: &'a str,
     pub mount: &'a str,
     pub cd: bool,
+    // relay projects only; proj cloud hosts are pinned per project on first connect
+    pub host_pin: Option<HostPin<'a>>,
+    // the key id of the machine creating the box: exec from it runs without a prompt
+    pub creator: &'a str,
 }
 
 impl Setup<'_> {
@@ -349,6 +377,23 @@ impl Setup<'_> {
                 .all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c));
         if !version_ok {
             return Err(format!("'{}' is not a usable proj version", self.version));
+        }
+        if PeerKey::from_b64(self.creator).is_none() {
+            return Err("the creating machine's key id is not usable".into());
+        }
+        if let Some(pin) = &self.host_pin {
+            let account_ok = !pin.account.is_empty()
+                && pin.account.len() <= 64
+                && pin
+                    .account
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !account_ok || check_id(pin.machine).is_err() {
+                return Err("the relay host account or machine id is not usable".into());
+            }
+            if PublicKeys::from_export(pin.key).is_none() {
+                return Err("the relay host key is not a proj-pub3: key".into());
+            }
         }
         Ok(())
     }
@@ -393,6 +438,8 @@ impl Setup<'_> {
         text
     }
 
+    // first phase: install, pin the relay host, sign in, print this box's key so it can be approved before it joins,
+    // and let the creator run commands in the box without a prompt;
     // the enrollment key arrives on the script's stdin, which is parked on fd 3 so no earlier command can read it
     pub fn script(&self) -> String {
         let mut s: Vec<String> = vec![
@@ -429,11 +476,38 @@ impl Setup<'_> {
                 sh_quote(self.server)
             ));
         }
+        if let Some(pin) = &self.host_pin {
+            s.push(format!(
+                r#""$PROJ" trust pin-host {} {} {}"#,
+                sh_quote(pin.account),
+                sh_quote(pin.machine),
+                sh_quote(pin.key)
+            ));
+        }
         s.push(format!(
             r#""$PROJ" login --enroll-stdin --name {} <&3"#,
             sh_quote(self.box_name)
         ));
         s.push("exec 3<&-".into());
+        s.push(r#""$PROJ" key show --export"#.into());
+        s.push(format!(
+            r#""$PROJ" exec policy init --sandbox --creator {}"#,
+            sh_quote(self.creator)
+        ));
+        let mut text = s.join("\n");
+        text.push('\n');
+        text
+    }
+
+    // second phase, once the box is approved: install the unit, start it and wait for the mount
+    pub fn start_script(&self) -> String {
+        let mut s: Vec<String> = vec![
+            "#!/usr/bin/env bash".into(),
+            "set -euo pipefail".into(),
+            "SUDO=".into(),
+            r#"[ "$(id -u)" = 0 ] || SUDO=sudo"#.into(),
+            format!("MOUNT={}", sh_quote(self.mount)),
+        ];
         s.push(r#"mkdir -p "$MOUNT""#.into());
         s.push(format!(
             "$SUDO tee {UNIT_PATH} >/dev/null <<'{HEREDOC_END}'"
@@ -476,6 +550,15 @@ impl Setup<'_> {
         text.push('\n');
         text
     }
+}
+
+// the box's own key, which `"$PROJ" key show --export` printed last in the first phase
+pub fn parse_export(stdout: &str) -> Option<PublicKeys> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with(EXPORT_PREFIX))
+        .and_then(PublicKeys::from_export)
 }
 
 // the last lines of what a failed command printed, without any secret it might have echoed
@@ -766,30 +849,58 @@ fn scratch_script_path() -> String {
     format!("/tmp/proj-setup-{tag}.sh")
 }
 
-// uploads and runs the setup in the box; the error text is ready to print
+fn run_script(
+    ib: &Instabox,
+    box_id: &str,
+    script: String,
+    stdin: Option<String>,
+) -> Result<ExecOut, String> {
+    let path = scratch_script_path();
+    ib.put_file(box_id, &path, "0700", script.into_bytes())
+        .map_err(|e| format!("cannot upload the setup script: {e}"))?;
+    let q = sh_quote(&path);
+    let mut req = ExecReq::shell(
+        format!("bash {q}; rc=$?; rm -f {q}; exit $rc"),
+        SETUP_TIMEOUT,
+    );
+    if let Some(i) = stdin {
+        req = req.with_stdin(i);
+    }
+    ib.exec(box_id, &req)
+        .map_err(|e| format!("the setup did not complete: {e}"))
+}
+
+// whom the box must be approved by before it joins a relay project
+pub struct RelayPlan {
+    pub account: String,
+    pub machine: String,
+    pub host_key: PublicKeys,
+    // this machine hosts the project: the box is approved over the control socket, else vouched for
+    pub creator_is_host: bool,
+}
+
+// uploads and runs both phases in the box, approving it in between; the error text is ready to print
 fn provision(
     out: &Out,
     ib: &Instabox,
     box_id: &str,
     setup: &Setup<'_>,
     token: &str,
+    approve: &dyn Fn(&PublicKeys) -> Result<(), String>,
 ) -> Result<(), String> {
     setup.validate()?;
-    let path = scratch_script_path();
-    ib.put_file(box_id, &path, "0700", setup.script().into_bytes())
-        .map_err(|e| format!("cannot upload the setup script: {e}"))?;
-    let q = sh_quote(&path);
-    let req = ExecReq::shell(
-        format!("bash {q}; rc=$?; rm -f {q}; exit $rc"),
-        SETUP_TIMEOUT,
-    )
-    .with_stdin(format!("{token}\n"));
-    let res = out
-        .working(
-            "installing proj and mounting the project in the box",
-            || ib.exec(box_id, &req),
-        )
-        .map_err(|e| format!("the setup did not complete: {e}"))?;
+    let res = out.working("installing proj and signing the box in", || {
+        run_script(ib, box_id, setup.script(), Some(format!("{token}\n")))
+    })?;
+    if !res.ok() {
+        return Err(exec_failure("the setup", &res, &[token]));
+    }
+    let key = parse_export(&res.stdout)
+        .ok_or_else(|| "the box did not print its proj-pub3: key after signing in".to_owned())?;
+    out.working("approving the box on the host", || approve(&key))?;
+    let res = out.working("mounting the project in the box", || {
+        run_script(ib, box_id, setup.start_script(), None)
+    })?;
     if res.ok() {
         Ok(())
     } else {
@@ -797,11 +908,292 @@ fn provision(
     }
 }
 
+fn user_id(acct: &Account) -> Result<String, Fail> {
+    if !acct.user_id.is_empty() {
+        return Ok(acct.user_id.clone());
+    }
+    let me = acct.api().me()?;
+    if me.user.id.is_empty() {
+        return Err(Fail::Auth(
+            "the account has no user id; run `proj login` again".into(),
+        ));
+    }
+    Ok(me.user.id)
+}
+
+// a relay project's box pins the host this machine verified, or this machine itself when it is the host
+fn relay_plan(
+    dirs: &Dirs,
+    acct: &Account,
+    project: &ProjectSummary,
+) -> Result<Option<RelayPlan>, Fail> {
+    let info = acct.api().connect(&project.id)?;
+    let bound = Pins::new(&dirs.state)
+        .bound(&project.id)
+        .map_err(|e| Fail::Failed(format!("the host binding: {e}")))?;
+    let Some(machine) = host_machine(project, bound, info.host_machine)? else {
+        return Ok(None);
+    };
+    let reported = PublicKeys::from_export(&info.host_key)
+        .ok_or_else(|| Fail::Failed("the server sent an unusable host key".into()))?;
+    let account = user_id(acct)?;
+    let creator_is_host = machine == acct.machine_id;
+    let host_key = if creator_is_host {
+        let own = Identity::load(dirs.trust_dir())
+            .map_err(|e| Fail::Env(format!("identity key: {e}")))?;
+        if own.public != reported {
+            return Err(Fail::Failed(
+                "the server reports another key for this machine; run `proj login` again".into(),
+            ));
+        }
+        own.public
+    } else {
+        let slot = PinSlot::Host {
+            account: account_tag(&acct.url, &account),
+            machine: machine.clone(),
+        };
+        let pinned = Pins::new(&dirs.state)
+            .pinned_at(&slot)
+            .map_err(|e| Fail::Failed(format!("the pinned host key: {e}")))?
+            .ok_or_else(|| {
+                Fail::Usage(format!(
+                    "this machine has not verified the host of '{}' yet: join it once with `proj join --cloud {}` and compare the code, then run this again",
+                    project.name, project.id
+                ))
+            })?;
+        if pinned != reported {
+            return Err(Fail::Failed(format!(
+                "the server reports a different key for the host of '{}' than this machine pinned ({} now, {} pinned); refusing to pass it to the box",
+                project.name,
+                reported.fpr_hex(),
+                pinned.fpr_hex()
+            )));
+        }
+        pinned
+    };
+    Ok(Some(RelayPlan {
+        account,
+        machine,
+        host_key,
+        creator_is_host,
+    }))
+}
+
+// the relay host the server names, refused when it is not the one this machine verified the project with
+fn host_machine(
+    project: &ProjectSummary,
+    bound: Option<String>,
+    named: Option<String>,
+) -> Result<Option<String>, Fail> {
+    match (named, bound) {
+        (None, None) if project.mode != "relay" => Ok(None),
+        (Some(m), None) => Ok(Some(m)),
+        (Some(m), Some(b)) if m == b => Ok(Some(m)),
+        _ => Err(host_moved(project)),
+    }
+}
+
+// the server's answer contradicts the host machine this machine verified for the project
+fn host_moved(project: &ProjectSummary) -> Fail {
+    Fail::Auth(format!(
+        "the server no longer names the host machine '{}' was verified with; refusing to set up a box for it. \
+         If the project really moved, run `proj trust reset-cloud {}`, then join it again and compare the code",
+        project.name, project.id
+    ))
+}
+
+// the box scope role caps what the box may do, and so the ceiling it is approved at
+pub fn box_ceiling() -> Ceiling {
+    parse_ceiling(BOX_ROLE).unwrap_or(Ceiling::Viewer)
+}
+
+// this machine hosts the project: its running host approves the box directly
+fn approve_on_host(
+    dirs: &Dirs,
+    project: &ProjectSummary,
+    public: &PublicKeys,
+    name: &str,
+) -> Result<(), String> {
+    let roots: Vec<_> = links::list(dirs)
+        .map_err(|e| format!("cannot read the links: {e}"))?
+        .into_iter()
+        .filter(|l| l.project_id == project.id)
+        .collect();
+    let req = CtlReq::Approve {
+        public: public.clone(),
+        ceiling: box_ceiling(),
+        name: Some(name.to_owned()),
+    };
+    for l in &roots {
+        let Ok(paths) = dirs.ctl_socket_candidates("host", &config::path_id(&l.path)) else {
+            continue;
+        };
+        for p in paths.iter().filter(|p| p.exists()) {
+            match ctl::request(p, &req) {
+                Ok(r) if r.trim() == "approved" => return Ok(()),
+                Ok(r) => return Err(format!("the host refused the box: {}", r.trim())),
+                Err(_) => {}
+            }
+        }
+    }
+    Err(format!(
+        "the relay host of '{}' is not running on this machine; start `proj host --cloud` first",
+        project.name
+    ))
+}
+
+// a guest vouches for the box over its own end-to-end session; the host takes it only from an editor or owner
+fn vouch_for(
+    dirs: &Dirs,
+    acct: &Account,
+    project: &ProjectSummary,
+    host: &PublicKeys,
+    public: &PublicKeys,
+) -> Result<(), String> {
+    let identity = Identity::load(dirs.trust_dir()).map_err(|e| format!("identity key: {e}"))?;
+    let me = HsHello {
+        proto: PROTO,
+        role: Role::Guest,
+        name: config::machine_name(None)?,
+        verify: false,
+    };
+    let dialer = CloudDialer::new(acct.clone(), project.id.clone(), project.name.clone());
+    let sess = dialer
+        .dial(&identity, Dial::Pair, &me)
+        .map_err(|e| format!("cannot reach the host: {e:?}"))?;
+    // the box key goes only to the host this machine verified, never to one the server picked since
+    if dialer.verifying() || sess.link.peer_keys() != host {
+        sess.link.close(CloseReason::Local);
+        return Err(format!(
+            "the host answering for '{}' is not the one this machine verified; nothing was vouched for",
+            project.name
+        ));
+    }
+    let build = Name::new(env!("CARGO_PKG_VERSION")).map_err(|_| "invalid build name")?;
+    let sent = sess
+        .link
+        .send(Msg::Vouch {
+            public: Bytes(public.to_bytes()),
+            ceiling: box_ceiling(),
+        })
+        .and_then(|()| {
+            sess.link.send(Msg::Hello(Hello {
+                proto: PROTO,
+                build,
+                have: None,
+            }))
+        });
+    let r = match sent {
+        Err(_) => Err("the host closed the session".to_owned()),
+        Ok(()) => vouch_answer(&sess.inbox),
+    };
+    sess.link.close(CloseReason::Local);
+    r
+}
+
+// the welcome comes after the host read the vouch, so it is the receipt
+fn vouch_answer(inbox: &crossbeam_channel::Receiver<In>) -> Result<(), String> {
+    let deadline = Instant::now() + VOUCH_WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match inbox.recv_timeout(left) {
+            Ok(In::Msg(Msg::Welcome(_))) => return Ok(()),
+            Ok(In::Msg(Msg::Pair(PairStep::Verify))) => {
+                return Err(
+                    "this machine is not approved on the host yet: join the project once and compare the code, then run this again"
+                        .into(),
+                );
+            }
+            Ok(In::Msg(Msg::Pair(PairStep::Rejected))) => {
+                return Err("the host is approving another machine; run this again".into());
+            }
+            Ok(In::Msg(Msg::Bye(Bye::Revoked)) | In::Closed(CloseReason::Revoked)) => {
+                return Err("the host revoked this machine".into());
+            }
+            Ok(In::Closed(_)) | Err(_) => {
+                return Err("the host did not answer the vouch".into());
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
+// a bare word stays bare in a printed command; anything else is quoted
+fn shell_word(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
+    if plain { s.to_owned() } else { sh_quote(s) }
+}
+
+// only a yes takes a host online; an empty answer, end of input or anything else leaves it on the lan
+fn wants_upgrade(answer: Option<&str>) -> bool {
+    answer.is_some_and(|a| matches!(a.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+// the running host this run is for when it serves the lan only, so no project exists in the cloud for a box to join
+fn lan_only_host(dirs: &Dirs, spec: Option<&str>) -> Option<RunningHost> {
+    let hosts = uplink::running_hosts(dirs);
+    let cwd = env::current_dir().ok();
+    uplink::pick_host(&hosts, spec, cwd.as_deref())
+        .ok()
+        .filter(|h| h.lan && h.online.is_none())
+        .cloned()
+}
+
+// a box joins through the cloud: with a person at the terminal the host is offered the relay front, otherwise the command is named
+fn upgrade_lan_host(
+    out: &Out,
+    acct: &Account,
+    host: &RunningHost,
+    interactive: bool,
+) -> Result<ProjectSummary, Fail> {
+    let name = &host.project;
+    let command = format!("proj host --upgrade {}", shell_word(name));
+    if !interactive {
+        return Err(Fail::Usage(format!(
+            "'{name}' is hosted over the lan only and a box joins through the cloud; run `{command}`, then run this again"
+        )));
+    }
+    out.block(&view::upgrade_prompt(out, name));
+    io::stdout().flush()?;
+    if !wants_upgrade(read_line()?.as_deref()) {
+        return Err(Fail::Usage(format!(
+            "'{name}' stays on the lan; run `{command}` when you want a box to join it"
+        )));
+    }
+    let answer = out.working("taking the host online", || uplink::ask(host, true));
+    match answer {
+        Ok(Some((id, label))) => {
+            out.block(&view::line(
+                out,
+                Mark::Ok,
+                &format!("'{name}' is online as {label}; its lan guests stay connected"),
+            ));
+            Ok(acct.api().resolve_project(&id)?)
+        }
+        Ok(None) => Err(Fail::Failed(
+            "the host did not name its relay project".into(),
+        )),
+        Err(why) if why.contains("proj login") => Err(Fail::Env(why)),
+        Err(why) => Err(Fail::Failed(why)),
+    }
+}
+
 pub fn up(out: &Out, dirs: &Dirs, a: UpArgs, interactive: bool) -> Result<u8, Fail> {
     let ib = connect(dirs)?;
     out.working("checking the instabox key", || ib.me())?;
     let acct = require_account(dirs)?;
-    let project = resolve_project(dirs, &acct, a.project.as_deref())?;
+    let project = match resolve_project(dirs, &acct, a.project.as_deref()) {
+        Ok(p) => p,
+        Err(e @ (Fail::Usage(_) | Fail::NoMatch(_))) => {
+            match lan_only_host(dirs, a.project.as_deref()) {
+                Some(host) => upgrade_lan_host(out, &acct, &host, interactive)?,
+                None => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    };
     let name = match &a.name {
         Some(n) => {
             valid_box_name(n).map_err(Fail::Usage)?;
@@ -817,9 +1209,10 @@ pub fn up(out: &Out, dirs: &Dirs, a: UpArgs, interactive: bool) -> Result<u8, Fa
     if let Some(m) = &existing {
         check_reusable(m, &project)?;
     }
+    let plan = relay_plan(dirs, &acct, &project)?;
     let enrollment = out
         .working("creating an enrollment key", || {
-            acct.api().create_enrollment(&name)
+            acct.api().create_enrollment(&name, &project.id, BOX_ROLE)
         })
         .map_err(enroll_fail)?;
     if let Some(m) = &existing {
@@ -829,16 +1222,13 @@ pub fn up(out: &Out, dirs: &Dirs, a: UpArgs, interactive: bool) -> Result<u8, Fa
         Some(m) => revive(out, &ib, m)?,
         None => create_box(out, &ib, &name, &acct, &project, &a)?,
     };
-    match set_up(
-        out,
-        &ib,
-        &machine,
-        &name,
-        &acct,
-        &project,
-        &a,
-        &enrollment.token,
-    ) {
+    let ctx = Ctx {
+        dirs,
+        acct: &acct,
+        project: &project,
+        plan: plan.as_ref(),
+    };
+    match set_up(out, &ib, &machine, &name, &ctx, &a, &enrollment.token) {
         Ok(mount) => {
             out.block(&view::ready(out, &name, &project.name, &mount, a.cd));
             Ok(EXIT_OK)
@@ -854,17 +1244,24 @@ pub fn up(out: &Out, dirs: &Dirs, a: UpArgs, interactive: bool) -> Result<u8, Fa
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+// what a setup needs to know about the project and who approves the box
+struct Ctx<'a> {
+    dirs: &'a Dirs,
+    acct: &'a Account,
+    project: &'a ProjectSummary,
+    plan: Option<&'a RelayPlan>,
+}
+
 fn set_up(
     out: &Out,
     ib: &Instabox,
     machine: &Machine,
     name: &str,
-    acct: &Account,
-    project: &ProjectSummary,
+    c: &Ctx<'_>,
     a: &UpArgs,
     token: &str,
 ) -> Result<String, String> {
+    let (acct, project) = (c.acct, c.project);
     let probe = ib
         .exec(&machine.id, &ExecReq::shell(PROBE_CMD, 60))
         .map_err(|e| format!("cannot reach the box: {e}"))?;
@@ -873,6 +1270,11 @@ fn set_up(
     }
     let (user, home) = parse_probe(&probe.stdout)?;
     let mount = resolve_mount(a.mount.as_deref(), &home, &project.name);
+    let host_key = c.plan.map(|p| p.host_key.export());
+    let creator = Identity::load(c.dirs.trust_dir())
+        .map_err(|e| format!("identity key: {e}"))?
+        .id()
+        .to_b64();
     let setup = Setup {
         box_name: name,
         version: env!("CARGO_PKG_VERSION"),
@@ -882,8 +1284,24 @@ fn set_up(
         home: &home,
         mount: &mount,
         cd: a.cd,
+        host_pin: c.plan.zip(host_key.as_deref()).map(|(p, key)| HostPin {
+            account: &p.account,
+            machine: &p.machine,
+            key,
+        }),
+        creator: &creator,
     };
-    provision(out, ib, &machine.id, &setup, token)?;
+    let approve = |public: &PublicKeys| -> Result<(), String> {
+        match c.plan {
+            None => Ok(()),
+            Some(p) if p.creator_is_host => approve_on_host(c.dirs, project, public, name),
+            Some(p) => vouch_for(c.dirs, acct, project, &p.host_key, public),
+        }
+    };
+    if c.plan.is_some_and(|p| !p.creator_is_host) {
+        out.note("the host takes the box at once only with `relay.vouch = auto`; otherwise it asks its user, so approve the sandbox there when its prompt shows");
+    }
+    provision(out, ib, &machine.id, &setup, token, &approve)?;
     Ok(mount)
 }
 
@@ -1098,6 +1516,56 @@ pub fn offer_after_host(
 mod tests {
     use super::*;
 
+    fn lan_host(project: &str) -> RunningHost {
+        RunningHost {
+            sock: std::path::PathBuf::from("/run/host.sock"),
+            project: project.into(),
+            root: std::path::PathBuf::from("/src/web"),
+            lan: true,
+            online: None,
+        }
+    }
+
+    #[test]
+    fn a_lan_only_host_without_a_terminal_is_told_the_exact_command_instead_of_prompted() {
+        let out = Out::detect(false, false);
+        let acct = Account {
+            url: "https://proj.test".into(),
+            machine_id: "m".into(),
+            token: "t".into(),
+            email: String::new(),
+            user_id: String::new(),
+        };
+        match upgrade_lan_host(&out, &acct, &lan_host("web"), false) {
+            Err(Fail::Usage(m)) => {
+                assert!(
+                    m.contains("run `proj host --upgrade web`, then run this again"),
+                    "{m}"
+                );
+                assert!(m.contains("'web' is hosted over the lan only"), "{m}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match upgrade_lan_host(&out, &acct, &lan_host("my web"), false) {
+            Err(Fail::Usage(m)) => assert!(m.contains("`proj host --upgrade 'my web'`"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_a_yes_takes_a_lan_host_online() {
+        for yes in ["y", "Y\n", " yes ", "YES"] {
+            assert!(wants_upgrade(Some(yes)), "{yes:?}");
+        }
+        for no in ["", "\n", "n", "no", "maybe", "yep"] {
+            assert!(!wants_upgrade(Some(no)), "{no:?}");
+        }
+        assert!(!wants_upgrade(None), "end of input is a no");
+    }
+
+    // the key id of PeerKey([5; 32])
+    const CREATOR: &str = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=";
+
     fn setup<'a>(mount: &'a str, server: &'a str, cd: bool) -> Setup<'a> {
         Setup {
             box_name: "proj-web",
@@ -1108,6 +1576,8 @@ mod tests {
             home: "/data/home",
             mount,
             cd,
+            host_pin: None,
+            creator: CREATOR,
         }
     }
 
@@ -1234,7 +1704,8 @@ mod tests {
 
     #[test]
     fn the_script_installs_logs_in_from_stdin_and_starts_the_service() {
-        let script = setup("/data/home/web", DEFAULT_URL, false).script();
+        let s = setup("/data/home/web", DEFAULT_URL, false);
+        let script = s.script();
         let l = lines_of(&script);
         assert_eq!(l[0], "#!/usr/bin/env bash");
         for want in [
@@ -1246,9 +1717,7 @@ mod tests {
             "  curl -fsSL 'https://proj.sh/install.sh' | PROJ_VERSION='0.3.0' sh",
             r#""$PROJ" login --enroll-stdin --name 'proj-web' <&3"#,
             "exec 3<&-",
-            "$SUDO systemctl daemon-reload",
-            "$SUDO systemctl enable --now proj-join.service",
-            "$SUDO tee /etc/systemd/system/proj-join.service >/dev/null <<'PROJ_UNIT_EOF'",
+            r#""$PROJ" key show --export"#,
         ] {
             assert!(l.contains(&want), "missing {want}\n{script}");
         }
@@ -1257,19 +1726,105 @@ mod tests {
         assert!(
             script.contains(r#"[ "$("$PROJ" --version 2>/dev/null || true)" != 'proj 0.3.0' ]"#)
         );
-        assert!(script.contains(r#"mountpoint -q "$MOUNT""#));
-        assert_eq!(script.matches("PROJ_UNIT_EOF").count(), 2);
         assert!(
             !script.contains("config set server"),
             "the default server needs no config"
         );
-        assert!(!script.contains(".bashrc"), "no cd lines unless asked");
+        assert!(
+            !script.contains("systemctl enable"),
+            "the box joins only in the second phase, after it is approved"
+        );
+        let n = l.len();
+        assert_eq!(
+            l[n - 2],
+            r#""$PROJ" key show --export"#,
+            "the box key is the last thing the first phase prints"
+        );
+        assert_eq!(
+            l[n - 1],
+            format!(r#""$PROJ" exec policy init --sandbox --creator '{CREATOR}'"#),
+            "the creator may run commands before the join service starts"
+        );
+        assert_eq!(PeerKey([5; 32]).to_b64(), CREATOR);
+
+        let start = s.start_script();
+        let l = lines_of(&start);
+        assert_eq!(l[0], "#!/usr/bin/env bash");
+        for want in [
+            "set -euo pipefail",
+            r#"MOUNT='/data/home/web'"#,
+            r#"mkdir -p "$MOUNT""#,
+            "$SUDO systemctl daemon-reload",
+            "$SUDO systemctl enable --now proj-join.service",
+            "$SUDO tee /etc/systemd/system/proj-join.service >/dev/null <<'PROJ_UNIT_EOF'",
+        ] {
+            assert!(l.contains(&want), "missing {want}\n{start}");
+        }
+        assert!(start.contains(r#"mountpoint -q "$MOUNT""#));
+        assert_eq!(start.matches("PROJ_UNIT_EOF").count(), 2);
+        assert!(!start.contains("<&3") && !start.contains("login"));
+        assert!(!start.contains(".bashrc"), "no cd lines unless asked");
+    }
+
+    #[test]
+    fn a_relay_box_pins_the_verified_host_before_it_signs_in() {
+        let key = crate::crypto::trust::test_keys(7).export();
+        let mut s = setup("/data/home/web", "https://proj.example.com", false);
+        s.host_pin = Some(HostPin {
+            account: "user-1",
+            machine: "m_42",
+            key: &key,
+        });
+        assert!(s.validate().is_ok());
+        let script = s.script();
+        let pin = format!(r#""$PROJ" trust pin-host 'user-1' 'm_42' '{key}'"#);
+        let at = script.find(&pin).unwrap_or_else(|| panic!("{script}"));
+        assert!(at < script.find("login --enroll-stdin").unwrap());
+        assert!(at > script.find("config set server").unwrap());
+        assert!(
+            !setup("/h/w", DEFAULT_URL, false)
+                .script()
+                .contains("pin-host")
+        );
+
+        for (account, machine, key) in [
+            ("", "m_42", key.as_str()),
+            ("user 1", "m_42", key.as_str()),
+            ("user-1", "../m", key.as_str()),
+            ("user-1", "m_42", "proj-pub3:AAAA"),
+        ] {
+            s.host_pin = Some(HostPin {
+                account,
+                machine,
+                key,
+            });
+            assert!(s.validate().is_err(), "{account} {machine}");
+        }
+    }
+
+    #[test]
+    fn the_box_key_is_the_last_export_line_of_the_first_phase() {
+        let host = crate::crypto::trust::test_keys(1);
+        let boxed = crate::crypto::trust::test_keys(2);
+        let out = format!(
+            "installing proj\npinned host machine m_42 {}\nsigned in\n{}\n",
+            host.fpr_hex(),
+            boxed.export()
+        );
+        assert_eq!(parse_export(&out), Some(boxed.clone()));
+        assert_eq!(
+            parse_export(&format!("  {}  \r\n", boxed.export())),
+            Some(boxed)
+        );
+        assert_eq!(parse_export("signed in\n"), None);
+        assert_eq!(parse_export("proj-pub3:garbage\n"), None);
+        assert_eq!(box_ceiling(), Ceiling::Editor);
     }
 
     #[test]
     fn the_unit_text_is_embedded_whole_in_the_script() {
         let s = setup("/data/home/web", DEFAULT_URL, false);
-        let script = s.script();
+        let script = s.start_script();
         let start = script.find("<<'PROJ_UNIT_EOF'\n").unwrap() + "<<'PROJ_UNIT_EOF'\n".len();
         let end = script[start..].find("PROJ_UNIT_EOF").unwrap() + start;
         assert_eq!(&script[start..end], s.unit());
@@ -1288,7 +1843,7 @@ mod tests {
 
     #[test]
     fn cd_lines_are_added_to_both_shell_startup_files_once() {
-        let script = setup("/data/home/my web", DEFAULT_URL, true).script();
+        let script = setup("/data/home/my web", DEFAULT_URL, true).start_script();
         assert!(script.contains("for rc in '/data/home/.bashrc' '/data/home/.profile'; do"));
         assert!(
             script
@@ -1300,7 +1855,7 @@ mod tests {
     #[test]
     fn no_token_can_appear_in_the_script_or_unit() {
         let s = setup("/data/home/web", "https://proj.example.com", true);
-        for text in [s.script(), s.unit()] {
+        for text in [s.script(), s.start_script(), s.unit()] {
             assert!(!text.contains("pje_"));
             assert!(!text.contains("TOKEN"));
         }
@@ -1328,6 +1883,33 @@ mod tests {
         let mut s = setup("/a", DEFAULT_URL, false);
         s.box_name = "Bad Name";
         assert!(s.validate().is_err());
+        let mut s = setup("/a", DEFAULT_URL, false);
+        s.creator = "'; rm -rf / #";
+        assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn the_exec_policy_is_set_before_the_join_service_and_after_the_key_is_printed() {
+        let s = setup("/data/home/web", DEFAULT_URL, false);
+        let script = s.script();
+        let init = format!(r#""$PROJ" exec policy init --sandbox --creator '{CREATOR}'"#);
+        let at = script.find(&init).unwrap_or_else(|| panic!("{script}"));
+        assert!(at > script.find("key show --export").unwrap());
+        assert!(at > script.find("login --enroll-stdin").unwrap());
+        assert!(
+            !s.start_script().contains("exec policy"),
+            "the unit starts only after it"
+        );
+        let boxed = crate::crypto::trust::test_keys(2);
+        let out = format!(
+            "signed in\n{}\nexec policy: allow-all for approved editors\n",
+            boxed.export()
+        );
+        assert_eq!(
+            parse_export(&out),
+            Some(boxed),
+            "the policy line does not hide the key"
+        );
     }
 
     #[test]
@@ -1435,6 +2017,30 @@ mod tests {
     }
 
     #[test]
+    fn a_box_is_set_up_only_for_the_relay_host_this_machine_verified() {
+        let cloud = project("p1");
+        let relay = ProjectSummary {
+            mode: "relay".into(),
+            ..project("p1")
+        };
+        let m = |s: &str| Some(s.to_owned());
+        assert_eq!(host_machine(&cloud, None, None).unwrap(), None);
+        assert_eq!(host_machine(&relay, None, m("m1")).unwrap(), m("m1"));
+        assert_eq!(host_machine(&relay, m("m1"), m("m1")).unwrap(), m("m1"));
+        // the server drops the host of a project this machine verified on one, or swaps it
+        for (p, bound, named) in [
+            (&cloud, m("m1"), None),
+            (&relay, None, None),
+            (&relay, m("m1"), m("m2")),
+            (&cloud, m("m1"), m("m2")),
+        ] {
+            let f = host_machine(p, bound, named).unwrap_err();
+            assert_eq!(f.code(), EXIT_AUTH);
+            assert!(f.into_msg().contains("proj trust reset-cloud p1"));
+        }
+    }
+
+    #[test]
     fn only_a_proj_box_for_the_same_project_is_reused() {
         let p = project("p1");
         assert!(
@@ -1488,7 +2094,7 @@ mod tests {
         assert!(UNIT_PATH.ends_with(SERVICE));
         assert!(
             setup("/h/w", DEFAULT_URL, false)
-                .script()
+                .start_script()
                 .contains(UNIT_PATH)
         );
     }

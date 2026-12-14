@@ -1,6 +1,8 @@
 use crate::config::{self, Dirs};
+use crate::crypto::approvals::{APPROVED_FILE, DENIED_FILE, EPOCHS_FILE, LOCK_FILE};
 use crate::crypto::trust::{IDENTITY_FILE, PEERS_FILE};
 use crate::ctl::{self, CtlReq};
+use crate::guest::{hub, padded};
 use crate::tui::{json_str, unescape};
 use std::{
     ffi::{OsStr, OsString},
@@ -105,14 +107,18 @@ pub fn run(dirs: &Dirs, o: &Opts) -> Vec<Check> {
     }
     #[cfg(target_os = "macos")]
     out.extend(macos_guest(o));
+    let bases = hub::running(dirs);
+    if cfg!(windows) || !bases.is_empty() {
+        out.push(base_mounts(&bases));
+    }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        out.push(mount_point(o.mount.as_deref()));
+        out.push(mount_point(o.mount.as_deref(), &bases));
         out.push(stale_mounts());
     }
     #[cfg(windows)]
     {
-        let _ = o;
+        out.push(mount_point(o.mount.as_deref(), &bases));
         out.push(winfsp());
         out.push(windows_symlinks());
         out.push(windows_long_paths());
@@ -167,7 +173,7 @@ pub fn group(name: &str) -> &'static str {
     match name {
         "/dev/fuse" | "fusermount3" | "kernel" | "CAP_SYS_ADMIN" | "fuse.conf" | "macFUSE"
         | "libfuse3" | "FSKit module" | "proj FSKit module" | "macOS" | "macOS backend"
-        | "mount point" | "stale mounts" => "Mounting",
+        | "mount point" | "stale mounts" | "base mounts" => "Mounting",
         "cache space" | "reflink" | "clonefile" | "max_user_watches" | "project volume" => {
             "Storage"
         }
@@ -297,15 +303,24 @@ fn skills_report(all: &[crate::skills::Status]) -> Check {
 
 // the toolchains the build cache would wire in the current directory, and which of them are not installed
 fn build_cache() -> Check {
-    use crate::cloud::buildcache;
-    const N: &str = "build cache";
     let Ok(root) = std::env::current_dir() else {
-        return check(N, Level::Info, "current directory unknown", None);
+        return check(
+            "build cache",
+            Level::Info,
+            "current directory unknown",
+            None,
+        );
     };
     let central = crate::settings::load_default()
         .map(|(s, _)| s.build_defaults())
         .unwrap_or_default();
-    let cfg = match buildcache::effective_config(&root, &central) {
+    build_cache_at(&root, &central)
+}
+
+fn build_cache_at(root: &std::path::Path, central: &crate::cloud::buildcache::Defaults) -> Check {
+    use crate::cloud::buildcache;
+    const N: &str = "build cache";
+    let cfg = match buildcache::effective_config(root, central) {
         Ok(c) => c,
         Err(e) => {
             return check(
@@ -317,11 +332,16 @@ fn build_cache() -> Check {
         }
     };
     if !cfg.enabled {
-        return check(N, Level::Info, "disabled by .proj or the config file", None);
+        let detail = if cfg.enabled_explicit || central.enabled.is_some() {
+            "disabled by .proj or the config file"
+        } else {
+            "off (opt-in): enable with `proj config set build_cache.enabled true` or `enabled = true` in .proj"
+        };
+        return check(N, Level::Info, detail, None);
     }
     let tools = cfg
         .tools
-        .unwrap_or_else(|| buildcache::detect(&root, &buildcache::which));
+        .unwrap_or_else(|| buildcache::detect(root, &buildcache::which));
     if tools.is_empty() {
         return check(
             N,
@@ -739,8 +759,53 @@ fn project_volume(dir: &Path) -> Check {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn mount_point(p: Option<&Path>) -> Check {
+// the padded bases some `proj join` of this user has mounted, and the projects attached to each
+fn base_mounts(bases: &[hub::Info]) -> Check {
+    const N: &str = "base mounts";
+    if bases.is_empty() {
+        return check(
+            N,
+            Level::Info,
+            "none: no running proj join owns a base",
+            None,
+        );
+    }
+    let one = |b: &hub::Info| {
+        let names: Vec<String> = b
+            .projects
+            .iter()
+            .map(|r| {
+                let name = r.name.as_deref().unwrap_or("(connecting)");
+                match (r.primary, r.mounted) {
+                    (true, true) => format!("{name} (owner)"),
+                    (true, false) => format!("{name} (owner, not mounted yet)"),
+                    (false, true) => name.to_owned(),
+                    (false, false) => format!("{name} (not mounted yet)"),
+                }
+            })
+            .collect();
+        let n = names.len();
+        format!(
+            "{}: {n} project{} [{}]",
+            b.path.display(),
+            if n == 1 { "" } else { "s" },
+            names.join(", ")
+        )
+    };
+    let list: Vec<String> = bases.iter().map(one).collect();
+    check(
+        N,
+        Level::Pass,
+        format!(
+            "{}; ending the owning terminal unmounts the base and every project in it",
+            list.join("; ")
+        ),
+        None,
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn mount_point(p: Option<&Path>, bases: &[hub::Info]) -> Check {
     const N: &str = "mount point";
     let Some(p) = p else {
         return check(
@@ -750,6 +815,19 @@ fn mount_point(p: Option<&Path>) -> Check {
             None,
         );
     };
+    if let Some(b) = bases.iter().find(|b| padded::same_base(&b.path, p)) {
+        let n = b.projects.len();
+        return check(
+            N,
+            Level::Pass,
+            format!(
+                "{} is the base of a running proj join with {n} project{} attached",
+                p.display(),
+                if n == 1 { "" } else { "s" }
+            ),
+            None,
+        );
+    }
     match mount_point_problem(p) {
         None => check(N, Level::Pass, format!("{} is usable", p.display()), None),
         Some((level, why, fix)) => check(N, level, format!("{} {why}", p.display()), fix),
@@ -1400,7 +1478,7 @@ fn trust_files(dir: &Path) -> Check {
     const N: &str = "trust files";
     #[cfg(unix)]
     let fix = Some(format!(
-        "chmod 700 '{0}' && chmod 600 '{0}/{IDENTITY_FILE}' '{0}/{PEERS_FILE}'",
+        "chmod 700 '{0}' && chmod 600 '{0}/{IDENTITY_FILE}' '{0}/{PEERS_FILE}' '{0}/{APPROVED_FILE}' '{0}/{DENIED_FILE}' '{0}/{LOCK_FILE}' '{0}/{EPOCHS_FILE}'",
         dir.display()
     ));
     #[cfg(windows)]
@@ -1420,7 +1498,16 @@ fn trust_files(dir: &Path) -> Check {
         Err(e) => return check(N, Level::Fail, e.to_string(), fix),
         Ok(()) => {}
     }
-    for f in [IDENTITY_FILE, PEERS_FILE] {
+    // the relay approvals decide who attaches as much as the identity does; the lock serialises their writers and
+    // the epoch marks keep a rolled-back server from handing out an older shared key
+    for f in [
+        IDENTITY_FILE,
+        PEERS_FILE,
+        APPROVED_FILE,
+        DENIED_FILE,
+        LOCK_FILE,
+        EPOCHS_FILE,
+    ] {
         match config::open_private(&dir.join(f)) {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1438,6 +1525,72 @@ fn trust_files(dir: &Path) -> Check {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_trust_check_covers_the_relay_approvals_and_denies() {
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        let d = std::env::temp_dir().join(format!(
+            "proj-doctor-trust-{}",
+            crate::crypto::trust::hex(&r)
+        ));
+        crate::sys::private::create_new_dir(&d).unwrap();
+        assert_eq!(trust_files(&d).level, Level::Pass);
+        for f in [APPROVED_FILE, DENIED_FILE] {
+            let p = d.join(f);
+            std::fs::write(&p, b"").unwrap();
+            crate::sys::chmod(&p, 0o644).unwrap();
+            let c = trust_files(&d);
+            assert_eq!(c.level, Level::Fail, "{f}");
+            assert!(c.fix.as_deref().is_some_and(|x| x.contains(f)), "{f}");
+            crate::sys::chmod(&p, 0o600).unwrap();
+            assert_eq!(trust_files(&d).level, Level::Pass, "{f}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_trust_check_covers_the_approvals_lock_and_the_shared_epoch_marks() {
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        let d = std::env::temp_dir().join(format!(
+            "proj-doctor-lock-{}",
+            crate::crypto::trust::hex(&r)
+        ));
+        crate::sys::private::create_new_dir(&d).unwrap();
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _gone = Gone(d.clone());
+        for f in [LOCK_FILE, EPOCHS_FILE] {
+            let p = d.join(f);
+            std::fs::write(&p, b"").unwrap();
+            crate::sys::chmod(&p, 0o600).unwrap();
+            assert_eq!(trust_files(&d).level, Level::Pass, "{f}");
+            for loose in [0o644, 0o640, 0o604] {
+                crate::sys::chmod(&p, loose).unwrap();
+                let c = trust_files(&d);
+                assert_eq!(c.level, Level::Fail, "{f} at {loose:o}");
+                assert!(c.fix.as_deref().is_some_and(|x| x.contains(f)), "{f}");
+            }
+            std::fs::remove_file(&p).unwrap();
+            std::fs::create_dir(&p).unwrap();
+            assert_eq!(trust_files(&d).level, Level::Fail, "{f} as a directory");
+            std::fs::remove_dir(&p).unwrap();
+            std::os::unix::fs::symlink(d.join("elsewhere"), &p).unwrap();
+            std::fs::write(d.join("elsewhere"), b"").unwrap();
+            crate::sys::chmod(d.join("elsewhere"), 0o600).unwrap();
+            assert_eq!(trust_files(&d).level, Level::Fail, "{f} as a link");
+            std::fs::remove_file(&p).unwrap();
+            std::fs::remove_file(d.join("elsewhere")).unwrap();
+            assert_eq!(trust_files(&d).level, Level::Pass, "{f} absent");
+        }
+    }
 
     #[test]
     fn the_github_check_names_the_backend_and_never_a_token() {
@@ -1671,6 +1824,31 @@ mod tests {
     }
 
     #[test]
+    fn the_build_cache_check_is_info_and_opt_in_by_default() {
+        use crate::cloud::buildcache::{Defaults, PROJ_FILE};
+        let dir = std::env::temp_dir().join(format!("proj-doctor-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("go.mod"), "").unwrap();
+        let c = build_cache_at(&dir, &Defaults::default());
+        assert_eq!(c.level, Level::Info);
+        assert_eq!(
+            c.detail,
+            "off (opt-in): enable with `proj config set build_cache.enabled true` or `enabled = true` in .proj"
+        );
+        std::fs::write(dir.join(PROJ_FILE), "[cache]\nenabled = false\n").unwrap();
+        let c = build_cache_at(&dir, &Defaults::default());
+        assert_eq!(
+            (c.level, c.detail.as_str()),
+            (Level::Info, "disabled by .proj or the config file")
+        );
+        std::fs::write(dir.join(PROJ_FILE), "[cache]\nenabled = true\ntools = []\n").unwrap();
+        let c = build_cache_at(&dir, &Defaults::default());
+        assert_eq!(c.detail, "no cacheable build tools detected here");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_frust_check_reports_availability_and_preference() {
         let c = frust_check(true, true);
         assert_eq!(
@@ -1689,6 +1867,80 @@ mod tests {
         );
     }
 
+    fn base(path: &str, rows: &[(Option<&str>, bool, bool)]) -> hub::Info {
+        hub::Info {
+            path: PathBuf::from(path),
+            projects: rows
+                .iter()
+                .map(|(name, mounted, primary)| hub::Row {
+                    name: name.map(str::to_owned),
+                    mount: None,
+                    mounted: *mounted,
+                    primary: *primary,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn no_running_base_is_information() {
+        let c = base_mounts(&[]);
+        assert_eq!(c.name, "base mounts");
+        assert_eq!(c.level, Level::Info);
+        assert!(c.detail.contains("none"), "{}", c.detail);
+    }
+
+    #[test]
+    fn a_base_lists_every_attached_project_with_its_state() {
+        let b = base(
+            r"C:\work\base",
+            &[
+                (Some("site"), true, true),
+                (Some("docs"), true, false),
+                (Some("api"), false, false),
+                (None, false, false),
+            ],
+        );
+        let c = base_mounts(&[b, base("X:", &[(Some("solo"), true, true)])]);
+        assert_eq!(c.level, Level::Pass);
+        assert!(
+            c.detail.contains(r"C:\work\base: 4 projects"),
+            "{}",
+            c.detail
+        );
+        assert!(c.detail.contains("site (owner)"), "{}", c.detail);
+        assert!(c.detail.contains("docs,"), "{}", c.detail);
+        assert!(c.detail.contains("api (not mounted yet)"), "{}", c.detail);
+        assert!(
+            c.detail.contains("(connecting) (not mounted yet)"),
+            "{}",
+            c.detail
+        );
+        assert!(
+            c.detail.contains("X:: 1 project [solo (owner)]"),
+            "{}",
+            c.detail
+        );
+        assert!(c.detail.contains("unmounts the base"), "{}", c.detail);
+        assert_eq!(group(c.name), "Mounting");
+    }
+
+    #[test]
+    fn a_checked_mount_point_that_is_a_running_base_is_not_called_full() {
+        let bases = [base(r"C:\Work\Base", &[(Some("site"), true, true)])];
+        let c = mount_point(Some(Path::new(r"c:\work\base\")), &bases);
+        assert_eq!(c.level, Level::Pass);
+        assert!(c.detail.contains("1 project attached"), "{}", c.detail);
+        let dir = std::env::temp_dir().join(format!("proj-doctor-mp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("file"), b"x").unwrap();
+        let c = mount_point(Some(&dir), &bases);
+        assert_eq!(c.level, Level::Fail, "{}", c.detail);
+        assert!(c.detail.contains("not empty"), "{}", c.detail);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn every_check_belongs_to_a_named_group() {
         for n in [
@@ -1705,6 +1957,7 @@ mod tests {
             "macOS backend",
             "mount point",
             "stale mounts",
+            "base mounts",
             "cache space",
             "reflink",
             "clonefile",

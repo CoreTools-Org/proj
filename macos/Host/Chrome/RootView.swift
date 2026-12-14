@@ -35,7 +35,9 @@ struct RootView: View {
                     .transition(.opacity)
             }
         }
+        .overlay { ApprovalOverlay() }
         .animation(Metrics.hide, value: store.launchFinished)
+        .animation(Metrics.hide, value: store.pendingApprovals.first?.id)
         .animation(Metrics.motion, value: store.toast)
         .animation(store.sidebarVisible ? Metrics.motion : Metrics.hide, value: store.sidebarVisible)
         .sheet(item: $store.sheet) { sheet in
@@ -49,6 +51,9 @@ struct RootView: View {
         .tint(Theme.accent.color)
         .onChange(of: store.selection) { _, section in
             Task { await store.sectionDidAppear(section) }
+        }
+        .onChange(of: store.pendingApprovals.map(\.id)) {
+            store.attendToApprovals()
         }
     }
 }
@@ -71,6 +76,8 @@ private struct SectionRouter: View {
             case .overview: OverviewScreen()
             case .projects: ProjectsScreen()
             case .machines: MachinesScreen()
+            case .jobs: JobsScreen()
+            case .shared: SharedScreen()
             case .sandboxes: SandboxesScreen()
             case .health: HealthScreen()
             case .account: AccountScreen()
@@ -91,6 +98,8 @@ extension ProjStore {
             if projects.isStale(after: Metrics.Polling.staleAfter) { await refreshCloud() }
         case .machines:
             if machines.isStale(after: Metrics.Polling.staleAfter) { await refreshCloud() }
+        case .jobs, .shared:
+            break
         case .sandboxes:
             if sandboxKey.isStale(after: Metrics.Polling.staleAfter) { await refreshSandboxes() }
         case .health:
@@ -100,6 +109,7 @@ extension ProjStore {
             if account.isStale(after: Metrics.Polling.staleAfter) { await afterAccountChange() }
         case .settings:
             await refreshConfig()
+            await refreshPolicy()
         }
     }
 }

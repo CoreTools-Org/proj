@@ -168,6 +168,32 @@ pub fn choice_prompt(out: &Out, name: &str) -> String {
     )
 }
 
+// asked when a box is wanted for a host that serves the lan only
+pub fn upgrade_prompt(out: &Out, name: &str) -> String {
+    if !out.styled() {
+        return format!(
+            "'{name}' is hosted over the lan only and a box joins through the cloud. Take it online too (its lan guests stay connected)? [y/N] "
+        );
+    }
+    let t = &out.theme;
+    let l = out.status_line(
+        Mark::Info,
+        vec![
+            seg(clean(name, 64), t.bold),
+            seg(
+                " is hosted over the lan only; a box joins through the cloud",
+                t.text,
+            ),
+        ],
+    );
+    format!(
+        "{}{}Take it online too? Its lan guests stay connected. [y/N] {} ",
+        out.lines(&[l]),
+        spaces(INDENT + 2),
+        out.glyphs.pointer
+    )
+}
+
 pub fn confirm_prompt(out: &Out, name: &str) -> String {
     if !out.styled() {
         return format!(

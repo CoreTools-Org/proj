@@ -200,7 +200,9 @@ mod gallery {
                 }
 
                 let (mut b, r) = framed(w, 2);
-                let labels = ["Home", "Sync", "Git", "Builds", "Account", "Help"];
+                let labels = [
+                    "Home", "Sync", "Git", "Builds", "Machines", "Jobs", "Account", "Help",
+                ];
                 let mut tabs = TabBar::new(now);
                 tabs.draw(
                     &mut b,

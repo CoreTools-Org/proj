@@ -145,7 +145,7 @@ impl TabBar {
     }
 
     // the tabs in the widest form that fits `width` columns starting at `x0`; `active` keeps its label to the end
-    pub fn layout(x0: u16, width: u16, labels: &[&str; 6], active: Route) -> Vec<Tab> {
+    pub fn layout(x0: u16, width: u16, labels: &[&str; 8], active: Route) -> Vec<Tab> {
         let text = |show: Show, r: Route| -> String {
             let full = labels[r.index()];
             match show {
@@ -193,7 +193,7 @@ impl TabBar {
         tabs: Rect,
         rule: Option<Rect>,
         active: Route,
-        labels: &[&str; 6],
+        labels: &[&str; 8],
         now: Instant,
         motion: Motion,
         t: &Theme,
@@ -1183,17 +1183,19 @@ mod tests {
 
     #[test]
     fn tabs_shorten_then_collapse_to_digits_as_the_width_shrinks() {
-        let labels = ["Overview", "Sync", "Git", "Builds", "Account", "Help"];
-        let full = TabBar::layout(0, 80, &labels, Route::Git);
-        assert_eq!(full.len(), 6);
+        let labels = [
+            "Overview", "Sync", "Git", "Builds", "Machines", "Jobs", "Account", "Help",
+        ];
+        let full = TabBar::layout(0, 90, &labels, Route::Git);
+        assert_eq!(full.len(), 8);
         assert!(full.windows(2).all(|w| w[0].x + w[0].w + TAB_GAP == w[1].x));
         assert_eq!(full[0].text, "Overview");
-        let mid = TabBar::layout(0, 50, &labels, Route::Git);
+        let mid = TabBar::layout(0, 66, &labels, Route::Git);
         assert_eq!(mid[0].text, "Over", "short labels before digits");
         assert!(mid.iter().all(|t| !t.text.is_empty()));
         let tiny = TabBar::layout(0, 36, &labels, Route::Git);
         for lay in [&full, &mid, &tiny] {
-            assert!(lay.iter().all(|t| t.x + t.w <= 80));
+            assert!(lay.iter().all(|t| t.x + t.w <= 90));
         }
         assert!(
             TabBar::layout(0, 36, &labels, Route::Git)
@@ -1204,7 +1206,9 @@ mod tests {
 
     #[test]
     fn narrow_tabs_keep_the_current_label_and_a_digit_for_the_rest_with_tight_gaps() {
-        let labels = ["Overview", "Sync", "Git", "Builds", "Account", "Help"];
+        let labels = [
+            "Overview", "Sync", "Git", "Builds", "Machines", "Jobs", "Account", "Help",
+        ];
         for r in Route::ALL {
             let lay = TabBar::layout(0, 43, &labels, r);
             let shown: Vec<&str> = lay.iter().map(|t| t.text.as_str()).collect();
@@ -1227,14 +1231,16 @@ mod tests {
             );
         }
         let lay = TabBar::layout(0, 36, &labels, Route::Account);
-        assert_eq!(lay[4].text, "Account");
+        assert_eq!(lay[6].text, "Account");
         assert!(lay.iter().all(|t| t.x + t.w <= 36), "{lay:?}");
     }
 
     #[test]
     fn the_compact_bar_draws_the_current_label_and_the_project_after_the_tabs() {
         let t = Theme::new(Depth::True);
-        let labels = ["Overview", "Sync", "Git", "Builds", "Account", "Help"];
+        let labels = [
+            "Overview", "Sync", "Git", "Builds", "Machines", "Jobs", "Account", "Help",
+        ];
         let f = split(Rect::new(0, 0, 44, 12)).unwrap();
         assert!(
             f.header.is_none(),
@@ -1258,13 +1264,15 @@ mod tests {
         let row = text(&buf, 0);
         assert!(row.contains("4 Builds"), "{row:?}");
         assert!(
-            ["1", "2", "3", "5", "6"].iter().all(|d| row.contains(d)),
+            ["1", "2", "3", "5", "6", "7", "8"]
+                .iter()
+                .all(|d| row.contains(d)),
             "{row:?}"
         );
         assert!(!row.contains("Sync") && !row.contains("Git"), "{row:?}");
         assert!(row.trim_end().ends_with("my-project"), "{row:?}");
         assert!(scope.x >= end + 2, "clear of the tabs: {scope:?} {end}");
-        assert_eq!(hits.len(), 6, "every digit stays clickable");
+        assert_eq!(hits.len(), 8, "every digit stays clickable");
         let mut tiny = Buffer::empty(Rect::new(0, 0, 36, 1));
         let end = Rect::new(0, 0, 36, 1).right() - 8;
         assert!(draw_scope(&mut tiny, Rect::new(0, 0, 36, 1), end, "site", &t).is_none());
@@ -1273,7 +1281,9 @@ mod tests {
     #[test]
     fn the_underline_sits_under_the_active_tab_and_glides_to_the_next() {
         let t = Theme::new(Depth::True);
-        let labels = ["Overview", "Sync", "Git", "Builds", "Account", "Help"];
+        let labels = [
+            "Overview", "Sync", "Git", "Builds", "Machines", "Jobs", "Account", "Help",
+        ];
         let tabs = Rect::new(0, 1, 80, 1);
         let rule = Rect::new(0, 2, 80, 1);
         let mut bar = TabBar::new(Instant::now());
@@ -1297,7 +1307,7 @@ mod tests {
         };
         assert_eq!(heavy(&buf).first().copied(), Some(lay[0].x));
         assert_eq!(heavy(&buf).len(), usize::from(lay[0].w));
-        assert_eq!(hits.len(), 6);
+        assert_eq!(hits.len(), 8);
         bar.draw(
             &mut buf,
             tabs,
@@ -1340,7 +1350,9 @@ mod tests {
     #[test]
     fn with_motion_off_the_underline_jumps() {
         let t = Theme::new(Depth::True);
-        let labels = ["Overview", "Sync", "Git", "Builds", "Account", "Help"];
+        let labels = [
+            "Overview", "Sync", "Git", "Builds", "Machines", "Jobs", "Account", "Help",
+        ];
         let (tabs, rule) = (Rect::new(0, 1, 80, 1), Rect::new(0, 2, 80, 1));
         let mut bar = TabBar::new(Instant::now());
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 3));
@@ -1518,7 +1530,9 @@ mod tests {
             status: s.clone(),
         };
         let hits = draw_header(&mut buf, f.header.unwrap(), f.mark, &d, &t);
-        let labels = ["Overview", "Sync", "Git", "Builds", "Account", "Help"];
+        let labels = [
+            "Overview", "Sync", "Git", "Builds", "Machines", "Jobs", "Account", "Help",
+        ];
         let mut tabs = TabBar::new(Instant::now());
         let tab_hits = tabs.draw(
             &mut buf,
@@ -1551,7 +1565,7 @@ mod tests {
 
     #[test]
     fn the_wide_bar_shows_a_views_status_on_both_rows() {
-        let (r0, r1, _, hits) = bar(100, Route::Builds, builds_status());
+        let (r0, r1, _, hits) = bar(120, Route::Builds, builds_status());
         assert!(r0.ends_with("● 1 running   cache hit 94% today"), "{r0:?}");
         assert!(
             r0.contains("Home › myapp › Builds   12 tasks"),
@@ -1559,14 +1573,14 @@ mod tests {
         );
         assert!(r1.ends_with("pnpm · cargo · turbo"), "{r1:?}");
         assert_clear_of_crumbs(&r0, "● 1 running", &hits);
-        let (r0, r1, _, _) = bar(100, Route::Git, git_status());
+        let (r0, r1, _, _) = bar(120, Route::Git, git_status());
         assert!(
             r0.contains("Home › myapp › Git   feat/billing ↑2"),
             "{r0:?}"
         );
         assert!(r0.ends_with("● claim held   pr #52 checks 2/3"), "{r0:?}");
         assert!(r1.ends_with("github.com"), "{r1:?}");
-        let (r0, r1, _, _) = bar(100, Route::Sync, sync_status());
+        let (r0, r1, _, _) = bar(120, Route::Sync, sync_status());
         assert!(r0.ends_with("● live   hosting on cloud"), "{r0:?}");
         assert!(r1.ends_with("2 guests · up 2h 14m"), "{r1:?}");
     }

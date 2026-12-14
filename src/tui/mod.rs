@@ -1,4 +1,8 @@
-use crate::proto::{Name, Notice, NoticeKind, hs::Role};
+use crate::exec::policy::Reply;
+use crate::proto::{
+    Name, Notice, NoticeKind,
+    hs::{Ceiling, Role},
+};
 use crossbeam_channel::Sender;
 use std::{collections::VecDeque, net::SocketAddr, path::PathBuf, sync::Mutex};
 
@@ -14,20 +18,23 @@ pub mod theme;
 pub mod view;
 pub mod views;
 pub mod widgets;
+pub mod wire;
 
 pub const NOTICES_MAX: usize = 200;
+pub const ALERTS_MAX: usize = 8;
 
 // a long start-up step with real counts, shown as a loading card until it ends
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LoadProgress {
-    pub step: &'static str,
+    #[serde(deserialize_with = "wire::interned")]
+    pub step: wire::Label,
     pub done: u64,
     // 0 when the size of the work is not known yet
     pub total: u64,
     pub bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ConnState {
     Waiting,
     Discovering,
@@ -45,7 +52,7 @@ pub enum ConnState {
         reason: Option<String>,
     },
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerView {
     pub id: u64,
     pub name: Name,
@@ -53,21 +60,113 @@ pub struct PeerView {
     pub state: ConnState,
     pub rtt_us: u32,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FoundHost {
     pub label: Name,
     pub addr: SocketAddr,
     pub fpr: [u8; 8],
     pub paired: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PairPrompt {
     pub peer: u64,
     pub name: Name,
+    // None when no code is compared: raising a ceiling, or a machine a guest vouched for
+    pub sas: Option<[u8; 8]>,
+    pub expires_ms: u64,
+    // a relay host's approval; None for a lan pairing
+    pub relay: Option<RelayAsk>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RelayAsk {
+    pub fpr: [u8; 8],
+    // what `a` approves: the roster role, or the raised ceiling
+    pub role: Ceiling,
+    pub kind: AskKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum AskKind {
+    // first contact, compared by the code
+    Approve,
+    // the roster grants more than the ceiling approved earlier
+    Raise { from: Ceiling },
+    // an editor guest vouched for this machine
+    Vouch { by: Name },
+}
+
+// a machine of the project asks to run a command here and the policy wants this user to decide
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExecPrompt {
+    pub id: u64,
+    pub caller: Name,
+    pub fpr: [u8; 8],
+    // what the caller may do here: the lowest of this machine's ceiling and the roster role
+    pub role: Ceiling,
+    pub cmd: ExecCmd,
+    pub cwd: String,
+    // names only; the values never reach the prompt
+    pub env: Vec<String>,
+    pub pty: bool,
+    // the caller may send the job input while it runs
+    #[serde(default)]
+    pub stdin: bool,
+    // the limits the caller asked for, as words, empty when it asked for none
+    pub limits: String,
+    pub expires_ms: u64,
+    // the command or its facts were cut on the way to this front end: it may be allowed, never remembered
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ExecCmd {
+    Argv(Vec<String>),
+    Shell(String),
+}
+
+// first contact with another machine of the project: both users compare the code
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PeerPrompt {
+    pub id: u64,
+    pub name: Name,
+    // the roster's name, which the server chose, because this machine has none stored for the key
+    pub unverified: bool,
+    pub fpr: [u8; 8],
     pub sas: [u8; 8],
+    // what `a` grants: the role the project gives that machine
+    pub role: Ceiling,
+    // true when the other machine opened the session
+    pub incoming: bool,
     pub expires_ms: u64,
 }
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+
+// what the peer node of this session is doing for other machines right now
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteCounts {
+    // jobs other machines run here
+    pub jobs: u32,
+    // peer sessions other machines opened to this one
+    pub incoming: u32,
+    // peer sessions this machine opened to others
+    pub outgoing: u32,
+}
+
+pub fn ceiling_word(c: Ceiling) -> &'static str {
+    crate::crypto::approvals::ceiling_word(c)
+}
+
+impl AskKind {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Raise { .. } => "raise",
+            Self::Vouch { .. } => "vouch",
+        }
+    }
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Stats {
     pub files: u64,
     pub cached_bytes: u64,
@@ -83,7 +182,7 @@ pub struct Stats {
     pub hash_pending: u32,
     pub skew_ms: i64,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UiSnapshot {
     pub role: Role,
     pub project: Option<Name>,
@@ -93,7 +192,10 @@ pub struct UiSnapshot {
     pub hosts: Vec<FoundHost>,
     pub stats: Stats,
     pub notices: VecDeque<(u64, Notice)>,
+    #[serde(deserialize_with = "wire::interned_vec")]
     pub hints: Vec<&'static str>,
+    // host: trust changes and failures the user must hear about, newest last
+    pub alerts: Vec<String>,
     pub root: Option<PathBuf>,
     pub listen: Option<SocketAddr>,
     // what the guest dials, as its dialer names it: an address for tcp, a project for the cloud
@@ -110,10 +212,18 @@ pub struct UiSnapshot {
     pub paths: Vec<PeerPath>,
     // guest: when the next dial to the host starts, while it is waiting to retry
     pub retry_at_ms: Option<u64>,
+    // exec requests waiting for this user, oldest first
+    pub exec_asks: Vec<ExecPrompt>,
+    // code compares with other machines of the project, oldest first
+    pub peer_asks: Vec<PeerPrompt>,
+    pub remote: RemoteCounts,
+    // the machines of the project and the jobs on them, as this session's peer node last saw them
+    #[serde(default)]
+    pub fleet: crate::remote::fleet::Fleet,
 }
 
 // which carrier a cloud or relay connection uses
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Via {
     // through the proj cloud websocket to a cloud-hosted project
     Cloud,
@@ -134,7 +244,7 @@ impl Via {
 }
 
 // one connection's path: `peer` is the fingerprint of the other side, None on a guest (its one host)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerPath {
     // one per path session, so a reconnect's new path and the old one's teardown never mix
     pub id: u64,
@@ -150,6 +260,11 @@ pub struct PeerPath {
 }
 
 impl UiSnapshot {
+    // a host that serves through the cloud, alone or beside its lan front; `host_addr` is the label guests join by
+    pub fn online(&self) -> bool {
+        self.role == Role::Host && self.host_addr.is_some()
+    }
+
     // the path of the connection to `peer`, or the guest's own path
     pub fn path_of(&self, fpr: &[u8; 8]) -> Option<&PeerPath> {
         self.paths
@@ -160,7 +275,7 @@ impl UiSnapshot {
     }
 }
 // the guest's view of the host's git claim; Off when the host has no claim (every LAN host)
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GitUi {
     #[default]
     Off,
@@ -181,13 +296,24 @@ impl GitUi {
 }
 #[derive(Clone, Copy, Debug)]
 pub enum UiCmd {
-    Accept(u64),
+    // a relay approval may name the ceiling; None takes the role shown
+    Accept(u64, Option<Ceiling>),
+    // the answer to an exec request
+    Exec(u64, Reply),
+    // the answer to a code compare with another machine: the ceiling granted, None when the codes differ
+    Verify(u64, Option<Ceiling>),
     Reject(u64),
+    // relay host: reject the prompt and deny its machine until `proj trust allow`
+    Deny(u64),
     Join(usize),
     Confirm(bool),
     Revoke(u64),
     // guest: let go of the git claim this session holds
     ReleaseGit,
+    // lan host: also serve as a relay project, so cloud-only machines can join
+    GoOnline,
+    // host: end the relay front only; lan guests stay
+    GoOffline,
     Quit,
 }
 pub struct UiBus {
@@ -197,7 +323,31 @@ pub struct UiBus {
     feed: feed::FeedSlot,
     // bumped by every update, so the interactive loop can tell a wake that changed nothing
     ver: AtomicU64,
+    // front ends that can answer a prompt: a console, or a line client whose input is still open
+    fronts: Arc<AtomicUsize>,
 }
+
+// held by a front end for as long as a user can answer prompts through it
+pub struct FrontGuard(Arc<AtomicUsize>);
+
+impl Drop for FrontGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl UiBus {
+    pub fn front(&self) -> FrontGuard {
+        self.fronts.fetch_add(1, Ordering::AcqRel);
+        FrontGuard(self.fronts.clone())
+    }
+
+    // whether anyone could answer a prompt now
+    pub fn answerable(&self) -> bool {
+        self.fronts.load(Ordering::Acquire) > 0
+    }
+}
+
 impl UiBus {
     pub fn update(&self, f: impl FnOnce(&mut UiSnapshot)) {
         if let Ok(mut s) = self.snap.lock() {
@@ -213,7 +363,7 @@ impl UiBus {
     pub fn notice(&self, ts_ms: u64, n: Notice) {
         let by = match self.role {
             Role::Host => feed::By::Host,
-            Role::Guest => feed::By::Local,
+            Role::Guest | Role::Peer => feed::By::Local,
         };
         self.feed.push_batch([feed::Entry {
             id: 0,
@@ -270,7 +420,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Once,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -287,7 +437,7 @@ const LINE_MAX: u64 = 4096;
 const REPORT_NOTICES: usize = 20;
 
 // per-peer transfer counters, kept beside PeerView so producers update them in place
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PeerIo {
     pub id: u64,
     pub tx: u64,
@@ -295,7 +445,7 @@ pub struct PeerIo {
     pub pending: u32,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GuestStats {
     pub hits: u64,
     pub misses: u64,
@@ -310,8 +460,10 @@ pub struct GuestStats {
     pub ram_evictions: u64,
     pub passthrough: bool,
     // the macfuse backend and how a host change reaches the kernel (native, injected, off, probing); empty elsewhere
-    pub backend: &'static str,
-    pub inval: &'static str,
+    #[serde(deserialize_with = "wire::interned")]
+    pub backend: wire::Label,
+    #[serde(deserialize_with = "wire::interned")]
+    pub inval: wire::Label,
 }
 
 pub fn now_ms() -> u64 {
@@ -333,6 +485,7 @@ impl UiSnapshot {
             stats: Stats::default(),
             notices: VecDeque::with_capacity(NOTICES_MAX),
             hints: Vec::new(),
+            alerts: Vec::new(),
             root: None,
             listen: None,
             host_addr: None,
@@ -345,6 +498,10 @@ impl UiSnapshot {
             claim_by: None,
             paths: Vec::new(),
             retry_at_ms: None,
+            exec_asks: Vec::new(),
+            peer_asks: Vec::new(),
+            remote: RemoteCounts::default(),
+            fleet: crate::remote::fleet::Fleet::default(),
         }
     }
 
@@ -353,6 +510,14 @@ impl UiSnapshot {
             self.notices.pop_front();
         }
         self.notices.push_back((ts_ms, n));
+    }
+
+    pub fn alert(&mut self, text: String) {
+        self.alerts.retain(|a| *a != text);
+        if self.alerts.len() >= ALERTS_MAX {
+            self.alerts.remove(0);
+        }
+        self.alerts.push(text);
     }
 
     pub fn hint(&mut self, h: &'static str) {
@@ -395,6 +560,7 @@ impl UiBus {
                 role,
                 feed: feed::FeedSlot::default(),
                 ver: AtomicU64::new(0),
+                fronts: Arc::new(AtomicUsize::new(0)),
             }),
             rx,
         )
@@ -523,11 +689,16 @@ pub(crate) fn on_key(k: KeyEvent, s: &UiSnapshot, vs: &mut ViewState) -> Action 
             Action::Redraw
         };
     }
+    if !repeat && let Some(a) = node_key(k.code, s, vs) {
+        return a;
+    }
     let len = match s.role {
         Role::Host => s.peers.len(),
-        Role::Guest => s.hosts.len(),
+        Role::Guest | Role::Peer => s.hosts.len(),
     };
     let prompt = view::guest_prompt(s).is_some();
+    // the session's own pairing and code check take their answers once settled, like the node's cards
+    let settled = view::front_card(s, vs).is_some_and(|c| settled_on(vs, c));
     if view::feed_live(s, vs)
         && let Some(a) = feed_key(k, s, vs, repeat)
     {
@@ -546,14 +717,39 @@ pub(crate) fn on_key(k: KeyEvent, s: &UiSnapshot, vs: &mut ViewState) -> Action 
         }
         _ if repeat => Action::None,
         (_, KeyCode::Char('q' | 'Q')) => Action::Quit,
+        (Role::Host, KeyCode::Char('a' | 'A' | 'v' | 'V' | 'r' | 'R' | 'd' | 'D'))
+            if s.pairing.is_some() && !settled =>
+        {
+            Action::None
+        }
         (Role::Host, KeyCode::Char('a' | 'A')) => s
             .pairing
             .as_ref()
-            .map_or(Action::None, |p| Action::Cmd(UiCmd::Accept(p.peer))),
+            .map_or(Action::None, |p| Action::Cmd(UiCmd::Accept(p.peer, None))),
+        (Role::Host, KeyCode::Char('v' | 'V')) => s
+            .pairing
+            .as_ref()
+            .filter(|p| p.relay.is_some())
+            .map_or(Action::None, |p| {
+                Action::Cmd(UiCmd::Accept(p.peer, Some(Ceiling::Viewer)))
+            }),
         (Role::Host, KeyCode::Char('r' | 'R')) => s
             .pairing
             .as_ref()
             .map_or(Action::None, |p| Action::Cmd(UiCmd::Reject(p.peer))),
+        (Role::Host, KeyCode::Char('d' | 'D')) => s
+            .pairing
+            .as_ref()
+            .filter(|p| p.relay.is_some())
+            .map_or(Action::None, |p| Action::Cmd(UiCmd::Deny(p.peer))),
+        // only a host with a lan front of its own can take the relay front up and down
+        (Role::Host, KeyCode::Char('o' | 'O')) if s.listen.is_some() => {
+            Action::Cmd(if s.online() {
+                UiCmd::GoOffline
+            } else {
+                UiCmd::GoOnline
+            })
+        }
         (Role::Host, KeyCode::Char('x' | 'X')) => match s.peers.get(vs.sel) {
             Some(p) => {
                 vs.confirm_revoke = Some(p.id);
@@ -561,6 +757,7 @@ pub(crate) fn on_key(k: KeyEvent, s: &UiSnapshot, vs: &mut ViewState) -> Action 
             }
             None => Action::None,
         },
+        (Role::Guest, KeyCode::Char('y' | 'Y' | 'n' | 'N')) if prompt && !settled => Action::None,
         (Role::Guest, KeyCode::Char('y' | 'Y')) if prompt => Action::Cmd(UiCmd::Confirm(true)),
         (Role::Guest, KeyCode::Char('n' | 'N')) if prompt => Action::Cmd(UiCmd::Confirm(false)),
         (Role::Guest, KeyCode::Char('g' | 'G')) if s.git == GitUi::Held => {
@@ -571,6 +768,57 @@ pub(crate) fn on_key(k: KeyEvent, s: &UiSnapshot, vs: &mut ViewState) -> Action 
         }
         _ => Action::None,
     }
+}
+
+// a card that has just come up or taken the place of another takes no answer yet, so a key meant for the
+// one before cannot land on it
+const CARD_SETTLE: Duration = Duration::from_millis(750);
+
+// whether `card` is the one drawn on top in the last frame, long enough to take an answer
+fn settled_on(vs: &ViewState, card: view::Card) -> bool {
+    vs.node_card
+        .is_some_and(|c| c.card == card && c.since.elapsed() >= CARD_SETTLE)
+}
+
+// the exec and code-compare cards of the peer node: `a`/`A`/`r`/`d`, and `a`/`v`/`r` or `a`/`e`/`r` for a
+// machine that opened the session. a key answers the card drawn in the last frame or nothing
+fn node_key(code: KeyCode, s: &UiSnapshot, vs: &ViewState) -> Option<Action> {
+    let ask = view::node_ask(s, vs)?;
+    let answers = matches!(
+        code,
+        KeyCode::Char('a' | 'A' | 'r' | 'R' | 'd' | 'D' | 'v' | 'V' | 'e' | 'E')
+    );
+    if answers {
+        let card = match &ask {
+            view::NodeAsk::Exec(p) => view::Card::Exec(p.id),
+            view::NodeAsk::Peer(p) => view::Card::Peer(p.id),
+        };
+        if !settled_on(vs, card) {
+            return Some(Action::None);
+        }
+    }
+    let cmd = match (ask, code) {
+        (view::NodeAsk::Exec(p), KeyCode::Char('a')) => UiCmd::Exec(p.id, Reply::Allow),
+        // remembering needs the whole command seen
+        (view::NodeAsk::Exec(p), KeyCode::Char('A')) if view::exec_whole(vs, p) => {
+            UiCmd::Exec(p.id, Reply::AllowRemember)
+        }
+        (view::NodeAsk::Exec(_), KeyCode::Char('A')) => return Some(Action::None),
+        (view::NodeAsk::Exec(p), KeyCode::Char('r' | 'R')) => UiCmd::Exec(p.id, Reply::Reject),
+        (view::NodeAsk::Exec(p), KeyCode::Char('d' | 'D')) => {
+            UiCmd::Exec(p.id, Reply::RejectForever)
+        }
+        (view::NodeAsk::Peer(p), KeyCode::Char('a' | 'A')) => UiCmd::Verify(p.id, Some(p.role)),
+        (view::NodeAsk::Peer(p), KeyCode::Char('v' | 'V')) if !p.incoming => {
+            UiCmd::Verify(p.id, Some(Ceiling::Viewer))
+        }
+        (view::NodeAsk::Peer(p), KeyCode::Char('e' | 'E')) if p.incoming => {
+            UiCmd::Verify(p.id, Some(Ceiling::Editor))
+        }
+        (view::NodeAsk::Peer(p), KeyCode::Char('r' | 'R')) => UiCmd::Verify(p.id, None),
+        _ => return None,
+    };
+    Some(Action::Cmd(cmd))
 }
 
 static FOCUS_REPORTING: AtomicBool = AtomicBool::new(false);
@@ -653,8 +901,15 @@ pub(crate) fn frame_gap(focused: bool, urgent: bool) -> Duration {
     }
 }
 
+fn any_prompt(s: &UiSnapshot) -> bool {
+    s.pairing.is_some()
+        || view::guest_prompt(s).is_some()
+        || !s.exec_asks.is_empty()
+        || !s.peer_asks.is_empty()
+}
+
 pub(crate) fn prompt_appeared(old: &UiSnapshot, new: &UiSnapshot) -> bool {
-    view::guest_prompt(old).is_none() && view::guest_prompt(new).is_some()
+    !any_prompt(old) && any_prompt(new)
 }
 
 // asks the terminal to report focus; the panic hook and Restore both turn it off again
@@ -744,7 +999,7 @@ impl Screen {
         vs.observe(snap, now, wall_ms);
         let len = match snap.role {
             Role::Host => snap.peers.len(),
-            Role::Guest => snap.hosts.len(),
+            Role::Guest | Role::Peer => snap.hosts.len(),
         };
         vs.sel = vs.sel.min(len.saturating_sub(1));
         let mut hits = Hits::default();
@@ -904,7 +1159,7 @@ pub fn run_interactive(
     })
 }
 
-fn escape_into(out: &mut String, v: &str) {
+pub(crate) fn escape_into(out: &mut String, v: &str) {
     for &b in v.as_bytes() {
         if b.is_ascii_graphic() && b != b'%' && b != b'=' {
             out.push(b as char);
@@ -951,6 +1206,7 @@ fn role_word(r: Role) -> &'static str {
     match r {
         Role::Host => "host",
         Role::Guest => "guest",
+        Role::Peer => "peer",
     }
 }
 
@@ -1002,6 +1258,9 @@ fn session_fields(s: &UiSnapshot) -> Vec<(&'static str, String)> {
     if let Some(a) = &s.host_addr {
         f.push(("host", a.clone()));
     }
+    if s.role == Role::Host {
+        f.push(("online", s.online().to_string()));
+    }
     if let Some(m) = &s.mount {
         f.push(("mount", path_str(m)));
         f.push(("mounted", s.mounted.to_string()));
@@ -1030,12 +1289,89 @@ fn peer_fields(p: &PeerView, s: &UiSnapshot) -> Vec<(&'static str, String)> {
 }
 
 fn pairing_fields(p: &PairPrompt) -> Vec<(&'static str, String)> {
-    vec![
+    let mut f = vec![
         ("peer", p.peer.to_string()),
+        ("name", p.name.as_str().to_owned()),
+    ];
+    if let Some(sas) = &p.sas {
+        f.push(("sas", view::sas_text(sas)));
+    }
+    f.push(("expires_ms", p.expires_ms.to_string()));
+    if let Some(r) = &p.relay {
+        f.push(("fpr", view::fpr_text(&r.fpr)));
+        f.push(("ask", r.kind.word().to_owned()));
+        f.push(("role", ceiling_word(r.role).to_owned()));
+        match &r.kind {
+            AskKind::Approve => {}
+            AskKind::Raise { from } => f.push(("from", ceiling_word(*from).to_owned())),
+            AskKind::Vouch { by } => f.push(("by", by.as_str().to_owned())),
+        }
+    }
+    f
+}
+
+fn exec_fields(p: &ExecPrompt) -> Vec<(&'static str, String)> {
+    let (argv, shell) = match &p.cmd {
+        ExecCmd::Argv(a) => (serde_json::to_string(a).unwrap_or_default(), "0"),
+        ExecCmd::Shell(sh) => (sh.clone(), "1"),
+    };
+    let mut f = vec![
+        ("id", p.id.to_string()),
+        ("caller", p.caller.as_str().to_owned()),
+        ("fpr", view::fpr_text(&p.fpr)),
+        ("role", ceiling_word(p.role).to_owned()),
+        ("argv", argv),
+        ("shell", shell.to_owned()),
+        ("cwd", p.cwd.clone()),
+        ("pty", if p.pty { "1" } else { "0" }.to_owned()),
+        ("stdin", if p.stdin { "1" } else { "0" }.to_owned()),
+        ("env", p.env.join(",")),
+        ("truncated", if p.truncated { "1" } else { "0" }.to_owned()),
+    ];
+    if !p.limits.is_empty() {
+        f.push(("limits", p.limits.clone()));
+    }
+    f.push(("expires_ms", p.expires_ms.to_string()));
+    f.push((
+        "reply",
+        format!("exec allow {0} [remember]|exec deny {0} [forever]", p.id),
+    ));
+    f
+}
+
+// a code compare with another machine, in the shape of a pairing record
+fn peer_ask_fields(p: &PeerPrompt) -> Vec<(&'static str, String)> {
+    vec![
+        ("peer", p.id.to_string()),
         ("name", p.name.as_str().to_owned()),
         ("sas", view::sas_text(&p.sas)),
         ("expires_ms", p.expires_ms.to_string()),
+        ("fpr", view::fpr_text(&p.fpr)),
+        ("ask", "peer".to_owned()),
+        ("role", ceiling_word(p.role).to_owned()),
+        ("dir", if p.incoming { "in" } else { "out" }.to_owned()),
+        (
+            "reply",
+            format!("accept {0} [viewer|editor]|reject {0}|confirm yes|no", p.id),
+        ),
     ]
+}
+
+fn remote_fields(r: &RemoteCounts) -> Vec<(&'static str, String)> {
+    vec![
+        ("jobs", r.jobs.to_string()),
+        ("incoming", r.incoming.to_string()),
+        ("outgoing", r.outgoing.to_string()),
+    ]
+}
+
+// what a line client answers a prompt with
+fn pairing_reply(s: &UiSnapshot, p: &PairPrompt) -> &'static str {
+    match (s.role, &p.relay) {
+        (Role::Host, Some(_)) => "accept [viewer|editor]|reject|deny",
+        (Role::Host, None) => "accept|reject",
+        (Role::Guest | Role::Peer, _) => "confirm yes|no",
+    }
 }
 
 fn host_fields(i: usize, h: &FoundHost) -> Vec<(&'static str, String)> {
@@ -1123,6 +1459,15 @@ pub fn report(s: &UiSnapshot) -> String {
             rec(&mut out, "gitclaim", &git_fields(&s.git));
         }
     }
+    for p in &s.exec_asks {
+        rec(&mut out, "exec_request", &exec_fields(p));
+    }
+    for p in &s.peer_asks {
+        rec(&mut out, "verify", &peer_ask_fields(p));
+    }
+    if s.remote != RemoteCounts::default() {
+        rec(&mut out, "remote", &remote_fields(&s.remote));
+    }
     let skip = s.notices.len().saturating_sub(REPORT_NOTICES);
     for (ts, n) in s.notices.iter().skip(skip) {
         rec(&mut out, "notice", &notice_fields(*ts, n));
@@ -1130,11 +1475,25 @@ pub fn report(s: &UiSnapshot) -> String {
     for h in &s.hints {
         rec(&mut out, "hint", &[("text", (*h).to_owned())]);
     }
+    for a in &s.alerts {
+        rec(&mut out, "hint", &[("text", a.clone())]);
+    }
     out
 }
 
-const LIST_KINDS: [&str; 5] = ["peer", "host", "notice", "hint", "found"];
-const NUM_KEYS: [&str; 32] = [
+const LIST_KINDS: [&str; 7] = [
+    "peer",
+    "host",
+    "notice",
+    "hint",
+    "found",
+    "exec_request",
+    "verify",
+];
+const NUM_KEYS: [&str; 35] = [
+    "jobs",
+    "incoming",
+    "outgoing",
     "id",
     "pid",
     "rtt_us",
@@ -1168,7 +1527,7 @@ const NUM_KEYS: [&str; 32] = [
     "ram_misses",
     "ram_evictions",
 ];
-const BOOL_KEYS: [&str; 3] = ["paired", "passthrough", "mounted"];
+const BOOL_KEYS: [&str; 4] = ["paired", "passthrough", "mounted", "online"];
 
 pub fn json_str(out: &mut String, s: &str) {
     out.push('"');
@@ -1275,8 +1634,12 @@ struct Emitter {
     last_notice: Option<(u64, Notice)>,
     stats: Option<(u64, u64, u64, u64)>,
     hints: Vec<&'static str>,
+    alerts: Vec<String>,
     mounted: bool,
     git: GitUi,
+    execs: Vec<u64>,
+    peer_asks: Vec<u64>,
+    remote: RemoteCounts,
 }
 
 impl Emitter {
@@ -1331,19 +1694,54 @@ impl Emitter {
             match &s.pairing {
                 Some(p) => {
                     let mut f = pairing_fields(p);
-                    f.push((
-                        "reply",
-                        if s.role == Role::Host {
-                            "accept|reject".into()
-                        } else {
-                            "confirm yes|no".into()
-                        },
-                    ));
+                    f.push(("reply", pairing_reply(s, p).into()));
                     rec(out, "pairing", &f);
                 }
                 None => rec(out, "pairing", &[("state", "closed".into())]),
             }
             self.pairing = pairing;
+        }
+        for p in s.exec_asks.iter().filter(|p| !self.execs.contains(&p.id)) {
+            rec(out, "exec_request", &exec_fields(p));
+        }
+        for id in self
+            .execs
+            .iter()
+            .filter(|id| !s.exec_asks.iter().any(|p| p.id == **id))
+        {
+            rec(
+                out,
+                "exec_request",
+                &[("id", id.to_string()), ("state", "closed".into())],
+            );
+        }
+        self.execs = s.exec_asks.iter().map(|p| p.id).collect();
+        for p in s
+            .peer_asks
+            .iter()
+            .filter(|p| !self.peer_asks.contains(&p.id))
+        {
+            rec(out, "pairing", &peer_ask_fields(p));
+        }
+        for id in self
+            .peer_asks
+            .iter()
+            .filter(|id| !s.peer_asks.iter().any(|p| p.id == **id))
+        {
+            rec(
+                out,
+                "pairing",
+                &[
+                    ("peer", id.to_string()),
+                    ("ask", "peer".into()),
+                    ("state", "closed".into()),
+                ],
+            );
+        }
+        self.peer_asks = s.peer_asks.iter().map(|p| p.id).collect();
+        if s.remote != self.remote {
+            rec(out, "remote", &remote_fields(&s.remote));
+            self.remote = s.remote;
         }
         let mut hosts = Vec::with_capacity(s.hosts.len());
         for (i, h) in s.hosts.iter().enumerate() {
@@ -1385,6 +1783,12 @@ impl Emitter {
                 self.hints.push(*h);
             }
         }
+        for a in &s.alerts {
+            if !self.alerts.contains(a) {
+                rec(out, "hint", &[("text", a.clone())]);
+            }
+        }
+        self.alerts.clone_from(&s.alerts);
     }
 }
 
@@ -1394,7 +1798,7 @@ enum Line {
     Help,
 }
 
-const HELP: &str = "commands: accept [ID] | reject [ID] | confirm yes|no | join N | revoke ID | release | status | quit";
+const HELP: &str = "commands: accept [ID] [viewer|editor] | reject [ID] | deny [ID] | confirm yes|no | exec allow N [remember] | exec deny N [forever] | join N | revoke ID | release | online | offline | status | quit";
 
 fn parse_line(line: &str, s: &UiSnapshot) -> Result<Option<Line>, String> {
     let mut it = line.split_whitespace();
@@ -1413,19 +1817,42 @@ fn parse_line(line: &str, s: &UiSnapshot) -> Result<Option<Line>, String> {
                 .pairing
                 .as_ref()
                 .map(|p| p.peer)
+                .or_else(|| s.peer_asks.first().map(|p| p.id))
                 .ok_or_else(|| "no pairing request is pending".to_owned()),
         }
     };
+    let peer_ask = |id: u64| s.peer_asks.iter().find(|p| p.id == id);
+    // a confirm answers this session's own code compare first, then the oldest one with another machine
+    let confirm = |yes: bool| match s.peer_asks.first() {
+        Some(p) if view::guest_prompt(s).is_none() => {
+            Line::Ui(UiCmd::Verify(p.id, yes.then_some(p.role)))
+        }
+        _ => Line::Ui(UiCmd::Confirm(yes)),
+    };
     let out = match cmd.to_ascii_lowercase().as_str() {
-        "accept" => Line::Ui(UiCmd::Accept(pairing_peer()?)),
-        "reject" => Line::Ui(UiCmd::Reject(pairing_peer()?)),
+        "accept" => {
+            let (id, role) = accept_args(line, s)?;
+            match peer_ask(id) {
+                Some(p) => Line::Ui(UiCmd::Verify(id, Some(role.unwrap_or(p.role)))),
+                None => Line::Ui(UiCmd::Accept(id, role)),
+            }
+        }
+        "reject" => {
+            let id = pairing_peer()?;
+            match peer_ask(id) {
+                Some(_) => Line::Ui(UiCmd::Verify(id, None)),
+                None => Line::Ui(UiCmd::Reject(id)),
+            }
+        }
+        "deny" => Line::Ui(UiCmd::Deny(pairing_peer()?)),
         "confirm" => match arg.map(str::to_ascii_lowercase).as_deref() {
-            Some("yes" | "y") => Line::Ui(UiCmd::Confirm(true)),
-            Some("no" | "n") => Line::Ui(UiCmd::Confirm(false)),
+            Some("yes" | "y") => confirm(true),
+            Some("no" | "n") => confirm(false),
             _ => return Err("confirm needs yes or no".into()),
         },
-        "yes" => Line::Ui(UiCmd::Confirm(true)),
-        "no" => Line::Ui(UiCmd::Confirm(false)),
+        "yes" => confirm(true),
+        "no" => confirm(false),
+        "exec" => exec_args(line, s)?,
         "join" => {
             let n = usize::try_from(num("host index")?)
                 .map_err(|_| "host index out of range".to_owned())?;
@@ -1442,12 +1869,72 @@ fn parse_line(line: &str, s: &UiSnapshot) -> Result<Option<Line>, String> {
                 return Err("this session does not hold the git claim".into());
             }
         },
+        "online" if s.role == Role::Host => Line::Ui(UiCmd::GoOnline),
+        "offline" if s.role == Role::Host => Line::Ui(UiCmd::GoOffline),
+        "online" | "offline" => return Err(format!("{cmd} is a host command")),
         "quit" | "exit" => Line::Ui(UiCmd::Quit),
         "status" => Line::Status,
         "help" => Line::Help,
         other => return Err(format!("unknown command '{other}'")),
     };
     Ok(Some(out))
+}
+
+// `accept [ID] [viewer|editor]`, in either order; a role only answers a relay approval
+fn accept_args(line: &str, s: &UiSnapshot) -> Result<(u64, Option<Ceiling>), String> {
+    let (mut id, mut role) = (None, None);
+    for a in line.split_whitespace().skip(1) {
+        if let Ok(n) = a.parse::<u64>() {
+            if id.replace(n).is_some() {
+                return Err("accept takes one peer id".into());
+            }
+            continue;
+        }
+        let c = crate::crypto::approvals::parse_ceiling(&a.to_ascii_lowercase())
+            .ok_or_else(|| format!("accept takes a peer id and viewer or editor, not '{a}'"))?;
+        if role.replace(c).is_some() {
+            return Err("accept takes one role".into());
+        }
+    }
+    let pending = s.pairing.as_ref();
+    let id = match id {
+        Some(n) => n,
+        None => pending
+            .map(|p| p.peer)
+            .or_else(|| s.peer_asks.first().map(|p| p.id))
+            .ok_or_else(|| "no pairing request is pending".to_owned())?,
+    };
+    if role.is_some() && pending.is_some_and(|p| p.peer == id && p.relay.is_none()) {
+        return Err("a lan pairing takes no role".into());
+    }
+    Ok((id, role))
+}
+
+// `exec allow N [remember]` and `exec deny N [forever]`
+fn exec_args(line: &str, s: &UiSnapshot) -> Result<Line, String> {
+    let words: Vec<String> = line
+        .split_whitespace()
+        .skip(1)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let usage = || "exec takes allow N [remember] or deny N [forever]".to_owned();
+    let (verb, id, extra) = match words.as_slice() {
+        [v, n] => (v.as_str(), n, None),
+        [v, n, e] => (v.as_str(), n, Some(e.as_str())),
+        _ => return Err(usage()),
+    };
+    let id: u64 = id.parse().map_err(|_| usage())?;
+    if !s.exec_asks.iter().any(|p| p.id == id) {
+        return Err(format!("no exec request {id} is waiting"));
+    }
+    let reply = match (verb, extra) {
+        ("allow", None) => Reply::Allow,
+        ("allow", Some("remember")) => Reply::AllowRemember,
+        ("deny", None) => Reply::Reject,
+        ("deny", Some("forever")) => Reply::RejectForever,
+        _ => return Err(usage()),
+    };
+    Ok(Line::Ui(UiCmd::Exec(id, reply)))
 }
 
 fn print(out: &str) -> io::Result<()> {
@@ -1488,6 +1975,8 @@ pub fn run_headless(
             }
         })?;
     let mut lines_open = true;
+    // while input is open a user or script can answer prompts; afterwards nobody can
+    let mut front = Some(bus.front());
     let mut em = Emitter::default();
     let mut out = String::with_capacity(4096);
     em.emit(&bus.read(), &mut out);
@@ -1524,7 +2013,10 @@ pub fn run_headless(
                         Err(e) => rec(&mut out, "error", &[("text", e)]),
                     }
                 }
-                Err(_) => lines_open = false,
+                Err(_) => {
+                    lines_open = false;
+                    drop(front.take());
+                }
             },
             recv(done) -> r => {
                 em.emit(&bus.read(), &mut out);
@@ -1562,6 +2054,58 @@ mod tests {
             },
         );
         s
+    }
+
+    #[test]
+    fn a_host_goes_online_and_offline_by_key_and_by_command() {
+        let mut s = sample();
+        let mut vs = feed_vs();
+        let o = KeyCode::Char('o');
+        assert!(matches!(
+            on_key(press(o), &s, &mut vs),
+            Action::Cmd(UiCmd::GoOnline)
+        ));
+        assert!(matches!(
+            parse_line("online", &s),
+            Ok(Some(Line::Ui(UiCmd::GoOnline)))
+        ));
+        s.host_addr = Some("proj.sh/web".into());
+        assert!(s.online());
+        assert!(matches!(
+            on_key(press(o), &s, &mut vs),
+            Action::Cmd(UiCmd::GoOffline)
+        ));
+        assert!(matches!(
+            parse_line("offline", &s),
+            Ok(Some(Line::Ui(UiCmd::GoOffline)))
+        ));
+        s.listen = None;
+        assert!(
+            matches!(on_key(press(o), &s, &mut vs), Action::None),
+            "a host with no lan front of its own has nothing to take offline"
+        );
+        let guest = UiSnapshot::new(Role::Guest);
+        assert!(!guest.online());
+        assert!(parse_line("online", &guest).is_err());
+        assert!(HELP.contains("online | offline"));
+    }
+
+    #[test]
+    fn the_host_session_line_carries_online_as_a_boolean() {
+        let mut s = sample();
+        let off = report(&s);
+        assert!(
+            off.lines().next().unwrap().ends_with(" online=false"),
+            "{off}"
+        );
+        assert!(report_json(&off).contains("\"online\":false"));
+        s.host_addr = Some("proj.sh/web".into());
+        let on = report(&s);
+        let line = on.lines().next().unwrap();
+        assert!(line.contains(" host=proj.sh/web online=true"), "{line}");
+        assert!(report_json(&on).contains("\"host\":\"proj.sh/web\",\"online\":true"));
+        let guest = report(&UiSnapshot::new(Role::Guest));
+        assert!(!guest.contains("online="), "{guest}");
     }
 
     #[test]
@@ -1773,8 +2317,9 @@ mod tests {
         sc.snap.pairing = Some(PairPrompt {
             peer: 7,
             name: Name::new("g").unwrap(),
-            sas: *b"ABCDEFGH",
+            sas: Some(*b"ABCDEFGH"),
             expires_ms: 1_100_000,
+            relay: None,
         });
         let t1 = t0 + Duration::from_secs(4);
         sc.render(&mut term, t1, 1_004_000).unwrap();
@@ -1815,12 +2360,13 @@ mod tests {
         s.pairing = Some(PairPrompt {
             peer: 4,
             name: Name::new("g").unwrap(),
-            sas: *b"ABCDEFGH",
+            sas: Some(*b"ABCDEFGH"),
             expires_ms: 0,
+            relay: None,
         });
         assert!(matches!(
             parse_line("accept", &s),
-            Ok(Some(Line::Ui(UiCmd::Accept(4))))
+            Ok(Some(Line::Ui(UiCmd::Accept(4, None))))
         ));
         assert!(matches!(
             parse_line("reject 9", &s),
@@ -1834,6 +2380,635 @@ mod tests {
         assert!(parse_line("revoke x", &s).is_err());
         assert!(parse_line("frobnicate", &s).is_err());
         assert!(matches!(parse_line("   ", &s), Ok(None)));
+    }
+
+    fn relay_prompt(peer: u64, kind: AskKind, sas: Option<[u8; 8]>) -> PairPrompt {
+        PairPrompt {
+            peer,
+            name: Name::new("ci box").unwrap(),
+            sas,
+            expires_ms: 0,
+            relay: Some(RelayAsk {
+                fpr: [0xab; 8],
+                role: Ceiling::Editor,
+                kind,
+            }),
+        }
+    }
+
+    #[test]
+    fn headless_accept_takes_a_role_for_a_relay_approval_only() {
+        let mut s = sample();
+        s.pairing = Some(relay_prompt(4, AskKind::Approve, Some(*b"ABCDEFGH")));
+        let accept = |line: &str, s: &UiSnapshot| match parse_line(line, s) {
+            Ok(Some(Line::Ui(UiCmd::Accept(id, role)))) => Ok((id, role)),
+            Ok(_) => Err("not an accept".to_owned()),
+            Err(e) => Err(e),
+        };
+        assert_eq!(accept("accept", &s), Ok((4, None)));
+        assert_eq!(accept("accept viewer", &s), Ok((4, Some(Ceiling::Viewer))));
+        assert_eq!(accept("ACCEPT Editor", &s), Ok((4, Some(Ceiling::Editor))));
+        assert_eq!(
+            accept("accept 9 viewer", &s),
+            Ok((9, Some(Ceiling::Viewer)))
+        );
+        assert_eq!(
+            accept("accept viewer 9", &s),
+            Ok((9, Some(Ceiling::Viewer)))
+        );
+        for bad in [
+            "accept owner",
+            "accept 4 5",
+            "accept viewer editor",
+            "accept x",
+        ] {
+            assert!(parse_line(bad, &s).is_err(), "{bad}");
+        }
+        assert!(matches!(
+            parse_line("reject", &s),
+            Ok(Some(Line::Ui(UiCmd::Reject(4))))
+        ));
+        assert!(matches!(
+            parse_line("confirm no", &s),
+            Ok(Some(Line::Ui(UiCmd::Confirm(false))))
+        ));
+
+        s.pairing = Some(PairPrompt {
+            peer: 4,
+            name: Name::new("g").unwrap(),
+            sas: Some(*b"ABCDEFGH"),
+            expires_ms: 0,
+            relay: None,
+        });
+        assert_eq!(accept("accept", &s), Ok((4, None)));
+        assert!(
+            accept("accept viewer", &s).is_err(),
+            "a lan pairing takes no role"
+        );
+        s.pairing = None;
+        assert!(accept("accept viewer", &s).is_err());
+        assert_eq!(
+            accept("accept 3 editor", &s),
+            Ok((3, Some(Ceiling::Editor)))
+        );
+        assert!(HELP.contains("accept [ID] [viewer|editor]"));
+    }
+
+    fn exec_ask(id: u64) -> ExecPrompt {
+        ExecPrompt {
+            id,
+            caller: Name::new("laptop").unwrap(),
+            fpr: [0x12; 8],
+            role: Ceiling::Editor,
+            cmd: ExecCmd::Argv(vec!["cargo".into(), "test".into(), "a b".into()]),
+            cwd: "the project root".into(),
+            env: vec!["RUST_LOG".into(), "CI".into()],
+            pty: false,
+            stdin: false,
+            limits: String::new(),
+            expires_ms: 9,
+            truncated: false,
+        }
+    }
+
+    fn peer_ask(id: u64) -> PeerPrompt {
+        PeerPrompt {
+            id,
+            name: Name::new("box").unwrap(),
+            unverified: false,
+            fpr: [0x34; 8],
+            sas: *b"ABCDEFGH",
+            role: Ceiling::Editor,
+            incoming: true,
+            expires_ms: 9,
+        }
+    }
+
+    // the card as drawn whole a while ago, so it takes answers
+    fn settled(s: &UiSnapshot, vs: &mut ViewState) {
+        let then = Instant::now().checked_sub(CARD_SETTLE * 2).unwrap();
+        vs.node_card = None;
+        vs.observe(s, then, 0);
+        let drawn = match view::node_ask(s, vs) {
+            Some(view::NodeAsk::Exec(p)) => Some((p.id, false)),
+            _ => None,
+        };
+        vs.exec_drawn.set(drawn);
+    }
+
+    #[test]
+    fn exec_and_code_compare_cards_take_their_keys_and_leave_the_others_alone() {
+        let mut s = sample();
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let k = |c: char| press(KeyCode::Char(c));
+        s.exec_asks.push(exec_ask(3));
+        s.peer_asks.push(peer_ask(1 << 40));
+        assert!(any_prompt(&s));
+        settled(&s, &mut vs);
+        for (c, want) in [
+            ('a', Reply::Allow),
+            ('A', Reply::AllowRemember),
+            ('r', Reply::Reject),
+            ('d', Reply::RejectForever),
+        ] {
+            match on_key(k(c), &s, &mut vs) {
+                Action::Cmd(UiCmd::Exec(3, r)) => assert_eq!(r, want),
+                _ => panic!("{c} answers the exec card"),
+            }
+        }
+        assert!(
+            matches!(on_key(k('v'), &s, &mut vs), Action::None),
+            "an exec card has no v"
+        );
+        s.exec_asks.clear();
+        settled(&s, &mut vs);
+        assert!(matches!(
+            on_key(k('a'), &s, &mut vs),
+            Action::Cmd(UiCmd::Verify(id, Some(Ceiling::Editor))) if id == 1 << 40
+        ));
+        // a machine that opened the session is made an editor only by its own key
+        assert!(matches!(on_key(k('v'), &s, &mut vs), Action::None));
+        assert!(matches!(
+            on_key(k('e'), &s, &mut vs),
+            Action::Cmd(UiCmd::Verify(_, Some(Ceiling::Editor)))
+        ));
+        assert!(matches!(
+            on_key(k('r'), &s, &mut vs),
+            Action::Cmd(UiCmd::Verify(_, None))
+        ));
+        s.peer_asks[0].incoming = false;
+        assert!(matches!(
+            on_key(k('v'), &s, &mut vs),
+            Action::Cmd(UiCmd::Verify(_, Some(Ceiling::Viewer)))
+        ));
+        assert!(matches!(on_key(k('e'), &s, &mut vs), Action::None));
+        // the session's own pairing card comes first, and takes keys once it has been up a moment
+        s.pairing = Some(relay_prompt(4, AskKind::Approve, Some(*b"ABCDEFGH")));
+        vs.observe(&s, Instant::now(), 0);
+        assert!(matches!(on_key(k('a'), &s, &mut vs), Action::None));
+        settled(&s, &mut vs);
+        assert!(matches!(
+            on_key(k('a'), &s, &mut vs),
+            Action::Cmd(UiCmd::Accept(4, None))
+        ));
+        assert!(matches!(on_key(k('q'), &s, &mut vs), Action::Quit));
+    }
+
+    #[test]
+    fn remember_is_refused_for_a_command_not_shown_whole_or_cut_on_its_way() {
+        let mut s = sample();
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let k = |c: char| press(KeyCode::Char(c));
+        s.exec_asks.push(exec_ask(5));
+        settled(&s, &mut vs);
+        // the last frame left part of the command out
+        vs.exec_drawn.set(Some((5, true)));
+        assert!(matches!(on_key(k('A'), &s, &mut vs), Action::None));
+        assert!(matches!(
+            on_key(k('a'), &s, &mut vs),
+            Action::Cmd(UiCmd::Exec(5, Reply::Allow))
+        ));
+        // a frame drew a different card
+        vs.exec_drawn.set(Some((4, false)));
+        assert!(matches!(on_key(k('A'), &s, &mut vs), Action::None));
+        vs.exec_drawn.set(Some((5, false)));
+        assert!(matches!(
+            on_key(k('A'), &s, &mut vs),
+            Action::Cmd(UiCmd::Exec(5, Reply::AllowRemember))
+        ));
+        s.exec_asks[0].truncated = true;
+        assert!(matches!(on_key(k('A'), &s, &mut vs), Action::None));
+        assert!(!view::key_hints(&s, &vs).iter().any(|(k, _)| *k == "A"));
+    }
+
+    #[test]
+    fn a_pairing_or_code_check_that_replaces_another_waits_before_taking_keys() {
+        let mut s = sample();
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        s.pairing = Some(pairing(7));
+        settled(&s, &mut vs);
+        s.pairing = Some(pairing(8));
+        vs.observe(&s, Instant::now(), 0);
+        assert!(matches!(
+            on_key(press(KeyCode::Char('a')), &s, &mut vs),
+            Action::None
+        ));
+        settled(&s, &mut vs);
+        assert!(matches!(
+            on_key(press(KeyCode::Char('a')), &s, &mut vs),
+            Action::Cmd(UiCmd::Accept(8, None))
+        ));
+        let mut g = UiSnapshot::new(Role::Guest);
+        g.pairing = Some(pairing(3));
+        vs.observe(&g, Instant::now(), 0);
+        let y = press(KeyCode::Char('y'));
+        assert!(matches!(on_key(y, &g, &mut vs), Action::None));
+        settled(&g, &mut vs);
+        assert!(matches!(
+            on_key(y, &g, &mut vs),
+            Action::Cmd(UiCmd::Confirm(true))
+        ));
+    }
+
+    #[test]
+    fn an_answer_key_goes_to_the_card_that_was_drawn_and_waits_out_a_new_one() {
+        let mut s = sample();
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let k = |c: char| press(KeyCode::Char(c));
+        s.exec_asks.push(exec_ask(1));
+        // nothing drawn yet: the key answers nothing
+        assert!(matches!(on_key(k('a'), &s, &mut vs), Action::None));
+        settled(&s, &mut vs);
+        // the benign card timed out and another took its place before the next frame
+        s.exec_asks[0] = exec_ask(2);
+        assert!(matches!(on_key(k('a'), &s, &mut vs), Action::None));
+        // drawn, but only just
+        vs.observe(&s, Instant::now(), 0);
+        assert!(matches!(on_key(k('a'), &s, &mut vs), Action::None));
+        assert!(matches!(on_key(k('d'), &s, &mut vs), Action::None));
+        settled(&s, &mut vs);
+        assert!(matches!(
+            on_key(k('a'), &s, &mut vs),
+            Action::Cmd(UiCmd::Exec(2, Reply::Allow))
+        ));
+    }
+
+    #[test]
+    fn exec_requests_and_code_compares_are_line_records_with_their_answers() {
+        let mut s = sample();
+        s.exec_asks.push(exec_ask(1));
+        s.peer_asks.push(peer_ask(1 << 40));
+        let mut em = Emitter::default();
+        let mut out = String::new();
+        em.emit(&s, &mut out);
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("exec_request "))
+            .unwrap_or_else(|| panic!("{out}"));
+        let field = |k: &str| {
+            line.split(' ')
+                .find_map(|t| t.strip_prefix(&format!("{k}=")))
+                .map(unescape)
+        };
+        assert_eq!(field("id").as_deref(), Some("1"));
+        assert_eq!(field("caller").as_deref(), Some("laptop"));
+        assert_eq!(field("fpr").as_deref(), Some("1212121212121212"));
+        assert_eq!(field("role").as_deref(), Some("editor"));
+        assert_eq!(field("argv").as_deref(), Some(r#"["cargo","test","a b"]"#));
+        assert_eq!(field("shell").as_deref(), Some("0"));
+        assert_eq!(field("pty").as_deref(), Some("0"));
+        assert_eq!(field("env").as_deref(), Some("RUST_LOG,CI"));
+        assert_eq!(
+            field("reply").as_deref(),
+            Some("exec allow 1 [remember]|exec deny 1 [forever]")
+        );
+        assert!(
+            out.lines().any(|l| l.starts_with("pairing ")
+                && l.contains("ask=peer")
+                && l.contains("sas=ABCD-EFGH")
+                && l.contains("dir=in")),
+            "{out}"
+        );
+        out.clear();
+        em.emit(&s, &mut out);
+        assert!(out.is_empty(), "nothing repeats: {out}");
+        s.exec_asks.clear();
+        s.peer_asks.clear();
+        em.emit(&s, &mut out);
+        assert!(out.contains("exec_request id=1 state=closed"), "{out}");
+        assert!(out.contains("ask=peer state=closed"), "{out}");
+    }
+
+    #[test]
+    fn exec_and_peer_answers_parse_from_lines() {
+        let mut s = sample();
+        s.exec_asks.push(exec_ask(1));
+        s.peer_asks.push(peer_ask(1 << 40));
+        let cmd = |l: &str| match parse_line(l, &s) {
+            Ok(Some(Line::Ui(c))) => Ok(c),
+            Ok(_) => Err("not a command".to_owned()),
+            Err(e) => Err(e),
+        };
+        assert!(matches!(
+            cmd("exec allow 1"),
+            Ok(UiCmd::Exec(1, Reply::Allow))
+        ));
+        assert!(matches!(
+            cmd("exec allow 1 remember"),
+            Ok(UiCmd::Exec(1, Reply::AllowRemember))
+        ));
+        assert!(matches!(
+            cmd("exec deny 1"),
+            Ok(UiCmd::Exec(1, Reply::Reject))
+        ));
+        assert!(matches!(
+            cmd("exec deny 1 forever"),
+            Ok(UiCmd::Exec(1, Reply::RejectForever))
+        ));
+        assert!(cmd("exec allow 2").is_err(), "no such request");
+        assert!(cmd("exec allow 1 forever").is_err());
+        assert!(cmd("exec deny 1 remember").is_err());
+        assert!(cmd("exec 1").is_err());
+        let peer = 1u64 << 40;
+        assert!(matches!(
+            cmd(&format!("accept {peer}")),
+            Ok(UiCmd::Verify(id, Some(Ceiling::Editor))) if id == peer
+        ));
+        assert!(matches!(
+            cmd(&format!("accept {peer} viewer")),
+            Ok(UiCmd::Verify(_, Some(Ceiling::Viewer)))
+        ));
+        assert!(matches!(
+            cmd(&format!("reject {peer}")),
+            Ok(UiCmd::Verify(_, None))
+        ));
+        assert!(matches!(
+            cmd("confirm yes"),
+            Ok(UiCmd::Verify(_, Some(Ceiling::Editor)))
+        ));
+        assert!(matches!(cmd("no"), Ok(UiCmd::Verify(_, None))));
+        assert!(
+            matches!(cmd("accept"), Ok(UiCmd::Verify(_, Some(_)))),
+            "the oldest one"
+        );
+        assert!(
+            matches!(cmd("accept 7"), Ok(UiCmd::Accept(7, None))),
+            "a session pairing id"
+        );
+        assert!(HELP.contains("exec allow N [remember]"));
+    }
+
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct Collect(Mutex<Vec<crate::proto::peer::PeerMsg>>);
+
+    #[cfg(unix)]
+    impl crate::peer::Tx for Collect {
+        fn send(&self, m: crate::proto::peer::PeerMsg) -> bool {
+            self.0.lock().unwrap().push(m);
+            true
+        }
+        fn chunk(&self, _: crate::proto::ReqId, _: u64, _: Vec<u8>, _: bool) -> bool {
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_exec_request_is_answered_on_the_line_protocol_and_the_answer_is_remembered() {
+        use crate::crypto::{
+            approvals::{Approvals, Via},
+            trust::{Identity, PeerKey},
+        };
+        use crate::exec::policy::{Mode, NoRoster, PolicyStore};
+        use crate::peer::{
+            CallerInfo, Prompter,
+            live::tests::{dir, eventually, policy, services},
+            prompt::Prompts,
+            types::Transport,
+        };
+        use crate::proto::peer::{
+            Access, Cmd, Cwd, Limits, PeerErr, PeerMsg, PeerOp, PeerReply, SpawnReq,
+        };
+        let d = dir("prompt");
+        policy(&d.0.join("config"), Mode::AllowList);
+        let (bus, _wake) = UiBus::new(Role::Guest);
+        let prompts = Prompts::new(bus.clone());
+        let caller_id = Identity::generate().unwrap();
+        let approvals = Arc::new(Approvals::load(&d.0).unwrap());
+        approvals
+            .approve(crate::cloud::relay_host::tests::approval_of(
+                &caller_id.public,
+                Ceiling::Editor,
+                Via::Sas,
+            ))
+            .unwrap();
+        let svc = services(
+            &d,
+            PeerKey([7; 32]),
+            Transport::Lan,
+            prompts.clone(),
+            approvals,
+            Arc::new(NoRoster),
+        );
+        let caller = CallerInfo {
+            key: caller_id.id(),
+            name: Name::new("laptop").unwrap(),
+            access: Access::Editor,
+            ceiling: Ceiling::Editor,
+            ephemeral: false,
+            scoped: false,
+            transport: Transport::Lan,
+        };
+        let req = |nonce: u8| SpawnReq {
+            cmd: Cmd::Argv(vec!["echo".into(), "remembered".into()]),
+            cwd: Cwd::Project(RelPath::root()),
+            env: Vec::new(),
+            stdin: false,
+            pty: None,
+            limits: Limits::default(),
+            label: None,
+            nonce: [nonce; 16],
+        };
+        let tx = Arc::new(Collect::default());
+
+        // nobody can answer yet, so a policy that needs a prompt refuses
+        assert!(!prompts.interactive());
+        assert!(matches!(
+            svc.handle(&caller, 4, PeerOp::Spawn(req(1)), tx.clone()),
+            Some(Err(PeerErr::Denied))
+        ));
+        assert!(bus.read().exec_asks.is_empty());
+
+        let _front = bus.front();
+        assert!(prompts.interactive());
+        assert!(
+            svc.handle(&caller, 5, PeerOp::Spawn(req(2)), tx.clone())
+                .is_none(),
+            "the answer comes later"
+        );
+        eventually("the prompt", || !bus.read().exec_asks.is_empty());
+        let snap = bus.read();
+        let mut em = Emitter::default();
+        let mut out = String::new();
+        em.emit(&snap, &mut out);
+        assert!(out.contains("exec_request id=1 caller=laptop "), "{out}");
+        assert!(out.contains(r#"argv=["echo","remembered"]"#), "{out}");
+        let Ok(Some(Line::Ui(c))) = parse_line("exec allow 1 remember", &snap) else {
+            panic!("the answer parses");
+        };
+        assert!(prompts.answer(&c));
+        eventually("the spawn reply", || {
+            tx.0.lock().unwrap().iter().any(|m| {
+                matches!(
+                    m,
+                    PeerMsg::Resp {
+                        id: 5,
+                        res: Ok(PeerReply::Spawned { .. })
+                    }
+                )
+            })
+        });
+        eventually("the card to close", || bus.read().exec_asks.is_empty());
+        let p = PolicyStore::new(&d.0.join("config")).load().unwrap().policy;
+        assert!(
+            p.callers
+                .iter()
+                .any(|c| c.key == caller_id.id() && !c.allow.is_empty()),
+            "the exact command is remembered for this caller"
+        );
+        // the remembered command runs without asking again
+        assert!(matches!(
+            svc.handle(&caller, 6, PeerOp::Spawn(req(3)), tx.clone()),
+            Some(Ok(PeerReply::Spawned { .. }))
+        ));
+        assert!(bus.read().exec_asks.is_empty());
+        prompts.close();
+        svc.shutdown();
+    }
+
+    #[test]
+    fn a_line_client_holds_a_front_while_its_input_is_open() {
+        let (bus, _wake) = UiBus::new(Role::Host);
+        assert!(!bus.answerable());
+        let f = bus.front();
+        assert!(bus.answerable());
+        drop(f);
+        assert!(!bus.answerable());
+    }
+
+    #[test]
+    fn a_relay_prompt_can_deny_its_machine_by_key_and_by_line() {
+        let mut s = sample();
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let d = KeyCode::Char('d');
+        s.pairing = Some(PairPrompt {
+            relay: None,
+            ..relay_prompt(7, AskKind::Approve, Some(*b"ABCDEFGH"))
+        });
+        assert!(
+            matches!(on_key(press(d), &s, &mut vs), Action::None),
+            "a lan prompt has no deny"
+        );
+        s.pairing = Some(relay_prompt(7, AskKind::Approve, Some(*b"ABCDEFGH")));
+        settled(&s, &mut vs);
+        assert!(matches!(
+            on_key(press(d), &s, &mut vs),
+            Action::Cmd(UiCmd::Deny(7))
+        ));
+        assert!(matches!(
+            parse_line("deny", &s),
+            Ok(Some(Line::Ui(UiCmd::Deny(7))))
+        ));
+        assert!(matches!(
+            parse_line("deny 9", &s),
+            Ok(Some(Line::Ui(UiCmd::Deny(9))))
+        ));
+        assert!(HELP.contains("deny [ID]"));
+        let mut em = Emitter::default();
+        let mut out = String::new();
+        em.emit(&s, &mut out);
+        assert!(
+            out.contains("reply=accept%20[viewer|editor]|reject|deny"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn alerts_reach_the_line_protocol_once_and_are_capped() {
+        let mut s = sample();
+        for n in 0..ALERTS_MAX + 3 {
+            s.alert(format!("alert {n}"));
+        }
+        assert_eq!(s.alerts.len(), ALERTS_MAX);
+        assert_eq!(s.alerts.last().map(String::as_str), Some("alert 10"));
+        s.alert("alert 5".into());
+        assert_eq!(s.alerts.len(), ALERTS_MAX);
+        assert_eq!(s.alerts.last().map(String::as_str), Some("alert 5"));
+        assert!(report(&s).contains("hint text=alert%205"), "{}", report(&s));
+        let mut em = Emitter::default();
+        let mut first = String::new();
+        em.emit(&s, &mut first);
+        assert!(first.contains("alert"), "{first}");
+        let mut again = String::new();
+        em.emit(&s, &mut again);
+        assert!(!again.contains("alert"), "{again}");
+    }
+
+    #[test]
+    fn relay_prompts_take_v_and_report_what_they_ask() {
+        let mut s = sample();
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let v = KeyCode::Char('v');
+        s.pairing = Some(PairPrompt {
+            relay: None,
+            ..relay_prompt(7, AskKind::Approve, Some(*b"ABCDEFGH"))
+        });
+        assert!(matches!(on_key(press(v), &s, &mut vs), Action::None));
+        s.pairing = Some(relay_prompt(7, AskKind::Approve, Some(*b"ABCDEFGH")));
+        settled(&s, &mut vs);
+        assert!(matches!(
+            on_key(press(v), &s, &mut vs),
+            Action::Cmd(UiCmd::Accept(7, Some(Ceiling::Viewer)))
+        ));
+        assert!(matches!(
+            on_key(press(KeyCode::Char('a')), &s, &mut vs),
+            Action::Cmd(UiCmd::Accept(7, None))
+        ));
+        assert!(matches!(
+            on_key(press(KeyCode::Char('r')), &s, &mut vs),
+            Action::Cmd(UiCmd::Reject(7))
+        ));
+
+        let rec = report(&s);
+        let line = rec.lines().find(|l| l.starts_with("pairing ")).unwrap();
+        for want in [
+            "peer=7",
+            "sas=ABCD-EFGH",
+            "fpr=abababababababab",
+            "ask=approve",
+            "role=editor",
+        ] {
+            assert!(line.contains(want), "{want}: {line}");
+        }
+        let mut em = Emitter::default();
+        let mut out = String::new();
+        em.emit(&s, &mut out);
+        assert!(
+            out.contains("reply=accept%20[viewer|editor]|reject"),
+            "{out}"
+        );
+
+        s.pairing = Some(relay_prompt(
+            8,
+            AskKind::Vouch {
+                by: Name::new("alice").unwrap(),
+            },
+            None,
+        ));
+        let rec = report(&s);
+        let line = rec.lines().find(|l| l.starts_with("pairing ")).unwrap();
+        assert!(!line.contains("sas="), "a vouch has no code: {line}");
+        assert!(
+            line.contains("ask=vouch") && line.contains("by=alice"),
+            "{line}"
+        );
+        s.pairing = Some(relay_prompt(
+            9,
+            AskKind::Raise {
+                from: Ceiling::Viewer,
+            },
+            None,
+        ));
+        let line = report(&s);
+        assert!(
+            line.contains("ask=raise") && line.contains("from=viewer"),
+            "{line}"
+        );
+        assert!(
+            prompt_appeared(&sample(), &s),
+            "a prompt without a code is noticed too"
+        );
     }
 
     #[test]
@@ -1896,8 +3071,9 @@ mod tests {
         PairPrompt {
             peer,
             name: Name::new("g").unwrap(),
-            sas: *b"ABCDEFGH",
+            sas: Some(*b"ABCDEFGH"),
             expires_ms: 0,
+            relay: None,
         }
     }
 
@@ -1906,6 +3082,7 @@ mod tests {
         let mut s = sample();
         s.pairing = Some(pairing(7));
         let mut vs = ViewState::new(Depth::True, Instant::now());
+        settled(&s, &mut vs);
         let a = KeyCode::Char('a');
         assert!(matches!(
             on_key(key(a, KeyEventKind::Repeat), &s, &mut vs),
@@ -1913,7 +3090,7 @@ mod tests {
         ));
         assert!(matches!(
             on_key(key(a, KeyEventKind::Press), &s, &mut vs),
-            Action::Cmd(UiCmd::Accept(7))
+            Action::Cmd(UiCmd::Accept(7, None))
         ));
         let q = KeyCode::Char('q');
         assert!(matches!(
@@ -1963,6 +3140,7 @@ mod tests {
         let mut s = UiSnapshot::new(Role::Guest);
         s.pairing = Some(pairing(3));
         let mut vs = ViewState::new(Depth::True, Instant::now());
+        settled(&s, &mut vs);
         let y = KeyCode::Char('y');
         assert!(matches!(
             on_key(key(y, KeyEventKind::Repeat), &s, &mut vs),
@@ -2266,9 +3444,10 @@ mod tests {
         vs.confirm_revoke = None;
         s.pairing = Some(pairing(7));
         assert!(!view::feed_live(&s, &vs));
+        settled(&s, &mut vs);
         assert!(matches!(
             on_key(press(KeyCode::Char('a')), &s, &mut vs),
-            Action::Cmd(UiCmd::Accept(7))
+            Action::Cmd(UiCmd::Accept(7, None))
         ));
         assert!(matches!(
             on_key(press(KeyCode::Down), &s, &mut vs),

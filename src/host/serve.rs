@@ -2,7 +2,7 @@ use super::{Core, Guest, hash_verified, read_all, read_exact_at};
 use crate::delta;
 use crate::ignore::rules::Class;
 use crate::index::tree::StatKey;
-use crate::net::conn::{Out, Prio};
+use crate::net::conn::{Out, Prio, chunk_buf, reply_prio};
 use crate::proto::{
     BATCH_MAX, Body, Bytes, CHUNK_MAX, ChunkSig, DELTA_MIN, FRAME_MAX, Hash32, INLINE_MAX, IndexId,
     Kind, Meta, Msg, Op, RelPath, Reply, ReqId, Seq, VerKey, Want, WireErr,
@@ -116,8 +116,12 @@ fn reply_bulk(g: &Guest, id: ReqId, res: Result<Reply, WireErr>) {
     let _ = g.link.send_out(Out::Msg(Prio::Bulk, Msg::Resp { id, res }));
 }
 
+// a stream or delta keeps its place behind its own chunks; an inline or empty body has none and skips other files' chunks
 fn send_blob(g: &Guest, id: ReqId, meta: Meta, body: Body) -> Result<(), WireErr> {
-    reply_bulk(g, id, Ok(Reply::Blob { meta, body }));
+    let r = Reply::Blob { meta, body };
+    let _ = g
+        .link
+        .send_out(Out::Msg(reply_prio(&r), Msg::Resp { id, res: Ok(r) }));
     Ok(())
 }
 
@@ -249,7 +253,7 @@ fn stream_fd(
             return Ok(false);
         }
         let n = (end - off).min(CHUNK_MAX as u64) as usize;
-        let mut buf = vec![0u8; n];
+        let mut buf = chunk_buf(n);
         read_exact_at(fd, &mut buf, off).map_err(|_| WireErr::Gone)?;
         if let Some(h) = h.as_deref_mut() {
             h.update(&buf);
@@ -285,12 +289,14 @@ fn stream_parts<'a>(
             }
             let at = off;
             off += piece.len() as u64;
+            let mut data = chunk_buf(piece.len());
+            data.copy_from_slice(piece);
             if g.link
                 .send_out(Out::Chunk {
                     id,
                     off: at,
                     last: off == total,
-                    data: piece.to_vec(),
+                    data,
                 })
                 .is_err()
             {
@@ -313,8 +319,59 @@ struct Src {
     unverified: Option<Seq>,
 }
 
+// an entry nothing has hashed yet, asked for by version or by a probe: the read that serves it also hashes it
+struct Unhashed {
+    meta: Meta,
+    stat: StatKey,
+    fd: Arc<OwnedFd>,
+    seq: Seq,
+}
+
+impl Unhashed {
+    fn into_src(self, core: &Core, path: &RelPath, hash: Hash32) -> Src {
+        let s = Src {
+            meta: Meta {
+                hash: Some(hash),
+                ..self.meta
+            },
+            stat: self.stat,
+            fd: self.fd,
+            hash,
+            unverified: None,
+        };
+        keep_pack(core, path, &s);
+        s
+    }
+}
+
+enum Found {
+    Src(Src),
+    Unhashed(Unhashed),
+}
+
+fn keep_pack(core: &Core, path: &RelPath, s: &Src) {
+    let packed = path.as_str().contains("/objects/pack/");
+    if s.unverified.is_none()
+        && packed
+        && (s.meta.git_ro || core.rules_r().classify(path, false) == Class::GitRo)
+    {
+        core.kept.keep(s.hash, &s.meta, s.stat, &s.fd);
+    }
+}
+
 // the indexed file, or for a version the index no longer has, a .git file kept from an earlier fetch
 fn source(core: &Core, path: &RelPath, want: Option<Want>) -> Result<Src, WireErr> {
+    match find(core, path, want)? {
+        Found::Src(s) => Ok(s),
+        Found::Unhashed(u) => {
+            let h = hash_entry(core, path, u.seq, &u.stat, u.fd.as_fd())?;
+            Ok(u.into_src(core, path, h))
+        }
+    }
+}
+
+// as source, but an entry nobody has hashed is left for the caller to hash while it reads the bytes anyway
+fn find(core: &Core, path: &RelPath, want: Option<Want>) -> Result<Found, WireErr> {
     let check = |l: &Live| {
         let asked = match want {
             Some(Want::Hash(h)) => {
@@ -343,9 +400,16 @@ fn source(core: &Core, path: &RelPath, want: Option<Want>) -> Result<Src, WireEr
         let (hash, unverified) = match (l.meta.hash, asked) {
             (Some(h), _) => (h, None),
             (None, Some(h)) => (h, Some(l.seq)),
-            (None, None) => (hash_entry(core, path, l.seq, &l.stat, fd.as_fd())?, None),
+            (None, None) => {
+                return Ok(Found::Unhashed(Unhashed {
+                    meta: l.meta,
+                    stat: l.stat,
+                    fd,
+                    seq: l.seq,
+                }));
+            }
         };
-        Ok(Src {
+        Ok(Found::Src(Src {
             meta: Meta {
                 hash: Some(hash),
                 ..l.meta
@@ -354,31 +418,26 @@ fn source(core: &Core, path: &RelPath, want: Option<Want>) -> Result<Src, WireEr
             fd,
             hash,
             unverified,
-        })
+        }))
     })();
     match live {
-        Ok(s) => {
-            let packed = path.as_str().contains("/objects/pack/");
-            if s.unverified.is_none()
-                && packed
-                && (s.meta.git_ro || core.rules_r().classify(path, false) == Class::GitRo)
-            {
-                core.kept.keep(s.hash, &s.meta, s.stat, &s.fd);
-            }
-            Ok(s)
+        Ok(Found::Src(s)) => {
+            keep_pack(core, path, &s);
+            Ok(Found::Src(s))
         }
+        Ok(u) => Ok(u),
         Err(e @ (WireErr::Gone | WireErr::NotFound)) => match want {
             Some(Want::Hash(h)) => core
                 .kept
                 .find(&h)
                 .and_then(|(meta, stat, fd)| {
-                    Some(Src {
+                    Some(Found::Src(Src {
                         hash: meta.hash?,
                         meta,
                         stat,
                         fd,
                         unverified: None,
-                    })
+                    }))
                 })
                 .ok_or(e),
             _ => Err(e),
@@ -408,7 +467,15 @@ fn fetch(
     have: Option<&[ChunkSig]>,
     range: Option<(u64, u32)>,
 ) -> Result<(), WireErr> {
-    let src = source(core, path, want)?;
+    // a range cannot be hashed on its own, so its source has the whole file's hash first
+    let src = if range.is_some() {
+        source(core, path, want)?
+    } else {
+        match find(core, path, want)? {
+            Found::Src(s) => s,
+            Found::Unhashed(u) => return fetch_unhashed(core, g, id, path, u, have),
+        }
+    };
     let (meta, stat, hash, fd) = (src.meta.clone(), src.stat, src.hash, src.fd.clone());
     let size = meta.size;
 
@@ -434,32 +501,7 @@ fn fetch(
         if *blake3::hash(&buf).as_bytes() != hash || !unchanged(fd.as_fd(), &stat) {
             return Err(gone(core, path));
         }
-        if size <= INLINE_MAX as u64 {
-            core.stats.tx.fetch_add(size, Ordering::Relaxed);
-            g.tx.fetch_add(size, Ordering::Relaxed);
-            let body = if buf.is_empty() {
-                Body::Empty
-            } else {
-                Body::Inline(Bytes(buf))
-            };
-            return send_blob(g, id, meta, body);
-        }
-        if let Some(enc) = sigs.and_then(|s| delta::encode(&buf, s)) {
-            send_blob(
-                g,
-                id,
-                meta,
-                Body::Delta {
-                    ops: enc.ops.clone(),
-                    data_len: enc.data_len,
-                },
-            )?;
-            stream_parts(core, g, id, delta::literals(&buf, &enc.ops), enc.data_len);
-            return Ok(());
-        }
-        send_blob(g, id, meta, Body::Stream { len: size })?;
-        stream_parts(core, g, id, std::iter::once(&buf[..]), size);
-        return Ok(());
+        return send_bytes(core, g, id, meta, buf, sigs);
     }
 
     // chunks go first and the reply last, so a hash mismatch can still be reported as Gone
@@ -471,6 +513,76 @@ fn fetch(
         return Err(gone(core, path));
     }
     send_blob(g, id, meta, Body::Stream { len: size })
+}
+
+// one read serves the bytes and yields the hash the index learns, with the stat key checked before and after it
+fn fetch_unhashed(
+    core: &Core,
+    g: &Guest,
+    id: ReqId,
+    path: &RelPath,
+    u: Unhashed,
+    have: Option<&[ChunkSig]>,
+) -> Result<(), WireErr> {
+    let size = u.meta.size;
+    let sigs = have.filter(|h| !h.is_empty() && (DELTA_MIN..=DELTA_FILE_MAX).contains(&size));
+    if size <= INLINE_MAX as u64 || sigs.is_some() {
+        let (buf, hash) = read_hashed(core, path, u.fd.as_fd(), &u.stat)?;
+        core.learn_hash(path, u.seq, &u.stat, hash);
+        let src = u.into_src(core, path, hash);
+        return send_bytes(core, g, id, src.meta, buf, sigs);
+    }
+    let k1 = fresh_key(core, path, u.fd.as_fd(), &u.stat)?;
+    let mut h = blake3::Hasher::new();
+    if !stream_fd(core, g, id, u.fd.as_fd(), 0, size, Some(&mut h))? {
+        return Err(WireErr::Gone);
+    }
+    let k2 = sys::stat_key(u.fd.as_fd()).map_err(|_| gone(core, path))?;
+    if !sys::same_version(&k1, &k2) || k1.ctime_ns != k2.ctime_ns {
+        return Err(gone(core, path));
+    }
+    let hash = *h.finalize().as_bytes();
+    core.learn_hash(path, u.seq, &u.stat, hash);
+    let src = u.into_src(core, path, hash);
+    send_blob(g, id, src.meta, Body::Stream { len: size })
+}
+
+// verified bytes of a whole file: inline when small, else as a delta against the guest's copy or a stream
+fn send_bytes(
+    core: &Core,
+    g: &Guest,
+    id: ReqId,
+    meta: Meta,
+    buf: Vec<u8>,
+    sigs: Option<&[ChunkSig]>,
+) -> Result<(), WireErr> {
+    let size = buf.len() as u64;
+    if size <= INLINE_MAX as u64 {
+        core.stats.tx.fetch_add(size, Ordering::Relaxed);
+        g.tx.fetch_add(size, Ordering::Relaxed);
+        let body = if buf.is_empty() {
+            Body::Empty
+        } else {
+            Body::Inline(Bytes(buf))
+        };
+        return send_blob(g, id, meta, body);
+    }
+    if let Some(enc) = sigs.and_then(|s| delta::encode(&buf, s)) {
+        send_blob(
+            g,
+            id,
+            meta,
+            Body::Delta {
+                ops: enc.ops.clone(),
+                data_len: enc.data_len,
+            },
+        )?;
+        stream_parts(core, g, id, delta::literals(&buf, &enc.ops), enc.data_len);
+        return Ok(());
+    }
+    send_blob(g, id, meta, Body::Stream { len: size })?;
+    stream_parts(core, g, id, std::iter::once(&buf[..]), size);
+    Ok(())
 }
 
 fn many_one(
@@ -506,14 +618,20 @@ fn many_one(
     }
     let (meta, stat) = (&live.meta, live.stat);
     let fd = open_verified(core, path, &stat)?;
-    let want = match (meta.hash, asked) {
-        (Some(h), _) | (None, Some(h)) => h,
-        (None, None) => hash_entry(core, path, live.seq, &stat, fd.as_fd())?,
+    let (want, buf) = match (meta.hash, asked) {
+        (Some(h), _) | (None, Some(h)) => {
+            let buf = read_all(fd.as_fd(), meta.size).map_err(|_| gone(core, path))?;
+            if *blake3::hash(&buf).as_bytes() != h || !unchanged(fd.as_fd(), &stat) {
+                return Err(gone(core, path));
+            }
+            (h, buf)
+        }
+        (None, None) => {
+            let (buf, h) = read_hashed(core, path, fd.as_fd(), &stat)?;
+            core.learn_hash(path, live.seq, &stat, h);
+            (h, buf)
+        }
     };
-    let buf = read_all(fd.as_fd(), meta.size).map_err(|_| gone(core, path))?;
-    if *blake3::hash(&buf).as_bytes() != want || !unchanged(fd.as_fd(), &stat) {
-        return Err(gone(core, path));
-    }
     *budget -= bytes;
     Ok((want, Bytes(buf)))
 }
@@ -676,6 +794,7 @@ mod tests {
     use crate::ignore::rules::Rules;
     use crate::index::scan;
     use crate::index::tree::{Domain, Observed};
+    use crate::net::conn::In;
     use crate::proto::Name;
     use std::{
         fs,
@@ -928,6 +1047,84 @@ mod tests {
             many_one(&core, &rp("b.txt"), &Want::Ver(stale), &mut budget).err(),
             Some(WireErr::Gone)
         );
+    }
+
+    // a hook only the separate hashing pass takes: still armed afterwards means the bytes were read once
+    fn arm_hash_pass() {
+        crate::host::MID_HASH.with(|m| *m.borrow_mut() = Some(Box::new(|| {})));
+    }
+
+    fn hash_pass_ran() -> bool {
+        crate::host::MID_HASH.with(|m| m.borrow_mut().take().is_none())
+    }
+
+    #[test]
+    fn an_unhashed_entry_is_read_once_to_serve_and_hash_it() {
+        let (t, core, _rx) = fixture();
+        let mut budget = FRAME_MAX;
+        let k = index_file(&core, &t.0, "many.txt", b"many bytes\n", false);
+        arm_hash_pass();
+        let (got, bytes) = many_one(&core, &rp("many.txt"), &Want::Ver(k), &mut budget).unwrap();
+        assert!(!hash_pass_ran());
+        assert_eq!(
+            (got, bytes.0),
+            (h(b"many bytes\n"), b"many bytes\n".to_vec())
+        );
+        assert_eq!(indexed_hash(&core, "many.txt"), Some(h(b"many bytes\n")));
+
+        let (gs, hs) = crate::net::conn::tests::test_pair();
+        let guest = Guest::new(1, hs.link.clone(), Name::new("g").unwrap());
+        let big: Vec<u8> = (0..3 * INLINE_MAX + 5).map(|i| (i % 251) as u8).collect();
+        for (id, name, data) in [(1, "small.txt", b"small\n".to_vec()), (2, "big.bin", big)] {
+            let k = index_file(&core, &t.0, name, &data, false);
+            guest.begin_fetch(id).unwrap();
+            arm_hash_pass();
+            fetch(&core, &guest, id, &rp(name), Some(Want::Ver(k)), None, None).unwrap();
+            assert!(!hash_pass_ran(), "{name}");
+            let mut body = Vec::new();
+            let meta = loop {
+                match gs.inbox.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    In::Chunk { id: c, data, .. } if c == id => body.extend(data),
+                    In::Msg(Msg::Resp {
+                        id: r,
+                        res: Ok(Reply::Blob { meta, body: b }),
+                    }) if r == id => {
+                        match b {
+                            Body::Inline(b) => body = b.0,
+                            Body::Stream { len } => assert_eq!(len, data.len() as u64),
+                            other => panic!("unexpected body {other:?}"),
+                        }
+                        break meta;
+                    }
+                    In::Closed(r) => panic!("closed {r:?}"),
+                    _ => {}
+                }
+            };
+            assert_eq!(body, data, "{name}");
+            assert_eq!(meta.hash, Some(h(&data)));
+            assert_eq!(indexed_hash(&core, name), Some(h(&data)));
+            guest.end_fetch(id);
+        }
+    }
+
+    #[test]
+    fn an_unhashed_entry_that_changed_since_it_was_indexed_is_gone_and_learns_nothing() {
+        let (t, core, _rx) = fixture();
+        let (_gs, hs) = crate::net::conn::tests::test_pair();
+        let guest = Guest::new(1, hs.link.clone(), Name::new("g").unwrap());
+        let data = vec![3u8; 2 * INLINE_MAX];
+        let k = index_file(&core, &t.0, "big.bin", &data, false);
+        guest.begin_fetch(7).unwrap();
+        let u = match find(&core, &rp("big.bin"), Some(Want::Ver(k))).unwrap() {
+            Found::Unhashed(u) => u,
+            Found::Src(_) => panic!("a pending entry must come back unhashed"),
+        };
+        fs::write(t.0.join("big.bin"), vec![4u8; 2 * INLINE_MAX + 1]).unwrap();
+        assert_eq!(
+            fetch_unhashed(&core, &guest, 7, &rp("big.bin"), u, None).err(),
+            Some(WireErr::Gone)
+        );
+        assert_eq!(indexed_hash(&core, "big.bin"), None);
     }
 
     #[test]

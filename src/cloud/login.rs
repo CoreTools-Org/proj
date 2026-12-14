@@ -7,7 +7,7 @@ use crate::{
         require_account,
     },
     config::{self, Dirs},
-    crypto::trust::Identity,
+    crypto::{kem::CT_LEN, trust::Identity},
     settings::Source,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -260,20 +260,24 @@ pub fn machine_spec(id: &Identity, name: Option<&str>) -> Result<MachineSpec, Lo
         name: n.as_str().to_owned(),
         os: env::consts::OS.to_owned(),
         arch: env::consts::ARCH.to_owned(),
-        noise_key: id.public.to_b64(),
+        noise_key: STANDARD.encode(id.public.x),
+        kem_key: STANDARD.encode(&id.public.kem[..]),
         challenge: None,
         proof: None,
     })
 }
 
-const PROOF_DOMAIN: &[u8] = b"proj machine registration v1";
+const PROOF_DOMAIN: &[u8] = b"proj machine registration v2";
+const PROOF_KEY_CTX: &str = "proj machine proof key v2";
 const CHALLENGE_LEN: usize = 24;
 
-// hmac keyed by dh(own static secret, server key) over domain, challenge and own public key
+// hmac keyed by both x25519(own secret, server key) and the ml-kem secret the server sent to our kem key,
+// over the domain, the challenge and both public keys
 pub fn registration_proof(
     id: &Identity,
     challenge_b64: &str,
     server_key_b64: &str,
+    kem_ct_b64: &str,
 ) -> Option<String> {
     let challenge: [u8; CHALLENGE_LEN] = STANDARD
         .decode(challenge_b64.trim())
@@ -281,11 +285,18 @@ pub fn registration_proof(
         .try_into()
         .ok()?;
     let server = STANDARD.decode(server_key_b64.trim()).ok()?;
+    let ct: [u8; CT_LEN] = STANDARD.decode(kem_ct_b64.trim()).ok()?.try_into().ok()?;
     let shared = Zeroizing::new(id.dh(&server)?);
-    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&shared[..]).ok()?;
+    let k = id.kem().decap(&ct);
+    let mut material = Zeroizing::new([0u8; 64]);
+    material[..32].copy_from_slice(&shared[..]);
+    material[32..].copy_from_slice(&k[..]);
+    let mk = Zeroizing::new(blake3::derive_key(PROOF_KEY_CTX, &material[..]));
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&mk[..]).ok()?;
     mac.update(PROOF_DOMAIN);
     mac.update(&challenge);
-    mac.update(&id.public.0);
+    mac.update(&id.public.x);
+    mac.update(blake3::hash(&id.public.kem[..]).as_bytes());
     Some(STANDARD.encode(mac.finalize().into_bytes()))
 }
 
@@ -367,9 +378,9 @@ fn register(
     bearer: String,
 ) -> Result<(Account, bool), LoginError> {
     let api = Api::new(cfg, Some(bearer));
-    let ch = api.machine_challenge()?;
+    let ch = api.machine_challenge(&spec.kem_key)?;
     spec.proof = Some(
-        registration_proof(id, &ch.challenge, &ch.server_key).ok_or_else(|| {
+        registration_proof(id, &ch.challenge, &ch.server_key, &ch.kem_ct).ok_or_else(|| {
             LoginError::Network("the server sent a malformed registration challenge".into())
         })?,
     );
@@ -614,17 +625,18 @@ mod tests {
     }
 
     // the server's check from server/src/auth/proof.rs, written out with a plain hmac
-    fn server_expected(shared: &[u8; 32], challenge: &[u8], client_key: &[u8]) -> [u8; 32] {
+    fn server_expected(mk: &[u8; 32], challenge: &[u8], x: &[u8], kem: &[u8]) -> [u8; 32] {
         let mut ipad = [0x36u8; 64];
         let mut opad = [0x5cu8; 64];
         for i in 0..32 {
-            ipad[i] ^= shared[i];
-            opad[i] ^= shared[i];
+            ipad[i] ^= mk[i];
+            opad[i] ^= mk[i];
         }
         let mut msg = Vec::new();
-        msg.extend_from_slice(b"proj machine registration v1");
+        msg.extend_from_slice(b"proj machine registration v2");
         msg.extend_from_slice(challenge);
-        msg.extend_from_slice(client_key);
+        msg.extend_from_slice(x);
+        msg.extend_from_slice(blake3::hash(kem).as_bytes());
         let mut inner = ipad.to_vec();
         inner.extend_from_slice(&msg);
         let mut outer = opad.to_vec();
@@ -632,20 +644,48 @@ mod tests {
         sha256(&outer)
     }
 
+    // the server encapsulates deterministically to the client's kem key
+    fn server_encap(kem: &[u8], m: [u8; 32]) -> (Vec<u8>, [u8; 32]) {
+        use ml_kem::{B32, EncapsulationKey768, Key};
+        let ek =
+            EncapsulationKey768::new(&Key::<EncapsulationKey768>::try_from(kem).unwrap()).unwrap();
+        let (ct, k) = ek.encapsulate_deterministic(&B32::from(m));
+        let mut out = [0u8; 32];
+        out.copy_from_slice(k.as_slice());
+        (ct.as_slice().to_vec(), out)
+    }
+
     #[test]
     fn registration_proof_matches_the_server_check() {
-        let client = Identity::from_secret(Zeroizing::new([9u8; 32])).unwrap();
-        let server = Identity::from_secret(Zeroizing::new([5u8; 32])).unwrap();
+        let client =
+            Identity::from_seeds(Zeroizing::new([9u8; 32]), Zeroizing::new([9u8; 64])).unwrap();
+        let server =
+            Identity::from_seeds(Zeroizing::new([5u8; 32]), Zeroizing::new([5u8; 64])).unwrap();
         let challenge = [0x42u8; 24];
+        let (ct, k) = server_encap(&client.public.kem[..], [0x17u8; 32]);
         let proof = registration_proof(
             &client,
             &STANDARD.encode(challenge),
-            &server.public.to_b64(),
+            &STANDARD.encode(server.public.x),
+            &STANDARD.encode(&ct),
         )
         .unwrap();
-        let shared = server.dh(&client.public.0).unwrap();
-        let want = server_expected(&shared, &challenge, &client.public.0);
-        assert_eq!(STANDARD.decode(proof).unwrap(), want);
+        let shared = server.dh(&client.public.x).unwrap();
+        let mk = blake3::derive_key("proj machine proof key v2", &[shared, k].concat());
+        let want = server_expected(&mk, &challenge, &client.public.x, &client.public.kem[..]);
+        assert_eq!(STANDARD.decode(&proof).unwrap(), want);
+
+        // a ciphertext to another kem key decapsulates to an unrelated secret
+        let other = Identity::generate().unwrap();
+        let (ct2, _) = server_encap(&other.public.kem[..], [0x17u8; 32]);
+        let stolen = registration_proof(
+            &client,
+            &STANDARD.encode(challenge),
+            &STANDARD.encode(server.public.x),
+            &STANDARD.encode(&ct2),
+        )
+        .unwrap();
+        assert_ne!(STANDARD.decode(stolen).unwrap(), want);
     }
 
     #[test]
@@ -653,17 +693,20 @@ mod tests {
         let client = Identity::generate().unwrap();
         let server = Identity::generate().unwrap();
         let good = STANDARD.encode([1u8; 24]);
-        assert!(registration_proof(&client, "x", &server.public.to_b64()).is_none());
+        let server_key = STANDARD.encode(server.public.x);
+        let ct = STANDARD.encode(server_encap(&client.public.kem[..], [3u8; 32]).0);
+        assert!(registration_proof(&client, &good, &server_key, &ct).is_some());
+        assert!(registration_proof(&client, "x", &server_key, &ct).is_none());
         assert!(
-            registration_proof(
-                &client,
-                &STANDARD.encode([1u8; 16]),
-                &server.public.to_b64()
-            )
-            .is_none()
+            registration_proof(&client, &STANDARD.encode([1u8; 16]), &server_key, &ct).is_none()
         );
-        assert!(registration_proof(&client, &good, &STANDARD.encode([1u8; 5])).is_none());
-        assert!(registration_proof(&client, &good, &STANDARD.encode([0u8; 32])).is_none());
+        assert!(registration_proof(&client, &good, &STANDARD.encode([1u8; 5]), &ct).is_none());
+        assert!(registration_proof(&client, &good, &STANDARD.encode([0u8; 32]), &ct).is_none());
+        assert!(
+            registration_proof(&client, &good, &server_key, &STANDARD.encode([1u8; 1087]))
+                .is_none()
+        );
+        assert!(registration_proof(&client, &good, &server_key, "!").is_none());
     }
 
     #[test]
@@ -698,7 +741,8 @@ mod tests {
         let id = Identity::generate().unwrap();
         let s = machine_spec(&id, Some("laptop")).unwrap();
         assert_eq!(s.name, "laptop");
-        assert_eq!(s.noise_key, id.public.to_b64());
+        assert_eq!(s.noise_key, STANDARD.encode(id.public.x));
+        assert_eq!(STANDARD.decode(&s.kem_key).unwrap(), id.public.kem.to_vec());
         assert!(!s.os.is_empty() && !s.arch.is_empty());
         assert!(machine_spec(&id, Some("bad/name")).is_err());
     }

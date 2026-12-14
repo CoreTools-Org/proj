@@ -1,21 +1,23 @@
 ---
 name: proj
-description: Use when a task involves the `proj` command line tool or a project that is synced, mounted or shared with it - hosting or joining a project between machines (`proj host`, `proj join`), proj Cloud (`proj login`, `cloud push`, `join --cloud`, `share`), cached builds with `proj run` or `proj env`, scripting proj through `--no-tui`, directory links, `proj doctor` problems, or the proj config file. Not for generic file sync or rsync questions.
+description: Use when a task involves the `proj` command line tool or a project that is synced, mounted or shared with it - hosting or joining a project between machines (`proj host`, `proj join`), proj Cloud (`proj login`, `cloud push`, `join --cloud`, `share`), running commands on a project's other machines (`proj machines live`, `proj exec`, `proj jobs`), shared files (`proj shared`), scripting proj through `--no-tui`, directory links, `proj doctor` problems, or the proj config file. Not for generic file sync or rsync questions.
 ---
 
 # proj
 
 proj keeps a project directory in sync between machines. A host (macOS or Linux) serves the project; a guest (Linux, or macOS with proj's FSKit module or macFUSE 5.5 or later) mounts it with FUSE and sees the files at once. The host directory is the source of truth. Guests read and write synced files through the mount; `.git` is read-only on a LAN guest, and files that `.gitignore` excludes stay on the machine that has them.
 
-proj Cloud adds hosted projects, relay hosting, sharing by email and a remote build cache. Every cloud feature needs `proj login` and a paid plan. Free LAN `host` and `join` never contact the cloud.
+proj Cloud adds hosted projects, relay hosting, sharing by email invitation, shared files and an opt-in remote build cache. Every cloud feature needs `proj login` and a paid plan; shared files of cloud projects and the build cache need the `cache` plan. Free LAN `host` and `join` never contact the cloud.
 
 Run `proj --help` and `proj <command> --help` for the authoritative flags. This skill lists what an agent needs most.
 
 ## Safety rules
 
 - Never print, log or commit tokens. `cloud.json` in the proj config directory holds the account and build cache tokens; do not `cat` it. `proj cache token create NAME` prints a token once: treat the output as a secret and do not echo it back.
+- The `identity` file in the proj config directory holds this machine's secret keys. Never read, print or log it, and never ask the user to paste or print it. `proj key show` and `proj key show --export` print only public information and are safe to run.
 - Never run `proj cloud delete`, `proj machines revoke`, `proj forget`, `proj logout` or `proj unshare` unless the user asked for that exact action. `cloud delete` removes every stored file; pass `-y` only when the user said so.
-- Pairing is a trust decision. Do not `accept` or `confirm yes` a pairing request unless the user has compared the code (`sas`) on both machines.
+- Pairing is a trust decision. Do not `accept` or `confirm yes` a pairing request unless the user has compared the code (`sas`) on both machines. The same holds for a relay host's approval of a new machine (`ask=approve`), for `ask=peer` code compares with another machine of the project, and for `ask=raise` and `ask=vouch` prompts, which have no code: answer them only as the user says. Never run `proj trust allow` or `proj trust pin-host` on your own initiative.
+- Never change a machine's exec policy (`proj exec policy mode|allow|deny|shell|rm|init`) and never answer an `exec_request` or a `pairing ... ask=peer` record for the user: both are the user's decisions.
 - `proj update` replaces the running binary. Use `proj update --check` to look; install only when asked.
 - Do not edit files on a guest mount that the host user is also editing without telling them; conflicting edits are merged or refused, not overwritten.
 
@@ -29,7 +31,9 @@ proj join MOUNTPOINT --connect HOST:47474   # skip discovery (VPN, mDNS blocked)
 
 Useful flags: `host --no-pair` (only already trusted guests), `host --no-mdns`, `host --listen ADDR`, `join --host NAME` (pick a host by name, project or fingerprint prefix), `join --repair` (pair again after a key change), `join --cache-size 4G`, `join --ram[=SIZE]` (RAM read cache), `--all-interfaces`, `join --allow-other`.
 
-The first connection pairs the machines: both show the same short code; the host accepts and the guest confirms. After that they recognise each other by key. To pair without a prompt (CI), run `proj key show` on each machine, then `proj trust add KEY --role host` on the guest and `proj trust add KEY --role guest` on the host. `proj trust list` and `proj forget SELECTOR` manage peers. `proj status [--json]` describes running sessions on this machine.
+The first connection pairs the machines: both show the same short code; the host accepts and the guest confirms. After that they recognise each other by key. To pair without a prompt (CI), run `proj key show --export` on each machine, then `proj trust add LINE --role host` on the guest and `proj trust add LINE --role guest` on the host, where LINE is the `proj-pub3:` line printed by the other machine (a bare key from an older proj is refused with exit code 2). `proj key show` alone prints the short fingerprint. `proj trust list` and `proj forget SELECTOR` manage peers. On a relay host (`host --cloud`) a guest needs the host's approval by code as well as a share: the host sees `pairing ... ask=approve role=editor`, answers `accept`, `accept viewer`, `reject` or `deny` (reject and deny the key), and the guest confirms the code once; later joins need no code. `proj forget` on a relay host denies the key, and every machine it vouched for, until `proj trust allow SELECTOR`. `proj status [--json]` describes running sessions on this machine.
+
+The protocol is version 3 (hybrid X25519 and ML-KEM-768) and has no fallback: a host and guest on different sides of that version refuse each other and say to run `proj update` on the older one. After the update, proj creates a new identity on its first run, sets the old files aside as `identity.v2` and `peers.v2`, and prints a notice; the user must run `proj login` again and pair LAN peers again. Do not delete or edit those files.
 
 ## Scripting with --no-tui
 
@@ -39,13 +43,13 @@ Without a terminal on stdin and stdout, or with `--no-tui`, `host` and `join` pr
 proj --no-tui host . < commands.fifo
 ```
 
-Records are `kind key=value ...`. Values are percent-escaped, so split a line on spaces and decode `%XX` in values. Diagnostics go to stderr. Records you will meet: `session`, `mounted`, `unmounted`, `peer`, `pairing`, `found`, `notice`, `stats`, `gitclaim`, `hint`, `signal`, `error`, `help`. Commands (one per line, at most 4096 bytes): `accept [ID]`, `reject [ID]`, `confirm yes|no`, `join N`, `revoke ID`, `release`, `status`, `help`, `quit`.
+Records are `kind key=value ...`. Values are percent-escaped, so split a line on spaces and decode `%XX` in values. Diagnostics go to stderr. Records you will meet: `session`, `mounted`, `unmounted`, `peer`, `pairing`, `found`, `notice`, `stats`, `gitclaim`, `exec_request`, `remote`, `hint`, `signal`, `error`, `help`. Commands (one per line, at most 4096 bytes): `accept [ID] [viewer|editor]`, `reject [ID]`, `deny [ID]`, `confirm yes|no`, `join N`, `revoke ID`, `release`, `online`, `offline`, `exec allow N [remember]`, `exec deny N [forever]`, `status`, `help`, `quit`. Of these, `accept`, `reject`, `deny`, `confirm` and `exec ...` answer prompts, which are the user's to answer.
 
-A host that gets a guest prints `pairing peer=ID name=... sas=... reply=accept|reject`; wait for the user to confirm the code before replying. A guest listing hosts prints `found index=N ...`; choose with `join N` or skip discovery with `--connect`. See `references/line-protocol.md` for every field.
+A host that gets a guest prints `pairing peer=ID name=... sas=... reply=accept|reject` (a relay host adds `fpr`, `ask` and `role`, and `reply=accept [viewer|editor]|reject`); wait for the user to confirm the code before replying. A guest listing hosts prints `found index=N ...`; choose with `join N` or skip discovery with `--connect`. See `references/line-protocol.md` for every field.
 
 ## Exit codes
 
-0 ok, 1 failure, 2 usage (bad arguments, invalid config), 3 environment (FUSE, mount point, missing macFUSE, unsupported platform, not signed in, failed doctor check), 4 trust or pairing refused (also plan required or permission denied), 5 no running session (`status`), 6 nothing matched (`forget`, `trust list`, `unlink`, unknown project), 10 update available (`update --check`), 130 interrupted. `proj run CMD` exits with the exit code of CMD (127 when CMD is not found).
+0 ok, 1 failure, 2 usage (bad arguments, invalid config, a `trust add` key that is not a `proj-pub3:` line), 3 environment (FUSE, mount point, missing macFUSE, unsupported platform, not signed in, failed doctor check), 4 trust or pairing refused (also plan required or permission denied), 5 no running session (`status`; also `machines live|show`, `jobs` and `shared` for a project with no session here, and a target that is offline), 6 nothing matched (`forget`, `trust list`, `trust allow`, `unlink`, unknown project), 10 update available (`update --check`), 130 interrupted. `proj run CMD` exits with the exit code of CMD (127 when CMD is not found). `proj exec` and `proj jobs wait` exit with the remote command's code (128 plus the signal when it was killed, 124 when `jobs wait --timeout` passes first) and with 255 when proj itself failed.
 
 ## proj Cloud
 
@@ -57,14 +61,14 @@ proj cloud push NAME [PATH]       # create or update a cloud project from a tree
 proj join --cloud PROJECT [MOUNTPOINT]    # mount a project (id, name or owner/name)
 proj cloud create NAME [--relay]  # empty cloud project, or a relay project
 proj host --cloud [NAME] [PATH]   # host PATH as a relay project from this machine
-proj share PROJECT [EMAIL] [--role viewer|editor]   # list or add members
+proj share PROJECT [EMAIL] [--role viewer|editor]   # list members, or invite EMAIL
 proj unshare PROJECT EMAIL
 proj machines [revoke ID]         # this account's machines
 proj dash                         # dashboard; prints JSON with --no-tui
 proj logout
 ```
 
-A viewer's mount is read-only. `cloud push` honours `.gitignore` like a host and never overwrites existing files with other content.
+A viewer's mount is read-only. `cloud push` honours `.gitignore` like a host and never overwrites existing files with other content. `proj share PROJECT EMAIL` sends an invitation: membership starts when the invitee accepts it, so nothing is shared before that.
 
 The cloud URL comes from `--url`, then `PROJ_CLOUD_URL`, then the `server` key of the config file, then `https://proj.sh`. For a local server use `proj config set server http://localhost:3000`. If `proj login` says the server has no sign-in endpoint, the URL is wrong; the message names the URL and where it came from.
 
@@ -72,9 +76,33 @@ The cloud URL comes from `--url`, then `PROJ_CLOUD_URL`, then the `server` key o
 
 A cloud project hosted with a git claim lets one session at a time write to `.git`. A guest sees `gitclaim state=free|held|busy` (`off` when the host has no claim; every LAN host). While another session holds it, writes to `.git` are refused and a `notice` record with `kind=git%20busy holder=NAME` appears. The session that holds it can hand it over with the `release` command; `notice` kinds `git held`, `git free`, `git claim` and `git release` report the changes. Read-only git commands (`git log`, `git status`, `git diff`) always work on a guest.
 
-## Build cache: proj run and proj env
+## Remote machines and shared files
 
-With the cloud `cache` plan, build tools can share a remote cache. proj wires it in through environment variables only; nothing tracked is edited.
+The machines of a project can run commands for each other and share files, while `proj host` or `proj join` runs for the project on them (boxes from `proj sandbox up` do). Flags, JSON shapes, jobs and retention are in `references/remote.md`.
+
+```sh
+proj machines live --json                       # machines online and what they have free
+proj exec --on M --json -- cargo test           # run on machine M; the command follows `--`
+proj exec --on M -d --json -- make -j8          # detached: prints the job, which `proj jobs` then follows
+proj jobs logs -f M:JOB                         # also: jobs wait, jobs kill
+proj shared get NAME --to DIR                   # shared files are not in the mount
+```
+
+- Always put `--` before the remote command; everything after it is the command. Use `--json` whenever you parse the output.
+- Never change exec policy and never answer `exec_request` or `ask=peer` prompts for the user. If a job stays `pending` or is refused, tell the user; do not work around it.
+- Never target a machine the user did not mention. Use `--on auto` only when the user asked you to place the work.
+- Prefer a detached job (`-d`) plus `proj jobs logs` and `proj jobs wait --timeout` for anything long, instead of holding an attached `proj exec` open.
+- `proj exec` exits with the command's own code. 255 means proj failed, or the command exited 255; the last `--json` line says which.
+- The build cache is opt-in and shared files never use it: do not enable it or run `proj run` for it unless the user asks.
+- Pull shared files into your scratch space with `--to` and remove them when done; `--tmp` paths are deleted when the session ends. Do not put secrets in shared files: every approved machine of the project can read them.
+
+## Build cache
+
+The build cache is opt-in and off by default. Never use `proj run`, `proj shell` or `proj env` to get caching, never create or print cache tokens (`proj cache token create`), and never edit `.proj` or the config file to turn the cache on, unless the user explicitly asks for it or has already enabled it. Run build commands directly (`cargo build`, not `proj run cargo build`). With the cache off, `proj run CMD` and `proj shell` run plainly, and `proj env` prints nothing on stdout and one line on stderr.
+
+The user enables it with `proj config set build_cache.enabled true` (every project) or `enabled = true` under `[cache]` in the project's `.proj` (one project). `.proj` wins over the config file, so `enabled = false` there turns it off again.
+
+When the user has enabled it, the cloud `cache` plan lets build tools share a remote cache. proj wires it in through environment variables only; nothing tracked is edited.
 
 ```sh
 proj run cargo build --release    # run any command with the cache wired in
@@ -82,7 +110,7 @@ proj shell                        # a shell with the cache wired in
 eval "$(proj env)"                # exports for bash or zsh; `proj env --shell fish | source`
 ```
 
-Tools are detected from marker files in the current directory: Cargo.toml (sccache), CMake or Makefile C sources (sccache or ccache), go.mod (Go), Gradle, Maven, Bazel, turbo.json, nx.json. Without a plan, when signed out, or when a tool is not installed, the command runs plainly after one notice on stderr. An optional `.proj` TOML file in the project root overrides detection:
+Tools are detected from marker files in the current directory: Cargo.toml (sccache), CMake or Makefile C sources (sccache or ccache), go.mod (Go), Gradle, Maven, Bazel, turbo.json, nx.json. Without a plan, when signed out, or when a tool is not installed, the command runs plainly after one notice on stderr. An optional `.proj` TOML file in the project root turns the cache on and overrides detection:
 
 ```toml
 [cache]
@@ -105,7 +133,7 @@ The central config file is `~/.config/proj/config.toml` (`$XDG_CONFIG_HOME/proj/
 proj config path | list | get KEY | set KEY VALUE | unset KEY | edit
 ```
 
-Keys: `server`, `cache.ram`, `cache.ram_max`, `cache.size`, `mount.macos_backend` (auto, native, fskit), `mount.allow_other`, `network.all_interfaces`, `ui.motion` (full, reduced, off), `ui.theme` (auto, dark, light), `updates.check`, `build_cache.enabled`, `build_cache.tools`. `proj config list` shows each effective value and whether it comes from env, `.proj`, config or the default. Invalid values exit with code 2 and name the file and the key; unknown keys only warn.
+Keys: `server`, `cache.ram`, `cache.ram_max`, `cache.size`, `mount.macos_backend` (auto, native, fskit), `mount.allow_other`, `network.all_interfaces`, `ui.motion` (full, reduced, off), `ui.theme` (auto, dark, light), `relay.vouch` (ask, auto), `updates.check`, `build_cache.enabled`, `build_cache.tools`, `build.prefer_frust`. `proj config list` shows each effective value and whether it comes from env, `.proj`, config or the default. Invalid values exit with code 2 and name the file and the key; unknown keys only warn.
 
 ## Diagnosing problems
 

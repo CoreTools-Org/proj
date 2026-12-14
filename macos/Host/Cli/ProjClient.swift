@@ -7,6 +7,8 @@ struct ProjClient: Sendable {
         static let network: TimeInterval = 25
         static let slow: TimeInterval = 45
         static let provision: TimeInterval = 900
+        // the host calls the cloud before it answers, for up to a minute
+        static let lifecycle: TimeInterval = 75
     }
 
     // exit codes that still carry a usable JSON body
@@ -97,6 +99,15 @@ struct ProjClient: Sendable {
 
     func doctor() async throws -> [DoctorCheck] {
         try await json([Lossy<DoctorCheck>].self, ["doctor", "--json"], timeout: Timeout.slow, accepting: [0, Self.doctorFailed]).compactMap(\.value)
+    }
+
+    // a running lan host also serves as a relay project, or stops doing so; its lan guests stay connected
+    func hostOnline(root: String) async throws {
+        try await perform(["host", "--upgrade", root], timeout: Timeout.lifecycle)
+    }
+
+    func hostOffline(root: String) async throws {
+        try await perform(["host", "--offline", root], timeout: Timeout.lifecycle)
     }
 
     func status() async throws -> [SessionReport] {

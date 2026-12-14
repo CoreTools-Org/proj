@@ -14,6 +14,8 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
+    thread::JoinHandle,
 };
 
 const MAGIC: [u8; 6] = *b"PROJ\0\0";
@@ -263,35 +265,175 @@ pub fn save_index(path: &Path, tree: &Tree, resume: Option<ResumeToken>) -> io::
     write_index(path, &snapshot_index(tree, resume))
 }
 
-// everything that needs the tree, so the serialising and writing can happen after its lock is released
 pub fn snapshot_index(tree: &Tree, resume: Option<ResumeToken>) -> DiskIndex {
+    snap_index(tree, resume).into_disk()
+}
+
+// everything that needs the tree, copied without building a string per entry so its lock is held briefly
+pub struct IndexSnap {
+    index: IndexId,
+    seq: Seq,
+    resume: Option<ResumeToken>,
+    text: String,
+    spans: Vec<(usize, usize)>,
+    nodes: Vec<(u32, u32, Entry)>,
+}
+
+pub fn snap_index(tree: &Tree, resume: Option<ResumeToken>) -> IndexSnap {
     let mut nodes = Vec::with_capacity(tree.len());
-    tree.walk(&mut |parent, name, e| {
-        let s = &e.stat;
-        nodes.push(DiskNode {
-            parent,
-            name: name.as_str().to_owned(),
-            meta: meta_to_disk(&e.meta),
-            stat: DiskStat {
-                dev: s.dev,
-                ino: s.ino,
-                size: s.size,
-                mtime_ns: s.mtime_ns,
-                ctime_ns: s.ctime_ns,
-                mode: s.mode,
-            },
-            domain: domain_byte(e.domain),
-            seq: e.seq,
-        });
-    });
-    DiskIndex {
-        index: tree.index_id().to_le_bytes(),
+    tree.walk_name_ids(&mut |parent, name, e| nodes.push((parent, name, e.clone())));
+    let (mut text, mut spans) = (String::new(), Vec::new());
+    tree.copy_names(&mut text, &mut spans);
+    IndexSnap {
+        index: tree.index_id(),
         seq: tree.seq(),
-        resume: resume.map(|r| DiskResume {
-            volume: r.volume,
-            event_id: r.event_id,
-        }),
+        resume,
+        text,
+        spans,
         nodes,
+    }
+}
+
+impl IndexSnap {
+    pub fn into_disk(self) -> DiskIndex {
+        let IndexSnap {
+            index,
+            seq,
+            resume,
+            text,
+            spans,
+            nodes,
+        } = self;
+        let name = |id: u32| {
+            spans
+                .get(id as usize)
+                .and_then(|&(a, n)| text.get(a..a + n))
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let nodes = nodes
+            .into_iter()
+            .map(|(parent, id, e)| {
+                let s = &e.stat;
+                DiskNode {
+                    parent,
+                    name: name(id),
+                    meta: meta_to_disk(&e.meta),
+                    stat: DiskStat {
+                        dev: s.dev,
+                        ino: s.ino,
+                        size: s.size,
+                        mtime_ns: s.mtime_ns,
+                        ctime_ns: s.ctime_ns,
+                        mode: s.mode,
+                    },
+                    domain: domain_byte(e.domain),
+                    seq: e.seq,
+                }
+            })
+            .collect();
+        DiskIndex {
+            index: index.to_le_bytes(),
+            seq,
+            resume: resume.map(|r| DiskResume {
+                volume: r.volume,
+                event_id: r.event_id,
+            }),
+            nodes,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WriterState {
+    next: Option<IndexSnap>,
+    busy: bool,
+    stop: bool,
+}
+
+struct WriterShared {
+    st: Mutex<WriterState>,
+    cv: Condvar,
+}
+
+fn wlock(m: &Mutex<WriterState>) -> MutexGuard<'_, WriterState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// serialises, hashes and syncs index snapshots off the caller's thread, in the order they were taken
+pub struct IndexWriter {
+    path: PathBuf,
+    sh: Arc<WriterShared>,
+    failed: Arc<dyn Fn() + Send + Sync>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl IndexWriter {
+    // failed runs after any write that did not reach the disk, so the caller saves again later
+    pub fn start(path: PathBuf, failed: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let sh = Arc::new(WriterShared {
+            st: Mutex::new(WriterState::default()),
+            cv: Condvar::new(),
+        });
+        let (wsh, wpath, wfailed) = (sh.clone(), path.clone(), failed.clone());
+        let join = std::thread::Builder::new()
+            .name("proj-index".into())
+            .spawn(move || {
+                let mut st = wlock(&wsh.st);
+                loop {
+                    if let Some(snap) = st.next.take() {
+                        st.busy = true;
+                        drop(st);
+                        if write_index(&wpath, &snap.into_disk()).is_err() {
+                            wfailed();
+                        }
+                        st = wlock(&wsh.st);
+                        st.busy = false;
+                        wsh.cv.notify_all();
+                    } else if st.stop {
+                        return;
+                    } else {
+                        st = wsh.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            })
+            .ok();
+        Self {
+            path,
+            sh,
+            failed,
+            join,
+        }
+    }
+
+    // a snapshot still waiting is replaced: only the newest is worth writing, and it is written after any older one
+    pub fn submit(&self, snap: IndexSnap) {
+        if self.join.is_none() {
+            if write_index(&self.path, &snap.into_disk()).is_err() {
+                (self.failed)();
+            }
+            return;
+        }
+        wlock(&self.sh.st).next = Some(snap);
+        self.sh.cv.notify_all();
+    }
+
+    // returns once every snapshot submitted so far is on disk or has failed
+    pub fn flush(&self) {
+        let mut st = wlock(&self.sh.st);
+        while st.next.is_some() || st.busy {
+            st = self.sh.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for IndexWriter {
+    fn drop(&mut self) {
+        wlock(&self.sh.st).stop = true;
+        self.sh.cv.notify_all();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
     }
 }
 
@@ -667,6 +809,99 @@ mod tests {
         assert_eq!(r, Some(tok));
         assert_eq!(u.seq(), seq);
         assert_eq!(by_path(&u), before);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    // the strings are built from the copied name table after the tree is let go, entry for entry as a walk names them
+    #[test]
+    fn a_snapshot_of_name_ids_builds_the_index_a_walk_of_the_tree_does() {
+        let mut t = sample();
+        // a reused name, and a slot freed by a removal, in the name table
+        let file = t.get(&RelPath::new("src/a.txt").unwrap()).unwrap().clone();
+        for p in ["a.txt", "gone.txt"] {
+            t.observe(
+                &RelPath::new(p).unwrap(),
+                Observed::Present {
+                    meta: file.meta.clone(),
+                    stat: file.stat,
+                    domain: Domain::Synced,
+                },
+            );
+        }
+        t.observe(&RelPath::new("gone.txt").unwrap(), Observed::Absent);
+        let tok = ResumeToken {
+            volume: [5; 16],
+            event_id: 77,
+        };
+        let snap = snap_index(&t, Some(tok));
+        let mut walked = Vec::new();
+        t.walk(&mut |parent, name, e| walked.push((parent, name.as_str().to_owned(), e.clone())));
+        t = with_pending(t);
+        let disk = snap.into_disk();
+        assert_eq!(
+            disk.resume,
+            Some(DiskResume {
+                volume: [5; 16],
+                event_id: 77
+            })
+        );
+        assert_eq!(disk.nodes.len(), walked.len());
+        for (n, (parent, name, e)) in disk.nodes.iter().zip(&walked) {
+            assert_eq!(
+                (n.parent, &n.name, &n.meta),
+                (*parent, name, &meta_to_disk(&e.meta))
+            );
+            assert_eq!((n.seq, n.domain), (e.seq, domain_byte(e.domain)));
+        }
+        assert_ne!(disk.seq, t.seq());
+    }
+
+    #[test]
+    fn the_index_writer_writes_the_newest_snapshot_last_and_reports_failures() {
+        let d = tmp_dir();
+        let p = d.join("index.rkyv");
+        let fails = Arc::new(AtomicU32::new(0));
+        let f = fails.clone();
+        let w = IndexWriter::start(
+            p.clone(),
+            Arc::new(move || {
+                f.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        let mut t = sample();
+        let mut seqs = Vec::new();
+        for i in 0..20u64 {
+            seqs.push(t.seq());
+            w.submit(snap_index(
+                &t,
+                Some(ResumeToken {
+                    volume: [1; 16],
+                    event_id: i,
+                }),
+            ));
+            if i == 10 {
+                t = with_pending(t);
+            }
+        }
+        w.flush();
+        let (u, r) = load_index(&p).unwrap();
+        assert_eq!(r.map(|r| r.event_id), Some(19));
+        assert_eq!(u.seq(), *seqs.last().unwrap());
+        assert_eq!(by_path(&u), by_path(&t));
+        assert_eq!(fails.load(Ordering::SeqCst), 0);
+        drop(w);
+
+        let f = fails.clone();
+        let bad = IndexWriter::start(
+            d.join("missing").join("index.rkyv"),
+            Arc::new(move || {
+                f.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        bad.submit(snap_index(&t, None));
+        bad.flush();
+        assert_eq!(fails.load(Ordering::SeqCst), 1);
+        drop(bad);
         let _ = fs::remove_dir_all(&d);
     }
 

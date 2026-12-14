@@ -1514,10 +1514,15 @@ impl GTree {
     }
 
     pub fn pending_list(&self, max: usize) -> Vec<(NodeId, RelPath, Seq)> {
+        self.pending_from(0, max).0
+    }
+
+    // as pending_list from slot `from` on, with the slot to go on from; slots.len() once the end is reached
+    pub fn pending_from(&self, from: usize, max: usize) -> (Vec<(NodeId, RelPath, Seq)>, usize) {
         let mut out = Vec::new();
-        for (i, s) in self.slots.iter().enumerate() {
+        for (i, s) in self.slots.iter().enumerate().skip(from) {
             if out.len() >= max {
-                break;
+                return (out, i);
             }
             let id = i as NodeId + 1;
             let Some(n) = s.node.as_ref() else { continue };
@@ -1528,7 +1533,7 @@ impl GTree {
                 out.push((id, p, n.ver));
             }
         }
-        out
+        (out, self.slots.len())
     }
 
     // only a node with an open handle has someone to tell; true when it had no error waiting before
@@ -2506,6 +2511,13 @@ mod tests {
         );
         assert_eq!(t.pending_list(2), all[..2].to_vec());
         assert!(t.pending_list(0).is_empty());
+
+        // a cursor walks on past entries still pending instead of starting over at the first slot
+        let (first, at) = t.pending_from(0, 2);
+        assert_eq!(first, all[..2].to_vec());
+        let (rest, end) = t.pending_from(at, 2);
+        assert_eq!(rest, all[2..].to_vec());
+        assert_eq!(t.pending_from(end, 2), (Vec::new(), end));
     }
 
     #[test]

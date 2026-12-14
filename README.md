@@ -10,7 +10,7 @@
 ![Host](https://img.shields.io/badge/host-macOS%20%7C%20Linux%20%7C%20Windows-8a8a90?style=flat-square&labelColor=08090a)
 ![Guest](https://img.shields.io/badge/guest-Linux%20(FUSE)%20%7C%20macOS%20(experimental)%20%7C%20Windows%20(WinFsp)-8a8a90?style=flat-square&labelColor=08090a)
 
-[Install](#install) · [Use](#use) · [proj Cloud](#proj-cloud) · [Console](#the-console) · [Builds](#builds-and-build-cache) · [How it works](#how-it-works) · [Speed](#speed) · [Security](#security) · [Docs](#docs)
+[Install](#install) · [Use](#use) · [proj Cloud](#proj-cloud) · [Console](#the-console) · [Remote](#remote-machines-and-shared-files) · [Builds](#builds-and-build-cache) · [How it works](#how-it-works) · [Speed](#speed) · [Security](#security) · [Docs](#docs)
 
 <img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/divider.svg" alt="" width="880">
 
@@ -25,7 +25,8 @@ milliseconds, including inotify events, so file watchers keep working.
 
 The machine that holds the files can be a Mac, Linux or Windows box on your network, or proj Cloud, which can host the files
 for you or relay between your machines. The same engine, the same Noise-encrypted protocol and the same merge rules
-run in every case.
+run in every case. The machines of a project can also run commands for each other and share files, see
+[remote machines](#remote-machines-and-shared-files).
 
 <table>
 <tr>
@@ -76,6 +77,10 @@ JSON. It needs `curl` and `tar` (Windows ships both in System32). When `proj` ru
 Running host and join sessions keep the old version until you restart them. A binary that a package manager owns, or
 in a directory you cannot write, is left alone with a message.
 
+Protocol version 3 is a hard cut: a host and guest on different sides of it refuse each other with a message to run
+`proj update`, so update both machines. The first run after the update creates a new post-quantum identity and sets the
+old one aside; run `proj login` again and pair LAN peers again.
+
 **From source**
 
 ```sh
@@ -97,6 +102,12 @@ System Settings pane). `auto` uses the native module whenever `Proj.app` is inst
 A Windows guest mounts through WinFsp's native API (https://winfsp.dev, `winget install WinFsp.WinFsp`). The mount
 point is a directory that does not exist yet, or a free drive letter such as `proj join P:`. Symlinks in the project
 need Developer Mode (Settings > System > For developers) on a Windows host; a Windows guest creates them without it.
+
+Tools such as Claude refuse to run when the working directory is itself a mount point, so a plain `proj join` on Windows
+mounts a base at `.\<project>` and shows the project as the folder `.\<project>\<project>` inside it. `proj join --into DIR`
+(or `--into X:`) chooses the base. A second `proj join` into a base that is already mounted attaches its project to the
+terminal that owns the base and shows it in a full console of its own; quitting the owner unmounts the base and ends
+every project in it. `proj join PATH` still mounts the project at `PATH` itself.
 
 Run `proj doctor` on each machine to check the setup; it prints a fix for anything missing.
 
@@ -122,7 +133,7 @@ short code. Check that they match, press `a` on the host and `y` on the guest, a
 
 The code is only asked for once. After that the two machines recognise each other by key, so `proj join` mounts
 straight away. Across a VPN or when mDNS is blocked, use `proj join --connect HOST:47474` (and `proj host
---no-mdns`). `proj trust add` and `proj key show` set up keys by hand, without a code, for CI.
+--no-mdns`). `proj trust add` and `proj key show --export` set up keys by hand, without a code, for CI.
 
 <p align="center"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-pairing.svg" alt="The host screen with a pairing request: the guest name, a large verification code and a countdown" width="720"></p>
 
@@ -144,8 +155,9 @@ interface animates only while something is changing and stops all timers when th
 
 **Scripting.** Without a terminal, or with `--no-tui`, `host` and `join` print one record per line and take commands
 on stdin (`accept`, `confirm yes`, `join N`, `status`, `quit`), which is what scripts and agents use. `--json` makes
-`whoami`, `machines`, `projects`, `cache token`, `config list`, `links`, `doctor`, `status` and `bench` print JSON and
-nothing else. `proj skills install` teaches Claude Code and Codex how to drive all of it. Exit codes are listed in
+`whoami`, `machines` (also `machines live` and `show`), `projects`, `cache token`, `config list`, `links`, `doctor`,
+`status`, `sandbox ls`, `exec`, `jobs`, `shared` and `bench` print JSON and nothing else. `proj skills install` teaches
+Claude Code and Codex how to drive all of it. Exit codes are listed in
 [docs/configuration.md](docs/configuration.md#exit-codes).
 
 ## proj Cloud
@@ -161,13 +173,25 @@ proj join --cloud orbit ./orbit         # mount it from any machine
 
 - **Cloud projects.** The files live on proj Cloud, which runs the host engine itself. A mount lists the tree at once
   and fetches file contents the first time they are read. Compare-and-set, merge and ignore rules are the ones a LAN
-  host applies. `proj share orbit EMAIL --role editor` (or `viewer`, which is read-only) gives someone else access.
+  host applies. `proj share orbit EMAIL --role editor` (or `viewer`, which is read-only) invites someone else: membership is
+  by invitation only and starts when they accept it from the console, the dashboard or Proj.app, so nothing is shared
+  before that. Inviting an address that is already a member changes its role at once.
 - **Relay projects.** `proj host --cloud orbit` hosts the project from one of your machines, and guests run
   `proj join --cloud orbit`. proj Cloud only relays: the Noise session is end to end between the host and each guest.
   When the network allows, the pair upgrades to a direct QUIC path, authenticated with a P-384 certificate whose hash
   was exchanged over the signalling channel, and falls back to the relay without dropping the session. A relay project
   is a session: it exists while it is hosted, and proj Cloud deletes it, with its shares, when the host quits or
   has been gone for two minutes. Share it again for the next session.
+- **Going online from a LAN host.** A plain `proj host` can also become a relay project while it runs, so a machine
+  that only reaches the cloud, such as a sandbox, can join it: `proj host --upgrade` (the `o` key in the console, or
+  the Go online button in Proj.app) needs `proj login`, keeps every LAN guest connected and re-pairs nothing, and the
+  relay guests are approved on this machine as usual. `proj host --offline` takes the cloud front down again and
+  leaves the LAN host running.
+- **Relay approval.** Sharing puts a machine on the roster, but the host decides. The first time a machine joins, the
+  host shows its name, fingerprint, role and a code, and the guest shows the same code: press `a` to approve (or `v` to
+  approve it read-only, `r` to reject) and `y` on the guest. The approval is kept on the host per machine key, and the
+  guest pins the host machine, so later sessions connect without a code. `x` revokes a guest and denies its key until
+  `proj trust allow`; `proj trust list` shows approved and denied machines.
 - **Git in shared projects.** A guest cannot write `.git` on a LAN host. On cloud projects, one editor session at a
   time holds a git claim and may change `.git`; it frees itself after 30 seconds without a change by default, or
   when you press `g`. A guard refuses hooks, config keys outside an allowlist, and gitlink files that point outside a `.git`
@@ -191,18 +215,26 @@ proj sandbox down box-name              # disconnect, then delete, pause or keep
 
 `up` asks proj Cloud for a single-use enrollment key that expires after 30 minutes and hands it to the box over the
 exec channel only. The box installs proj, signs in as an ephemeral machine and runs `proj join` as a systemd service, so
-the mount survives reconnects and restarts of the box. An ephemeral machine is deleted from your account two minutes
+the mount survives reconnects and restarts of the box. For a relay project the box is approved before it joins, with no
+code to compare: the box pins the host this machine verified, and the host approves the box directly when this machine
+is the host. When this machine is an editor guest, it vouches for the box and the host shows a prompt for a sandbox
+that guest is creating; approve it there, or set `relay.vouch = auto` on the host to take such vouches without a prompt.
+Revoking a guest on the host revokes every box it vouched for. The box's sign-in is limited to that one project, at editor role or lower, whatever the rest of your account can reach.
+It runs the install script of the server you use and is approved as an editor, so create sandboxes only with a server
+you trust. The box starts with an exec policy that runs commands from machines approved there as editors without a prompt (see
+[remote machines](#remote-machines-and-shared-files)). Join the project once from this machine first so it has verified the host. An ephemeral machine is deleted from your account two minutes
 after it disconnects. `--mount PATH` picks another mount point, `--cd` makes shells in the box start in the project, and
 `--name` reuses a box proj made before. When a relay host quits, proj asks what to do with the sandboxes joined to it.
 
-`proj machines` lists and revokes the machines on your account, and `proj logout` revokes this one. For local
+`proj machines` lists and revokes the machines on your account (`proj machines live` shows the ones online in a
+project), and `proj logout` revokes this one. For local
 development, `proj config set server http://localhost:3000` points `proj login` at a dev stack. Every command is in
 [docs/configuration.md](docs/configuration.md#cloud-commands).
 
 ## The console
 
-Run `proj` in a project, or anywhere for the home screen, and a full-screen console opens with six views. `proj host`
-and `proj join` open the same console on the Sync view. Keys `1` to `6` switch views, `?` opens the keyboard sheet for
+Run `proj` in a project, or anywhere for the home screen, and a full-screen console opens with eight views. `proj host`
+and `proj join` open the same console on the Sync view. Keys `1` to `8` switch views, `?` opens the keyboard sheet for
 the current view, and `q` quits.
 
 <table>
@@ -211,18 +243,63 @@ the current view, and `q` quits.
 <td width="50%" valign="top"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-git.svg" alt="The Git workbench with staged, unstaged and untracked files and the diff of the selected file"><br><b>Git.</b> A workbench: stage hunks or single lines, commit, pull, push, branches, stash, log, and GitHub pull requests, issues, workflow runs, releases and review threads through the <code>gh</code> CLI or a token.</td>
 </tr>
 <tr>
-<td width="50%" valign="top"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-builds.svg" alt="The Builds view with three make tasks, their run times and the log of the selected task"><br><b>Builds.</b> Tasks found in the project (Cargo, package.json scripts, make targets, Gradle, Go, Bazel), run with the build cache wired in, with history and a live log.</td>
+<td width="50%" valign="top"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-builds.svg" alt="The Builds view with three make tasks, their run times and the log of the selected task"><br><b>Builds.</b> Tasks found in the project (Cargo, package.json scripts, make targets, Gradle, Go, Bazel), run with history and a live log, and with the build cache wired in when you have turned it on (it is opt-in).</td>
 <td width="50%" valign="top"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/tui-help.svg" alt="The Help view showing the Sync keyboard sheet with each key drawn as a keycap"><br><b>Help.</b> A keycap sheet for every view, generated from the code that handles the keys, and the settings of the config file. Account, Sync and the rest are one key away.</td>
 </tr>
 </table>
 
-Account lists your projects, machines, invites, build cache tokens and plan, and lets you share, host, mount, revoke
-and purge. `proj dash` opens the console on the dashboard; with `--no-tui` it prints one JSON document instead.
+Machines lists the project's machines that are online, with what each has free, and edits this machine's exec policy
+rules for them; Jobs shows the jobs running here for other machines and the ones this machine started elsewhere, with
+their output, and can signal, kill or forget them. Account lists your projects, machines, invites, build cache tokens
+and plan, and lets you share, host, mount, revoke and purge. `proj dash` opens the console on the dashboard; with
+`--no-tui` it prints one JSON document instead.
+
+## Remote machines and shared files
+
+While `proj host` or `proj join` runs for a project, its machine can answer the project's other machines. They open
+end-to-end sessions with each other, using the same keys and handshake as the sync. On a LAN project the host forwards
+their encrypted traffic, and on relay and cloud projects proj Cloud does, until a direct path takes over where the
+network allows. The forwarder cannot read it or start anything.
+
+```sh
+proj machines live                              # machines online in the project, with free CPU and memory
+proj exec --on build-box -- cargo test          # run a command there; the command follows `--`
+proj exec --on auto --os linux -d -- make -j8   # proj picks the machine; -d prints the job instead of attaching
+proj jobs logs -f build-box:1f3a                # follow it; also wait, attach, input, signal, kill, forget
+proj shared put ./report.pdf                    # share a file with the project's machines
+proj shared get report.pdf --to ~/Downloads     # pull it; --tmp and --downloads are the other places
+```
+
+- **Exec is off by default and the target decides.** A machine runs another's command only for a key it approved itself
+  as an editor, and only under its own `exec-policy.toml`, which `proj exec policy` and the Machines view edit and
+  nothing sent over the network can. Modes are `off`, `ask` (always prompt), `allow-list` (listed commands run, the rest
+  prompt) and `allow-all`; patterns match the argument list, not a shell string, and deny rules win in every mode. A
+  prompt shows the caller, the whole command, its folder, environment names and limits: `a` allows once, `A` allows and
+  remembers the exact command, `r` rejects and `d` rejects and denies the machine. With nobody to answer, the request
+  is refused. A sandbox box starts in `allow-all` for approved editors, so its creator needs no prompt. See
+  [SECURITY.md](SECURITY.md) for what that does and does not protect.
+- **Jobs belong to the machine they run on.** `exec -d` starts one and `proj jobs` lists, follows, steers and ends it;
+  stopping `proj exec` only detaches. Jobs end when that machine's `proj host` or `proj join` quits, and revoking the
+  caller kills its jobs. `proj exec` and `proj jobs wait` exit with the command's own code, and 255 when proj failed.
+  Windows targets run jobs on pipes only, without `--pty`.
+- **Shared files are not in the mount.** On relay and LAN projects a file stays on the machine that shared it and is
+  served while that machine's session runs; `--tmp` files go when it ends. On a cloud project the file is encrypted on
+  your machine before it leaves, names included, so the proj server holds ciphertext, sizes and timestamps. It needs the
+  project owner's `cache` plan, is limited to 4 GiB a file and 1000 files a project, and counts against the owner's
+  cache allowance in a counter of its own; the build cache is not involved. The owner sets how long files are kept in
+  the web dashboard: `keep`, `after-session:<n>h|d` (the default is 24 hours, for temporary files) or `age:<n>h|d`.
+- **Pulls** go to the current directory or `--to PATH` (never cleaned up by proj), the downloads folder with
+  `--downloads`, or with `--tmp` a private path that the running session deletes when it ends.
+- **The project key needs no command.** A machine that holds it hands it to the project's machines it has approved; for
+  one it has not approved, the console shows a short code to compare.
 
 ## Builds and build cache
 
-`proj run CMD...` runs a command with proj Cloud's build cache wired in through environment variables. Nothing tracked
-is edited, and only tools whose marker files exist in the current directory are enabled:
+The build cache is opt-in and off by default: `proj run CMD...`, `proj shell` and the Builds view run plainly until you
+enable it with `proj config set build_cache.enabled true` (every project) or `enabled = true` under `[cache]` in a
+project's `.proj`. Once enabled, `proj run CMD...` runs a command with proj Cloud's build cache wired in through
+environment variables. Nothing tracked is edited, and only tools whose marker files exist in the current directory are
+enabled:
 
 | Marker | Cache |
 |---|---|
@@ -236,7 +313,7 @@ is edited, and only tools whose marker files exist in the current directory are 
 
 Cache keys are kept free of machine paths, so a second checkout or machine hits what the first one built. Without the
 `cache` plan, or when signed out, the command runs plainly after one notice. A `.proj` file in the project root
-overrides detection per project, `proj shell` or `proj run -- zsh` starts a session shell where cargo, go, npm and the
+turns the cache on for that project and overrides detection, `proj shell` or `proj run -- zsh` starts a session shell where cargo, go, npm and the
 other build tools go through the cache on their own, and `eval "$(proj env)"` does the same for direnv.
 
 When frust is installed (`fcargo` on your `PATH`), `proj run` and the Builds view use `fcargo` and
@@ -249,7 +326,8 @@ When frust is installed (`fcargo` on your `PATH`), `proj run` and the Builds vie
   motion and theme, a daily update hint and build cache defaults. A flag beats the project's `.proj`, which beats the
   file, which beats the built-in default; `proj config list` shows where each value comes from.
 - `proj skills install` writes a short guide for Claude Code (`~/.claude/skills/proj`) and Codex or other agents
-  (`~/.agents/skills/proj`) covering the line protocol, cloud, `proj run` and the exit codes.
+  (`~/.agents/skills/proj`) covering the line protocol, cloud, remote machines and shared files, `proj run` and the exit
+  codes.
 - `proj join --ram[=SIZE]` keeps a RAM tier in front of the guest's disk blob cache: identical files share one
   copy, and it shrinks under memory pressure. `cache.ram` and `.proj` turn it on by default.
 
@@ -293,13 +371,18 @@ A 30,000-file write storm inside an ignored `target/` directory costs the host 0
 
 <p align="center"><img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/security.svg" alt="Six layers of protection: Noise pairing, pinned keys, confinement to the project root, gitignored files stay home, a guarded .git, bounded parsing" width="880"></p>
 
-Connections use the Noise protocol (X25519, ChaCha20-Poly1305, BLAKE2s). First contact on a LAN is a Noise XX
-handshake that you confirm by comparing a short code on both screens; later connections use the pinned keys. Cloud
-projects pin the project's server key, and relay projects pin the host machine's registered key. A paired guest can
-read and write the synced project and nothing else: paths are opened relative to the project root without following
+Connections use the Noise protocol (X25519, ChaCha20-Poly1305, BLAKE2s) with ML-KEM-768 mixed in, so recorded traffic
+stays secret against a future quantum computer as long as either X25519 or ML-KEM holds. First contact on a LAN is a
+Noise XXpsk3 handshake that you confirm by comparing a short code on both screens; later connections use the pinned
+keys (IKpsk2). Cloud projects pin the project's server key. On relay projects the host machine is the trust root: a guest
+attaches only when the host approved its key by the same code flow and the server lists it, and the guest pins the
+host machine after comparing that code; the server can drop a guest but never add one.
+A paired guest can read and write the synced project and nothing else: paths are opened relative to the project root without following
 symlinks, gitignored files are never served, `.git` is read-only or claim-guarded, and every length in the protocol is
-bounded before anything is allocated. A guest cannot widen what is synced by editing a `.gitignore`. Details and the
-threat model are in [SECURITY.md](SECURITY.md). Report problems privately through GitHub security advisories.
+bounded before anything is allocated. A guest cannot widen what is synced by editing a `.gitignore`. Remote commands
+run only under the target machine's own policy, which is off until its user turns it on, and a cloud project's shared
+files are encrypted before they leave your machine. Details and the threat model are in [SECURITY.md](SECURITY.md).
+Report problems privately through GitHub security advisories.
 
 ## Limits
 
@@ -319,8 +402,9 @@ threat model are in [SECURITY.md](SECURITY.md). Report problems privately throug
 - Nothing is kept between guest sessions. Quitting deletes the blob cache and the ignored-path overlay (build
   outputs, `node_modules`, virtual environments), so the next join downloads the project again and rebuilds them. A
   guest that was killed or lost power is cleaned up the next time it joins that host.
-- Cloud projects, relay hosting and the build cache need an active paid plan; without one, sign-in, `whoami` and machine
-  management still work. Direct QUIC paths gather IPv4 candidates only.
+- Cloud projects and relay hosting need an active paid plan, and the build cache and the shared files of cloud
+  projects need the `cache` plan; without one, sign-in, `whoami` and machine management still work. Remote commands and
+  shared files on LAN projects need no plan. Direct QUIC paths gather IPv4 candidates only.
 
 ## Docs
 

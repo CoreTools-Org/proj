@@ -9,7 +9,9 @@ use super::theme::{self, Depth, Rgb, Theme};
 use super::widgets::{
     self, BIG_ROWS, Fill, big_text, big_width, gradient, mid_trunc, put, put_right, str_width,
 };
-use super::{ConnState, GitUi, PeerView, UiSnapshot};
+use super::{
+    AskKind, ConnState, ExecCmd, ExecPrompt, GitUi, PairPrompt, PeerPrompt, PeerView, UiSnapshot,
+};
 use crate::proto::{Notice, NoticeKind, RelPath, hs::Role};
 use ratatui::{
     Frame,
@@ -18,7 +20,10 @@ use ratatui::{
     style::{Modifier, Style},
     widgets::{Block, BorderType, Padding},
 };
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 const NAME_COLS: usize = 40;
 const TINY_W: u16 = 36;
@@ -633,6 +638,25 @@ pub struct ViewState {
     bars: [Tween; 3],
     chips: Vec<Chip>,
     primed: bool,
+    // the card on top in the last frame, and since when; answer keys go to it alone
+    pub node_card: Option<NodeCard>,
+    // the exec card the last frame drew, and whether part of its command was left out
+    pub exec_drawn: Cell<Option<(u64, bool)>>,
+}
+
+// a card that takes answer keys: a pairing of the session, its code check, an exec request or a code compare
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Card {
+    Pairing(u64),
+    Confirm([u8; 8]),
+    Exec(u64),
+    Peer(u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NodeCard {
+    pub card: Card,
+    pub since: Instant,
 }
 
 const BAR_SNAPSHOT: usize = 0;
@@ -661,12 +685,18 @@ impl ViewState {
             bars: [Tween::new(0.0, now); 3],
             chips: Vec::new(),
             primed: false,
+            node_card: None,
+            exec_drawn: Cell::new(None),
         }
     }
 
     pub fn observe(&mut self, s: &UiSnapshot, now: Instant, wall_ms: u64) {
         self.t = now;
         self.now_ms = wall_ms;
+        let top = front_card(s, self);
+        if top != self.node_card.map(|c| c.card) {
+            self.node_card = top.map(|card| NodeCard { card, since: now });
+        }
         self.rates.observe(s, now);
         if s.role == Role::Guest
             && let Some(p) = s.peers.first()
@@ -805,7 +835,7 @@ fn spinning(s: &UiSnapshot, vs: &ViewState) -> bool {
     }
     match s.role {
         Role::Host => s.peers.is_empty() || s.peers.iter().any(|p| transitional(&p.state)),
-        Role::Guest => match phase(s) {
+        Role::Guest | Role::Peer => match phase(s) {
             Phase::Live => s.guest.inflight > 0,
             _ => true,
         },
@@ -813,8 +843,10 @@ fn spinning(s: &UiSnapshot, vs: &ViewState) -> bool {
 }
 
 pub fn guest_prompt(s: &UiSnapshot) -> Option<(String, [u8; 8])> {
-    if let Some(p) = &s.pairing {
-        return Some((p.name.as_str().to_owned(), p.sas));
+    if let Some(p) = &s.pairing
+        && let Some(sas) = p.sas
+    {
+        return Some((p.name.as_str().to_owned(), sas));
     }
     s.peers.iter().find_map(|p| match p.state {
         ConnState::Pairing { sas } if s.role == Role::Guest => {
@@ -829,7 +861,7 @@ pub fn feed_live(s: &UiSnapshot, vs: &ViewState) -> bool {
     vs.feed.on
         && match s.role {
             Role::Host => vs.confirm_revoke.is_none() && s.pairing.is_none(),
-            Role::Guest => {
+            Role::Guest | Role::Peer => {
                 guest_prompt(s).is_none()
                     && matches!(phase(s), Phase::Warm | Phase::Live | Phase::Offline)
             }
@@ -840,7 +872,7 @@ fn feed_focused(s: &UiSnapshot, vs: &ViewState) -> bool {
     feed_live(s, vs)
         && match s.role {
             Role::Host => vs.feed.focus == Focus::Activity,
-            Role::Guest => vs.feed.anchor.is_some() || !vs.feed.follow,
+            Role::Guest | Role::Peer => vs.feed.anchor.is_some() || !vs.feed.follow,
         }
 }
 
@@ -898,7 +930,7 @@ pub fn feed_rows(s: &UiSnapshot, area: Rect) -> usize {
     }
     let act = match s.role {
         Role::Host => host_areas(area, s)[2],
-        Role::Guest => guest_areas(area, s)[2],
+        Role::Guest | Role::Peer => guest_areas(area, s)[2],
     };
     let inner = Panel::inner(act);
     if inner.width == 0 || inner.height == 0 {
@@ -921,7 +953,7 @@ pub fn scene(s: &UiSnapshot, vs: &ViewState, area: Rect) -> Scene {
             (None, None) => Scene::Host,
         },
         Role::Guest if guest_prompt(s).is_some() => Scene::GuestPrompt,
-        Role::Guest => match phase(s) {
+        Role::Guest | Role::Peer => match phase(s) {
             Phase::Pick => Scene::GuestPick,
             Phase::Connect | Phase::Pair | Phase::Snapshot | Phase::Mount => Scene::GuestSetup,
             Phase::Warm | Phase::Live | Phase::Offline => Scene::GuestLive,
@@ -941,7 +973,7 @@ pub fn draw(f: &mut Frame, s: &UiSnapshot, vs: &ViewState) -> Hits {
     }
     match s.role {
         Role::Host => draw_host(f, area, s, vs),
-        Role::Guest => draw_guest(f, area, s, vs),
+        Role::Guest | Role::Peer => draw_guest(f, area, s, vs),
     }
 }
 
@@ -986,7 +1018,7 @@ pub fn body_scene(s: &UiSnapshot, vs: &ViewState) -> Scene {
             (None, None) => Scene::Host,
         },
         Role::Guest if guest_prompt(s).is_some() => Scene::GuestPrompt,
-        Role::Guest => match phase(s) {
+        Role::Guest | Role::Peer => match phase(s) {
             Phase::Pick => Scene::GuestPick,
             Phase::Connect | Phase::Pair | Phase::Snapshot | Phase::Mount => Scene::GuestSetup,
             Phase::Warm | Phase::Live | Phase::Offline => Scene::GuestLive,
@@ -998,7 +1030,7 @@ pub fn body_scene(s: &UiSnapshot, vs: &ViewState) -> Scene {
 pub fn body_feed_rows(s: &UiSnapshot, body: Rect) -> usize {
     let act = match s.role {
         Role::Host => host_body_areas(body, s)[1],
-        Role::Guest => guest_body_areas(body, s)[1],
+        Role::Guest | Role::Peer => guest_body_areas(body, s)[1],
     };
     let inner = Panel::inner(act);
     if inner.width == 0 || inner.height == 0 {
@@ -1014,7 +1046,7 @@ pub fn draw_body(f: &mut Frame, body: Rect, s: &UiSnapshot, vs: &ViewState) -> H
     }
     match s.role {
         Role::Host => host_body(f, host_body_areas(body, s), s, vs),
-        Role::Guest => guest_body(f, guest_body_areas(body, s), s, vs),
+        Role::Guest | Role::Peer => guest_body(f, guest_body_areas(body, s), s, vs),
     }
 }
 
@@ -1022,9 +1054,14 @@ pub fn key_hints(s: &UiSnapshot, vs: &ViewState) -> Vec<(&'static str, &'static 
     if vs.feed.diff.is_some() && feed_live(s, vs) {
         return diff_keys(vs);
     }
+    if !vs.quitting
+        && let Some(a) = node_ask(s, vs)
+    {
+        return node_keys(&a, vs);
+    }
     match s.role {
         Role::Host => host_keys(s, vs),
-        Role::Guest => guest_keys(s, vs),
+        Role::Guest | Role::Peer => guest_keys(s, vs),
     }
 }
 
@@ -1032,15 +1069,310 @@ pub fn key_hints(s: &UiSnapshot, vs: &ViewState) -> Vec<(&'static str, &'static 
 pub fn draw_prompts(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     match s.role {
         Role::Host => host_modal(f, area, s, vs),
-        Role::Guest => guest_modal(f, area, s, vs),
+        Role::Guest | Role::Peer => guest_modal(f, area, s, vs),
+    }
+    node_modal(f, area, s, vs);
+}
+
+fn node_modal(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
+    match node_ask(s, vs) {
+        Some(NodeAsk::Exec(p)) => exec_card(f, area, p, vs),
+        Some(NodeAsk::Peer(p)) => {
+            vs.exec_drawn.set(None);
+            pairing_card(f, area, &peer_pairing(p), vs);
+        }
+        None => vs.exec_drawn.set(None),
     }
 }
 
 // whether a card is waiting for an answer
 pub fn prompt_open(s: &UiSnapshot, vs: &ViewState) -> bool {
-    match s.role {
+    let own = match s.role {
         Role::Host => vs.confirm_revoke.is_some() || s.pairing.is_some(),
-        Role::Guest => guest_prompt(s).is_some(),
+        Role::Guest | Role::Peer => guest_prompt(s).is_some(),
+    };
+    own || node_ask(s, vs).is_some()
+}
+
+pub enum NodeAsk<'a> {
+    Exec(&'a ExecPrompt),
+    Peer(&'a PeerPrompt),
+}
+
+// the card answer keys would reach: the session's own pairing or code check, else the peer node's card
+pub fn front_card(s: &UiSnapshot, vs: &ViewState) -> Option<Card> {
+    if vs.confirm_revoke.is_some() {
+        return None;
+    }
+    if let Some(p) = &s.pairing {
+        return Some(Card::Pairing(p.peer));
+    }
+    if let Some((_, sas)) = guest_prompt(s) {
+        return Some(Card::Confirm(sas));
+    }
+    node_ask(s, vs).map(|a| match a {
+        NodeAsk::Exec(p) => Card::Exec(p.id),
+        NodeAsk::Peer(p) => Card::Peer(p.id),
+    })
+}
+
+// whether the exec card was drawn whole in the last frame from a request nothing cut on its way here;
+// remembering it needs every byte seen
+pub fn exec_whole(vs: &ViewState, p: &ExecPrompt) -> bool {
+    !p.truncated && vs.exec_drawn.get() == Some((p.id, false))
+}
+
+// the peer node's card: the oldest exec request, then the oldest code compare, once no card of the session is up
+pub fn node_ask<'a>(s: &'a UiSnapshot, vs: &ViewState) -> Option<NodeAsk<'a>> {
+    if vs.confirm_revoke.is_some() || s.pairing.is_some() || guest_prompt(s).is_some() {
+        return None;
+    }
+    s.exec_asks
+        .first()
+        .map(NodeAsk::Exec)
+        .or_else(|| s.peer_asks.first().map(NodeAsk::Peer))
+}
+
+const PEER_KEYS: &[(&str, &str)] = &[("a", "approve"), ("v", "as viewer"), ("r", "reject")];
+// a machine that opened the session itself is approved as editor only by its own key
+const PEER_IN_KEYS: &[(&str, &str)] = &[("a", "approve"), ("e", "as editor"), ("r", "reject")];
+const EXEC_KEYS: &[(&str, &str)] = &[
+    ("a", "allow once"),
+    ("A", "allow and remember"),
+    ("r", "reject"),
+    ("d", "deny machine"),
+];
+
+// the exec keys without `A`, for a card whose command is not shown whole
+const EXEC_KEYS_PART: &[(&str, &str)] =
+    &[("a", "allow once"), ("r", "reject"), ("d", "deny machine")];
+
+fn exec_keys(vs: &ViewState, p: &ExecPrompt) -> &'static [(&'static str, &'static str)] {
+    if exec_whole(vs, p) {
+        EXEC_KEYS
+    } else {
+        EXEC_KEYS_PART
+    }
+}
+
+fn node_keys(a: &NodeAsk<'_>, vs: &ViewState) -> Vec<(&'static str, &'static str)> {
+    let mut v = match a {
+        NodeAsk::Exec(p) => exec_keys(vs, p).to_vec(),
+        NodeAsk::Peer(p) if p.incoming => PEER_IN_KEYS.to_vec(),
+        NodeAsk::Peer(_) => PEER_KEYS.to_vec(),
+    };
+    v.push(("q", "quit"));
+    v
+}
+
+fn peer_pairing(p: &PeerPrompt) -> Pairing<'_> {
+    let role = crate::tui::ceiling_word(p.role);
+    let (title, how) = if p.incoming {
+        ("Machine opens a session", "opens a session to this machine")
+    } else {
+        ("Compare codes", "this machine opens a session to it")
+    };
+    let named = if p.unverified {
+        "  name unverified (from the server)"
+    } else {
+        ""
+    };
+    Pairing {
+        who: "machine",
+        name: p.name.as_str(),
+        code: Some(sas_text(&p.sas)),
+        title,
+        detail: Some(format!("{}  {how}, as {role}{named}", fpr_text(&p.fpr))),
+        expires_ms: (p.expires_ms > 0).then_some(p.expires_ms),
+        keys: if p.incoming { PEER_IN_KEYS } else { PEER_KEYS },
+        hint: "approve only if the other machine shows the same code",
+    }
+}
+
+// one argument as a shell would need it typed, with anything unprintable spelled out
+pub fn shell_word(a: &str) -> String {
+    let plain = !a.is_empty()
+        && a.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c));
+    if plain {
+        return a.to_owned();
+    }
+    let mut out = String::with_capacity(a.len() + 2);
+    out.push('\'');
+    for c in a.chars() {
+        match c {
+            '\'' => out.push_str("'\\''"),
+            c if is_hidden_char(c) => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{{{:x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+// the command exactly as asked, escaped for the terminal; a shell string is marked as one
+pub fn exec_text(c: &ExecCmd) -> String {
+    match c {
+        ExecCmd::Argv(a) => a
+            .iter()
+            .map(|x| shell_word(x))
+            .collect::<Vec<_>>()
+            .join(" "),
+        ExecCmd::Shell(sh) => format!("{} {}", crate::exec::spawn::shell_label(), shell_word(sh)),
+    }
+}
+
+// splits by display width, breaking inside words when one is wider than a line
+fn hard_wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    let mut line = String::new();
+    let mut w = 0;
+    for c in text.chars() {
+        let cw = str_width(c.encode_utf8(&mut [0u8; 4]));
+        if w + cw > width && !line.is_empty() {
+            out.push(std::mem::take(&mut line));
+            w = 0;
+        }
+        line.push(c);
+        w += cw;
+    }
+    if !line.is_empty() || out.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+// how many of `lines` to show from the start and from the end when `room` rows are free, and the bytes of
+// the ones between that a marker row stands for; everything shows when it fits
+pub fn head_and_tail(lines: &[String], room: usize) -> (usize, Option<usize>, usize) {
+    if lines.len() <= room {
+        return (lines.len(), None, 0);
+    }
+    let avail = room.saturating_sub(1);
+    let head = avail.div_ceil(2);
+    let tail = avail - head;
+    let hidden = lines[head..lines.len() - tail]
+        .iter()
+        .map(String::len)
+        .sum();
+    (head, Some(hidden), tail)
+}
+
+fn exec_card(f: &mut Frame, area: Rect, p: &ExecPrompt, vs: &ViewState) {
+    let t = &vs.theme;
+    let inner_w = area.width.saturating_sub(10).clamp(20, 90);
+    let cmd = hard_wrap(&exec_text(&p.cmd), usize::from(inner_w));
+    let env = if p.env.is_empty() {
+        "none".to_owned()
+    } else {
+        clean(&p.env.join(" "), 400)
+    };
+    let mut facts = vec![
+        format!("in {}", clean(&p.cwd, 400)),
+        format!("env {env}  pty {}", if p.pty { "yes" } else { "no" }),
+    ];
+    if p.stdin {
+        facts.push("stdin open: the caller can send this job input while it runs".to_owned());
+    }
+    if !p.limits.is_empty() {
+        facts.push(format!("limits {}", p.limits));
+    }
+    let facts: Vec<String> = facts
+        .iter()
+        .flat_map(|l| hard_wrap(l, usize::from(inner_w)))
+        .collect();
+    // name, detail, gap, the cut note, command, gap, facts, countdown, gap, keys
+    let fixed = 3 + u16::from(p.truncated) + 1 + facts.len() as u16 + 1 + 1 + 1;
+    let want_h = fixed + cmd.len() as u16 + 2;
+    let inner = card(f, area, inner_w + 6, want_h, "Run a command here?", vs);
+    let room = inner.height.saturating_sub(fixed);
+    let buf = f.buffer_mut();
+    let r = inner.right();
+    let bottom = inner.bottom();
+    let mut y = inner.y;
+    let x = put(buf, inner.x, y, "machine", r, t.dim);
+    let x = put(buf, x, y, "  ", r, Style::new());
+    put(
+        buf,
+        x,
+        y,
+        &mid_trunc(
+            &clean(p.caller.as_str(), NAME_COLS),
+            usize::from(r.saturating_sub(x)),
+        ),
+        r,
+        t.bold,
+    );
+    y += 1;
+    let detail = format!(
+        "{}  may act here as {}",
+        fpr_text(&p.fpr),
+        crate::tui::ceiling_word(p.role)
+    );
+    put(buf, inner.x, y, &detail, r, t.dim);
+    y += 2;
+    let (head, hidden, tail) = head_and_tail(&cmd, usize::from(room));
+    let mut cut = hidden.is_some();
+    let mut line = |y: &mut u16, text: &str, style: Style, cut: &mut bool| {
+        if *y >= bottom {
+            *cut = true;
+            return;
+        }
+        put(buf, inner.x, *y, text, r, style);
+        *y += 1;
+    };
+    for l in &cmd[..head] {
+        line(&mut y, l, t.bold, &mut cut);
+    }
+    if p.truncated {
+        line(
+            &mut y,
+            "cut on the way here: remember (A) is off",
+            t.warn,
+            &mut cut,
+        );
+    }
+    if let Some(n) = hidden
+        && room > 0
+    {
+        let marker =
+            format!("[{n} bytes hidden] remember (A) is off until the whole command shows");
+        line(
+            &mut y,
+            &mid_trunc(&marker, usize::from(inner.width)),
+            t.warn,
+            &mut cut,
+        );
+    }
+    for l in &cmd[cmd.len() - tail..] {
+        line(&mut y, l, t.bold, &mut cut);
+    }
+    y += 1;
+    for l in &facts {
+        line(&mut y, l, t.dim, &mut cut);
+    }
+    if p.expires_ms > 0 && y < bottom {
+        let left = p.expires_ms.saturating_sub(vs.now_ms);
+        let label = format!(" {}", fmt_secs(left.div_ceil(1000)));
+        let lw = str_width(&label) as u16;
+        let bw = inner.width.saturating_sub(lw);
+        widgets::bar(
+            buf,
+            Rect::new(inner.x, y, bw, 1),
+            left as f64 / PAIR_WINDOW_MS as f64,
+            t,
+            &Fill::Gradient,
+        );
+        put(buf, inner.x + bw, y, &label, r, t.dim);
+        y += 1;
+    }
+    y += 1;
+    vs.exec_drawn.set(Some((p.id, cut)));
+    if y < bottom {
+        centre_keys(buf, inner, y, exec_keys(vs, p), t);
     }
 }
 
@@ -1128,7 +1460,7 @@ fn guest_badge(s: &UiSnapshot, vs: &ViewState) -> Badge {
 fn badge(s: &UiSnapshot, vs: &ViewState) -> Badge {
     match s.role {
         Role::Host => host_badge(s, vs),
-        Role::Guest => guest_badge(s, vs),
+        Role::Guest | Role::Peer => guest_badge(s, vs),
     }
 }
 
@@ -1145,7 +1477,7 @@ fn draw_badge(buf: &mut Buffer, x: u16, y: u16, right: u16, b: &Badge, t: &Theme
 fn role_word(s: &UiSnapshot) -> &'static str {
     match s.role {
         Role::Host => "host",
-        Role::Guest => "join",
+        Role::Guest | Role::Peer => "join",
     }
 }
 
@@ -1184,8 +1516,13 @@ fn header(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
         return;
     }
     let peer_addr = match s.role {
-        Role::Host => s.listen.map(|a| ("listen", a.to_string())),
-        Role::Guest => {
+        Role::Host => match (s.listen, &s.host_addr) {
+            (Some(l), Some(a)) => Some(("listen", format!("{l}  online {a}"))),
+            (Some(l), None) => Some(("listen", l.to_string())),
+            (None, Some(a)) => Some(("online", a.clone())),
+            (None, None) => None,
+        },
+        Role::Guest | Role::Peer => {
             let host = s.peers.first().map(|p| clean(p.name.as_str(), NAME_COLS));
             let addr = s.host_addr.clone();
             match (host, addr) {
@@ -1215,7 +1552,7 @@ fn header(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     }
     let (label, path) = match s.role {
         Role::Host => ("root     ", s.root.as_ref()),
-        Role::Guest => ("mount    ", s.mount.as_ref()),
+        Role::Guest | Role::Peer => ("mount    ", s.mount.as_ref()),
     };
     let p = path.map_or_else(|| "-".to_owned(), |p| clean_path(&p.to_string_lossy()));
     let x = put(buf, inner.x, y1 + 1, label, r, t.dim);
@@ -1659,6 +1996,8 @@ fn activity_split(s: &UiSnapshot, inner: Rect) -> Split {
     let hints: Vec<(bool, String)> = s
         .hints
         .iter()
+        .copied()
+        .chain(s.alerts.iter().map(String::as_str))
         .flat_map(|h| {
             wrap(h, hint_w)
                 .into_iter()
@@ -1876,7 +2215,11 @@ fn centre_keys(buf: &mut Buffer, area: Rect, y: u16, items: &[(&str, &str)], t: 
 struct Pairing<'a> {
     who: &'a str,
     name: &'a str,
-    sas: &'a [u8; 8],
+    // None: nothing to compare, the card asks a plain question
+    code: Option<String>,
+    title: &'a str,
+    // a dim line under the name: fingerprint, role and who vouched
+    detail: Option<String>,
     expires_ms: Option<u64>,
     keys: &'a [(&'a str, &'a str)],
     hint: &'a str,
@@ -1884,22 +2227,43 @@ struct Pairing<'a> {
 
 fn pairing_card(f: &mut Frame, area: Rect, p: &Pairing<'_>, vs: &ViewState) {
     let t = &vs.theme;
-    let code = sas_text(p.sas);
-    let big = big_width(&code).filter(|w| w + 6 <= area.width && area.height >= 14);
-    let inner_w = big.map_or(34, |w| w.max(44)).max(str_width(p.hint) as u16);
+    let code = p.code.clone();
+    let big = code
+        .as_deref()
+        .and_then(big_width)
+        .filter(|w| w + 6 <= area.width && area.height >= 14);
+    let detail_w = p.detail.as_deref().map_or(0, str_width) as u16;
+    let inner_w = big
+        .map_or(34, |w| w.max(44))
+        .max(str_width(p.hint) as u16)
+        .max(detail_w);
     let hint_lines = wrap(
         p.hint,
         usize::from((inner_w + 6).min(area.width).saturating_sub(6)),
     );
     let hint_rows = hint_lines.len() as u16;
-    let h = if big.is_some() { 12 } else { 10 } - u16::from(p.expires_ms.is_none())
+    let detail_rows = u16::from(p.detail.is_some());
+    let h = if big.is_some() { 12 } else { 10 }
+        - u16::from(p.expires_ms.is_none())
+        - 2 * u16::from(code.is_none())
+        + detail_rows
         + hint_rows.saturating_sub(1);
-    let inner = card(f, area, inner_w + 6, h, "Pairing request", vs);
+    let inner = card(f, area, inner_w + 6, h, p.title, vs);
     // on a short card the blank rows go first, then the countdown, then the hint; the key row always stays
-    let code_rows = if big.is_some() { BIG_ROWS } else { 1 };
-    let mut l = [1, 1, 1, u16::from(p.expires_ms.is_some()), hint_rows];
+    let code_rows = match (&code, big) {
+        (None, _) => 0,
+        (Some(_), Some(_)) => BIG_ROWS,
+        (Some(_), None) => 1,
+    };
+    let mut l = [
+        1,
+        u16::from(code.is_some()),
+        1,
+        u16::from(p.expires_ms.is_some()),
+        hint_rows,
+    ];
     for i in [2, 0, 1, 3, 4] {
-        if 2 + code_rows + l.iter().sum::<u16>() <= inner.height {
+        if 2 + detail_rows + code_rows + l.iter().sum::<u16>() <= inner.height {
             break;
         }
         l[i] = 0;
@@ -1918,17 +2282,32 @@ fn pairing_card(f: &mut Frame, area: Rect, p: &Pairing<'_>, vs: &ViewState) {
         r,
         t.bold,
     );
-    y += 1 + gap_name;
+    y += 1;
     let bottom = inner.bottom();
+    if let Some(d) = p.detail.as_deref()
+        && y < bottom
+    {
+        put(
+            buf,
+            inner.x,
+            y,
+            &mid_trunc(d, usize::from(inner.width)),
+            r,
+            t.dim,
+        );
+        y += 1;
+    }
+    y += gap_name;
     let shine = (vs.t.saturating_duration_since(vs.epoch).as_secs_f32() / 2.4).fract() * 1.6 - 0.3;
-    match big {
+    match (code.as_deref(), big) {
         _ if y >= bottom => return,
-        Some(w) => {
+        (None, _) => {}
+        (Some(code), Some(w)) => {
             let x = inner.x + inner.width.saturating_sub(w) / 2;
-            big_text(buf, x, y, &code, t, shine);
+            big_text(buf, x, y, code, t, shine);
             y += BIG_ROWS + gap_code;
         }
-        None => {
+        (Some(code), None) => {
             let spaced: String = code.chars().flat_map(|c| [c, ' ']).collect();
             let w = (str_width(spaced.trim_end()) as u16).min(inner.width);
             gradient(
@@ -2031,6 +2410,7 @@ fn draw_host(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits 
     let hits = host_body(f, [gs, act, count], s, vs);
     keys(f.buffer_mut(), key, &host_keys(s, vs), &vs.theme);
     host_modal(f, area, s, vs);
+    node_modal(f, area, s, vs);
     hits
 }
 
@@ -2047,8 +2427,17 @@ fn host_keys(s: &UiSnapshot, vs: &ViewState) -> Vec<(&'static str, &'static str)
         QUIT_AGAIN.to_vec()
     } else if vs.confirm_revoke.is_some() {
         vec![("y", "revoke"), ("any key", "cancel")]
-    } else if s.pairing.is_some() {
-        vec![("a", "accept"), ("r", "reject"), ("q", "quit")]
+    } else if let Some(p) = &s.pairing {
+        match &p.relay {
+            Some(_) => vec![
+                ("a", "approve"),
+                ("v", "as viewer"),
+                ("r", "reject"),
+                ("d", "deny"),
+                ("q", "quit"),
+            ],
+            None => vec![("a", "accept"), ("r", "reject"), ("q", "quit")],
+        }
     } else if live && vs.feed.focus == Focus::Activity {
         vec![
             ("q", "quit"),
@@ -2058,16 +2447,23 @@ fn host_keys(s: &UiSnapshot, vs: &ViewState) -> Vec<(&'static str, &'static str)
             ("esc", "back"),
             ("shift-drag", "to select text"),
         ]
-    } else if live {
-        vec![
-            ("q", "quit"),
-            ("↑↓", "select"),
-            ("x", "revoke guest"),
-            ("tab", "activity"),
-            ("shift-drag", "to select text"),
-        ]
     } else {
-        vec![("q", "quit"), ("↑↓", "select"), ("x", "revoke guest")]
+        let mut keys = vec![("q", "quit"), ("↑↓", "select"), ("x", "revoke guest")];
+        if s.listen.is_some() {
+            keys.push((
+                "o",
+                if s.online() {
+                    "go offline"
+                } else {
+                    "go online"
+                },
+            ));
+        }
+        if live {
+            keys.push(("tab", "activity"));
+            keys.push(("shift-drag", "to select text"));
+        }
+        keys
     }
 }
 
@@ -2075,15 +2471,65 @@ fn host_modal(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
     if let Some(id) = vs.confirm_revoke {
         revoke_card(f, area, s, id, vs);
     } else if let Some(p) = &s.pairing {
-        let pr = Pairing {
+        pairing_card(f, area, &host_pairing(p), vs);
+    }
+}
+
+const RELAY_KEYS: &[(&str, &str)] = &[
+    ("a", "approve"),
+    ("v", "as viewer"),
+    ("r", "reject"),
+    ("d", "deny"),
+];
+
+fn host_pairing(p: &PairPrompt) -> Pairing<'_> {
+    let expires_ms = (p.expires_ms > 0).then_some(p.expires_ms);
+    let Some(r) = &p.relay else {
+        return Pairing {
             who: "guest",
             name: p.name.as_str(),
-            sas: &p.sas,
-            expires_ms: (p.expires_ms > 0).then_some(p.expires_ms),
+            code: p.sas.as_ref().map(sas_text),
+            title: "Pairing request",
+            detail: None,
+            expires_ms,
             keys: &[("a", "accept"), ("r", "reject")],
             hint: "accept only if the guest shows the same code",
         };
-        pairing_card(f, area, &pr, vs);
+    };
+    let role = crate::tui::ceiling_word(r.role);
+    let fpr = fpr_text(&r.fpr);
+    let (title, detail, hint) = match &r.kind {
+        AskKind::Approve => (
+            "Approve machine",
+            format!("{fpr}  roster role {role}"),
+            "approve only if the machine shows the same code",
+        ),
+        AskKind::Raise { from } => (
+            "Raise access",
+            format!(
+                "{fpr}  approved as {}, the roster now grants {role}",
+                crate::tui::ceiling_word(*from)
+            ),
+            "a raises this machine to the roster role; r keeps it as it is",
+        ),
+        AskKind::Vouch { by } => (
+            "Sandbox for a guest",
+            format!(
+                "{fpr}  a sandbox {} is creating, as {role}",
+                clean(by.as_str(), NAME_COLS)
+            ),
+            "approve only if that guest is creating a sandbox now; a guest may vouch only for its own sandboxes",
+        ),
+    };
+    Pairing {
+        who: "machine",
+        name: p.name.as_str(),
+        code: p.sas.as_ref().map(sas_text),
+        title,
+        detail: Some(detail),
+        expires_ms,
+        keys: RELAY_KEYS,
+        hint,
     }
 }
 
@@ -2695,6 +3141,7 @@ fn draw_guest(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) -> Hits
     let hits = guest_body(f, [main, act], s, vs);
     keys(f.buffer_mut(), key, &guest_keys(s, vs), &vs.theme);
     guest_modal(f, area, s, vs);
+    node_modal(f, area, s, vs);
     hits
 }
 
@@ -2741,7 +3188,9 @@ fn guest_modal(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
         let pr = Pairing {
             who: "host",
             name,
-            sas,
+            code: Some(sas_text(sas)),
+            title: "Pairing request",
+            detail: None,
             expires_ms: s
                 .pairing
                 .as_ref()
@@ -2919,12 +3368,22 @@ pub(crate) fn draw_tiny(buf: &mut Buffer, area: Rect, s: &UiSnapshot, vs: &ViewS
             gradient(buf, x, y, &sas_text(sas), r, t, t.bold);
         });
     }
-    let hint = match (s.role, &prompt, vs.confirm_revoke) {
+    let host_ask = s
+        .pairing
+        .as_ref()
+        .filter(|_| s.role == Role::Host)
+        .map(|p| match p.relay {
+            Some(_) => "a approve  v viewer  r reject  d deny",
+            None => "a accept  r reject",
+        });
+    let hint = match (s.role, &prompt, vs.confirm_revoke, host_ask) {
         _ if vs.quitting => "press q again to force quit",
-        (_, _, Some(_)) => "y revoke, any key cancels",
-        (Role::Host, Some(_), _) => "a accept  r reject",
-        (Role::Guest, Some(_), _) => "y match  n differ",
-        (Role::Guest, None, None) if s.git == GitUi::Held => "g release git  q quit",
+        (_, _, Some(_), _) => "y revoke, any key cancels",
+        (Role::Host, _, _, Some(h)) => h,
+        (Role::Guest, Some(_), _, _) => "y match  n differ",
+        (Role::Guest, None, None, _) if s.git == GitUi::Held => "g release git  q quit",
+        (Role::Host, ..) if s.listen.is_some() && s.online() => "o go offline  q quit",
+        (Role::Host, ..) if s.listen.is_some() => "o go online  q quit",
         _ => "q quit",
     };
     line(buf, &|buf, y| {
@@ -2935,8 +3394,33 @@ pub(crate) fn draw_tiny(buf: &mut Buffer, area: Rect, s: &UiSnapshot, vs: &ViewS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vouch_prompt_says_it_is_for_a_sandbox_the_guest_creates() {
+        use crate::proto::{Name, hs::Ceiling};
+        use crate::tui::RelayAsk;
+        let p = PairPrompt {
+            peer: 3,
+            name: Name::new("vouched-abcd").unwrap(),
+            sas: None,
+            expires_ms: 0,
+            relay: Some(RelayAsk {
+                fpr: [0xab; 8],
+                role: Ceiling::Editor,
+                kind: AskKind::Vouch {
+                    by: Name::new("alice").unwrap(),
+                },
+            }),
+        };
+        let card = host_pairing(&p);
+        assert_eq!(card.title, "Sandbox for a guest");
+        let detail = card.detail.unwrap();
+        assert!(detail.contains("a sandbox alice is creating"), "{detail}");
+        assert!(card.hint.contains("creating a sandbox"), "{}", card.hint);
+        assert!(card.keys.contains(&("d", "deny")));
+    }
     use crate::proto::{Name, Notice, RelPath};
-    use crate::tui::{FoundHost, PairPrompt, PeerIo, PeerView};
+    use crate::tui::{FoundHost, PeerIo, PeerView};
     use ratatui::{Terminal, backend::TestBackend};
     use std::time::Duration;
 
@@ -3040,8 +3524,9 @@ mod tests {
         host.pairing = Some(PairPrompt {
             peer: 2,
             name: Name::new(EVIL).unwrap(),
-            sas: *b"AB3D7FGH",
+            sas: Some(*b"AB3D7FGH"),
             expires_ms: 60_000,
+            relay: None,
         });
         out.push(host);
         let mut guest = UiSnapshot::new(Role::Guest);
@@ -3259,6 +3744,115 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    fn exec_prompt(argv: Vec<String>) -> ExecPrompt {
+        ExecPrompt {
+            id: 1,
+            caller: Name::new("laptop").unwrap(),
+            fpr: [0xab; 8],
+            role: crate::proto::hs::Ceiling::Editor,
+            cmd: ExecCmd::Argv(argv),
+            cwd: "project/sub".into(),
+            env: vec!["RUST_LOG".into()],
+            pty: false,
+            stdin: false,
+            limits: "wall 60s".into(),
+            expires_ms: 0,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn an_exec_card_shows_the_whole_command_escaped_with_its_facts_and_keys() {
+        let mut s = snaps()[1].clone();
+        let argv = vec![
+            "cargo".into(),
+            "build".into(),
+            "with space".into(),
+            "esc\u{1b}[2J".into(),
+        ];
+        s.exec_asks.push(exec_prompt(argv));
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        assert!(prompt_open(&s, &vs));
+        let t = text(&render(&s, &mut vs, 120, 36));
+        assert!(t.contains("Run a command here?"), "{t}");
+        assert!(
+            t.contains("cargo build 'with space' 'esc\\u{1b}[2J'"),
+            "{t}"
+        );
+        assert!(t.contains("in project/sub"), "{t}");
+        assert!(t.contains("env RUST_LOG  pty no"), "{t}");
+        assert!(t.contains("limits wall 60s"), "{t}");
+        assert!(t.contains("allow and remember"), "{t}");
+        assert!(t.contains("abababababababab"), "{t}");
+        let keys: Vec<&str> = key_hints(&s, &vs).iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["a", "A", "r", "d", "q"]);
+    }
+
+    #[test]
+    fn a_command_too_long_for_the_card_says_how_much_is_not_shown() {
+        let mut s = snaps()[1].clone();
+        let argv: Vec<String> = (0..400).map(|i| format!("argument-{i}")).collect();
+        s.exec_asks.push(exec_prompt(argv));
+        s.exec_asks[0].stdin = true;
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let t = text(&render(&s, &mut vs, 80, 24));
+        // the start and the end show, with how many bytes between them are not
+        assert!(t.contains("argument-0 "), "{t}");
+        assert!(t.contains("argument-399"), "{t}");
+        let hidden = t
+            .split('[')
+            .nth(1)
+            .and_then(|r| r.split(" bytes hidden]").next())
+            .and_then(|n| n.parse::<usize>().ok());
+        assert!(hidden.is_some_and(|n| n > 1000), "{t}");
+        assert!(t.contains("remember (A) is off"), "{t}");
+        assert!(t.contains("stdin open"), "{t}");
+        let keys: Vec<&str> = key_hints(&s, &vs).iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["a", "r", "d", "q"]);
+        // with room for all of it, everything shows and remember is back
+        let t = text(&render(&s, &mut vs, 200, 200));
+        assert!(!t.contains("bytes hidden"), "{t}");
+        let keys: Vec<&str> = key_hints(&s, &vs).iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["a", "A", "r", "d", "q"]);
+    }
+
+    #[test]
+    fn head_and_tail_split_what_does_not_fit_around_one_marker_row() {
+        let lines: Vec<String> = (0..10).map(|i| format!("{i:03}")).collect();
+        assert_eq!(head_and_tail(&lines, 10), (10, None, 0));
+        assert_eq!(head_and_tail(&lines, 6), (3, Some(15), 2));
+        assert_eq!(head_and_tail(&lines, 1), (0, Some(30), 0));
+        assert_eq!(head_and_tail(&lines, 0), (0, Some(30), 0));
+    }
+
+    #[test]
+    fn a_code_compare_with_another_machine_uses_the_pairing_card() {
+        let mut s = snaps()[1].clone();
+        s.peer_asks.push(PeerPrompt {
+            id: 1 << 40,
+            name: Name::new("buildbox").unwrap(),
+            fpr: [0xcd; 8],
+            sas: *b"ABCDEFGH",
+            role: crate::proto::hs::Ceiling::Viewer,
+            unverified: true,
+            incoming: true,
+            expires_ms: 0,
+        });
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        assert!(prompt_open(&s, &vs));
+        let t = text(&render(&s, &mut vs, 120, 30));
+        assert!(t.contains("Machine opens a session"), "{t}");
+        assert!(t.contains("buildbox"), "{t}");
+        assert!(t.contains("cdcdcdcdcdcdcdcd"), "{t}");
+        assert!(t.contains("as viewer"), "{t}");
+        assert!(t.contains("unverified (from the server)"), "{t}");
+        let keys: Vec<&str> = key_hints(&s, &vs).iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["a", "e", "r", "q"]);
+        s.peer_asks[0].incoming = false;
+        let keys: Vec<&str> = key_hints(&s, &vs).iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["a", "v", "r", "q"]);
     }
 
     #[test]
@@ -4018,8 +4612,9 @@ mod tests {
         s.pairing = Some(PairPrompt {
             peer: 2,
             name: Name::new("g").unwrap(),
-            sas: *b"AB3D7FGH",
+            sas: Some(*b"AB3D7FGH"),
             expires_ms: 0,
+            relay: None,
         });
         assert_eq!(scene(&s, &vs, Rect::new(0, 0, 80, 24)), Scene::HostPair(2));
         assert!(!feed_live(&s, &vs));

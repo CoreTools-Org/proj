@@ -1,5 +1,9 @@
+pub mod hub;
+pub mod padded;
 pub mod tree;
 
+#[cfg(any(windows, test))]
+pub mod base;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod cache;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -35,7 +39,7 @@ pub mod wipe;
 pub mod write;
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-pub use live::run;
+pub use live::{run, run_with};
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod live {
@@ -47,6 +51,7 @@ mod live {
     use super::inject::Boot;
     #[cfg(unix)]
     use super::inject::{Injector, InjectorThread};
+    use super::padded;
     use super::peek::{self, GuestPeek};
     use super::pipe::Pipe;
     use super::prefetch::{Hint, Prefetch, TreeView};
@@ -56,11 +61,16 @@ mod live {
     use super::write::{FeedFn, NoticeFn, Writer};
     use crate::config::{GuestCfg, ensure_private_dir};
     use crate::crypto::noise::Reject;
-    use crate::crypto::trust::{Identity, PeerKey, TrustEntry, now_unix};
+    use crate::crypto::trust::{Identity, PeerKey, PublicKeys, TrustEntry, now_unix};
     use crate::host::peek::rows_dropped;
     use crate::ignore::rules::{Class, Rules};
     use crate::net::conn::{CloseReason, Dial, Dialer, In, Link, NetError, Session};
     use crate::net::rpc::{ChunkSink, Rpc, RpcError};
+    use crate::peer::{
+        SignalCfg, Transport,
+        lan::LanSig,
+        live::{NodeRun, NodeSpec, lan_project},
+    };
     use crate::proto::{
         BATCH_MAX, Bye, Change, ExcludeSrc, Hash32, Hello, IndexId, Kind, Msg, Name, Notice,
         NoticeKind, Op, PROTO, Push, RelPath, Reply, ReqId, TEXT_MAX, VerKey, Want, Welcome,
@@ -94,6 +104,10 @@ mod live {
     const UNVERIFIED_BACKOFF_MAX: Duration = Duration::from_secs(60);
     const UNVERIFIED_HINT: &str =
         "reconnect refused by an unverified response from host; still retrying";
+    const BUSY_HINT: &str = "the host is approving another machine; retrying";
+    const REAPPROVE: &str =
+        "the host must approve this machine again by its code; run `proj join` again to compare it";
+    const HOST_CHANGED: &str = "the host answering is not the one this machine verified, so the session was refused; run `proj join` again to compare the code";
     const STOP_POLL: Duration = Duration::from_millis(100);
     const UI_EVERY: Duration = Duration::from_millis(250);
     const PING_EVERY: Duration = Duration::from_secs(30);
@@ -106,6 +120,8 @@ mod live {
     const RULE_JOBS: usize = 1_024;
     const RULE_WAIT: Duration = Duration::from_secs(30);
     const HASH_WAIT: Duration = Duration::from_secs(5);
+    // pending entries asked per round, in parts the cache keeps in flight together
+    const PULL_ROUND: usize = 4 * BATCH_MAX;
     // how long shutdown lets closed new files finish their commits before the write pipe stops
     const SETTLE_WAIT: Duration = Duration::from_secs(10);
     // a FetchMany reply is one frame, so rule-file batches stay under FRAME_MAX
@@ -149,6 +165,7 @@ mod live {
             proto: PROTO,
             role: Role::Guest,
             name: cfg.name.clone(),
+            verify: false,
         }
     }
 
@@ -161,6 +178,10 @@ mod live {
                 "unverified response from host: it reports it does not recognise this guest"
             }
             Reject::PairingDisabled => "unverified response from host: pairing is disabled",
+            Reject::Outdated => {
+                "unverified response from host: it reports this proj is too old; run `proj update`"
+            }
+            Reject::Denied => "unverified response from host: it reports this machine was denied",
             Reject::RateLimited | Reject::Refused => {
                 "unverified response from host: the handshake was refused"
             }
@@ -263,6 +284,7 @@ mod live {
         cfg.trust
             .add(TrustEntry {
                 key,
+                public: sess.link.peer_keys().clone(),
                 role: Role::Host,
                 name,
                 added_unix: now_unix(),
@@ -271,7 +293,90 @@ mod live {
         Ok(())
     }
 
-    fn hello(sess: &Session, tree: &RwLock<GTree>) -> Result<Welcome, Fail> {
+    // a relay host met this machine for the first time, or this guest has no pinned key for it:
+    // the host's user approves by the code, and this user confirms the same code
+    fn confirm_host(
+        sess: &Session,
+        dialer: &dyn Dialer,
+        bus: &UiBus,
+        cmds: &Receiver<UiCmd>,
+        mut prompted: bool,
+    ) -> Result<(), Fail> {
+        let sas = sess
+            .sas
+            .ok_or_else(|| Fail::Fatal(denied("the handshake produced no verification code")))?;
+        let key = sess.link.peer();
+        let name = sess.hello.name.clone();
+        let show = |prompted: bool| {
+            let st = if prompted {
+                ConnState::Pairing { sas }
+            } else {
+                ConnState::Handshaking
+            };
+            put_peer(bus, peer_view(&name, &key, st, 0));
+        };
+        show(prompted);
+        let refuse = |why: &str| {
+            let _ = sess.link.send(Msg::Pair(PairStep::Rejected));
+            Fail::Fatal(denied(why))
+        };
+        let deadline = Instant::now() + Duration::from_secs(PAIR_TIMEOUT_S);
+        let (mut host_ok, mut me_ok) = (false, false);
+        while !(host_ok && me_ok) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(refuse("the approval timed out"));
+            }
+            select! {
+                recv(sess.inbox) -> m => match m {
+                    Ok(In::Msg(Msg::Pair(PairStep::Verify))) if !prompted => {
+                        prompted = true;
+                        show(true);
+                    }
+                    Ok(In::Msg(Msg::Pair(PairStep::HostAccepted))) if prompted => host_ok = true,
+                    // refused before the host ever showed a code: it is busy approving someone else
+                    Ok(In::Msg(Msg::Pair(PairStep::Rejected))) if !prompted => {
+                        bus.update(|s| s.hint(BUSY_HINT));
+                        return Err(Fail::Retry);
+                    }
+                    Ok(In::Msg(Msg::Pair(_) | Msg::Bye(_)) | In::Closed(_)) | Err(_) => {
+                        return Err(Fail::Fatal(denied("the host did not approve this machine")));
+                    }
+                    Ok(_) => {}
+                },
+                recv(cmds) -> c => match c {
+                    Ok(UiCmd::Confirm(true)) if prompted && !me_ok => {
+                        me_ok = true;
+                        if sess.link.send(Msg::Pair(PairStep::GuestConfirmed)).is_err() {
+                            return Err(Fail::Retry);
+                        }
+                    }
+                    Ok(UiCmd::Confirm(false)) if prompted => {
+                        return Err(refuse("the codes did not match; nothing was pinned"));
+                    }
+                    Ok(UiCmd::Quit) | Err(_) => {
+                        let _ = refuse("quit");
+                        return Err(Fail::Quit);
+                    }
+                    Ok(_) => {}
+                },
+                recv(after(left)) -> _ => {}
+            }
+        }
+        dialer
+            .verified(sess.link.peer_keys())
+            .map_err(|e| classify(e, true))?;
+        bus.update(|s| s.hints.retain(|h| *h != BUSY_HINT));
+        show(false);
+        Ok(())
+    }
+
+    // `on_verify` runs when the host stops to have its user approve this machine
+    fn hello(
+        sess: &Session,
+        tree: &RwLock<GTree>,
+        on_verify: &mut dyn FnMut(&Session) -> Result<(), Fail>,
+    ) -> Result<Welcome, Fail> {
         let have = {
             let t = tree.read().unwrap_or_else(|e| e.into_inner());
             (t.index_id() != 0).then(|| (t.index_id(), t.seq()))
@@ -289,12 +394,17 @@ mod live {
         {
             return Err(Fail::Retry);
         }
-        let deadline = Instant::now() + HELLO_WAIT;
+        let mut deadline = Instant::now() + HELLO_WAIT;
         loop {
             match sess
                 .inbox
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             {
+                Ok(In::Msg(Msg::Pair(PairStep::Verify))) => {
+                    on_verify(sess)?;
+                    deadline = Instant::now() + HELLO_WAIT;
+                }
+                Ok(In::Msg(Msg::Pair(PairStep::Rejected))) => return Err(Fail::Retry),
                 Ok(In::Msg(Msg::Welcome(w))) => {
                     if w.proto != PROTO {
                         return Err(Fail::Fatal(io::Error::new(
@@ -320,6 +430,33 @@ mod live {
                 Ok(_) => {}
             }
         }
+    }
+
+    // a session counts only when its host proved the keys this guest verified
+    fn same_host(sess: &Session, keys: &PublicKeys) -> io::Result<()> {
+        if sess.link.peer_keys() == keys {
+            return Ok(());
+        }
+        sess.link.close(CloseReason::Local);
+        Err(denied(HOST_CHANGED))
+    }
+
+    // no one is at a prompt on a redial, so a host that needs its code compared ends the guest; a fresh join compares it
+    fn redial_once(
+        dialer: &dyn Dialer,
+        id: &Identity,
+        hs: &HsHello,
+        keys: &PublicKeys,
+        tree: &RwLock<GTree>,
+    ) -> Result<(Session, Welcome), Fail> {
+        let s = dial(dialer, id, Dial::Resume(keys.clone()), hs, false)?;
+        if dialer.verifying() {
+            s.link.close(CloseReason::Local);
+            return Err(Fail::Fatal(denied(REAPPROVE)));
+        }
+        same_host(&s, keys).map_err(Fail::Fatal)?;
+        let w = hello(&s, tree, &mut |_| Err(Fail::Fatal(denied(REAPPROVE))))?;
+        Ok((s, w))
     }
 
     // only a healthy session clears the backoff, so one dying right after its snapshot cannot loop at full speed
@@ -511,6 +648,16 @@ mod live {
     }
 
     pub fn run(cfg: GuestCfg, bus: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
+        run_with(cfg, bus, cmds, None)
+    }
+
+    // `peer` is the node this guest runs once its session is up, and stops before the mount is torn down
+    pub fn run_with(
+        cfg: GuestCfg,
+        bus: Arc<UiBus>,
+        cmds: Receiver<UiCmd>,
+        peer: Option<NodeSpec>,
+    ) -> io::Result<()> {
         bus.update(|s| {
             s.mount = Some(cfg.mount.clone());
             s.host_addr = Some(cfg.dialer.label());
@@ -520,13 +667,15 @@ mod live {
         let pairing = cfg.repair || cfg.host_key.is_none();
         let mut backoff = BACKOFF_MIN;
         let sess = loop {
-            let how = match (pairing, cfg.host_key) {
-                (false, Some(k)) => Dial::Resume(k),
+            let how = match (pairing, &cfg.host_key) {
+                (false, Some(k)) => Dial::Resume(k.clone()),
                 _ => Dial::Pair,
             };
             let r = dial(cfg.dialer.as_ref(), &cfg.identity, how, &hs, true).and_then(|s| {
                 if pairing {
                     pair(&s, &cfg, &bus, &cmds)?;
+                } else if cfg.dialer.verifying() {
+                    confirm_host(&s, cfg.dialer.as_ref(), &bus, &cmds, false)?;
                 }
                 Ok(s)
             });
@@ -548,7 +697,7 @@ mod live {
         let key = sess.link.peer();
         let paths = HostPaths::new(&cfg.dirs, &key);
         clear_previous(&paths, &bus)?;
-        let (res, blocker) = session(cfg, bus.clone(), cmds, sess, key, &paths);
+        let (res, blocker) = session(cfg, bus.clone(), cmds, sess, key, &paths, peer);
         finish_wipe(&paths, &bus, blocker);
         res
     }
@@ -561,24 +710,41 @@ mod live {
         sess: Session,
         key: PeerKey,
         paths: &HostPaths,
+        peer: Option<NodeSpec>,
     ) -> (io::Result<()>, Option<&'static str>) {
-        let mut g = match open(cfg, bus, cmds, key, sess.hello.name.clone(), paths) {
+        let host_keys = sess.link.peer_keys().clone();
+        let mut g = match open(
+            cfg,
+            bus,
+            cmds,
+            key,
+            host_keys,
+            sess.hello.name.clone(),
+            paths,
+        ) {
             Ok(g) => g,
             Err(e) => return (Err(e), None),
         };
-        let res = match hello(&sess, &g.core.tree) {
-            Ok(w) => {
-                g.install(sess, w);
+        let dialer = g.cfg.dialer.clone();
+        let (bus, cmds) = (g.bus.clone(), g.cmds.clone());
+        let mut on_verify = |s: &Session| confirm_host(s, dialer.as_ref(), &bus, &cmds, true);
+        let res = match hello(&sess, &g.core.tree, &mut on_verify) {
+            Ok(w) => g.install(sess, w).and_then(|()| {
+                g.start_node(peer);
                 g.event_loop()
-            }
+            }),
             Err(Fail::Fatal(e)) => Err(e),
             Err(Fail::Quit) => Ok(()),
             Err(Fail::Retry | Fail::Unverified) => {
                 drop(sess);
                 g.offline("could not complete the handshake with the host".to_owned())
-                    .and_then(|()| g.event_loop())
+                    .and_then(|()| {
+                        g.start_node(peer);
+                        g.event_loop()
+                    })
             }
         };
+        g.stop_node();
         (res, g.shutdown())
     }
 
@@ -587,6 +753,7 @@ mod live {
         bus: Arc<UiBus>,
         cmds: Receiver<UiCmd>,
         key: PeerKey,
+        host_keys: PublicKeys,
         host_name: Name,
         paths: &HostPaths,
     ) -> io::Result<Guest> {
@@ -681,12 +848,13 @@ mod live {
             remote,
             pipe,
             key,
+            host_keys,
             host_name,
             link_slot,
             link: None,
             rpc: None,
             inbox: never(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             project: None,
             mounted: None,
             mount_dev: None,
@@ -717,6 +885,9 @@ mod live {
             notify: None,
             rule_paths: Vec::new(),
             bye: CloseReason::Local,
+            lan: None,
+            node: None,
+            deferred_node: None,
             cfg,
         })
     }
@@ -729,13 +900,15 @@ mod live {
         remote: Arc<RemoteSlot>,
         pipe: Arc<Pipe>,
         key: PeerKey,
+        // what a redial pins
+        host_keys: PublicKeys,
         host_name: Name,
         link_slot: Arc<Mutex<Option<Link>>>,
         link: Option<Link>,
         rpc: Option<Arc<Rpc>>,
         inbox: Receiver<In>,
-        // names the volume the mount shows in finder
-        #[cfg(target_os = "macos")]
+        // names the volume the mount shows in finder, or the folder on a padded base
+        #[cfg(any(target_os = "macos", windows))]
         project: Option<Name>,
         mounted: Option<Mounted>,
         // the device under the mount point before this session mounted over it
@@ -778,6 +951,11 @@ mod live {
         rule_paths: Vec<RelPath>,
         // what the host is told when the link closes at shutdown
         bye: CloseReason,
+        // a lan guest's peer signalling over this session
+        lan: Option<LanSig>,
+        node: Option<NodeRun>,
+        // a padded project's node, started once its folder of the base is mounted
+        deferred_node: Option<NodeSpec>,
     }
 
     // small sets are cheaper to scan than to probe once per ancestor
@@ -953,7 +1131,7 @@ mod live {
                         self.queue(fx);
                     },
                     recv(dials) -> r => match r {
-                        Ok(Ok((s, w))) => self.install(s, w),
+                        Ok(Ok((s, w))) => self.install(s, w)?,
                         Ok(Err(Fail::Fatal(e))) => return Err(e),
                         Ok(Err(_)) => {
                             self.dialing = false;
@@ -963,6 +1141,7 @@ mod live {
                     },
                     recv(cmds) -> c => match c {
                         Ok(UiCmd::Quit) | Err(_) => return Ok(()),
+                        Ok(c) if self.node.as_ref().is_some_and(|n| n.answer(&c)) => {}
                         Ok(UiCmd::Revoke(HOST_PEER)) => return Err(self.forget_host()),
                         Ok(UiCmd::ReleaseGit) => self.release_git(),
                         Ok(_) => {}
@@ -1009,7 +1188,8 @@ mod live {
             }
         }
 
-        fn install(&mut self, sess: Session, w: Welcome) {
+        fn install(&mut self, sess: Session, w: Welcome) -> io::Result<()> {
+            same_host(&sess, &self.host_keys)?;
             let Session {
                 link, inbox, hello, ..
             } = sess;
@@ -1035,6 +1215,9 @@ mod live {
                 rpc.clone()
             };
             self.remote.set(Some(remote));
+            if let Some(l) = &self.lan {
+                l.attach(link.clone());
+            }
             *lock(&self.link_slot) = Some(link.clone());
             self.link = Some(link);
             self.rpc = Some(rpc);
@@ -1047,7 +1230,7 @@ mod live {
             self.core.case_fold.store(w.fs.case_fold, Relaxed);
             self.core.norm_fold.store(w.fs.norm_fold, Relaxed);
             let project = w.project.clone();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             {
                 self.project = Some(project.clone());
             }
@@ -1057,6 +1240,7 @@ mod live {
             self.publish_git();
             self.set_peer(ConnState::Syncing { done: 0, total: 0 });
             self.ping();
+            Ok(())
         }
 
         fn publish_git(&self) {
@@ -1115,7 +1299,72 @@ mod live {
             self.offline(close_text(&why))
         }
 
+        // the node starts once the session is up; a lan node signals over this guest's sync sessions.
+        // a padded project's node waits for the mount, because its root is the project's folder of the base
+        fn start_node(&mut self, peer: Option<NodeSpec>) {
+            let Some(spec) = peer else { return };
+            #[cfg(windows)]
+            let on_base = self.cfg.base.is_some();
+            #[cfg(not(windows))]
+            let on_base = false;
+            if padded::node_waits(on_base, self.mounted.is_some()) {
+                self.deferred_node = Some(spec);
+                return;
+            }
+            self.run_node(spec);
+        }
+
+        fn run_node(&mut self, mut spec: NodeSpec) {
+            #[cfg(windows)]
+            let mounted = self.mounted.as_ref().map(|m| m.path());
+            #[cfg(not(windows))]
+            let mounted: Option<&std::path::Path> = None;
+            spec.root = padded::node_root(&spec.root, mounted);
+            let (signal, lan) = match spec.transport {
+                Transport::Lan => {
+                    let lan = LanSig::new(
+                        self.cfg.identity.id(),
+                        spec.name.clone(),
+                        spec.host_addr,
+                        true,
+                    );
+                    spec.project_id = lan_project(&self.key);
+                    (SignalCfg::With(Arc::new(lan.clone())), Some(lan))
+                }
+                Transport::Relay | Transport::Cloud => match spec.account.clone() {
+                    Some(a) => (SignalCfg::Server(a), None),
+                    None => return,
+                },
+            };
+            match NodeRun::start(spec, signal) {
+                Ok(n) => {
+                    // the host hears of the node only once it runs
+                    if let (Some(lan), Some(l)) = (&lan, &self.link) {
+                        lan.attach(l.clone());
+                    }
+                    self.lan = lan;
+                    self.node = Some(n);
+                }
+                Err(e) => self
+                    .bus
+                    .update(|s| s.alert(format!("the peer node did not start: {e}"))),
+            }
+        }
+
+        // the node's jobs and sessions end while the session still serves the mount
+        fn stop_node(&mut self) {
+            if let Some(n) = self.node.take() {
+                n.stop();
+            }
+            if let Some(l) = self.lan.take() {
+                l.detach();
+            }
+        }
+
         fn offline(&mut self, reason: String) -> io::Result<()> {
+            if let Some(l) = &self.lan {
+                l.detach();
+            }
             self.remote.set(None);
             *lock(&self.link_slot) = None;
             self.link = None;
@@ -1166,7 +1415,7 @@ mod live {
                 self.cfg.dialer.clone(),
                 self.cfg.identity.clone(),
                 me(&self.cfg),
-                self.key,
+                self.host_keys.clone(),
                 self.core.tree.clone(),
                 self.dial_tx.clone(),
                 self.bus.clone(),
@@ -1179,9 +1428,7 @@ mod live {
                     wait_or_stop(&stop, Instant::now() + first_wait);
                     while !stop.load(Relaxed) {
                         bus.update(|s| s.retry_at_ms = None);
-                        match dial(dialer.as_ref(), &id, Dial::Resume(key), &hs, false)
-                            .and_then(|s| hello(&s, &tree).map(|w| (s, w)))
-                        {
+                        match redial_once(dialer.as_ref(), &id, &hs, &key, &tree) {
                             Ok(x) => {
                                 bus.update(|s| s.hints.retain(|h| *h != UNVERIFIED_HINT));
                                 let _ = tx.send(Ok(x));
@@ -1248,6 +1495,11 @@ mod live {
                     self.ui_soon();
                 }
                 Some(Msg::Bye(Bye::Revoked)) => return Err(denied("the host revoked this guest")),
+                Some(Msg::Signal(sig)) => {
+                    if let Some(l) = &self.lan {
+                        l.deliver(sig);
+                    }
+                }
                 Some(Msg::Req { .. } | Msg::Welcome(_) | Msg::Hello(_)) => {
                     self.protocol("unexpected message from host")
                 }
@@ -1507,7 +1759,19 @@ mod live {
                 probe_boot(self.core.clone(), m.inval(), backend),
             )?;
             #[cfg(windows)]
-            let m = fs::mount(self.core.clone(), &self.cfg.mount, self.cfg.allow_other)?;
+            let m = match &self.cfg.base {
+                Some(base) => {
+                    let project = self
+                        .project
+                        .as_ref()
+                        .ok_or_else(|| io::Error::other("the host named no project to attach"))?;
+                    let m = fs::mount_in(self.core.clone(), base, project)?;
+                    let at = m.path().to_path_buf();
+                    self.bus.update(|s| s.mount = Some(at));
+                    m
+                }
+                None => fs::mount(self.core.clone(), &self.cfg.mount, self.cfg.allow_other)?,
+            };
             #[cfg(unix)]
             {
                 let _ = self.core.inj.set(inj);
@@ -1522,9 +1786,16 @@ mod live {
                 .spawn(move || notify_loop(&core, &inval, &rx))?;
             self.notify = Some(Notify { tx, join });
             self.mounted = Some(m);
+            #[cfg(windows)]
+            if let (Some(told), Some(m)) = (&self.cfg.on_mount, &self.mounted) {
+                told(m.path());
+            }
             self.synced = true;
             self.core.prefetch.hint(Hint::Start);
             self.bus.update(|s| s.mounted = true);
+            if let Some(spec) = self.deferred_node.take() {
+                self.run_node(spec);
+            }
             Ok(())
         }
 
@@ -1668,8 +1939,14 @@ mod live {
             if let Some(j) = self.rules_join.take() {
                 let _ = j.join();
             }
-            let still_mounted =
-                had_mount && (!unmounted || wipe::is_mounted_over(&self.cfg.mount, self.mount_dev));
+            // a padded project's folder is gone exactly when its detach succeeded; the base itself stays mounted
+            #[cfg(windows)]
+            let padded = self.cfg.base.is_some();
+            #[cfg(not(windows))]
+            let padded = false;
+            let still_mounted = had_mount
+                && (!unmounted
+                    || (!padded && wipe::is_mounted_over(&self.cfg.mount, self.mount_dev)));
             let Guest { core, .. } = self;
             let freed = release(core);
             if still_mounted {
@@ -1714,12 +1991,16 @@ mod live {
     }
 
     // returns the rule files it labelled, so their rules can be applied
+    // one pass over the tree: a cursor moves past entries the host has no hash for yet instead of asking them again
     fn pull_pending(core: &Core, stop: &AtomicBool) -> Vec<RelPath> {
         let mut rule_files = Vec::new();
+        let mut at = 0;
         while !stop.load(Relaxed) && core.cache.remote().current().is_some() {
             let (index, list) = {
                 let t = core.t();
-                (t.index_id(), t.pending_list(BATCH_MAX))
+                let (list, next) = t.pending_from(at, PULL_ROUND);
+                at = next;
+                (t.index_id(), list)
             };
             if list.is_empty() {
                 break;
@@ -1741,9 +2022,6 @@ mod live {
                         applied.push(p);
                     }
                 }
-            }
-            if applied.is_empty() {
-                break;
             }
             let r = core.rules();
             rule_files.extend(applied.into_iter().filter(|p| r.is_rule_file(p)));
@@ -1934,7 +2212,7 @@ mod live {
                 })
                 .collect()
         };
-        prefetch_rules(core, &todo);
+        prefetch_rules(&core.cache, &todo);
         for (p, h, size) in todo {
             let text = if size == 0 {
                 Some(Vec::new())
@@ -1970,7 +2248,7 @@ mod live {
                 .map(|&(i, _, k)| (found[i].path.clone(), k))
                 .collect();
             let got = cache.fetch_many_ver(&items, Instant::now() + RULE_WAIT);
-            let mut t = tree.write().unwrap_or_else(|e| e.into_inner());
+            let mut t = fs::tree_write(tree);
             for (&(i, id, k), (_, r)) in asked.iter().zip(got) {
                 let f = &mut found[i];
                 match r {
@@ -1998,56 +2276,274 @@ mod live {
         }
     }
 
-    // uncached rule files come back in as few FetchMany round trips as possible
-    fn prefetch_rules(core: &Core, todo: &[(RelPath, Hash32, u64)]) {
-        let Some(remote) = core.cache.remote().current() else {
+    // uncached rule files come back in as few FetchMany round trips as possible, all of them in flight at once
+    fn prefetch_rules(cache: &BlobCache, todo: &[(RelPath, Hash32, u64)]) {
+        let Some(remote) = cache.remote().current() else {
             return;
         };
-        let mut batch: Vec<(RelPath, Want)> = Vec::new();
+        let mut batches: Vec<Vec<(RelPath, Want)>> = vec![Vec::new()];
         let mut bytes = 0u64;
-        let flush = |batch: &mut Vec<(RelPath, Want)>| {
-            if batch.is_empty() {
-                return;
-            }
-            let want: FxHashMap<RelPath, Hash32> = batch
-                .iter()
-                .filter_map(|(p, w)| match w {
-                    Want::Hash(h) => Some((p.clone(), *h)),
-                    Want::Ver(_) => None,
-                })
-                .collect();
-            if let Ok(Reply::Blobs { items }) = remote.call(
-                Op::FetchMany {
-                    items: std::mem::take(batch),
-                },
-                Instant::now() + RULE_WAIT,
-            ) {
-                for (p, r) in items {
-                    if let (Ok((got, b)), Some(h)) = (r, want.get(&p))
-                        && got == *h
-                    {
-                        let _ = core.cache.insert_bytes(h, &b.0, Some(&p));
-                    }
-                }
-            }
-        };
         for (p, h, size) in todo {
-            if *size == 0 || *size > RULE_BATCH_BYTES || core.cache.contains(h) {
+            if *size == 0 || *size > RULE_BATCH_BYTES || cache.contains(h) {
                 continue;
             }
-            if bytes + size > RULE_BATCH_BYTES || batch.len() >= BATCH_MAX {
-                flush(&mut batch);
+            let last = batches.last().map_or(0, Vec::len);
+            if last > 0 && (bytes + size > RULE_BATCH_BYTES || last >= BATCH_MAX) {
+                batches.push(Vec::new());
                 bytes = 0;
             }
             bytes += size;
-            batch.push((p.clone(), Want::Hash(*h)));
+            if let Some(b) = batches.last_mut() {
+                b.push((p.clone(), Want::Hash(*h)));
+            }
         }
-        flush(&mut batch);
+        batches.retain(|b| !b.is_empty());
+        let deadline = Instant::now() + RULE_WAIT;
+        let store = |batch: &[(RelPath, Want)], r: Result<Reply, RpcError>| {
+            let Ok(Reply::Blobs { items }) = r else {
+                return;
+            };
+            let want: FxHashMap<&RelPath, Hash32> = batch
+                .iter()
+                .filter_map(|(p, w)| match w {
+                    Want::Hash(h) => Some((p, *h)),
+                    Want::Ver(_) => None,
+                })
+                .collect();
+            for (p, r) in items {
+                if let (Ok((got, b)), Some(h)) = (r, want.get(&p))
+                    && got == *h
+                {
+                    let _ = cache.insert_bytes(h, &b.0, Some(&p));
+                }
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut out = Vec::new();
+        for (i, batch) in batches.iter().enumerate() {
+            let op = Op::FetchMany {
+                items: batch.clone(),
+            };
+            let tx = tx.clone();
+            let done = Box::new(move |r: Result<Reply, RpcError>| {
+                let _ = tx.send((i, r));
+            });
+            match remote.submit(op, done) {
+                Ok(id) => out.push((i, id)),
+                Err(RpcError::Busy) => {
+                    let op = Op::FetchMany {
+                        items: batch.clone(),
+                    };
+                    store(batch, remote.call(op, deadline));
+                }
+                Err(_) => {}
+            }
+        }
+        drop(tx);
+        while !out.is_empty() {
+            let Ok((i, r)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            else {
+                break;
+            };
+            out.retain(|&(j, _)| j != i);
+            store(&batches[i], r);
+        }
+        // past the deadline the rest are given up, as a call that timed out would be
+        for (_, id) in out {
+            remote.cancel(id);
+        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::crypto::trust::test_keys;
+        use crate::net::conn::tests::test_pair;
+        use std::sync::atomic::AtomicUsize;
+
+        // records whether the code was confirmed; it dials nowhere
+        struct Confirmed(AtomicUsize);
+
+        impl Dialer for Confirmed {
+            fn dial(&self, _: &Identity, _: Dial, _: &HsHello) -> Result<Session, NetError> {
+                Err(NetError::Io(io::ErrorKind::Unsupported.into()))
+            }
+            fn label(&self) -> String {
+                "test".into()
+            }
+            fn verifying(&self) -> bool {
+                true
+            }
+            fn verified(&self, _: &PublicKeys) -> Result<(), NetError> {
+                self.0.fetch_add(1, Relaxed);
+                Ok(())
+            }
+        }
+
+        fn confirm_rig() -> (Session, Session, Arc<UiBus>, Sender<UiCmd>, Receiver<UiCmd>) {
+            let (g, h) = test_pair();
+            let (bus, _wake) = UiBus::new(Role::Guest);
+            let (tx, rx) = crossbeam_channel::unbounded();
+            (g, h, bus, tx, rx)
+        }
+
+        #[test]
+        fn the_host_key_is_confirmed_only_after_the_host_accepts_and_the_user_agrees() {
+            let (g, h, bus, tx, rx) = confirm_rig();
+            let d = Confirmed(AtomicUsize::new(0));
+            h.link.send(Msg::Pair(PairStep::Verify)).unwrap();
+            h.link.send(Msg::Pair(PairStep::HostAccepted)).unwrap();
+            // the user answers once the code is on screen, as the interface allows
+            let shown = bus.clone();
+            let user = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !shown
+                    .read()
+                    .peers
+                    .iter()
+                    .any(|p| matches!(p.state, ConnState::Pairing { .. }))
+                {
+                    assert!(Instant::now() < deadline, "the code was never shown");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                tx.send(UiCmd::Confirm(true)).unwrap();
+            });
+            assert!(confirm_host(&g, &d, &bus, &rx, false).is_ok());
+            user.join().unwrap();
+            assert_eq!(d.0.load(Relaxed), 1);
+            let mut got = None;
+            while let Ok(In::Msg(m)) = h.inbox.recv_timeout(Duration::from_secs(5)) {
+                if let Msg::Pair(p) = m {
+                    got = Some(p);
+                    break;
+                }
+            }
+            assert_eq!(got, Some(PairStep::GuestConfirmed));
+        }
+
+        #[test]
+        fn a_reject_before_any_code_means_busy_and_after_it_a_refusal() {
+            let (g, h, bus, _tx, rx) = confirm_rig();
+            let d = Confirmed(AtomicUsize::new(0));
+            h.link.send(Msg::Pair(PairStep::Rejected)).unwrap();
+            assert!(matches!(
+                confirm_host(&g, &d, &bus, &rx, false),
+                Err(Fail::Retry)
+            ));
+            assert!(bus.read().hints.contains(&BUSY_HINT));
+
+            let (g, h, bus, tx, rx) = confirm_rig();
+            h.link.send(Msg::Pair(PairStep::Verify)).unwrap();
+            h.link.send(Msg::Pair(PairStep::Rejected)).unwrap();
+            assert!(matches!(
+                confirm_host(&g, &d, &bus, &rx, false),
+                Err(Fail::Fatal(_))
+            ));
+            // the user saying the codes differ refuses too, and nothing is confirmed either way
+            let (g2, h2, bus2, tx2, rx2) = confirm_rig();
+            h2.link.send(Msg::Pair(PairStep::HostAccepted)).unwrap();
+            tx2.send(UiCmd::Confirm(false)).unwrap();
+            assert!(matches!(
+                confirm_host(&g2, &d, &bus2, &rx2, true),
+                Err(Fail::Fatal(_))
+            ));
+            assert_eq!(d.0.load(Relaxed), 0);
+            drop((g, tx, bus, h2));
+        }
+
+        // hands out one prepared session, as a server that picks the host would
+        struct Canned {
+            sess: Mutex<Option<Session>>,
+            verifying: bool,
+        }
+
+        impl Dialer for Canned {
+            fn dial(&self, _: &Identity, _: Dial, _: &HsHello) -> Result<Session, NetError> {
+                lock(&self.sess)
+                    .take()
+                    .ok_or(NetError::Io(io::ErrorKind::NotConnected.into()))
+            }
+            fn label(&self) -> String {
+                "test".into()
+            }
+            fn verifying(&self) -> bool {
+                self.verifying
+            }
+        }
+
+        fn redial_rig(verifying: bool) -> (Canned, Session, Identity, HsHello) {
+            let (g, h) = test_pair();
+            let d = Canned {
+                sess: Mutex::new(Some(g)),
+                verifying,
+            };
+            let hs = HsHello {
+                proto: PROTO,
+                role: Role::Guest,
+                name: Name::new("g").unwrap(),
+                verify: false,
+            };
+            (d, h, Identity::generate().unwrap(), hs)
+        }
+
+        fn heard_hello(h: &Session) -> bool {
+            loop {
+                match h.inbox.recv_timeout(Duration::from_secs(5)) {
+                    Ok(In::Msg(Msg::Hello(_))) => return true,
+                    Ok(In::Closed(_)) | Err(_) => return false,
+                    Ok(_) => {}
+                }
+            }
+        }
+
+        #[test]
+        fn a_redial_to_a_host_other_than_the_verified_one_ends_the_guest() {
+            let (d, h, id, hs) = redial_rig(false);
+            let tree = RwLock::new(GTree::new());
+            let verified = test_keys(9);
+            match redial_once(&d, &id, &hs, &verified, &tree) {
+                Err(Fail::Fatal(e)) => assert_eq!(e.to_string(), HOST_CHANGED),
+                _ => panic!("a swapped host must end the guest"),
+            }
+            assert!(
+                !heard_hello(&h),
+                "nothing is sent to a host that was not verified"
+            );
+        }
+
+        #[test]
+        fn a_redial_that_would_need_the_code_compared_ends_the_guest() {
+            let (d, h, id, hs) = redial_rig(true);
+            let tree = RwLock::new(GTree::new());
+            let verified = lock(&d.sess).as_ref().unwrap().link.peer_keys().clone();
+            match redial_once(&d, &id, &hs, &verified, &tree) {
+                Err(Fail::Fatal(e)) => assert_eq!(e.to_string(), REAPPROVE),
+                _ => panic!("a redial nobody can confirm must end the guest"),
+            }
+            assert!(!heard_hello(&h));
+        }
+
+        #[test]
+        fn a_redial_to_the_verified_host_goes_on_to_the_hello() {
+            let (d, h, id, hs) = redial_rig(false);
+            let tree = RwLock::new(GTree::new());
+            let verified = lock(&d.sess).as_ref().unwrap().link.peer_keys().clone();
+            let t = thread::spawn(move || redial_once(&d, &id, &hs, &verified, &tree).err());
+            assert!(heard_hello(&h), "the verified host is greeted");
+            h.link.close(CloseReason::Local);
+            assert!(matches!(t.join().unwrap(), Some(Fail::Retry)));
+        }
+
+        #[test]
+        fn a_session_is_installed_only_with_the_verified_host_keys() {
+            let (g, h) = test_pair();
+            let real = g.link.peer_keys().clone();
+            assert!(same_host(&g, &real).is_ok());
+            let e = same_host(&g, &test_keys(9)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(e.to_string(), HOST_CHANGED);
+            assert!(!heard_hello(&h));
+        }
 
         const FORGEABLE: [Reject; 4] = [
             Reject::KeyMismatch,
@@ -2252,6 +2748,9 @@ mod live {
             rounds: std::sync::atomic::AtomicUsize,
             tree: Arc<RwLock<GTree>>,
             bump: Mutex<Option<Change>>,
+            // submitted requests wait here for the test to answer them
+            windowed: AtomicBool,
+            queued: Mutex<Vec<(Op, super::super::cache::Done)>>,
         }
 
         impl Remote for Host {
@@ -2272,7 +2771,10 @@ mod live {
                             Some(b) => (p, Ok((hash_of(b), crate::proto::Bytes(b.clone())))),
                             None => (p, Err(crate::proto::WireErr::Gone)),
                         },
-                        Want::Hash(_) => (p, Err(crate::proto::WireErr::NotFound)),
+                        Want::Hash(h) => match files.values().find(|b| hash_of(b) == h) {
+                            Some(b) => (p, Ok((h, crate::proto::Bytes(b.clone())))),
+                            None => (p, Err(crate::proto::WireErr::NotFound)),
+                        },
                     })
                     .collect();
                 Ok(Reply::Blobs { items })
@@ -2287,10 +2789,15 @@ mod live {
             }
             fn submit(
                 &self,
-                _op: Op,
-                _done: super::super::cache::Done,
+                op: Op,
+                done: super::super::cache::Done,
             ) -> Result<crate::proto::ReqId, crate::net::rpc::RpcError> {
-                Err(crate::net::rpc::RpcError::Closed)
+                if !self.windowed.load(Relaxed) {
+                    return Err(crate::net::rpc::RpcError::Closed);
+                }
+                let mut q = lock(&self.queued);
+                q.push((op, done));
+                Ok(q.len() as crate::proto::ReqId)
             }
             fn submit_stream(
                 &self,
@@ -2340,6 +2847,8 @@ mod live {
                 rounds: std::sync::atomic::AtomicUsize::new(0),
                 tree: tree.clone(),
                 bump: Mutex::new(None),
+                windowed: AtomicBool::new(false),
+                queued: Mutex::new(Vec::new()),
             });
             let slot = RemoteSlot::new();
             slot.set(Some(host.clone() as Arc<dyn Remote>));
@@ -2357,6 +2866,43 @@ mod live {
                 host,
                 _dir: dir,
             }
+        }
+
+        #[test]
+        fn every_rule_batch_is_in_flight_before_any_reply_lands() {
+            let blobs: Vec<Vec<u8>> = (0..3u8).map(|i| vec![b'a' + i; 2 << 20]).collect();
+            let files: Vec<(u64, &[u8])> = blobs
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (i as u64 + 1, &b[..]))
+                .collect();
+            let r = rig(&files, &[]);
+            r.host.windowed.store(true, Relaxed);
+            let todo: Vec<(RelPath, Hash32, u64)> = blobs
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let p = RelPath::new(&format!("r{i}/.gitignore")).unwrap();
+                    (p, hash_of(b), b.len() as u64)
+                })
+                .collect();
+            std::thread::scope(|sc| {
+                let run = sc.spawn(|| prefetch_rules(&r.cache, &todo));
+                let end = Instant::now() + Duration::from_secs(5);
+                while lock(&r.host.queued).len() < todo.len() {
+                    assert!(Instant::now() < end, "batches were not all sent");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let queued: Vec<_> = lock(&r.host.queued).drain(..).collect();
+                for (op, done) in queued.into_iter().rev() {
+                    done(r.host.call(op, Instant::now()));
+                }
+                run.join().unwrap();
+            });
+            for (_, h, _) in &todo {
+                assert!(r.cache.contains(h));
+            }
+            assert_eq!(r.host.rounds.load(Relaxed), todo.len());
         }
 
         fn found_at(r: &Rig, name: &str) -> RuleFile {

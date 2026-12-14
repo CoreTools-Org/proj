@@ -12,7 +12,7 @@ pub const FEED_MAX: usize = 256;
 pub const FEED_PATH_BYTES: usize = 64 * 1024;
 pub const COALESCE_MS: u64 = 2_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum What {
     Added,
     Modified,
@@ -51,7 +51,7 @@ impl What {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum By {
     // host side: the watcher or the applier
     Host,
@@ -63,7 +63,7 @@ pub enum By {
     Local,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     // assigned by the feed on push, never reused
     pub id: u64,
@@ -156,6 +156,14 @@ impl Feed {
         self.version += 1;
     }
 
+    // takes another feed's rows as they are, ids included, oldest first; a mirror stays in step with its source
+    pub fn replace(&mut self, entries: Vec<Entry>) {
+        self.path_bytes = entries.iter().map(cost).sum();
+        self.next_id = entries.last().map_or(self.next_id, |e| e.id);
+        self.ring = entries.into();
+        self.version += 1;
+    }
+
     pub fn version(&self) -> u64 {
         self.version
     }
@@ -219,6 +227,11 @@ impl FeedSlot {
             return;
         }
         lock(&self.inner).push_batch(entries);
+    }
+
+    // the rows of the session this one mirrors, oldest first; they show whether or not a local producer is on
+    pub fn replace(&self, entries: Vec<Entry>) {
+        lock(&self.inner).replace(entries);
     }
 
     pub fn version(&self) -> u64 {
@@ -307,6 +320,24 @@ mod tests {
         }
         let w = f.window(None, 10);
         assert_eq!(ids(&w), vec![5, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn a_mirror_keeps_the_ids_of_the_rows_it_takes() {
+        let mut src = Feed::default();
+        for i in 0..4 {
+            src.push_batch([ent(&format!("f{i}"), What::Added, i)]);
+        }
+        let mut oldest_first = src.window(None, 10);
+        oldest_first.reverse();
+        let mut mirror = Feed::default();
+        let before = mirror.version();
+        mirror.replace(oldest_first);
+        assert!(mirror.version() > before);
+        assert_eq!(ids(&mirror.window(None, 10)), ids(&src.window(None, 10)));
+        assert_eq!(mirror.get(3).map(|e| e.path), Some(path("f2")));
+        mirror.replace(Vec::new());
+        assert!(mirror.is_empty());
     }
 
     #[test]

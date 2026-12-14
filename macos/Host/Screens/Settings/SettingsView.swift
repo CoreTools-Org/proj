@@ -21,6 +21,7 @@ struct SettingsView: View {
                         }
                     }
                 }
+                RemoteCommandsSection()
                 ConfigFileSection()
             }
         }

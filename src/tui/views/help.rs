@@ -1,5 +1,5 @@
 // pressing a key the sheet shows lights its cap and runs nothing
-use super::{View, account, builds, git, home, overview, sync};
+use super::{View, account, builds, git, home, jobs, machines, overview, sync};
 use crate::{
     settings::{self, SPECS},
     tui::{
@@ -112,6 +112,8 @@ pub fn sections() -> Vec<(&'static str, Table)> {
         ("Sync", sync::keymap()),
         ("Git", git::keymap()),
         ("Builds", builds::keymap()),
+        ("Machines", machines::keymap()),
+        ("Jobs", jobs::keymap()),
         ("Account", account::keymap()),
     ]
 }
@@ -1090,7 +1092,8 @@ mod tests {
         let side: Vec<String> = s.lines().map(|l| l.chars().take(24).collect()).collect();
         let mut last = 0;
         for want in [
-            "Global", "Overview", "Home", "Sync", "Git", "Builds", "Account", "Settings",
+            "Global", "Overview", "Home", "Sync", "Git", "Builds", "Machines", "Jobs", "Account",
+            "Settings",
         ] {
             let row = side
                 .iter()

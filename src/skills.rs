@@ -11,12 +11,14 @@ use std::{
 
 const SKILL: &str = include_str!("../skills/proj/SKILL.md");
 const PROTOCOL: &str = include_str!("../skills/proj/references/line-protocol.md");
+const REMOTE: &str = include_str!("../skills/proj/references/remote.md");
 const MANIFEST: &str = ".proj-install.json";
 
 // relative path inside the skill directory, and its embedded content
-pub const FILES: [(&str, &str); 2] = [
+pub const FILES: [(&str, &str); 3] = [
     ("SKILL.md", SKILL),
     ("references/line-protocol.md", PROTOCOL),
+    ("references/remote.md", REMOTE),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,7 +416,10 @@ mod tests {
         install_into(&dir, false).unwrap();
         fs::write(dir.join("references/line-protocol.md"), "edited").unwrap();
         let r = uninstall_from(&dir, false).unwrap();
-        assert_eq!(r.written, vec!["SKILL.md".to_owned()]);
+        assert_eq!(
+            r.written,
+            vec!["SKILL.md".to_owned(), "references/remote.md".to_owned()]
+        );
         assert_eq!(r.kept, vec!["references/line-protocol.md".to_owned()]);
         assert!(dir.join("references/line-protocol.md").exists());
         let r = uninstall_from(&dir, true).unwrap();

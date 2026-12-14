@@ -3,9 +3,10 @@
 use crate::cloud::{Account, api::Me, require_account};
 use crate::config::{self, Dirs};
 use crate::crypto::trust::hex;
+use crate::links;
 use crossbeam_channel::unbounded;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -23,11 +24,15 @@ use std::{
 pub const PROJ_FILE: &str = ".proj";
 pub const PLAN: &str = "cache";
 pub const NAMESPACE_ENV: &str = "PROJ_CACHE_NAMESPACE";
-const TOKEN_KEY: &str = "cache_token";
-const TOKEN_ID_KEY: &str = "cache_token_id";
+// per-namespace tokens in cloud.json; the legacy account-wide one lives under "cache_token" and is left alone
+const TOKENS_KEY: &str = "cache_tokens";
+const TOKEN_NAME_MAX: usize = 100;
 const ACCOUNT_MAX: u64 = 64 << 10;
 const PROJ_FILE_MAX: u64 = 64 << 10;
 const NAMESPACE_MAX: usize = 64;
+const BOUND_NAMESPACE_MAX: usize = 128;
+const NAMESPACE_LABEL_MAX: usize = 40;
+const NAMESPACE_HASH_LEN: usize = 16;
 const GO_LOCAL_MAX: u64 = 2 << 30;
 const GO_OBJECT_MAX: u64 = 2 << 30;
 // the largest object decompressed into memory; bigger ones travel raw and are written to disk from the body
@@ -214,7 +219,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             enabled_explicit: false,
             tools: None,
             namespace: None,
@@ -238,7 +243,7 @@ pub struct Defaults {
 pub fn effective_config(root: &Path, central: &Defaults) -> Result<Config, String> {
     let mut c = load_config(root)?;
     if !c.enabled_explicit {
-        c.enabled = central.enabled.unwrap_or(true);
+        c.enabled = central.enabled.unwrap_or(false);
     }
     if c.tools.is_none() {
         c.tools = central.tools.clone();
@@ -294,7 +299,7 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         None => None,
     };
     Ok(Config {
-        enabled: c.enabled.unwrap_or(true),
+        enabled: c.enabled.unwrap_or(false),
         enabled_explicit: c.enabled.is_some(),
         tools,
         namespace: c.namespace,
@@ -757,25 +762,72 @@ fn read_account_json(dirs: &Dirs) -> Option<Value> {
     serde_json::from_slice(&raw).ok()
 }
 
-pub fn stored_token(dirs: &Dirs) -> Option<String> {
+// the token bound to `namespace`; the legacy account-wide token in cloud.json is never returned
+pub fn stored_token(dirs: &Dirs, namespace: &str) -> Option<String> {
     read_account_json(dirs)?
-        .get(TOKEN_KEY)?
+        .get(TOKENS_KEY)?
+        .get(namespace)?
+        .get("token")?
         .as_str()
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
 }
 
-// kept inside cloud.json, which is already 0600 in the private config dir
-pub fn store_token(dirs: &Dirs, id: &str, token: &str) -> io::Result<()> {
+// kept inside cloud.json, which is already 0600 in the private config dir; other keys stay as they are
+pub fn store_token(dirs: &Dirs, namespace: &str, id: &str, token: &str) -> io::Result<()> {
     let mut v = read_account_json(dirs)
         .ok_or_else(|| io::Error::other("cloud.json is missing or invalid"))?;
     let obj = v
         .as_object_mut()
         .ok_or_else(|| io::Error::other("cloud.json is not an object"))?;
-    obj.insert(TOKEN_KEY.into(), token.into());
-    obj.insert(TOKEN_ID_KEY.into(), id.into());
+    let tokens = obj
+        .entry(TOKENS_KEY)
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| io::Error::other("cache_tokens in cloud.json is not an object"))?;
+    tokens.insert(namespace.into(), json!({ "id": id, "token": token }));
     let bytes = serde_json::to_vec_pretty(&v).map_err(io::Error::other)?;
     config::write_private(&dirs.config, crate::cloud::ACCOUNT_FILE, &bytes)
+}
+
+// the cloud project this directory is linked to on the account's server
+fn linked_project_id(dirs: &Dirs, root: &Path, url: &str) -> Result<Option<String>, String> {
+    let link =
+        links::nearest(dirs, root).map_err(|e| format!("cannot read the directory links: {e}"))?;
+    Ok(link.filter(|l| l.url == url).map(|l| l.project_id))
+}
+
+// the partition a build's token is bound to: the linked project's id, else a stable name for this machine
+// only; a .proj namespace is a seed for the latter and never selects a partition by itself
+pub fn cache_namespace(
+    linked: Option<&str>,
+    configured: Option<&str>,
+    dir_name: &str,
+    machine_id: &str,
+) -> String {
+    if let Some(id) = linked.filter(|id| bound_namespace_ok(id)) {
+        return id.to_owned();
+    }
+    let seed = configured.unwrap_or(dir_name);
+    let mut h = Sha256::new();
+    for part in [seed, machine_id] {
+        h.update(part.as_bytes());
+        h.update([0u8]);
+    }
+    let digest = hex(&h.finalize());
+    let label: String = sanitize_namespace(seed)
+        .chars()
+        .take(NAMESPACE_LABEL_MAX)
+        .collect();
+    format!("{label}-{}", &digest[..NAMESPACE_HASH_LEN])
+}
+
+// what the server accepts as a token namespace
+pub fn bound_namespace_ok(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= BOUND_NAMESPACE_MAX
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
 pub fn state_dir(dirs: &Dirs) -> PathBuf {
@@ -837,15 +889,33 @@ pub fn prepare(dirs: &Dirs, root: &Path, central: &Defaults) -> Result<Prepared,
             });
         }
     }
-    let token = match stored_token(dirs) {
+    let linked = match linked_project_id(dirs, root, &account.url) {
+        Ok(id) => id,
+        Err(e) => {
+            notices.push(format!("{e}; using a namespace local to this machine"));
+            None
+        }
+    };
+    let dir = links::normalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let namespace = cache_namespace(
+        linked.as_deref(),
+        cfg.namespace.as_deref(),
+        config::project_name(&dir).as_str(),
+        &account.machine_id,
+    );
+    let token = match stored_token(dirs, &namespace) {
         Some(t) => t,
         None => {
-            let name = config::machine_name(None)
+            let machine = config::machine_name(None)
                 .map(|n| n.as_str().to_owned())
                 .unwrap_or_else(|_| "proj".into());
-            match api.create_cache_token(&name) {
+            let name: String = format!("{machine} {namespace}")
+                .chars()
+                .take(TOKEN_NAME_MAX)
+                .collect();
+            match api.create_cache_token(&name, Some(&namespace)) {
                 Ok(t) => {
-                    if let Err(e) = store_token(dirs, &t.id, &t.token) {
+                    if let Err(e) = store_token(dirs, &namespace, &t.id, &t.token) {
                         notices.push(format!("could not store the cache token: {e}"));
                     }
                     t.token
@@ -871,9 +941,6 @@ pub fn prepare(dirs: &Dirs, root: &Path, central: &Defaults) -> Result<Prepared,
             missing.join(", ")
         ));
     }
-    let namespace = cfg
-        .namespace
-        .unwrap_or_else(|| sanitize_namespace(config::project_name(root).as_str()));
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate this program: {e}"))?;
     let state = state_dir(dirs);
     let env = |k: &str| std::env::var(k).ok();
@@ -1581,20 +1648,20 @@ fn read_requests(
     Ok(())
 }
 
-// `proj gocache`: local dir in the state dir, remote under go/<namespace>/ when signed in with a cache token
+// `proj gocache`: local dir in the state dir, remote under go/<namespace>/ with the token bound to that namespace
 pub fn run_gocache(dirs: &Dirs) -> io::Result<()> {
     let ns = std::env::var(NAMESPACE_ENV)
         .ok()
-        .filter(|n| valid_namespace(n))
-        .unwrap_or_else(|| "default".into());
+        .filter(|n| bound_namespace_ok(n));
     let local = Local::open(state_dir(dirs).join("gocache"), GO_LOCAL_MAX)?;
-    let remote = match (require_account(dirs), stored_token(dirs)) {
-        (Ok(a), Some(t)) => Some(HttpRemote::new(
-            format!("{}/v1/cache/go/{ns}", a.url.trim_end_matches('/')),
-            t,
-        )),
-        _ => None,
-    };
+    let remote = ns.and_then(|ns| {
+        let account = require_account(dirs).ok()?;
+        let token = stored_token(dirs, &ns)?;
+        Some(HttpRemote::new(
+            format!("{}/v1/cache/go/{ns}", account.url.trim_end_matches('/')),
+            token,
+        ))
+    });
     let stdin = io::stdin();
     serve(
         stdin.lock(),
@@ -1751,6 +1818,69 @@ mod tests {
             .unwrap()
             .enabled
         );
+    }
+
+    #[test]
+    fn the_cache_is_off_unless_someone_turns_it_on() {
+        assert!(!Config::default().enabled);
+        assert!(!parse_config("").unwrap().enabled);
+        let none = scratch("off-none");
+        let c = effective_config(&none, &Defaults::default()).unwrap();
+        assert!(!c.enabled && !c.enabled_explicit);
+
+        let r = scratch("off-proj");
+        fs::write(
+            r.join(PROJ_FILE),
+            "[cache]\ntools = [\"go\"]\nnamespace = \"a\"\n",
+        )
+        .unwrap();
+        let c = effective_config(&r, &Defaults::default()).unwrap();
+        assert!(!c.enabled && !c.enabled_explicit);
+        assert_eq!(c.tools, Some(vec![Tool::Go]));
+
+        fs::write(r.join(PROJ_FILE), "[cache]\nenabled = true\n").unwrap();
+        assert!(effective_config(&r, &Defaults::default()).unwrap().enabled);
+    }
+
+    #[test]
+    fn central_enabled_turns_the_cache_on_and_proj_can_still_turn_it_off() {
+        let on = Defaults {
+            enabled: Some(true),
+            ..Defaults::default()
+        };
+        let none = scratch("on-none");
+        assert!(effective_config(&none, &on).unwrap().enabled);
+
+        let r = scratch("on-proj");
+        fs::write(r.join(PROJ_FILE), "[cache]\ntools = [\"go\"]\n").unwrap();
+        assert!(effective_config(&r, &on).unwrap().enabled);
+        fs::write(r.join(PROJ_FILE), "[cache]\nenabled = false\n").unwrap();
+        assert!(!effective_config(&r, &on).unwrap().enabled);
+    }
+
+    #[test]
+    fn prepare_while_off_wires_nothing_says_nothing_and_leaves_the_account_alone() {
+        let (base, d) = dirs_with_account("prepare-off");
+        let before = fs::read(Account::path(&d)).unwrap();
+        let root = root_with(&["Cargo.toml", "go.mod"]);
+        let p = prepare(&d, &root, &Defaults::default()).unwrap();
+        assert!(p.wiring.is_none() && p.tools.is_empty() && p.notices.is_empty());
+
+        fs::write(
+            root.join(PROJ_FILE),
+            "[cache]\nenabled = false\ntools = [\"go\"]\n",
+        )
+        .unwrap();
+        let central = Defaults {
+            enabled: Some(true),
+            ..Defaults::default()
+        };
+        let p = prepare(&d, &root, &central).unwrap();
+        assert!(p.wiring.is_none() && p.tools.is_empty() && p.notices.is_empty());
+
+        assert_eq!(fs::read(Account::path(&d)).unwrap(), before);
+        assert_eq!(stored_token(&d, "prj_1"), None);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -2459,5 +2589,122 @@ mod tests {
             !valid_namespace("") && !valid_namespace("a b") && !valid_namespace(&"a".repeat(65))
         );
         assert_eq!(sanitize_namespace("my proj/x"), "my-proj-x");
+    }
+
+    #[test]
+    fn bound_namespaces_follow_the_servers_rules() {
+        assert!(bound_namespace_ok("prj_1:a.b-C"));
+        assert!(bound_namespace_ok(&"a".repeat(128)));
+        assert!(
+            !bound_namespace_ok("") && !bound_namespace_ok("a/b") && !bound_namespace_ok("a b")
+        );
+        assert!(!bound_namespace_ok(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn a_linked_directory_is_cached_under_its_project_id() {
+        assert_eq!(
+            cache_namespace(Some("prj_1"), Some("shared"), "web", "m1"),
+            "prj_1"
+        );
+        assert_eq!(cache_namespace(Some("prj_1"), None, "other", "m2"), "prj_1");
+        let fallback = cache_namespace(None, None, "web", "m1");
+        assert_eq!(cache_namespace(Some("a/b"), None, "web", "m1"), fallback);
+    }
+
+    #[test]
+    fn an_unlinked_namespace_is_stable_distinct_and_never_a_project_id() {
+        let a = cache_namespace(None, None, "web", "m1");
+        assert_eq!(a, cache_namespace(None, None, "web", "m1"));
+        assert_ne!(a, cache_namespace(None, None, "api", "m1"));
+        assert_ne!(a, cache_namespace(None, None, "web", "m2"));
+        assert!(a.starts_with("web-") && valid_namespace(&a) && bound_namespace_ok(&a));
+
+        let team = cache_namespace(None, Some("team"), "web", "m1");
+        assert_eq!(team, cache_namespace(None, Some("team"), "api", "m1"));
+        assert_ne!(team, a);
+
+        // a .proj cannot name another project's partition
+        assert_ne!(cache_namespace(None, Some("prj_1"), "web", "m1"), "prj_1");
+        let long = cache_namespace(None, None, &"x".repeat(300), "m1");
+        assert!(valid_namespace(&long));
+    }
+
+    fn dirs_with_account(tag: &str) -> (PathBuf, Dirs) {
+        let base = scratch(tag);
+        let d = Dirs::under(&base.join("home"));
+        let v = json!({
+            "url": "https://proj.sh",
+            "machine_id": "m1",
+            "token": "pjm_secret",
+            "cache_token": "pjc_legacy",
+            "cache_token_id": "old"
+        });
+        let bytes = serde_json::to_vec(&v).unwrap();
+        config::write_private(&d.config, crate::cloud::ACCOUNT_FILE, &bytes).unwrap();
+        (base, d)
+    }
+
+    #[test]
+    fn tokens_are_stored_per_namespace_beside_the_legacy_one() {
+        let (base, d) = dirs_with_account("tokens");
+        assert_eq!(stored_token(&d, "prj_1"), None);
+        store_token(&d, "prj_1", "t1", "pjc_one").unwrap();
+        store_token(&d, "prj_2", "t2", "pjc_two").unwrap();
+        assert_eq!(stored_token(&d, "prj_1").as_deref(), Some("pjc_one"));
+        assert_eq!(stored_token(&d, "prj_2").as_deref(), Some("pjc_two"));
+        assert_eq!(stored_token(&d, "prj_3"), None);
+        let v = read_account_json(&d).unwrap();
+        assert_eq!(v["cache_token"], "pjc_legacy");
+        assert_eq!(v["token"], "pjm_secret");
+        assert!(Account::load(&d).unwrap().is_some());
+        #[cfg(unix)]
+        assert_eq!(crate::sys::mode_of(Account::path(&d)) & 0o777, 0o600);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_account_wide_token_is_never_exported_into_a_build() {
+        let (base, d) = dirs_with_account("legacy");
+        for ns in ["prj_1", "default", "web"] {
+            assert_eq!(stored_token(&d, ns), None);
+        }
+        store_token(&d, "prj_1", "t1", "pjc_scoped").unwrap();
+        let token = stored_token(&d, "prj_1").unwrap();
+        let (exe, st) = (PathBuf::from("/bin/proj"), PathBuf::from("/s"));
+        let c = Ctx {
+            token: &token,
+            namespace: "prj_1",
+            ..ctx(&exe, &st)
+        };
+        let w = wire(&Tool::ALL, &c);
+        assert_eq!(
+            get(&w, "SCCACHE_WEBDAV_ENDPOINT"),
+            Some("https://proj.sh/v1/cache/sccache/prj_1")
+        );
+        let mut all: Vec<&str> = w.env.iter().map(|(_, v)| v.as_str()).collect();
+        all.extend(w.files.iter().map(|(_, text)| text.as_str()));
+        let text = all.join("\n");
+        assert!(text.contains("pjc_scoped"));
+        assert!(!text.contains("pjc_legacy"));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn only_a_link_on_the_accounts_server_names_the_namespace() {
+        let base = scratch("link");
+        let d = Dirs::under(&base.join("home"));
+        let proj = base.join("web");
+        let sub = proj.join("crates");
+        fs::create_dir_all(&sub).unwrap();
+        let other = base.join("other");
+        fs::create_dir_all(&other).unwrap();
+        links::record(&d, &proj, "prj_7", "web", "https://proj.sh").unwrap();
+        let id = |p: &Path, url: &str| linked_project_id(&d, p, url).unwrap();
+        assert_eq!(id(&proj, "https://proj.sh").as_deref(), Some("prj_7"));
+        assert_eq!(id(&sub, "https://proj.sh").as_deref(), Some("prj_7"));
+        assert_eq!(id(&proj, "https://other.example"), None);
+        assert_eq!(id(&other, "https://proj.sh"), None);
+        fs::remove_dir_all(&base).unwrap();
     }
 }

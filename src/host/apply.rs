@@ -531,6 +531,7 @@ pub(crate) struct Applier {
     retry: Vec<(RelPath, u32)>,
     retry_due: Option<Instant>,
     last_save: Instant,
+    writer: persist::IndexWriter,
 }
 
 impl Applier {
@@ -541,6 +542,11 @@ impl Applier {
         stop: Receiver<()>,
         index_path: PathBuf,
     ) -> Self {
+        let failed = {
+            let core = core.clone();
+            Arc::new(move || core.dirty.store(true, Ordering::Release))
+        };
+        let writer = persist::IndexWriter::start(index_path.clone(), failed);
         Self {
             core,
             watcher,
@@ -555,6 +561,7 @@ impl Applier {
             retry: Vec::new(),
             retry_due: None,
             last_save: Instant::now(),
+            writer,
         }
     }
 
@@ -634,6 +641,7 @@ impl Applier {
             return;
         }
         self.save();
+        self.writer.flush();
         if !self.core.dirty.load(Ordering::Acquire) {
             let _ = persist::mark_clean(&self.index_path, &self.core.tree());
         }
@@ -653,19 +661,17 @@ impl Applier {
                 c.promoted.store(false, Ordering::Release);
                 c.take_unsynced()
             });
-            (persist::snapshot_index(&tree, token), dirs)
+            (persist::snap_index(&tree, token), dirs)
         };
-        let synced = match (content, dirs) {
-            (Some(c), Some(dirs)) => c.sync_dirs(&self.core, dirs),
-            _ => Ok(()),
+        // shared storage writes under its save lock, in step with the checkpoints of commits
+        let (Some(c), Some(dirs)) = (content, dirs) else {
+            return self.writer.submit(snap);
         };
-        if synced
-            .and_then(|()| persist::write_index(&self.index_path, &snap))
+        if c.sync_dirs(&self.core, dirs)
+            .and_then(|()| persist::write_index(&self.index_path, &snap.into_disk()))
             .is_err()
         {
-            if let Some(c) = content {
-                c.promoted.store(true, Ordering::Release);
-            }
+            c.promoted.store(true, Ordering::Release);
             self.core.dirty.store(true, Ordering::Release);
         }
     }

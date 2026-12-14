@@ -51,6 +51,8 @@ use crate::{
             git::GitView,
             help::HelpView,
             home::HomeView,
+            jobs::JobsView,
+            machines::MachinesView,
             overview::OverviewView,
             sync::SyncView,
         },
@@ -98,8 +100,8 @@ pub fn global_keymap() -> &'static [(&'static str, &'static str, &'static str)] 
     &[
         (
             "Global",
-            "1-6",
-            "home or overview, sync, git, builds, account, help",
+            "1-8",
+            "home or overview, sync, git, builds, machines, jobs, account, help",
         ),
         ("Global", "[ ]", "previous or next view"),
         ("Global", "?", "help, opened on the current view's keys"),
@@ -200,6 +202,8 @@ struct Views {
     sync: SyncView,
     git: GitView,
     builds: BuildsView,
+    machines: MachinesView,
+    jobs: JobsView,
     account: AccountView,
     help: HelpView,
 }
@@ -275,6 +279,8 @@ impl Views {
             Page::Sync => &mut self.sync,
             Page::Git => &mut self.git,
             Page::Builds => &mut self.builds,
+            Page::Machines => &mut self.machines,
+            Page::Jobs => &mut self.jobs,
             Page::Account => &mut self.account,
             Page::Help => &mut self.help,
         }
@@ -287,6 +293,8 @@ impl Views {
             Page::Sync => &self.sync,
             Page::Git => &self.git,
             Page::Builds => &self.builds,
+            Page::Machines => &self.machines,
+            Page::Jobs => &self.jobs,
             Page::Account => &self.account,
             Page::Help => &self.help,
         }
@@ -352,6 +360,8 @@ impl App {
             sync: SyncView::new(cfg.settings.depth, now),
             git: GitView::new(),
             builds: BuildsView::new(scope.root().map(Path::to_path_buf)),
+            machines: MachinesView::new(now),
+            jobs: JobsView::new(now),
             account: AccountView::new(now),
             help: HelpView::new(now),
         };
@@ -968,7 +978,7 @@ impl App {
             KeyCode::Esc | KeyCode::Backspace => {
                 self.back(now);
             }
-            KeyCode::Char(c @ '1'..='6') => {
+            KeyCode::Char(c @ '1'..='8') => {
                 if let Some(r) = Route::from_digit(c) {
                     self.go(r, None, now);
                 }
@@ -1841,7 +1851,7 @@ impl App {
 fn session_step(role: Role) -> &'static str {
     match role {
         Role::Host => "stop serving",
-        Role::Guest => "unmount",
+        Role::Guest | Role::Peer => "unmount",
     }
 }
 
@@ -1945,6 +1955,8 @@ struct Link<'a> {
     done: Receiver<io::Result<()>>,
     // the control socket and session thread of a console-started session
     _keep: Option<Box<dyn Any + Send>>,
+    // the console answers the session's prompts while it shows it
+    _front: crate::tui::FrontGuard,
     seen_ver: u64,
     seen_feed: u64,
 }
@@ -1962,12 +1974,14 @@ impl<'a> Link<'a> {
             b.ver.load(std::sync::atomic::Ordering::Acquire),
             b.feed().version(),
         );
+        let front = b.front();
         Self {
             bus,
             wake,
             cmds,
             done,
             _keep: keep,
+            _front: front,
             seen_ver,
             seen_feed,
         }

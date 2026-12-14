@@ -946,7 +946,7 @@ impl HomeView {
         let x = put(buf, x0, area.y, ds::glyphs(t).on, right, st.tone().style(t));
         let role = match o.snap.role {
             crate::proto::hs::Role::Host => "hosting",
-            crate::proto::hs::Role::Guest => "joined",
+            crate::proto::hs::Role::Guest | crate::proto::hs::Role::Peer => "joined",
         };
         let via = crate::tui::app::session::link_of(&o.snap)
             .map(|l| format!(" on {}", l.word()))

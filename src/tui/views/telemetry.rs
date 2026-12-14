@@ -212,7 +212,7 @@ impl Telemetry {
             self.started = true;
             let what = match s.role {
                 crate::proto::hs::Role::Host => "hosting",
-                crate::proto::hs::Role::Guest => "joined",
+                crate::proto::hs::Role::Guest | crate::proto::hs::Role::Peer => "joined",
             };
             let via = s
                 .host_addr
@@ -439,7 +439,7 @@ pub fn draw_connections(
                 "No guests connected",
                 "guests show here with their path, latency and traffic",
             ),
-            crate::proto::hs::Role::Guest => (
+            crate::proto::hs::Role::Guest | crate::proto::hs::Role::Peer => (
                 "Not connected to a host yet",
                 "the host connection shows here once it is up",
             ),
@@ -739,7 +739,7 @@ pub fn draw_caches(buf: &mut Buffer, r: Rect, s: &UiSnapshot, t: &Theme) {
         }
     };
     let blob = match s.role {
-        crate::proto::hs::Role::Guest => format!(
+        crate::proto::hs::Role::Guest | crate::proto::hs::Role::Peer => format!(
             "{} of {} · {}",
             fmt_bytes(st.cached_bytes),
             fmt_bytes(st.cache_cap),

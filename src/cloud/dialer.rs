@@ -10,7 +10,7 @@ use crate::cloud::{
 };
 use crate::config::Dirs;
 use crate::crypto::trust::{
-    Identity, PeerKey, check_private_dir, ensure_private_dir, open_private, write_atomic,
+    Identity, PublicKeys, check_private_dir, ensure_private_dir, hex, open_private, write_atomic,
 };
 use crate::net::conn::{Dial, Dialer, NetError, Session, dial_stream};
 use crate::proto::hs::HsHello;
@@ -21,7 +21,10 @@ use std::{
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -39,7 +42,13 @@ const RECONNECT_MIN: Duration = Duration::from_millis(500);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
 
 const PINS_DIR: &str = "cloud-pins";
-const PIN_MAX_BYTES: u64 = 256;
+// pins of the post-quantum keys; the x25519-only pins beside it are never read again
+const PINS_V3: &str = "v3";
+const PIN_MAX_BYTES: u64 = 2_048;
+const ACCOUNT_TAG_LEN: usize = 16;
+const ACCOUNT_TAG_CONTEXT: &str = "proj cloud pins account tag v3";
+// which host machine each relay project was verified with; the dot keeps it apart from project ids
+const BOUND_DIR: &str = ".hosts";
 
 const MSG_NOT_SIGNED_IN: &str = "not signed in; run `proj login`";
 const MSG_PLAN: &str =
@@ -47,9 +56,12 @@ const MSG_PLAN: &str =
 const MSG_NO_PROJECT: &str = "no such cloud project, or it is not shared with this account";
 const MSG_HOST_KEY: &str = "the server sent an unusable host key";
 const MSG_KEY_CHANGED: &str = "the host key changed between the api and the connection";
+const MSG_NO_USER: &str = "the account has no user id; run `proj login` again";
 const MSG_REVOKED: &str = "this machine was revoked; run `proj login`";
 const MSG_PLAN_ENDED: &str = "the plan for this project ended";
 const MSG_DELETED: &str = "the project was deleted";
+const MSG_HOST_MOVED: &str = "the server no longer names the host machine this relay project was verified with; refusing to connect. \
+     If the project really moved, run `proj trust reset-cloud PROJECT`, then join again and compare the code";
 
 // the first text frame after the upgrade, and whatever else the server may say before the session starts
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -64,6 +76,9 @@ pub(crate) struct Ready {
     pub path_secret: String,
     #[serde(default)]
     pub stun: Vec<String>,
+    // the machine hosting a relay project; None when proj cloud hosts it
+    #[serde(default)]
+    pub host_machine: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -249,10 +264,35 @@ pub enum PinCheck {
     New,
     Match,
     // the key pinned on an earlier connect
-    Mismatch(PeerKey),
+    Mismatch(PublicKeys),
 }
 
-// the host key each cloud project was first seen with, one 0600 file per project id in the state dir
+// whose key a pin holds: a project proj cloud hosts, or a relay host machine of one account, whatever project it hosts now
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinSlot {
+    Project(String),
+    Host { account: String, machine: String },
+}
+
+// one account on one server, as the first 16 hex digits of a keyed blake3 over the length-prefixed url and user id
+pub fn account_tag(server_url: &str, user_id: &str) -> String {
+    let url = server_url.trim().trim_end_matches('/');
+    let mut h = blake3::Hasher::new_derive_key(ACCOUNT_TAG_CONTEXT);
+    for field in [url, user_id] {
+        h.update(&(field.len() as u64).to_le_bytes());
+        h.update(field.as_bytes());
+    }
+    let mut t = hex(h.finalize().as_bytes());
+    t.truncate(ACCOUNT_TAG_LEN);
+    t
+}
+
+fn invalid(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what.to_owned())
+}
+
+// the host key each cloud project was first seen with, one 0600 file per project id in the state dir;
+// relay host machines are pinned once verified by code, under cloud-pins/v3/<account tag>/<machine id>
 pub struct Pins {
     dir: PathBuf,
 }
@@ -260,7 +300,7 @@ pub struct Pins {
 impl Pins {
     pub fn new(state: &Path) -> Self {
         Self {
-            dir: state.join(PINS_DIR),
+            dir: state.join(PINS_DIR).join(PINS_V3),
         }
     }
 
@@ -268,19 +308,41 @@ impl Pins {
         Ok(Self::new(&Dirs::discover()?.state))
     }
 
-    fn file(&self, project: &str) -> io::Result<PathBuf> {
-        check_id(project)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid project id"))?;
-        Ok(self.dir.join(project))
+    // the directory and file of a slot; every part is checked before it touches the disk
+    fn place(&self, slot: &PinSlot) -> io::Result<(PathBuf, String)> {
+        match slot {
+            PinSlot::Project(project) => {
+                check_id(project).map_err(|_| invalid("invalid project id"))?;
+                Ok((self.dir.clone(), project.clone()))
+            }
+            PinSlot::Host { account, machine } => {
+                let tag_ok = account.len() == ACCOUNT_TAG_LEN
+                    && account
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+                if !tag_ok {
+                    return Err(invalid("invalid account tag"));
+                }
+                check_id(machine).map_err(|_| invalid("invalid host machine id"))?;
+                Ok((self.dir.join(account), machine.clone()))
+            }
+        }
     }
 
     // None when the project was never pinned; a damaged or loose pin is an error, never a fresh start
-    pub fn pinned(&self, project: &str) -> io::Result<Option<PeerKey>> {
-        let path = self.file(project)?;
-        match check_private_dir(&self.dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-            Ok(()) => {}
+    pub fn pinned(&self, project: &str) -> io::Result<Option<PublicKeys>> {
+        self.pinned_at(&PinSlot::Project(project.to_owned()))
+    }
+
+    pub fn pinned_at(&self, slot: &PinSlot) -> io::Result<Option<PublicKeys>> {
+        let (dir, name) = self.place(slot)?;
+        let path = dir.join(&name);
+        for d in [&self.dir, &dir] {
+            match check_private_dir(d) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
         }
         let f = match open_private(&path) {
             Ok(f) => f,
@@ -289,40 +351,115 @@ impl Pins {
         };
         let mut text = String::new();
         f.take(PIN_MAX_BYTES).read_to_string(&mut text)?;
-        PeerKey::from_b64(&text).map(Some).ok_or_else(|| {
+        PublicKeys::from_export(&text).map(Some).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "{} does not hold a pinned key; `proj trust reset-cloud {project}` clears it",
+                    "{} does not hold a pinned key; `proj trust reset-cloud PROJECT` clears it",
                     path.display()
                 ),
             )
         })
     }
 
-    pub fn check(&self, project: &str, key: &PeerKey) -> io::Result<PinCheck> {
-        Ok(match self.pinned(project)? {
+    pub fn check(&self, project: &str, key: &PublicKeys) -> io::Result<PinCheck> {
+        self.check_at(&PinSlot::Project(project.to_owned()), key)
+    }
+
+    pub fn check_at(&self, slot: &PinSlot, key: &PublicKeys) -> io::Result<PinCheck> {
+        Ok(match self.pinned_at(slot)? {
             None => PinCheck::New,
             Some(p) if p == *key => PinCheck::Match,
             Some(p) => PinCheck::Mismatch(p),
         })
     }
 
-    pub fn pin(&self, project: &str, key: &PeerKey) -> io::Result<()> {
-        self.file(project)?;
+    pub fn pin(&self, project: &str, key: &PublicKeys) -> io::Result<()> {
+        self.pin_at(&PinSlot::Project(project.to_owned()), key)
+    }
+
+    // writes a pin whatever was there; callers check first, so a mismatch is never overwritten
+    pub fn pin_at(&self, slot: &PinSlot, key: &PublicKeys) -> io::Result<()> {
+        let (dir, name) = self.place(slot)?;
         ensure_private_dir(&self.dir)?;
-        write_atomic(&self.dir, project, key.to_b64().as_bytes())
+        ensure_private_dir(&dir)?;
+        write_atomic(&dir, &name, key.export().as_bytes())
     }
 
     // true when a pin was removed
     pub fn reset(&self, project: &str) -> io::Result<bool> {
-        let path = self.file(project)?;
-        match check_private_dir(&self.dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e),
-            Ok(()) => {}
+        self.reset_at(&PinSlot::Project(project.to_owned()))
+    }
+
+    // the host machine a relay project was verified with, if any
+    pub fn bound(&self, project: &str) -> io::Result<Option<String>> {
+        check_id(project).map_err(|_| invalid("invalid project id"))?;
+        let dir = self.dir.join(BOUND_DIR);
+        for d in [&self.dir, &dir] {
+            match check_private_dir(d) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
         }
-        match fs::remove_file(path) {
+        let f = match open_private(&dir.join(project)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut text = String::new();
+        f.take(PIN_MAX_BYTES).read_to_string(&mut text)?;
+        let machine = text.trim();
+        check_id(machine).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the host binding of {project} is damaged; `proj trust reset-cloud {project}` clears it"),
+            )
+        })?;
+        Ok(Some(machine.to_owned()))
+    }
+
+    // ties a relay project to the host machine it was verified with, so the server cannot swap it later
+    pub fn bind(&self, project: &str, machine: &str) -> io::Result<()> {
+        check_id(project).map_err(|_| invalid("invalid project id"))?;
+        check_id(machine).map_err(|_| invalid("invalid host machine id"))?;
+        if self.bound(project)?.as_deref() == Some(machine) {
+            return Ok(());
+        }
+        let dir = self.dir.join(BOUND_DIR);
+        ensure_private_dir(&self.dir)?;
+        ensure_private_dir(&dir)?;
+        write_atomic(&dir, project, format!("{machine}\n").as_bytes())
+    }
+
+    // true when a binding was removed
+    pub fn unbind(&self, project: &str) -> io::Result<bool> {
+        check_id(project).map_err(|_| invalid("invalid project id"))?;
+        let dir = self.dir.join(BOUND_DIR);
+        for d in [&self.dir, &dir] {
+            match check_private_dir(d) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
+        }
+        match fs::remove_file(dir.join(project)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn reset_at(&self, slot: &PinSlot) -> io::Result<bool> {
+        let (dir, name) = self.place(slot)?;
+        for d in [&self.dir, &dir] {
+            match check_private_dir(d) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(e),
+                Ok(()) => {}
+            }
+        }
+        match fs::remove_file(dir.join(name)) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -333,13 +470,31 @@ impl Pins {
 pub(crate) fn mismatch_message(
     label: &str,
     project: &str,
-    pinned: &PeerKey,
-    now: &PeerKey,
+    pinned: &PublicKeys,
+    now: &PublicKeys,
 ) -> String {
     let label: String = label.chars().filter(|c| !c.is_control()).collect();
     format!(
         "warning: the host key of cloud project {label} ({project}) changed: pinned {}, the server now reports {}; \
          refusing to connect. If the change is expected, run `proj trust reset-cloud {project}`",
+        pinned.fpr_hex(),
+        now.fpr_hex()
+    )
+}
+
+// a relay host machine is pinned for every project it hosts, so its key changing is about the machine
+pub(crate) fn host_mismatch_message(
+    label: &str,
+    project: &str,
+    machine: &str,
+    pinned: &PublicKeys,
+    now: &PublicKeys,
+) -> String {
+    let label: String = label.chars().filter(|c| !c.is_control()).collect();
+    format!(
+        "warning: the key of host machine {machine} of relay project {label} changed: pinned {}, the server now reports {}; \
+         refusing to connect and keeping the pin. If the host machine was set up again, run `proj trust reset-cloud {project}`, \
+         then join again and compare the code shown on the host",
         pinned.fpr_hex(),
         now.fpr_hex()
     )
@@ -355,6 +510,10 @@ pub struct CloudDialer {
     pins: Result<Pins, String>,
     paths: Option<PathHook>,
     embedded_host: AtomicBool,
+    // the account's user id, looked up once when the stored account has none
+    user: OnceLock<String>,
+    // a relay host key seen on a dial that asked for the code; pinned only once both sides confirmed it
+    tentative: Mutex<Option<(PinSlot, PublicKeys)>>,
 }
 
 impl CloudDialer {
@@ -368,6 +527,8 @@ impl CloudDialer {
             pins,
             paths: None,
             embedded_host: AtomicBool::new(false),
+            user: OnceLock::new(),
+            tentative: Mutex::new(None),
         }
     }
 
@@ -394,16 +555,85 @@ impl CloudDialer {
         })
     }
 
-    fn verdict(&self, key: &PeerKey) -> Result<PinCheck, NetError> {
-        self.pins()?.check(&self.project, key).map_err(NetError::Io)
+    fn verdict(&self, key: &PublicKeys) -> Result<PinCheck, NetError> {
+        self.verdict_at(&PinSlot::Project(self.project.clone()), key)
     }
 
-    // pins the key on the first successful connect; a pinned project is left as it is
-    fn remember(&self, key: &PeerKey) -> Result<(), NetError> {
+    fn verdict_at(&self, slot: &PinSlot, key: &PublicKeys) -> Result<PinCheck, NetError> {
+        self.pins()?.check_at(slot, key).map_err(NetError::Io)
+    }
+
+    // pins the key on the first successful connect; a pinned project, or one bound to a relay host, is left as it is
+    fn remember(&self, key: &PublicKeys) -> Result<(), NetError> {
+        if self.binding()?.is_some() {
+            return Err(NetError::Ended(MSG_HOST_MOVED));
+        }
         match self.verdict(key)? {
             PinCheck::New => self.pins()?.pin(&self.project, key).map_err(NetError::Io),
             PinCheck::Match | PinCheck::Mismatch(_) => Ok(()),
         }
+    }
+
+    fn user_id(&self) -> Result<String, NetError> {
+        if !self.account.user_id.is_empty() {
+            return Ok(self.account.user_id.clone());
+        }
+        if let Some(u) = self.user.get() {
+            return Ok(u.clone());
+        }
+        let me = shard_retry(|| self.api().me()).map_err(api_error)?;
+        if me.user.id.is_empty() {
+            return Err(NetError::Ended(MSG_NO_USER));
+        }
+        Ok(self.user.get_or_init(|| me.user.id).clone())
+    }
+
+    // where the host key of this project is pinned: per project for proj cloud, per account and machine for a relay host
+    pub fn slot(&self, host_machine: Option<&str>) -> Result<PinSlot, NetError> {
+        match host_machine {
+            None => Ok(PinSlot::Project(self.project.clone())),
+            Some(m) => {
+                check_id(m)?;
+                Ok(PinSlot::Host {
+                    account: account_tag(&self.account.url, &self.user_id()?),
+                    machine: m.to_owned(),
+                })
+            }
+        }
+    }
+
+    fn binding(&self) -> Result<Option<String>, NetError> {
+        self.pins()?.bound(&self.project).map_err(NetError::Io)
+    }
+
+    // the slot the server's answer points at, refused when it is not the host machine this project was verified with
+    pub fn checked_slot(&self, host_machine: Option<&str>) -> Result<PinSlot, NetError> {
+        let slot = self.slot(host_machine)?;
+        match (self.binding()?, &slot) {
+            (None, _) => Ok(slot),
+            (Some(bound), PinSlot::Host { machine, .. }) if *machine == bound => Ok(slot),
+            (Some(_), _) => Err(NetError::Ended(MSG_HOST_MOVED)),
+        }
+    }
+
+    fn bind(&self, slot: &PinSlot) -> Result<(), NetError> {
+        match slot {
+            PinSlot::Host { machine, .. } => self
+                .pins()?
+                .bind(&self.project, machine)
+                .map_err(NetError::Io),
+            PinSlot::Project(_) => Ok(()),
+        }
+    }
+
+    fn refusal(&self, slot: &PinSlot, pinned: &PublicKeys, now: &PublicKeys) -> NetError {
+        let m = match slot {
+            PinSlot::Project(_) => mismatch_message(&self.label, &self.project, pinned, now),
+            PinSlot::Host { machine, .. } => {
+                host_mismatch_message(&self.label, &self.project, machine, pinned, now)
+            }
+        };
+        NetError::Io(io::Error::new(io::ErrorKind::PermissionDenied, m))
     }
 
     fn fetch_info(&self) -> Result<crate::cloud::api::ConnectInfo, NetError> {
@@ -414,25 +644,26 @@ impl CloudDialer {
     // the host key and role the server reports now; a key differing from the pinned one is refused
     pub fn connect_info(&self) -> Result<crate::cloud::api::ConnectInfo, NetError> {
         let info = self.fetch_info()?;
-        if let Some(key) = PeerKey::from_b64(&info.host_key)
-            && let PinCheck::Mismatch(pinned) = self.verdict(&key)?
+        let slot = self.checked_slot(info.host_machine.as_deref())?;
+        if let Some(key) = PublicKeys::from_export(&info.host_key)
+            && let PinCheck::Mismatch(pinned) = self.verdict_at(&slot, &key)?
         {
-            let m = mismatch_message(&self.label, &self.project, &pinned, &key);
-            return Err(NetError::Io(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                m,
-            )));
+            return Err(self.refusal(&slot, &pinned, &key));
         }
         Ok(info)
     }
 
-    // the app end of a running path session, and the host key to pin
-    fn open(&self) -> Result<(PairStream, PeerKey), NetError> {
+    // the app end of a running path session, the host key, where it is pinned, and whether the code must be compared
+    fn open(&self) -> Result<(PairStream, PublicKeys, PinSlot, bool), NetError> {
         let info = self.fetch_info()?;
-        let pin = PeerKey::from_b64(&info.host_key).ok_or(NetError::Handshake(MSG_HOST_KEY))?;
-        if matches!(self.verdict(&pin)?, PinCheck::Mismatch(_)) {
-            return Err(NetError::KeyMismatch);
-        }
+        let pin =
+            PublicKeys::from_export(&info.host_key).ok_or(NetError::Handshake(MSG_HOST_KEY))?;
+        let slot = self.checked_slot(info.host_machine.as_deref())?;
+        let verify = match self.verdict_at(&slot, &pin)? {
+            PinCheck::Mismatch(_) => return Err(NetError::KeyMismatch),
+            PinCheck::New => matches!(slot, PinSlot::Host { .. }),
+            PinCheck::Match => false,
+        };
         let url = self
             .account
             .cfg()
@@ -440,7 +671,9 @@ impl CloudDialer {
         let token = self.account.token.clone();
         let (ports, ready) =
             rt::block_on(open_guest(url.clone(), token.clone())).map_err(NetError::Io)??;
-        if PeerKey::from_b64(&ready.host_key) != Some(pin) {
+        if PublicKeys::from_export(&ready.host_key).as_ref() != Some(&pin)
+            || ready.host_machine != info.host_machine
+        {
             return Err(NetError::Handshake(MSG_KEY_CHANGED));
         }
         self.embedded_host.store(ready.mode == "cloud", Relaxed);
@@ -490,16 +723,51 @@ impl CloudDialer {
             out_rx,
             out_tx,
         ));
-        Ok((app, pin))
+        Ok((app, pin, slot, verify))
+    }
+
+    fn tentative(&self) -> std::sync::MutexGuard<'_, Option<(PinSlot, PublicKeys)>> {
+        self.tentative.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl Dialer for CloudDialer {
     fn dial(&self, id: &Identity, _how: Dial, me: &HsHello) -> Result<Session, NetError> {
-        let (app, pin) = self.open()?;
-        let sess = dial_stream(app, id, Dial::Resume(pin), me)?;
-        self.remember(&pin)?;
+        let (app, pin, slot, verify) = self.open()?;
+        let me = HsHello {
+            verify,
+            ..me.clone()
+        };
+        let sess = dial_stream(app, id, Dial::Resume(pin.clone()), &me)?;
+        if verify {
+            *self.tentative() = Some((slot, pin));
+        } else {
+            *self.tentative() = None;
+            match slot {
+                PinSlot::Project(_) => self.remember(&pin)?,
+                PinSlot::Host { .. } => self.bind(&slot)?,
+            }
+        }
         Ok(sess)
+    }
+
+    fn verifying(&self) -> bool {
+        self.tentative().is_some()
+    }
+
+    fn verified(&self, host: &PublicKeys) -> Result<(), NetError> {
+        let Some((slot, key)) = self.tentative().take() else {
+            return Ok(());
+        };
+        if key != *host {
+            return Err(NetError::KeyMismatch);
+        }
+        match self.verdict_at(&slot, &key)? {
+            PinCheck::New => self.pins()?.pin_at(&slot, &key).map_err(NetError::Io)?,
+            PinCheck::Match => {}
+            PinCheck::Mismatch(_) => return Err(NetError::KeyMismatch),
+        }
+        self.bind(&slot)
     }
 
     fn label(&self) -> String {
@@ -514,11 +782,12 @@ impl Dialer for CloudDialer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::trust::{PeerKey, test_keys};
     use serde_json::json;
 
     #[test]
     fn ready_frames_parse_with_optional_fields() {
-        let key = PeerKey([2; 32]).to_b64();
+        let key = test_keys(2).export();
         let text = json!({
             "t": "ready", "session": "s1", "mode": "relay", "host_key": key,
             "role": "editor", "path_secret": "x", "stun": ["stun.example:3478"],
@@ -664,27 +933,32 @@ mod tests {
     fn the_first_key_is_pinned_privately_and_a_matching_key_passes() {
         let t = TmpState::new();
         let pins = Pins::new(&t.0);
-        let key = PeerKey([3; 32]);
+        let key = test_keys(3);
         assert_eq!(pins.check("p1", &key).unwrap(), PinCheck::New);
         assert_eq!(pins.pinned("p1").unwrap(), None);
         pins.pin("p1", &key).unwrap();
-        assert_eq!(pins.pinned("p1").unwrap(), Some(key));
+        assert_eq!(pins.pinned("p1").unwrap(), Some(key.clone()));
         assert_eq!(pins.check("p1", &key).unwrap(), PinCheck::Match);
-        let file = t.0.join(PINS_DIR).join("p1");
+        let file = t.0.join(PINS_DIR).join(PINS_V3).join("p1");
         assert_eq!(crate::sys::mode_of(&file) & 0o777, 0o600);
+        assert!(fs::read_to_string(&file).unwrap().starts_with("proj-pub3:"));
         assert_eq!(crate::sys::mode_of(t.0.join(PINS_DIR)) & 0o777, 0o700);
+        assert_eq!(
+            crate::sys::mode_of(t.0.join(PINS_DIR).join(PINS_V3)) & 0o777,
+            0o700
+        );
         assert_eq!(pins.check("p2", &key).unwrap(), PinCheck::New);
     }
 
     #[test]
     fn a_different_key_is_refused_with_both_fingerprints_and_the_reset_hint() {
         let t = TmpState::new();
-        let (old, new) = (PeerKey([3; 32]), PeerKey([4; 32]));
+        let (old, new) = (test_keys(3), test_keys(4));
         let d = CloudDialer::new(account(), "p1".into(), "proj.sh/web".into())
             .with_pins(Pins::new(&t.0));
         d.remember(&old).unwrap();
         assert_eq!(d.verdict(&old).unwrap(), PinCheck::Match);
-        assert_eq!(d.verdict(&new).unwrap(), PinCheck::Mismatch(old));
+        assert_eq!(d.verdict(&new).unwrap(), PinCheck::Mismatch(old.clone()));
         d.remember(&new).unwrap();
         assert_eq!(
             d.verdict(&old).unwrap(),
@@ -704,11 +978,14 @@ mod tests {
     fn resetting_a_project_lets_the_next_connect_pin_the_new_key() {
         let t = TmpState::new();
         let pins = Pins::new(&t.0);
-        let (old, new) = (PeerKey([3; 32]), PeerKey([4; 32]));
+        let (old, new) = (test_keys(3), test_keys(4));
         assert!(!pins.reset("p1").unwrap());
         pins.pin("p1", &old).unwrap();
         pins.pin("p2", &old).unwrap();
-        assert_eq!(pins.check("p1", &new).unwrap(), PinCheck::Mismatch(old));
+        assert_eq!(
+            pins.check("p1", &new).unwrap(),
+            PinCheck::Mismatch(old.clone())
+        );
         assert!(pins.reset("p1").unwrap());
         assert!(!pins.reset("p1").unwrap());
         assert_eq!(pins.check("p1", &new).unwrap(), PinCheck::New);
@@ -722,24 +999,235 @@ mod tests {
     fn a_damaged_or_loose_pin_is_an_error_and_bad_ids_never_reach_the_disk() {
         let t = TmpState::new();
         let pins = Pins::new(&t.0);
-        pins.pin("p1", &PeerKey([3; 32])).unwrap();
-        let file = t.0.join(PINS_DIR).join("p1");
+        pins.pin("p1", &test_keys(3)).unwrap();
+        let file = t.0.join(PINS_DIR).join(PINS_V3).join("p1");
         fs::write(&file, b"garbage").unwrap();
         crate::sys::chmod(&file, 0o600).unwrap();
         assert_eq!(
             pins.pinned("p1").unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+        // a bare x25519 key from before protocol 3 is not a pin
+        fs::write(&file, PeerKey([3; 32]).to_b64()).unwrap();
+        assert_eq!(
+            pins.pinned("p1").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(t.0.join(PINS_DIR).join("p2"), PeerKey([3; 32]).to_b64()).unwrap();
+        assert_eq!(pins.pinned("p2").unwrap(), None);
         crate::sys::chmod(&file, 0o644).unwrap();
         assert_eq!(
             pins.pinned("p1").unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
         for bad in ["", "../x", "a/b"] {
-            assert!(pins.pin(bad, &PeerKey([3; 32])).is_err());
+            assert!(pins.pin(bad, &test_keys(3)).is_err());
             assert!(pins.pinned(bad).is_err());
             assert!(pins.reset(bad).is_err());
         }
+    }
+
+    fn relay_account(user: &str) -> Account {
+        Account {
+            user_id: user.into(),
+            ..account()
+        }
+    }
+
+    fn relay_dialer(t: &TmpState, user: &str, project: &str) -> CloudDialer {
+        CloudDialer::new(relay_account(user), project.into(), "proj.sh/web".into())
+            .with_pins(Pins::new(&t.0))
+    }
+
+    #[test]
+    fn ready_frames_name_the_relay_host_machine() {
+        let key = test_keys(2).export();
+        let relay = json!({"t": "ready", "session": "s1", "mode": "relay", "host_key": key,
+            "host_machine": "m-1"})
+        .to_string();
+        match parse_frame(&relay) {
+            Frame::Ready(r) => assert_eq!(r.host_machine.as_deref(), Some("m-1")),
+            other => panic!("{other:?}"),
+        }
+        let cloud = json!({"t": "ready", "session": "s1", "mode": "cloud", "host_key": key,
+            "host_machine": null})
+        .to_string();
+        match parse_frame(&cloud) {
+            Frame::Ready(r) => assert_eq!(r.host_machine, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relay_host_pin_belongs_to_the_account_and_machine_not_the_project() {
+        let t = TmpState::new();
+        let host = test_keys(3);
+        let a = relay_dialer(&t, "u1", "p1");
+        let slot = a.slot(Some("m1")).unwrap();
+        assert_eq!(a.slot(None).unwrap(), PinSlot::Project("p1".into()));
+        *a.tentative() = Some((slot.clone(), host.clone()));
+        a.verified(&host).unwrap();
+
+        // a relay session gets a new project id each time; its host machine stays pinned
+        let b = relay_dialer(&t, "u1", "p2");
+        assert_eq!(b.slot(Some("m1")).unwrap(), slot);
+        assert_eq!(b.verdict_at(&slot, &host).unwrap(), PinCheck::Match);
+        assert_eq!(Pins::new(&t.0).pinned("p2").unwrap(), None);
+        // another account, server or machine is pinned on its own
+        let other_user = relay_dialer(&t, "u2", "p2").slot(Some("m1")).unwrap();
+        assert_ne!(other_user, slot);
+        assert_eq!(b.verdict_at(&other_user, &host).unwrap(), PinCheck::New);
+        assert_eq!(
+            b.verdict_at(&b.slot(Some("m2")).unwrap(), &host).unwrap(),
+            PinCheck::New
+        );
+        assert_ne!(
+            account_tag("https://proj.sh", "u1"),
+            account_tag("https://proj.example.com", "u1")
+        );
+        assert_eq!(
+            account_tag("https://proj.sh/", "u1"),
+            account_tag("https://proj.sh", "u1")
+        );
+
+        let PinSlot::Host { account: tag, .. } = &slot else {
+            panic!("{slot:?}");
+        };
+        assert_eq!(tag.len(), ACCOUNT_TAG_LEN);
+        let file = t.0.join(PINS_DIR).join(PINS_V3).join(tag).join("m1");
+        assert_eq!(crate::sys::mode_of(&file) & 0o777, 0o600);
+        assert_eq!(
+            crate::sys::mode_of(t.0.join(PINS_DIR).join(PINS_V3).join(tag)) & 0o777,
+            0o700
+        );
+        assert!(b.slot(Some("../m")).is_err());
+        assert!(
+            Pins::new(&t.0)
+                .pinned_at(&PinSlot::Host {
+                    account: "../../etc".into(),
+                    machine: "m1".into(),
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_tentative_pin_is_written_only_once_both_sides_confirmed_the_code() {
+        let t = TmpState::new();
+        let (host, other) = (test_keys(3), test_keys(4));
+        let d = relay_dialer(&t, "u1", "p1");
+        let slot = d.slot(Some("m1")).unwrap();
+        assert!(!d.verifying());
+        d.verified(&host).unwrap();
+        assert_eq!(
+            Pins::new(&t.0).pinned_at(&slot).unwrap(),
+            None,
+            "nothing tentative"
+        );
+
+        // what a dial that asked for the code leaves behind
+        *d.tentative() = Some((slot.clone(), host.clone()));
+        assert!(d.verifying());
+        assert_eq!(
+            Pins::new(&t.0).pinned_at(&slot).unwrap(),
+            None,
+            "a dial alone pins nothing"
+        );
+        // the session's key is not the one the dial saw: nothing is pinned and the attempt is spent
+        assert!(matches!(d.verified(&other), Err(NetError::KeyMismatch)));
+        assert!(!d.verifying());
+        assert_eq!(Pins::new(&t.0).pinned_at(&slot).unwrap(), None);
+
+        *d.tentative() = Some((slot.clone(), host.clone()));
+        d.verified(&host).unwrap();
+        assert!(!d.verifying());
+        assert_eq!(Pins::new(&t.0).pinned_at(&slot).unwrap(), Some(host));
+    }
+
+    #[test]
+    fn a_relay_host_key_that_changed_is_refused_and_the_pin_is_kept() {
+        let t = TmpState::new();
+        let (old, new) = (test_keys(3), test_keys(4));
+        let d = relay_dialer(&t, "u1", "p1");
+        let slot = d.slot(Some("m1")).unwrap();
+        Pins::new(&t.0).pin_at(&slot, &old).unwrap();
+        assert_eq!(
+            d.verdict_at(&slot, &new).unwrap(),
+            PinCheck::Mismatch(old.clone())
+        );
+        *d.tentative() = Some((slot.clone(), new.clone()));
+        assert!(matches!(d.verified(&new), Err(NetError::KeyMismatch)));
+        assert_eq!(Pins::new(&t.0).pinned_at(&slot).unwrap(), Some(old.clone()));
+        let NetError::Io(e) = d.refusal(&slot, &old, &new) else {
+            panic!("expected an io error");
+        };
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        let m = e.to_string();
+        assert!(
+            m.contains(&old.fpr_hex()) && m.contains(&new.fpr_hex()),
+            "{m}"
+        );
+        assert!(
+            m.contains("m1") && m.contains("proj trust reset-cloud p1"),
+            "{m}"
+        );
+        assert!(m.contains("keeping the pin"), "{m}");
+        assert!(Pins::new(&t.0).reset_at(&slot).unwrap());
+        assert_eq!(d.verdict_at(&slot, &new).unwrap(), PinCheck::New);
+    }
+
+    #[test]
+    fn a_project_verified_on_a_relay_host_refuses_a_server_that_drops_or_swaps_the_host() {
+        let t = TmpState::new();
+        let (host, attacker) = (test_keys(3), test_keys(4));
+        let d = relay_dialer(&t, "u1", "p1");
+        let slot = d.slot(Some("m1")).unwrap();
+        assert_eq!(d.checked_slot(None).unwrap(), PinSlot::Project("p1".into()));
+        *d.tentative() = Some((slot.clone(), host.clone()));
+        d.verified(&host).unwrap();
+        assert_eq!(Pins::new(&t.0).bound("p1").unwrap().as_deref(), Some("m1"));
+
+        // the server now says proj cloud hosts it, with its own key: nothing is pinned on first use
+        let moved = |r: Result<PinSlot, NetError>| matches!(r, Err(NetError::Ended(m)) if m == MSG_HOST_MOVED);
+        assert!(moved(d.checked_slot(None)));
+        assert!(matches!(d.remember(&attacker), Err(NetError::Ended(_))));
+        assert_eq!(Pins::new(&t.0).pinned("p1").unwrap(), None);
+        // or names another machine, unpinned, so a dial would only ask for a code
+        assert!(moved(d.checked_slot(Some("m2"))));
+        assert_eq!(d.checked_slot(Some("m1")).unwrap(), slot);
+        assert!(MSG_HOST_MOVED.contains("proj trust reset-cloud PROJECT"));
+
+        // a fresh dialer reads the binding from disk; other projects are not bound
+        let again = relay_dialer(&t, "u1", "p1");
+        assert!(moved(again.checked_slot(None)));
+        assert!(relay_dialer(&t, "u1", "p2").checked_slot(None).is_ok());
+
+        #[cfg(unix)]
+        {
+            let file = t.0.join(PINS_DIR).join(PINS_V3).join(BOUND_DIR).join("p1");
+            assert_eq!(crate::sys::mode_of(&file) & 0o777, 0o600);
+        }
+        assert!(Pins::new(&t.0).unbind("p1").unwrap());
+        assert!(!Pins::new(&t.0).unbind("p1").unwrap());
+        assert!(again.checked_slot(None).is_ok());
+        assert!(Pins::new(&t.0).bind("../p", "m1").is_err());
+        assert!(Pins::new(&t.0).bind("p3", "m/1").is_err());
+    }
+
+    #[test]
+    fn the_account_tag_separates_its_fields() {
+        assert_ne!(
+            account_tag("https://a.example", "bc"),
+            account_tag("https://a.exampleb", "c")
+        );
+        assert_ne!(
+            account_tag("https://proj.sh", "u1"),
+            account_tag("https://proj.sh", "u2")
+        );
+        let t = account_tag("https://proj.sh", "u1");
+        assert_eq!(t.len(), ACCOUNT_TAG_LEN);
+        assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 
     #[test]

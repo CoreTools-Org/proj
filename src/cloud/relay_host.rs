@@ -1,4 +1,4 @@
-// the roster from the control websocket gates each guest's data leg before the engine sees it as admitted
+// a guest attaches only when it is on the server's roster and approved on this machine; the server can drop or lower a key, never add or raise one
 
 use crate::cloud::{
     Account,
@@ -6,20 +6,23 @@ use crate::cloud::{
     driver::{self, PathHandle, WsError, WsPorts, ws_connect},
     path::{CarrierId, PathRole},
     rt,
+    session::url_host,
 };
 use crate::crypto::{
+    approvals::{Approvals, Standing},
     noise::{Gate, Reject},
     trust::{Identity, PeerKey},
 };
 use crate::host::{
-    Front,
-    engine::{Admit, Attach},
+    Front, RelayFront,
+    engine::{Admit, Approve, Attach},
 };
 use crate::net::conn::{CloseReason, Incoming, NetError, accept_stream};
 use crate::proto::{
     Name, PROTO,
-    hs::{HsHello, HsMode, Role},
+    hs::{Ceiling, HsHello, HsMode, Role},
 };
+use crate::settings::Vouch;
 use crate::sys::ipc::PairStream;
 use crate::tui::{UiBus, UiCmd};
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
@@ -30,10 +33,10 @@ use std::{
     net::Shutdown,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -42,6 +45,9 @@ use tokio::{
 
 const CTL_MIN: Duration = Duration::from_secs(1);
 const CTL_MAX: Duration = Duration::from_secs(15);
+// this long without the control channel and every session is cut until a fresh roster arrives
+pub const CTL_GRACE: Duration = Duration::from_secs(60);
+const GRACE_TICK: Duration = Duration::from_secs(1);
 // path sessions alive or being opened at once, in all and per guest key; the engine itself admits fewer
 const ACTIVE_MAX: usize = 64;
 const PEER_MAX: usize = 8;
@@ -70,6 +76,14 @@ impl MemberRole {
             _ => Self::Viewer,
         }
     }
+
+    // owners and editors may both write; the ceiling an approval sets caps either
+    pub fn ceiling(self) -> Ceiling {
+        match self {
+            Self::Viewer => Ceiling::Viewer,
+            Self::Editor | Self::Owner => Ceiling::Editor,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,7 +105,7 @@ struct RosterState {
     plan_read_only: bool,
 }
 
-// the keys the server vouches for; also the host engine's admission check
+// the keys the server lists for the project, with their roles; one half of admission
 #[derive(Default)]
 pub struct Roster {
     state: Mutex<RosterState>,
@@ -132,26 +146,195 @@ impl Roster {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-}
 
-fn member_name(raw: &str) -> Name {
-    Name::new(raw).unwrap_or_else(|_| Name::new("guest").expect("static names are valid"))
-}
+    pub fn keys(&self) -> Vec<PeerKey> {
+        lock(&self.state).members.keys().copied().collect()
+    }
 
-impl Admit for Roster {
-    fn admitted(&self, key: &PeerKey) -> Option<Attach> {
+    pub fn member(&self, key: &PeerKey) -> Option<(Member, bool)> {
         let st = lock(&self.state);
-        let m = st.members.get(key)?;
-        Some(Attach {
-            name: member_name(&m.name),
-            read_only: m.role == MemberRole::Viewer || st.plan_read_only,
-        })
+        st.members.get(key).map(|m| (m.clone(), st.plan_read_only))
     }
 }
 
-// admits one expected key, never pairs, and only while the roster still lists it
-struct SessionGate {
+pub fn member_name(raw: &str) -> Name {
+    Name::new(raw).unwrap_or_else(|_| Name::new("guest").expect("static names are valid"))
+}
+
+#[derive(Debug)]
+pub enum Verdict {
+    Denied,
+    // off the roster, or the roster went stale while the control channel was gone
+    Unlisted,
+    Approved {
+        attach: Attach,
+        ceiling: Ceiling,
+        // what the roster grants, before the ceiling
+        role: Ceiling,
+        plan_read_only: bool,
+    },
+    // on the roster but never approved here: the user is asked first
+    Unknown {
+        name: Name,
+        role: Ceiling,
+        plan_read_only: bool,
+    },
+}
+
+// what a session that finished its handshake turns into
+#[derive(Debug)]
+pub enum Outcome {
+    Refuse,
+    Admit(Attach),
+    Ask(Approve),
+}
+
+// relay admission: not denied, approved here by key for this relay project and on the roster; the role is the lower
+// of roster and ceiling. an approval for another project or for the lan never admits, whatever roster the server sends
+pub struct RelayAdmit {
     roster: Arc<Roster>,
+    approvals: Arc<Approvals>,
+    stale: AtomicBool,
+    vouch: Vouch,
+}
+
+impl RelayAdmit {
+    // `approvals` is the store as read in this relay project, see `Approvals::in_relay`
+    pub fn new(roster: Arc<Roster>, approvals: Arc<Approvals>, vouch: Vouch) -> Self {
+        Self {
+            roster,
+            approvals,
+            stale: AtomicBool::new(false),
+            vouch,
+        }
+    }
+
+    pub fn approvals(&self) -> &Arc<Approvals> {
+        &self.approvals
+    }
+
+    pub fn roster(&self) -> &Arc<Roster> {
+        &self.roster
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.stale.load(Ordering::Acquire)
+    }
+
+    fn set_stale(&self, on: bool) {
+        self.stale.store(on, Ordering::Release);
+    }
+
+    // a vouch is a prompt instead of an approval
+    pub fn vouch_asks(&self) -> bool {
+        self.vouch == Vouch::Ask
+    }
+
+    pub fn verdict(&self, key: &PeerKey) -> Verdict {
+        let standing = self.approvals.standing(key);
+        if matches!(standing, Standing::Denied(_)) {
+            return Verdict::Denied;
+        }
+        if self.is_stale() {
+            return Verdict::Unlisted;
+        }
+        let Some((m, plan_read_only)) = self.roster.member(key) else {
+            return Verdict::Unlisted;
+        };
+        let role = m.role.ceiling();
+        let name = member_name(&m.name);
+        match standing {
+            Standing::Approved(a) => Verdict::Approved {
+                attach: Attach {
+                    name,
+                    read_only: role.min(a.ceiling) == Ceiling::Viewer || plan_read_only,
+                },
+                ceiling: a.ceiling,
+                role,
+                plan_read_only,
+            },
+            Standing::Unknown | Standing::Denied(_) => Verdict::Unknown {
+                name,
+                role,
+                plan_read_only,
+            },
+        }
+    }
+
+    // `verify`: the guest has no pinned key for this host and must be shown the code
+    pub fn outcome(&self, key: &PeerKey, verify: bool) -> Outcome {
+        match self.verdict(key) {
+            Verdict::Denied | Verdict::Unlisted => Outcome::Refuse,
+            Verdict::Unknown {
+                name,
+                role,
+                plan_read_only,
+            } => Outcome::Ask(Approve::Code {
+                name,
+                role,
+                plan_read_only,
+            }),
+            Verdict::Approved {
+                attach,
+                ceiling,
+                role,
+                plan_read_only,
+            } if verify => Outcome::Ask(Approve::Code {
+                name: attach.name,
+                role: role.min(ceiling),
+                plan_read_only,
+            }),
+            Verdict::Approved {
+                attach,
+                ceiling,
+                role,
+                ..
+            } if role > ceiling => Outcome::Ask(Approve::Raise {
+                attach,
+                from: ceiling,
+                to: role,
+            }),
+            Verdict::Approved { attach, .. } => Outcome::Admit(attach),
+        }
+    }
+
+    // a guest may vouch for another machine up to its own rights: editor or owner, and never above its own ceiling
+    pub fn vouch_check(&self, from: &PeerKey, ceiling: Ceiling) -> Result<(), &'static str> {
+        match self.verdict(from) {
+            Verdict::Approved {
+                ceiling: mine,
+                role,
+                ..
+            } => {
+                if ceiling > mine {
+                    Err("a vouch was refused: it asked for more than the voucher's own ceiling")
+                } else if role.min(mine) != Ceiling::Editor {
+                    Err(
+                        "a vouch was refused: only an editor or owner guest may vouch for a machine",
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+            Verdict::Denied | Verdict::Unlisted | Verdict::Unknown { .. } => {
+                Err("a vouch was refused: the voucher is not admitted here")
+            }
+        }
+    }
+}
+
+impl Admit for RelayAdmit {
+    fn admitted(&self, key: &PeerKey) -> Option<Attach> {
+        match self.verdict(key) {
+            Verdict::Approved { attach, .. } => Some(attach),
+            Verdict::Denied | Verdict::Unlisted | Verdict::Unknown { .. } => None,
+        }
+    }
+}
+
+// admits one expected key, never pairs: a cheap check after message 1, before any slot changes hands
+struct SessionGate {
+    admit: Arc<RelayAdmit>,
     expect: PeerKey,
 }
 
@@ -164,16 +347,19 @@ impl Gate for SessionGate {
     }
 
     fn peer(&mut self, _: HsMode, key: &PeerKey, hello: &HsHello) -> Result<(), Reject> {
-        if hello.role == Role::Guest && *key == self.expect && self.roster.admitted(key).is_some() {
-            Ok(())
-        } else {
-            Err(Reject::UnknownPeer)
+        if hello.role != Role::Guest || *key != self.expect {
+            return Err(Reject::UnknownPeer);
+        }
+        match self.admit.verdict(key) {
+            Verdict::Denied => Err(Reject::Denied),
+            Verdict::Unlisted => Err(Reject::UnknownPeer),
+            Verdict::Approved { .. } | Verdict::Unknown { .. } => Ok(()),
         }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct GuestMsg {
+pub struct GuestMsg {
     pub session: String,
     pub key: PeerKey,
     pub secret: [u8; 32],
@@ -182,7 +368,7 @@ pub(crate) struct GuestMsg {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Ctl {
+pub enum Ctl {
     Hello,
     Roster(Vec<(PeerKey, Member)>),
     Guest(GuestMsg),
@@ -196,7 +382,7 @@ fn str_of<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
 
-pub(crate) fn parse_roster(v: &Value) -> Vec<(PeerKey, Member)> {
+pub fn parse_roster(v: &Value) -> Vec<(PeerKey, Member)> {
     let Some(keys) = v.get("keys").and_then(Value::as_array) else {
         return Vec::new();
     };
@@ -214,7 +400,7 @@ pub(crate) fn parse_roster(v: &Value) -> Vec<(PeerKey, Member)> {
         .collect()
 }
 
-pub(crate) fn parse_ctl(text: &str) -> Ctl {
+pub fn parse_ctl(text: &str) -> Ctl {
     let Ok(v) = serde_json::from_str::<Value>(text) else {
         return Ctl::Other;
     };
@@ -269,6 +455,9 @@ pub struct RelayCfg {
     pub project_id: String,
     pub project: Name,
     pub identity: Arc<Identity>,
+    // the store as read in this relay project, see `host_approvals`; the host's peer node reads the same one
+    pub approvals: Arc<Approvals>,
+    pub vouch: Vouch,
     pub bus: Arc<UiBus>,
     // asked to quit when the server ends hosting for good
     pub quit: Sender<UiCmd>,
@@ -280,6 +469,9 @@ struct Shared {
     hello: HsHello,
     identity: Arc<Identity>,
     roster: Arc<Roster>,
+    admit: Arc<RelayAdmit>,
+    // set while the control channel is down
+    offline_since: Mutex<Option<Instant>>,
     active: Mutex<HashMap<String, Active>>,
     // sessions holding a slot while their data leg connects, per guest key; locked after `active`
     opening: Mutex<HashMap<PeerKey, usize>>,
@@ -307,6 +499,8 @@ impl Shared {
         let (inc_tx, inc_rx) = bounded(INCOMING_QUEUE);
         let (rev_tx, rev_rx) = unbounded();
         let (stop, _) = watch::channel(false);
+        let roster = Arc::new(Roster::default());
+        let admit = Arc::new(RelayAdmit::new(roster.clone(), cfg.approvals, cfg.vouch));
         let shared = Arc::new(Self {
             account: cfg.account,
             project_id: cfg.project_id,
@@ -314,9 +508,12 @@ impl Shared {
                 proto: PROTO,
                 role: Role::Host,
                 name: cfg.project,
+                verify: false,
             },
             identity: cfg.identity,
-            roster: Arc::new(Roster::default()),
+            roster,
+            admit,
+            offline_since: Mutex::new(None),
             active: Mutex::new(HashMap::new()),
             opening: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
@@ -337,12 +534,40 @@ impl Shared {
             .ws_url(&format!("/ws/projects/{}/{tail}", self.project_id))
     }
 
-    fn online(&self, on: bool) {
+    fn online(&self, on: bool, now: Instant) {
+        {
+            let mut since = lock(&self.offline_since);
+            if on {
+                *since = None;
+            } else if since.is_none() {
+                *since = Some(now);
+            }
+        }
         self.bus.update(|s| {
             s.hints.retain(|h| *h != HINT_OFFLINE);
             if !on {
                 s.hint(HINT_OFFLINE);
             }
+        });
+    }
+
+    // fails closed: past the grace every session on every carrier is cut, and nothing attaches until a fresh roster; true when it cut
+    fn grace(&self, now: Instant) -> bool {
+        let since = *lock(&self.offline_since);
+        let over = since.is_some_and(|t| now.saturating_duration_since(t) >= CTL_GRACE);
+        if !over || self.admit.is_stale() {
+            return false;
+        }
+        self.admit.set_stale(true);
+        self.shutdown_where(|_| true);
+        true
+    }
+
+    // a front that is gone leaves none of its own hints on a console that keeps running
+    fn clear_hints(&self) {
+        self.bus.update(|s| {
+            s.hints
+                .retain(|h| *h != HINT_OFFLINE && *h != HINT_READ_ONLY);
         });
     }
 
@@ -408,6 +633,7 @@ impl Shared {
             Ctl::Hello | Ctl::Other => {}
             Ctl::Roster(list) => {
                 let diff = self.roster.replace(list);
+                self.admit.set_stale(false);
                 for k in &diff.removed {
                     self.drop_key(k);
                 }
@@ -469,6 +695,7 @@ impl RelayHost {
     pub fn stop(&self) {
         self.0.stop.send_replace(true);
         self.0.shutdown_where(|_| true);
+        self.0.clear_hints();
     }
 
     // why hosting ended on the server's side, if it did
@@ -478,6 +705,10 @@ impl RelayHost {
 
     pub fn roster(&self) -> Arc<Roster> {
         self.0.roster.clone()
+    }
+
+    pub fn admit(&self) -> Arc<RelayAdmit> {
+        self.0.admit.clone()
     }
 
     // reports the sessions already running and every one that starts later
@@ -494,11 +725,34 @@ impl RelayHost {
 }
 
 pub fn start(cfg: RelayCfg) -> io::Result<(Front, RelayHost)> {
+    let (front, host) = start_front(cfg)?;
+    Ok((Front::Cloud(front), host))
+}
+
+// the approvals of a relay project this account hosts under the name it chose: its sessions share them, no other
+// project, server or owner does
+pub fn host_approvals(approvals: &Approvals, acct: &Account, project: &str) -> Arc<Approvals> {
+    approvals.in_relay(
+        url_host(&acct.url),
+        &format!("owner:{}", acct.user_id),
+        project,
+    )
+}
+
+// the relay side alone, for a lan host that goes online while it runs
+pub fn start_front(cfg: RelayCfg) -> io::Result<(RelayFront, RelayHost)> {
+    if cfg.approvals.scope().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a relay host reads approvals in its own project, never the lan's",
+        ));
+    }
     let (shared, incoming, revoke) = Shared::new(cfg);
     rt::spawn(control(shared.clone()))?;
-    let front = Front::Cloud {
+    rt::spawn(grace_watch(shared.clone()))?;
+    let front = RelayFront {
         incoming,
-        admit: shared.roster.clone(),
+        relay: shared.admit.clone(),
         revoke,
     };
     Ok((front, RelayHost(shared)))
@@ -527,24 +781,38 @@ async fn control(sh: Arc<Shared>) {
         match ws_connect(&url, &sh.account.token).await {
             Ok(ports) => {
                 backoff = CTL_MIN;
-                sh.online(true);
+                sh.online(true, Instant::now());
                 run_control(&sh, ports, &mut stop).await;
                 if sh.is_fatal() || *stop.borrow() {
                     return;
                 }
-                sh.online(false);
+                sh.online(false, Instant::now());
             }
             Err(WsError::Status(s @ 401..=404)) => {
                 sh.fail(status_message(&sh, s));
                 return;
             }
-            Err(_) => sh.online(false),
+            Err(_) => sh.online(false, Instant::now()),
         }
         tokio::select! {
             () = sleep(backoff) => {}
             _ = stop.changed() => {}
         }
         backoff = (backoff * 2).min(CTL_MAX);
+    }
+}
+
+async fn grace_watch(sh: Arc<Shared>) {
+    let mut stop = sh.stop.subscribe();
+    loop {
+        tokio::select! {
+            () = sleep(GRACE_TICK) => {}
+            _ = stop.changed() => {}
+        }
+        if *stop.borrow() {
+            return;
+        }
+        sh.grace(Instant::now());
     }
 }
 
@@ -602,7 +870,10 @@ async fn keep_host(
 }
 
 async fn open_leg(sh: Arc<Shared>, g: GuestMsg) {
-    if sh.roster.admitted(&g.key).is_none() {
+    if matches!(
+        sh.admit.verdict(&g.key),
+        Verdict::Denied | Verdict::Unlisted
+    ) {
         return;
     }
     let Some(session) = direct::parse_session(&g.session) else {
@@ -726,33 +997,41 @@ fn handshake_or_end(sh: &Shared, app: PairStream, key: PeerKey, id: &str, genera
 // runs on its own thread because the noise handshake blocks; false when the session did not reach the engine
 fn handshake(sh: &Shared, app: PairStream, key: PeerKey) -> bool {
     let mut gate = SessionGate {
-        roster: sh.roster.clone(),
+        admit: sh.admit.clone(),
         expect: key,
     };
     let Ok((sess, _mode)) = accept_stream(app, &sh.identity, &sh.hello, &mut gate) else {
         return false;
     };
-    // revoked between the gate and now: the engine never sees the session
-    match sh.roster.admitted(&sess.link.peer()) {
-        Some(attach) => sh
-            .incoming
-            .send(Ok(Incoming::Admitted(sess, attach)))
-            .is_ok(),
-        None => {
+    // decided again now that message 3 opened: a deny or a roster change since the gate holds
+    let inc = match sh.admit.outcome(&sess.link.peer(), sess.hello.verify) {
+        Outcome::Refuse => {
             sess.link.close(CloseReason::Revoked);
-            false
+            return false;
         }
-    }
+        Outcome::Admit(attach) => Incoming::Admitted(sess, attach),
+        Outcome::Ask(ask) => Incoming::Approval(sess, ask),
+    };
+    sh.incoming.send(Ok(inc)).is_ok()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::net::conn::{Dial, dial_stream};
+    use crate::crypto::approvals::{Approval, Via};
+    use crate::crypto::trust::{PublicKeys, hex, test_keys};
+    use crate::net::conn::{Dial, In, dial_stream};
+    use crate::proto::{Msg, hs::PairStep};
     use serde_json::json;
+    use std::io::Read;
 
     fn key(n: u8) -> PeerKey {
         PeerKey([n; 32])
+    }
+
+    // a real key id, which an approval needs
+    fn pk(n: u8) -> PeerKey {
+        test_keys(n).id()
     }
 
     fn member(role: MemberRole, name: &str) -> Member {
@@ -767,35 +1046,88 @@ mod tests {
             proto: PROTO,
             role: Role::Guest,
             name: Name::new(n).unwrap(),
+            verify: false,
         }
+    }
+
+    pub(crate) struct TmpDir(pub(crate) std::path::PathBuf);
+
+    impl TmpDir {
+        pub(crate) fn new() -> Self {
+            let mut r = [0u8; 8];
+            getrandom::fill(&mut r).unwrap();
+            let d = std::env::temp_dir().join(format!("proj-relay-{}", hex(&r)));
+            crate::sys::private::create_new_dir(&d).unwrap();
+            Self(d)
+        }
+    }
+
+    impl Drop for TmpDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub(crate) fn approval_of(public: &PublicKeys, ceiling: Ceiling, via: Via) -> Approval {
+        Approval {
+            key: public.id(),
+            public: public.clone(),
+            ceiling,
+            name: Name::new("approved").unwrap(),
+            added_unix: 1,
+            via,
+        }
+    }
+
+    fn approve(a: &Approvals, n: u8, ceiling: Ceiling) {
+        a.approve(approval_of(&test_keys(n), ceiling, Via::Sas))
+            .unwrap();
+    }
+
+    const SERVER: &str = "proj.test";
+    const PROJECT: &str = "web";
+    const OWNER: &str = "owner:u1";
+
+    fn relay_admit(vouch: Vouch) -> (TmpDir, Arc<Roster>, RelayAdmit) {
+        let t = TmpDir::new();
+        let approvals = Approvals::load(&t.0)
+            .unwrap()
+            .in_relay(SERVER, OWNER, PROJECT);
+        let roster = Arc::new(Roster::default());
+        let ra = RelayAdmit::new(roster.clone(), approvals, vouch);
+        (t, roster, ra)
     }
 
     #[test]
     fn roles_decide_read_only_and_unknown_roles_are_viewers() {
-        let r = Roster::default();
+        let (_t, r, ra) = relay_admit(Vouch::Auto);
+        for n in [1, 2, 3] {
+            approve(ra.approvals(), n, Ceiling::Editor);
+        }
         r.replace(vec![
-            (key(1), member(MemberRole::Owner, "o")),
-            (key(2), member(MemberRole::Editor, "e")),
-            (key(3), member(MemberRole::Viewer, "v")),
+            (pk(1), member(MemberRole::Owner, "o")),
+            (pk(2), member(MemberRole::Editor, "e")),
+            (pk(3), member(MemberRole::Viewer, "v")),
         ]);
-        assert!(!r.admitted(&key(1)).unwrap().read_only);
-        assert!(!r.admitted(&key(2)).unwrap().read_only);
-        assert!(r.admitted(&key(3)).unwrap().read_only);
-        assert!(r.admitted(&key(9)).is_none());
+        assert!(!ra.admitted(&pk(1)).unwrap().read_only);
+        assert!(!ra.admitted(&pk(2)).unwrap().read_only);
+        assert!(ra.admitted(&pk(3)).unwrap().read_only);
+        assert!(ra.admitted(&pk(9)).is_none());
         assert_eq!(MemberRole::parse("admin"), MemberRole::Viewer);
         assert_eq!(MemberRole::parse("editor"), MemberRole::Editor);
-        assert_eq!(r.admitted(&key(2)).unwrap().name.as_str(), "e");
+        assert_eq!(ra.admitted(&pk(2)).unwrap().name.as_str(), "e");
     }
 
     #[test]
     fn a_read_only_plan_makes_every_attach_read_only_until_lifted() {
-        let r = Roster::default();
-        r.replace(vec![(key(2), member(MemberRole::Editor, "e"))]);
+        let (_t, r, ra) = relay_admit(Vouch::Auto);
+        approve(ra.approvals(), 2, Ceiling::Editor);
+        r.replace(vec![(pk(2), member(MemberRole::Editor, "e"))]);
         assert!(r.set_plan_read_only(true));
         assert!(!r.set_plan_read_only(true));
-        assert!(r.admitted(&key(2)).unwrap().read_only);
+        assert!(ra.admitted(&pk(2)).unwrap().read_only);
         assert!(r.set_plan_read_only(false));
-        assert!(!r.admitted(&key(2)).unwrap().read_only);
+        assert!(!ra.admitted(&pk(2)).unwrap().read_only);
     }
 
     #[test]
@@ -820,32 +1152,217 @@ mod tests {
 
     #[test]
     fn an_unusable_member_name_falls_back_to_guest() {
-        let r = Roster::default();
-        r.replace(vec![(key(1), member(MemberRole::Editor, ""))]);
-        assert_eq!(r.admitted(&key(1)).unwrap().name.as_str(), "guest");
+        let (_t, r, ra) = relay_admit(Vouch::Auto);
+        approve(ra.approvals(), 1, Ceiling::Editor);
+        r.replace(vec![(pk(1), member(MemberRole::Editor, ""))]);
+        assert_eq!(ra.admitted(&pk(1)).unwrap().name.as_str(), "guest");
+    }
+
+    #[test]
+    fn the_roster_alone_admits_nobody_and_approval_alone_admits_nobody() {
+        let (_t, r, ra) = relay_admit(Vouch::Auto);
+        r.replace(vec![(pk(1), member(MemberRole::Owner, "laptop"))]);
+        assert!(ra.admitted(&pk(1)).is_none(), "a roster key was admitted");
+        match ra.outcome(&pk(1), false) {
+            Outcome::Ask(Approve::Code { name, role, .. }) => {
+                assert_eq!(name.as_str(), "laptop");
+                assert_eq!(role, Ceiling::Editor);
+            }
+            other => panic!("{other:?}"),
+        }
+        approve(ra.approvals(), 2, Ceiling::Editor);
+        assert!(ra.admitted(&pk(2)).is_none(), "an approval off the roster");
+        assert!(matches!(ra.outcome(&pk(2), false), Outcome::Refuse));
+
+        approve(ra.approvals(), 1, Ceiling::Editor);
+        assert!(!ra.admitted(&pk(1)).unwrap().read_only);
+        assert!(matches!(ra.outcome(&pk(1), false), Outcome::Admit(_)));
+        // a guest without a pinned host key is always shown the code, even when approved
+        assert!(matches!(
+            ra.outcome(&pk(1), true),
+            Outcome::Ask(Approve::Code {
+                role: Ceiling::Editor,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_ceiling_clamps_the_roster_role_and_a_higher_role_asks_to_raise() {
+        let (_t, r, ra) = relay_admit(Vouch::Auto);
+        approve(ra.approvals(), 1, Ceiling::Viewer);
+        r.replace(vec![(pk(1), member(MemberRole::Editor, "laptop"))]);
+        assert!(ra.admitted(&pk(1)).unwrap().read_only);
+        match ra.outcome(&pk(1), false) {
+            Outcome::Ask(Approve::Raise { attach, from, to }) => {
+                assert!(
+                    attach.read_only,
+                    "the session runs at the ceiling meanwhile"
+                );
+                assert_eq!((from, to), (Ceiling::Viewer, Ceiling::Editor));
+            }
+            other => panic!("{other:?}"),
+        }
+        // the server lowering a role is taken at once
+        r.replace(vec![(pk(1), member(MemberRole::Viewer, "laptop"))]);
+        approve(ra.approvals(), 1, Ceiling::Editor);
+        assert!(ra.admitted(&pk(1)).unwrap().read_only);
+        assert!(matches!(ra.outcome(&pk(1), false), Outcome::Admit(_)));
+        // asked to show the code, the role offered never exceeds the ceiling
+        approve(ra.approvals(), 1, Ceiling::Viewer);
+        r.replace(vec![(pk(1), member(MemberRole::Owner, "laptop"))]);
+        assert!(matches!(
+            ra.outcome(&pk(1), true),
+            Outcome::Ask(Approve::Code {
+                role: Ceiling::Viewer,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_deny_wins_over_roster_and_approval_and_survives_a_restart() {
+        let (t, r, ra) = relay_admit(Vouch::Auto);
+        approve(ra.approvals(), 1, Ceiling::Editor);
+        r.replace(vec![(pk(1), member(MemberRole::Editor, "laptop"))]);
+        assert!(ra.admitted(&pk(1)).is_some());
+        ra.approvals()
+            .deny(&pk(1), Name::new("laptop").unwrap(), 5)
+            .unwrap();
+        assert!(matches!(ra.verdict(&pk(1)), Verdict::Denied));
+        assert!(matches!(ra.outcome(&pk(1), true), Outcome::Refuse));
+
+        let again = RelayAdmit::new(
+            r.clone(),
+            Approvals::load(&t.0)
+                .unwrap()
+                .in_relay(SERVER, OWNER, PROJECT),
+            Vouch::Auto,
+        );
+        assert!(matches!(again.verdict(&pk(1)), Verdict::Denied));
+        assert!(again.admitted(&pk(1)).is_none());
+        let mut gate = SessionGate {
+            admit: Arc::new(again),
+            expect: pk(1),
+        };
+        assert_eq!(
+            gate.peer(HsMode::Resume, &pk(1), &guest_hello("g")),
+            Err(Reject::Denied)
+        );
+        // approving again is refused until the deny is lifted
+        assert_eq!(
+            ra.approvals()
+                .approve(approval_of(&test_keys(1), Ceiling::Editor, Via::Sas))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn a_deny_written_by_another_process_is_seen_without_a_restart() {
+        let (t, r, ra) = relay_admit(Vouch::Auto);
+        approve(ra.approvals(), 1, Ceiling::Editor);
+        r.replace(vec![(pk(1), member(MemberRole::Editor, "laptop"))]);
+        assert!(ra.admitted(&pk(1)).is_some());
+        let other = Approvals::load(&t.0).unwrap();
+        other.deny(&pk(1), Name::new("laptop").unwrap(), 9).unwrap();
+        assert!(matches!(ra.verdict(&pk(1)), Verdict::Denied));
+        other.allow("laptop").unwrap();
+        assert!(
+            matches!(ra.verdict(&pk(1)), Verdict::Unknown { .. }),
+            "a lifted deny needs a fresh approval"
+        );
+    }
+
+    #[test]
+    fn an_approval_for_another_project_or_the_lan_never_admits() {
+        let (t, r, ra) = relay_admit(Vouch::Auto);
+        let lan = Approvals::load(&t.0).unwrap();
+        lan.in_relay(SERVER, OWNER, "other")
+            .approve(approval_of(&test_keys(1), Ceiling::Editor, Via::Local))
+            .unwrap();
+        lan.approve(approval_of(&test_keys(2), Ceiling::Editor, Via::Sas))
+            .unwrap();
+        r.replace(vec![
+            (pk(1), member(MemberRole::Editor, "planted")),
+            (pk(2), member(MemberRole::Editor, "lan box")),
+        ]);
+        for k in [pk(1), pk(2)] {
+            assert!(ra.admitted(&k).is_none());
+            assert!(matches!(ra.verdict(&k), Verdict::Unknown { .. }));
+            assert!(matches!(
+                ra.outcome(&k, false),
+                Outcome::Ask(Approve::Code { .. })
+            ));
+            assert!(ra.vouch_check(&k, Ceiling::Viewer).is_err());
+        }
+        approve(ra.approvals(), 1, Ceiling::Editor);
+        assert!(ra.admitted(&pk(1)).is_some());
+        // a later session of the same relay project, with a new id, still admits it
+        let next = RelayAdmit::new(r.clone(), lan.in_relay(SERVER, OWNER, PROJECT), Vouch::Auto);
+        assert!(next.admitted(&pk(1)).is_some());
+        assert_eq!(lan.ceiling(&pk(1)), None);
+    }
+
+    #[test]
+    fn vouches_are_taken_from_editors_up_to_their_own_ceiling() {
+        let (_t, r, ra) = relay_admit(Vouch::Auto);
+        approve(ra.approvals(), 1, Ceiling::Editor);
+        approve(ra.approvals(), 2, Ceiling::Editor);
+        approve(ra.approvals(), 3, Ceiling::Viewer);
+        r.replace(vec![
+            (pk(1), member(MemberRole::Editor, "editor")),
+            (pk(2), member(MemberRole::Viewer, "viewer")),
+            (pk(3), member(MemberRole::Owner, "capped")),
+            (pk(4), member(MemberRole::Owner, "stranger")),
+        ]);
+        assert_eq!(ra.vouch_check(&pk(1), Ceiling::Editor), Ok(()));
+        assert_eq!(ra.vouch_check(&pk(1), Ceiling::Viewer), Ok(()));
+        assert!(
+            ra.vouch_check(&pk(2), Ceiling::Viewer)
+                .unwrap_err()
+                .contains("editor or owner")
+        );
+        assert!(
+            ra.vouch_check(&pk(3), Ceiling::Editor)
+                .unwrap_err()
+                .contains("own ceiling")
+        );
+        assert!(ra.vouch_check(&pk(3), Ceiling::Viewer).is_err());
+        assert!(
+            ra.vouch_check(&pk(4), Ceiling::Viewer)
+                .unwrap_err()
+                .contains("not admitted")
+        );
+        assert!(!ra.vouch_asks());
+        let (_t2, _r2, asking) = relay_admit(Vouch::Ask);
+        assert!(asking.vouch_asks());
     }
 
     #[test]
     fn the_gate_refuses_pairing_strangers_and_hosts() {
-        let roster = Arc::new(Roster::default());
+        let (_t, roster, ra) = relay_admit(Vouch::Auto);
+        approve(ra.approvals(), 1, Ceiling::Editor);
         roster.replace(vec![
-            (key(1), member(MemberRole::Editor, "a")),
-            (key(2), member(MemberRole::Editor, "b")),
+            (pk(1), member(MemberRole::Editor, "a")),
+            (pk(2), member(MemberRole::Editor, "b")),
         ]);
+        let admit = Arc::new(ra);
         let mut gate = SessionGate {
-            roster: roster.clone(),
-            expect: key(1),
+            admit: admit.clone(),
+            expect: pk(1),
         };
         assert_eq!(gate.mode(HsMode::Pair), Err(Reject::PairingDisabled));
         assert_eq!(gate.mode(HsMode::Resume), Ok(()));
         let hello = guest_hello("g");
-        assert_eq!(gate.peer(HsMode::Resume, &key(1), &hello), Ok(()));
+        assert_eq!(gate.peer(HsMode::Resume, &pk(1), &hello), Ok(()));
         assert_eq!(
-            gate.peer(HsMode::Resume, &key(2), &hello),
+            gate.peer(HsMode::Resume, &pk(2), &hello),
             Err(Reject::UnknownPeer)
         );
         assert_eq!(
-            gate.peer(HsMode::Resume, &key(7), &hello),
+            gate.peer(HsMode::Resume, &pk(7), &hello),
             Err(Reject::UnknownPeer)
         );
         let host = HsHello {
@@ -853,12 +1370,21 @@ mod tests {
             ..hello
         };
         assert_eq!(
-            gate.peer(HsMode::Resume, &key(1), &host),
+            gate.peer(HsMode::Resume, &pk(1), &host),
             Err(Reject::UnknownPeer)
         );
-        roster.remove(&key(1));
+        // a roster key not yet approved passes the cheap check: its user is asked after message 3
+        let mut first = SessionGate {
+            admit: admit.clone(),
+            expect: pk(2),
+        };
         assert_eq!(
-            gate.peer(HsMode::Resume, &key(1), &guest_hello("g")),
+            first.peer(HsMode::Resume, &pk(2), &guest_hello("b")),
+            Ok(())
+        );
+        roster.remove(&pk(1));
+        assert_eq!(
+            gate.peer(HsMode::Resume, &pk(1), &guest_hello("g")),
             Err(Reject::UnknownPeer)
         );
     }
@@ -921,16 +1447,64 @@ mod tests {
         assert_eq!(parse_ctl("nope"), Ctl::Other);
     }
 
+    #[test]
+    fn a_relay_host_refuses_to_read_approvals_as_the_lan() {
+        let (bus, _wake) = UiBus::new(Role::Host);
+        let (quit, _quit_rx) = bounded(4);
+        let t = TmpDir::new();
+        let acct = Account {
+            url: "https://proj.sh".into(),
+            machine_id: "m".into(),
+            token: "pjm_t".into(),
+            email: String::new(),
+            user_id: "u1".into(),
+        };
+        let store = Approvals::load(&t.0).unwrap();
+        let scoped = host_approvals(&store, &acct, "web");
+        assert_eq!(
+            scoped.scope(),
+            store.in_relay("proj.sh", "owner:u1", "web").scope()
+        );
+        assert_ne!(
+            scoped.scope(),
+            host_approvals(
+                &store,
+                &Account {
+                    user_id: "u2".into(),
+                    ..acct.clone()
+                },
+                "web"
+            )
+            .scope()
+        );
+        let cfg = RelayCfg {
+            account: acct,
+            project_id: "p1".into(),
+            project: Name::new("web").unwrap(),
+            identity: Arc::new(Identity::generate().unwrap()),
+            approvals: store.lan(),
+            vouch: Vouch::Auto,
+            bus,
+            quit,
+        };
+        assert_eq!(
+            start_front(cfg).err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+    }
+
     type SharedParts = (
         Arc<Shared>,
         Receiver<Result<Incoming, NetError>>,
         Receiver<PeerKey>,
         Receiver<UiCmd>,
+        TmpDir,
     );
 
     fn shared() -> SharedParts {
         let (bus, _wake) = UiBus::new(Role::Host);
         let (quit, quit_rx) = bounded(4);
+        let t = TmpDir::new();
         let cfg = RelayCfg {
             account: Account {
                 url: "http://127.0.0.1:1".into(),
@@ -942,30 +1516,54 @@ mod tests {
             project_id: "p1".into(),
             project: Name::new("proj").unwrap(),
             identity: Arc::new(Identity::generate().unwrap()),
+            approvals: Approvals::load(&t.0)
+                .unwrap()
+                .in_relay(SERVER, OWNER, PROJECT),
+            vouch: Vouch::Auto,
             bus,
             quit,
         };
         let (sh, inc, rev) = Shared::new(cfg);
-        (sh, inc, rev, quit_rx)
+        (sh, inc, rev, quit_rx, t)
+    }
+
+    // runs the host side of one relay session against a guest dialing with `verify`
+    fn dial_relay(
+        sh: &Arc<Shared>,
+        guest: &Identity,
+        verify: bool,
+    ) -> (Result<crate::net::conn::Session, NetError>, bool) {
+        let host_key = sh.identity.public.clone();
+        let (a, b) = crate::sys::ipc::pair().unwrap();
+        let sh2 = sh.clone();
+        let gk = guest.id();
+        let t = thread::spawn(move || handshake(&sh2, b, gk));
+        let hello = HsHello {
+            verify,
+            ..guest_hello("laptop")
+        };
+        let r = dial_stream(a, guest, Dial::Resume(host_key), &hello);
+        (r, t.join().unwrap())
     }
 
     #[test]
     fn a_roster_guest_handshakes_and_arrives_admitted_with_its_rights() {
-        let (sh, incoming, _rev, _quit) = shared();
+        let (sh, incoming, _rev, _quit, _t) = shared();
         let guest = Identity::generate().unwrap();
+        sh.admit
+            .approvals()
+            .approve(approval_of(&guest.public, Ceiling::Editor, Via::Sas))
+            .unwrap();
         sh.roster
-            .replace(vec![(guest.public, member(MemberRole::Viewer, "laptop"))]);
-        let host_key = sh.identity.public;
-        let (a, b) = crate::sys::ipc::pair().unwrap();
-        let sh2 = sh.clone();
-        let t = thread::spawn(move || handshake(&sh2, b, guest.public));
-        let sess = dial_stream(a, &guest, Dial::Resume(host_key), &guest_hello("laptop")).unwrap();
-        t.join().unwrap();
+            .replace(vec![(guest.id(), member(MemberRole::Viewer, "laptop"))]);
+        let (sess, reached) = dial_relay(&sh, &guest, false);
+        assert!(reached);
         match incoming.recv_timeout(Duration::from_secs(5)).unwrap() {
             Ok(Incoming::Admitted(host_side, attach)) => {
                 assert!(attach.read_only);
                 assert_eq!(attach.name.as_str(), "laptop");
-                assert_eq!(host_side.link.peer(), guest.public);
+                assert_eq!(host_side.link.peer(), guest.id());
+                assert_eq!(host_side.link.peer_keys(), &guest.public);
             }
             _ => panic!("expected an admitted session"),
         }
@@ -973,13 +1571,91 @@ mod tests {
     }
 
     #[test]
-    fn a_key_outside_the_roster_is_refused_before_the_engine_sees_it() {
-        let (sh, incoming, _rev, _quit) = shared();
-        let stranger = Identity::generate().unwrap();
-        let host_key = sh.identity.public;
+    fn an_approved_roster_key_dialing_as_a_peer_is_refused_before_the_engine() {
+        let (sh, incoming, _rev, _quit, _t) = shared();
+        let guest = Identity::generate().unwrap();
+        sh.admit
+            .approvals()
+            .approve(approval_of(&guest.public, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        sh.roster
+            .replace(vec![(guest.id(), member(MemberRole::Editor, "laptop"))]);
+        let host_key = sh.identity.public.clone();
         let (a, b) = crate::sys::ipc::pair().unwrap();
         let sh2 = sh.clone();
-        let t = thread::spawn(move || handshake(&sh2, b, stranger.public));
+        let gk = guest.id();
+        let t = thread::spawn(move || handshake(&sh2, b, gk));
+        let hello = HsHello {
+            role: Role::Peer,
+            ..guest_hello("laptop")
+        };
+        let r = dial_stream(a, &guest, Dial::Resume(host_key), &hello);
+        assert!(!t.join().unwrap());
+        assert!(r.is_err());
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_roster_key_never_approved_here_is_held_for_approval_not_admitted() {
+        let (sh, incoming, _rev, _quit, _t) = shared();
+        let guest = Identity::generate().unwrap();
+        sh.roster
+            .replace(vec![(guest.id(), member(MemberRole::Editor, "laptop"))]);
+        let (sess, reached) = dial_relay(&sh, &guest, false);
+        assert!(reached);
+        let g = sess.unwrap();
+        match incoming.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Ok(Incoming::Approval(h, Approve::Code { name, role, .. })) => {
+                assert_eq!(name.as_str(), "laptop");
+                assert_eq!(role, Ceiling::Editor);
+                assert_eq!(h.sas, g.sas, "both ends show the same code");
+                assert!(h.sas.is_some());
+            }
+            _ => panic!("expected an approval"),
+        }
+
+        // once approved, the next dial attaches without a prompt
+        sh.admit
+            .approvals()
+            .approve(approval_of(&guest.public, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        let (again, _) = dial_relay(&sh, &guest, false);
+        assert!(again.is_ok());
+        assert!(matches!(
+            incoming.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(Incoming::Admitted(_, _))
+        ));
+    }
+
+    #[test]
+    fn a_denied_key_is_refused_by_the_handshake_and_never_reaches_the_engine() {
+        let (sh, incoming, _rev, _quit, _t) = shared();
+        let guest = Identity::generate().unwrap();
+        sh.admit
+            .approvals()
+            .approve(approval_of(&guest.public, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        sh.roster
+            .replace(vec![(guest.id(), member(MemberRole::Editor, "laptop"))]);
+        sh.admit
+            .approvals()
+            .deny(&guest.id(), Name::new("laptop").unwrap(), 3)
+            .unwrap();
+        let (r, reached) = dial_relay(&sh, &guest, false);
+        assert!(!reached);
+        assert!(matches!(r, Err(NetError::Rejected(Reject::Denied))));
+        assert!(incoming.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_key_outside_the_roster_is_refused_before_the_engine_sees_it() {
+        let (sh, incoming, _rev, _quit, _t) = shared();
+        let stranger = Identity::generate().unwrap();
+        let host_key = sh.identity.public.clone();
+        let (a, b) = crate::sys::ipc::pair().unwrap();
+        let sh2 = sh.clone();
+        let sk = stranger.id();
+        let t = thread::spawn(move || handshake(&sh2, b, sk));
         let r = dial_stream(a, &stranger, Dial::Resume(host_key), &guest_hello("x"));
         t.join().unwrap();
         assert!(r.is_err());
@@ -988,23 +1664,24 @@ mod tests {
 
     #[test]
     fn revoking_a_key_reaches_the_engine_and_a_plan_flip_asks_for_re_attach() {
-        let (sh, _inc, revoke, _quit) = shared();
+        let (sh, _inc, revoke, _quit, _t) = shared();
         sh.roster
             .replace(vec![(key(1), member(MemberRole::Editor, "a"))]);
         sh.apply(Ctl::Revoke(key(1)));
         assert_eq!(revoke.try_recv().unwrap(), key(1));
-        assert!(sh.roster.admitted(&key(1)).is_none());
+        assert!(sh.roster.member(&key(1)).is_none());
 
+        approve(sh.admit.approvals(), 2, Ceiling::Editor);
         sh.roster.replace(vec![
-            (key(2), member(MemberRole::Editor, "b")),
-            (key(3), member(MemberRole::Editor, "c")),
+            (pk(2), member(MemberRole::Editor, "b")),
+            (pk(3), member(MemberRole::Editor, "c")),
         ]);
-        sh.apply(Ctl::Roster(vec![(key(2), member(MemberRole::Editor, "b"))]));
-        assert_eq!(revoke.try_recv().unwrap(), key(3));
+        sh.apply(Ctl::Roster(vec![(pk(2), member(MemberRole::Editor, "b"))]));
+        assert_eq!(revoke.try_recv().unwrap(), pk(3));
         assert!(revoke.try_recv().is_err());
 
         sh.apply(Ctl::Plan { read_only: true });
-        assert!(sh.roster.admitted(&key(2)).unwrap().read_only);
+        assert!(sh.admit.admitted(&pk(2)).unwrap().read_only);
     }
 
     fn active(sh: &Shared, id: &str, generation: u64, k: PeerKey, app: PairStream) {
@@ -1022,10 +1699,80 @@ mod tests {
         );
     }
 
+    fn ended(peer: &mut PairStream) -> bool {
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        matches!(peer.read(&mut [0u8; 16]), Ok(0))
+    }
+
+    #[test]
+    fn a_roster_removal_drops_the_live_session_of_that_key_only() {
+        let (sh, _inc, revoke, _quit, _t) = shared();
+        approve(sh.admit.approvals(), 1, Ceiling::Editor);
+        approve(sh.admit.approvals(), 2, Ceiling::Editor);
+        sh.apply(Ctl::Roster(vec![
+            (pk(1), member(MemberRole::Editor, "a")),
+            (pk(2), member(MemberRole::Editor, "b")),
+        ]));
+        let (app1, mut peer1) = crate::sys::ipc::pair().unwrap();
+        let (app2, mut peer2) = crate::sys::ipc::pair().unwrap();
+        peer2
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        active(&sh, "s1", 1, pk(1), app1);
+        active(&sh, "s2", 2, pk(2), app2);
+        sh.apply(Ctl::Roster(vec![(pk(2), member(MemberRole::Editor, "b"))]));
+        assert_eq!(revoke.try_recv().unwrap(), pk(1));
+        assert!(ended(&mut peer1), "the removed key kept its session");
+        assert!(
+            peer2.read(&mut [0u8; 4]).is_err(),
+            "the listed key lost its session"
+        );
+        assert!(sh.admit.admitted(&pk(1)).is_none());
+        assert!(sh.admit.admitted(&pk(2)).is_some());
+    }
+
+    #[test]
+    fn past_the_grace_every_session_is_cut_until_a_fresh_roster_arrives() {
+        let (sh, _inc, _rev, _quit, _t) = shared();
+        approve(sh.admit.approvals(), 1, Ceiling::Editor);
+        sh.apply(Ctl::Roster(vec![(pk(1), member(MemberRole::Editor, "a"))]));
+        let (relay_app, mut relay_peer) = crate::sys::ipc::pair().unwrap();
+        let (direct_app, mut direct_peer) = crate::sys::ipc::pair().unwrap();
+        active(&sh, "relay", 1, pk(1), relay_app);
+        active(&sh, "direct", 2, pk(1), direct_app);
+        lock(&sh.active)
+            .get("direct")
+            .unwrap()
+            .handle
+            .attach(CarrierId::Direct, crate::cloud::driver::Link::open().0);
+
+        let t0 = Instant::now();
+        assert!(!sh.grace(t0 + CTL_GRACE * 2), "online: nothing to cut");
+        sh.online(false, t0);
+        sh.online(false, t0 + Duration::from_secs(30));
+        assert!(!sh.grace(t0 + CTL_GRACE - Duration::from_secs(1)));
+        assert!(sh.admit.admitted(&pk(1)).is_some(), "still in the grace");
+        assert!(sh.grace(t0 + CTL_GRACE));
+        assert!(sh.admit.is_stale());
+        assert!(ended(&mut relay_peer) && ended(&mut direct_peer));
+        assert!(matches!(sh.admit.verdict(&pk(1)), Verdict::Unlisted));
+        assert!(!sh.grace(t0 + CTL_GRACE * 2), "cut once");
+
+        // reconnecting is not enough, nor is any other message: only a roster clears it
+        sh.online(true, t0 + CTL_GRACE * 3);
+        sh.apply(Ctl::Hello);
+        sh.apply(Ctl::Plan { read_only: false });
+        assert!(sh.admit.is_stale());
+        assert!(sh.admit.admitted(&pk(1)).is_none());
+        sh.apply(Ctl::Roster(vec![(pk(1), member(MemberRole::Editor, "a"))]));
+        assert!(!sh.admit.is_stale());
+        assert!(sh.admit.admitted(&pk(1)).is_some());
+        assert!(!sh.grace(t0 + CTL_GRACE * 4), "back online");
+    }
+
     #[test]
     fn a_failed_handshake_ends_its_session_and_frees_its_slot() {
-        use std::io::Read;
-        let (sh, incoming, _rev, _quit) = shared();
+        let (sh, incoming, _rev, _quit, _t) = shared();
         sh.roster
             .replace(vec![(key(1), member(MemberRole::Editor, "a"))]);
         let (app, mut guest) = crate::sys::ipc::pair().unwrap();
@@ -1062,7 +1809,7 @@ mod tests {
 
     #[test]
     fn session_slots_are_capped_per_key_and_in_all_while_still_connecting() {
-        let (sh, _inc, _rev, _quit) = shared();
+        let (sh, _inc, _rev, _quit, _t) = shared();
         let mine: Vec<Opening> = (0..PEER_MAX)
             .map(|_| sh.reserve(key(1)).expect("a slot"))
             .collect();
@@ -1102,7 +1849,7 @@ mod tests {
 
     #[test]
     fn the_server_ending_the_project_stops_the_host_with_a_reason() {
-        let (sh, _inc, _rev, quit) = shared();
+        let (sh, _inc, _rev, quit, _t) = shared();
         assert!(!sh.apply(Ctl::Bye("shutdown".into())));
         assert!(!sh.is_fatal());
         assert!(!sh.apply(Ctl::Bye("deleted".into())));
@@ -1116,10 +1863,30 @@ mod tests {
 
     #[test]
     fn control_status_codes_have_distinct_messages() {
-        let (sh, _inc, _rev, _quit) = shared();
+        let (sh, _inc, _rev, _quit, _t) = shared();
         assert!(status_message(&sh, 401).contains("proj login"));
         assert!(status_message(&sh, 402).contains("/pricing"));
         assert!(status_message(&sh, 403).contains("another machine"));
         assert!(status_message(&sh, 404).contains("exist"));
+    }
+
+    #[test]
+    fn an_approval_held_by_the_host_tells_the_guest_it_is_prompting() {
+        let (sh, incoming, _rev, _quit, _t) = shared();
+        let guest = Identity::generate().unwrap();
+        sh.roster
+            .replace(vec![(guest.id(), member(MemberRole::Editor, "laptop"))]);
+        let (sess, _) = dial_relay(&sh, &guest, true);
+        let g = sess.unwrap();
+        let Ok(Incoming::Approval(h, _)) = incoming.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected an approval");
+        };
+        assert!(h.hello.verify, "the host sees the guest asked for the code");
+        h.link.send(Msg::Pair(PairStep::Verify)).unwrap();
+        assert!(matches!(
+            g.inbox.recv_timeout(Duration::from_secs(5)),
+            Ok(In::Msg(Msg::Pair(PairStep::Verify)))
+        ));
     }
 }

@@ -132,6 +132,21 @@ pub struct Member {
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PendingInvite {
+    pub id: String,
+    pub email: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct Roster {
+    #[serde(default)]
+    pub members: Vec<Member>,
+    #[serde(default)]
+    pub invites: Vec<PendingInvite>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ProjectDetail {
     #[serde(flatten)]
     pub project: ProjectSummary,
@@ -142,11 +157,14 @@ pub struct ProjectDetail {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ConnectInfo {
     pub mode: String,
-    // base64 x25519 key the guest pins for the noise handshake
+    // the host's proj-pub3: public keys the guest pins for the noise handshake
     pub host_key: String,
     pub role: String,
     #[serde(default)]
     pub read_only: bool,
+    // the machine hosting a relay project; None for a project proj cloud hosts itself
+    #[serde(default)]
+    pub host_machine: Option<String>,
 }
 
 // who serves a project right now: proj cloud for a cloud project, else its host machine while that is connected
@@ -305,6 +323,11 @@ pub struct Enrollment {
     pub expires_at: String,
     #[serde(default)]
     pub expires_in: u64,
+    // the project and role the server scoped the key to; the role may be lower than the one asked for
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub role: String,
 }
 
 impl fmt::Debug for Enrollment {
@@ -330,17 +353,21 @@ pub struct MachineSpec {
     pub os: String,
     pub arch: String,
     pub noise_key: String,
+    // base64 ml-kem-768 encapsulation key; the server derives the key id from both
+    pub kem_key: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub challenge: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proof: Option<String>,
 }
 
-// answer of GET /v1/machines/challenge
+// answer of POST /v1/machines/challenge
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct MachineChallenge {
     pub challenge: String,
     pub server_key: String,
+    // base64 ml-kem-768 ciphertext to the kem key named in the request
+    pub kem_ct: String,
     #[serde(default)]
     pub expires_in: u64,
 }
@@ -398,7 +425,7 @@ pub(crate) fn agent() -> Agent {
 }
 
 // error bodies are {"error": code, "message": text}
-pub(crate) fn map_status(base: &str, status: u16, body: &str) -> ApiError {
+fn error_fields(status: u16, body: &str) -> (String, String) {
     let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     let field = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
     let code = field("error").unwrap_or_else(|| format!("http_{status}"));
@@ -412,6 +439,11 @@ pub(crate) fn map_status(base: &str, status: u16, body: &str) -> ApiError {
                 t.to_owned()
             }
         });
+    (code, message)
+}
+
+pub(crate) fn map_status(base: &str, status: u16, body: &str) -> ApiError {
+    let (code, message) = error_fields(status, body);
     match status {
         401 => ApiError::NotSignedIn,
         402 => ApiError::PlanRequired {
@@ -548,9 +580,9 @@ impl Api {
         self.finish(self.auth(self.agent.patch(self.url(path))).send_json(body))
     }
 
-    // authenticated with the device flow session token
-    pub fn machine_challenge(&self) -> Result<MachineChallenge, ApiError> {
-        self.get("/v1/machines/challenge")
+    // authenticated with the device flow session token or an enrollment key
+    pub fn machine_challenge(&self, kem_key: &str) -> Result<MachineChallenge, ApiError> {
+        self.post("/v1/machines/challenge", &json!({ "kem_key": kem_key }))
     }
 
     // authenticated with the device flow session token or an enrollment key; the server swaps it for a machine token
@@ -559,8 +591,14 @@ impl Api {
     }
 
     // a one-time key that lets another machine register without a browser; the machine it makes is ephemeral
-    pub fn create_enrollment(&self, label: &str) -> Result<Enrollment, ApiError> {
-        self.post("/v1/enrollments", &json!({ "label": label }))
+    // and the server scopes it to this one project and role
+    pub fn create_enrollment(
+        &self,
+        label: &str,
+        project_id: &str,
+        role: &str,
+    ) -> Result<Enrollment, ApiError> {
+        self.post("/v1/enrollments", &enrollment_body(label, project_id, role))
     }
 
     pub fn me(&self) -> Result<Me, ApiError> {
@@ -661,11 +699,19 @@ impl Api {
         self.get(&format!("/v1/projects/{}/sessions", enc(id)))
     }
 
-    pub fn members(&self, id: &str) -> Result<Vec<Member>, ApiError> {
+    pub fn roster(&self, id: &str) -> Result<Roster, ApiError> {
         self.get(&format!("/v1/projects/{}/members", enc(id)))
     }
 
-    // an unknown email becomes a pending invite; the response says which
+    pub fn members(&self, id: &str) -> Result<Vec<Member>, ApiError> {
+        self.roster(id).map(|r| r.members)
+    }
+
+    pub fn withdraw_invite(&self, id: &str, invite: &str) -> Result<Value, ApiError> {
+        self.delete(&format!("/v1/projects/{}/invites/{}", enc(id), enc(invite)))
+    }
+
+    // access starts when the invitee accepts, whether or not the address has an account
     pub fn add_member(&self, id: &str, email: &str, role: &str) -> Result<Value, ApiError> {
         self.post(
             &format!("/v1/projects/{}/members", enc(id)),
@@ -743,8 +789,13 @@ impl Api {
         self.get("/v1/cache-tokens")
     }
 
-    pub fn create_cache_token(&self, name: &str) -> Result<NewCacheToken, ApiError> {
-        self.post("/v1/cache-tokens", &json!({ "name": name }))
+    // with a namespace the server binds the token to that partition; without one it spans the account
+    pub fn create_cache_token(
+        &self,
+        name: &str,
+        namespace: Option<&str>,
+    ) -> Result<NewCacheToken, ApiError> {
+        self.post("/v1/cache-tokens", &cache_token_body(name, namespace))
     }
 
     pub fn revoke_cache_token(&self, id: &str) -> Result<Value, ApiError> {
@@ -752,9 +803,638 @@ impl Api {
     }
 }
 
+fn enrollment_body(label: &str, project_id: &str, role: &str) -> Value {
+    json!({ "label": label, "project_id": project_id, "role": role })
+}
+
+fn cache_token_body(name: &str, namespace: Option<&str>) -> Value {
+    match namespace {
+        Some(ns) => json!({ "name": name, "namespace": ns }),
+        None => json!({ "name": name }),
+    }
+}
+
+// a part body may take this long; the server cuts one off after two minutes
+const PART_TIMEOUT: Duration = Duration::from_secs(150);
+// one ranged read of an object body, from the response headers to its last byte
+const BODY_TIMEOUT: Duration = Duration::from_secs(300);
+
+// errors of the shared storage routes keep the server's code: several 409s call for different handling
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SharedError {
+    NotSignedIn,
+    PlanRequired {
+        pricing: String,
+        message: String,
+    },
+    Forbidden(String),
+    NotFound(String),
+    NoEpoch,
+    RotateRequired,
+    StaleEpoch(String),
+    EpochNotDue,
+    TooManyObjects(String),
+    PartBusy,
+    PartsMissing(String),
+    Conflict(String),
+    BadRequest(String),
+    RequestTimeout,
+    TooLarge(String),
+    RangeNotSatisfiable,
+    ContentMismatch(String),
+    RateLimited {
+        retry_after: Option<u64>,
+    },
+    QuotaExceeded(String),
+    Unavailable(String),
+    Status {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    Transport(String),
+    Decode(String),
+}
+
+impl SharedError {
+    // how long to wait before the same request may succeed; None when sending it again cannot help
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            SharedError::RateLimited { retry_after } => {
+                Some(Duration::from_secs(retry_after.unwrap_or(1).clamp(1, 60)))
+            }
+            SharedError::PartBusy => Some(Duration::from_secs(2)),
+            SharedError::RequestTimeout
+            | SharedError::Unavailable(_)
+            | SharedError::Transport(_) => Some(Duration::from_secs(1)),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SharedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SharedError::NotSignedIn => f.write_str("not signed in; run `proj login`"),
+            SharedError::PlanRequired { pricing, message } => write!(f, "{message}; see {pricing}"),
+            SharedError::Forbidden(m) => write!(f, "not allowed: {m}"),
+            SharedError::NotFound(m)
+            | SharedError::TooManyObjects(m)
+            | SharedError::Conflict(m)
+            | SharedError::TooLarge(m)
+            | SharedError::ContentMismatch(m)
+            | SharedError::QuotaExceeded(m)
+            | SharedError::Transport(m)
+            | SharedError::Decode(m) => f.write_str(m),
+            SharedError::NoEpoch => f.write_str(
+                "the project has no shared key yet; proj creates it when an editor's machine next runs",
+            ),
+            SharedError::RotateRequired => f.write_str(
+                "someone lost access to the project, so its shared key is being changed; try again in a moment",
+            ),
+            SharedError::StaleEpoch(m) => {
+                write!(f, "the shared key changed while this ran ({m}); try again")
+            }
+            SharedError::EpochNotDue => f.write_str(
+                "the project has a shared key already; a new one is made only after someone loses access",
+            ),
+            SharedError::PartBusy => {
+                f.write_str("a part of this upload is still being stored; try again shortly")
+            }
+            SharedError::PartsMissing(m) => write!(f, "the upload is incomplete: {m}"),
+            SharedError::BadRequest(m) => write!(f, "the server refused the request: {m}"),
+            SharedError::RequestTimeout => {
+                f.write_str("the upload was too slow and the server stopped waiting for it")
+            }
+            SharedError::RangeNotSatisfiable => {
+                f.write_str("the requested byte range lies outside the object")
+            }
+            SharedError::RateLimited { retry_after } => match retry_after {
+                Some(s) => write!(f, "the server is busy; try again in {s}s"),
+                None => f.write_str("the server is busy; try again shortly"),
+            },
+            SharedError::Unavailable(m) => write!(f, "the server is unavailable: {m}"),
+            SharedError::Status {
+                status,
+                code,
+                message,
+            } => write!(f, "{code}: {message} (HTTP {status})"),
+        }
+    }
+}
+
+impl std::error::Error for SharedError {}
+
+pub(crate) fn map_shared(
+    base: &str,
+    status: u16,
+    body: &str,
+    retry_after: Option<u64>,
+) -> SharedError {
+    let (code, message) = error_fields(status, body);
+    match (status, code.as_str()) {
+        (401, _) => SharedError::NotSignedIn,
+        (402, _) => SharedError::PlanRequired {
+            pricing: format!("{}/pricing", base.trim_end_matches('/')),
+            message,
+        },
+        (403, _) => SharedError::Forbidden(message),
+        (404, _) => SharedError::NotFound(message),
+        (408, _) => SharedError::RequestTimeout,
+        (409, "no_epoch") => SharedError::NoEpoch,
+        (409, "rotate_required") => SharedError::RotateRequired,
+        (409, "stale_epoch") => SharedError::StaleEpoch(message),
+        (409, "epoch_not_due") => SharedError::EpochNotDue,
+        (409, "too_many_objects") => SharedError::TooManyObjects(message),
+        (409, "part_busy") => SharedError::PartBusy,
+        (409, "parts_missing") => SharedError::PartsMissing(message),
+        (409, _) => SharedError::Conflict(message),
+        (400, _) => SharedError::BadRequest(message),
+        (413, _) => SharedError::TooLarge(message),
+        (416, _) => SharedError::RangeNotSatisfiable,
+        (422, "content_mismatch") => SharedError::ContentMismatch(message),
+        (429, _) => SharedError::RateLimited { retry_after },
+        (507, "quota_exceeded") => SharedError::QuotaExceeded(message),
+        (502..=504, _) => SharedError::Unavailable(message),
+        _ => SharedError::Status {
+            status,
+            code,
+            message,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SharedPublisher {
+    #[serde(default)]
+    pub machine_id: Option<String>,
+    #[serde(default)]
+    pub key_id: String,
+    // only for the caller's own machines
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub mine: bool,
+}
+
+// one row of shared storage as the server keeps it: ciphertext size and sealed meta, never a name
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct SharedObject {
+    pub id: String,
+    pub scope: String,
+    // uploading or ready
+    pub state: String,
+    pub size: u64,
+    #[serde(default)]
+    pub parts: u32,
+    #[serde(default)]
+    pub parts_done: u32,
+    pub epoch: u32,
+    pub meta: String,
+    pub fk_wrap: String,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub age_secs: u64,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub session_bound: bool,
+    #[serde(default)]
+    pub publisher: SharedPublisher,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SharedList {
+    #[serde(default)]
+    pub retention: String,
+    #[serde(default)]
+    pub epoch: Option<u32>,
+    #[serde(default)]
+    pub rotate: bool,
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub ready_count: u64,
+    #[serde(default)]
+    pub ready_bytes: u64,
+    #[serde(default)]
+    pub temp_count: u64,
+    #[serde(default)]
+    pub objects: Vec<SharedObject>,
+}
+
+// body of POST /v1/projects/{id}/shared; meta and fk_wrap are base64, content_hash lowercase hex
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct NewSharedObject {
+    pub id: String,
+    pub scope: String,
+    pub size: u64,
+    pub epoch: u32,
+    pub meta: String,
+    pub fk_wrap: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct SharedCreated {
+    pub id: String,
+    pub part_size: u64,
+    #[serde(default)]
+    pub parts: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PartAck {
+    pub n: u32,
+    #[serde(default)]
+    pub parts_done: u32,
+    #[serde(default)]
+    pub duplicate: bool,
+}
+
+// body of PATCH .../shared/{obj}; `expires_at: Some(None)` sends null, which keeps the object until deleted
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct SharedPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct SharedWrap {
+    pub epoch: u32,
+    pub wrapper_key_id: String,
+    pub wrap: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+// a roster machine without a wrap for the latest epoch
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct MissingKey {
+    pub key_id: String,
+    #[serde(default)]
+    pub machine_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SharedKeys {
+    #[serde(default)]
+    pub epoch: Option<u32>,
+    #[serde(default)]
+    pub rotate: bool,
+    #[serde(default)]
+    pub rotate_at: Option<String>,
+    // the calling machine's own wraps, every epoch
+    #[serde(default)]
+    pub wraps: Vec<SharedWrap>,
+    // editors only
+    #[serde(default)]
+    pub missing: Vec<MissingKey>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WrapPost {
+    pub recipient_key_id: String,
+    pub wrapper_key_id: String,
+    pub wrap: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FkWrapPost {
+    pub id: String,
+    pub fk_wrap: String,
+}
+
+// body of POST .../shared/keys
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct KeysPost {
+    pub epoch: u32,
+    pub new_epoch: bool,
+    pub wraps: Vec<WrapPost>,
+    pub fk_wraps: Vec<FkWrapPost>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct KeysSaved {
+    pub epoch: u32,
+    #[serde(default)]
+    pub stored: u64,
+    // recipients that keep a wrap another live machine made
+    #[serde(default)]
+    pub refused: u64,
+    #[serde(default)]
+    pub rewrapped: u64,
+    #[serde(default)]
+    pub missing: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SharedAccount {
+    pub used: u64,
+    pub quota: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SharedSettings {
+    pub retention: String,
+    #[serde(default)]
+    pub rotate: bool,
+    #[serde(default)]
+    pub last_session_at: Option<String>,
+    #[serde(default)]
+    pub objects: u64,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub object_max: u64,
+    #[serde(default)]
+    pub objects_max: u64,
+    #[serde(default)]
+    pub readable: bool,
+    #[serde(default)]
+    pub writable: bool,
+    // the owner's allowance across projects, shown to the owner only
+    #[serde(default)]
+    pub account: Option<SharedAccount>,
+}
+
+// the ciphertext of an object, whole or one byte range, as a stream
+pub struct SharedBody {
+    // first, last and total when the server answered a range
+    pub range: Option<(u64, u64, u64)>,
+    // the ciphertext blake3 in lowercase hex, without quotes
+    pub etag: Option<String>,
+    pub reader: Box<dyn std::io::Read + Send>,
+}
+
+impl fmt::Debug for SharedBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedBody")
+            .field("range", &self.range)
+            .field("etag", &self.etag)
+            .finish_non_exhaustive()
+    }
+}
+
+// "bytes first-last/total"
+fn content_range(v: &str) -> Option<(u64, u64, u64)> {
+    let (span, total) = v.trim().strip_prefix("bytes ")?.split_once('/')?;
+    let (a, b) = span.split_once('-')?;
+    let (a, b, t) = (a.parse().ok()?, b.parse().ok()?, total.parse().ok()?);
+    (a <= b && b < t).then_some((a, b, t))
+}
+
+fn shared_path(id: &str, rest: &str) -> String {
+    format!("/v1/projects/{}/shared{rest}", enc(id))
+}
+
+fn obj_path(id: &str, obj: &str, rest: &str) -> String {
+    shared_path(id, &format!("/{}{rest}", enc(obj)))
+}
+
+impl Api {
+    fn shared_error(&self, resp: &mut Response<Body>) -> SharedError {
+        let status = resp.status().as_u16();
+        let retry = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse().ok());
+        let text = resp.body_mut().read_to_string().unwrap_or_default();
+        map_shared(&self.base, status, &text, retry)
+    }
+
+    fn shared_finish<T: DeserializeOwned>(
+        &self,
+        r: Result<Response<Body>, ureq::Error>,
+    ) -> Result<T, SharedError> {
+        let mut resp =
+            r.map_err(|e| SharedError::Transport(format!("cannot reach {}: {e}", self.base)))?;
+        if !resp.status().is_success() {
+            return Err(self.shared_error(&mut resp));
+        }
+        let text = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| SharedError::Transport(format!("reading the response failed: {e}")))?;
+        let t = if text.trim().is_empty() {
+            "null"
+        } else {
+            &text
+        };
+        serde_json::from_str(t).map_err(|e| {
+            SharedError::Decode(format!("unexpected response from {}: {e}", self.base))
+        })
+    }
+
+    pub fn shared_list(&self, id: &str) -> Result<SharedList, SharedError> {
+        self.shared_finish(
+            self.auth(self.agent.get(self.url(&shared_path(id, ""))))
+                .call(),
+        )
+    }
+
+    pub fn shared_create(
+        &self,
+        id: &str,
+        body: &NewSharedObject,
+    ) -> Result<SharedCreated, SharedError> {
+        self.shared_finish(
+            self.auth(self.agent.post(self.url(&shared_path(id, ""))))
+                .send_json(body),
+        )
+    }
+
+    // exactly the part's bytes; the same body again is acknowledged as a duplicate
+    pub fn shared_put_part(
+        &self,
+        id: &str,
+        obj: &str,
+        n: u32,
+        data: &[u8],
+    ) -> Result<PartAck, SharedError> {
+        let rb = self
+            .auth(
+                self.agent
+                    .put(self.url(&obj_path(id, obj, &format!("/parts/{n}")))),
+            )
+            .header("Content-Type", "application/octet-stream");
+        self.shared_finish(
+            rb.config()
+                .timeout_global(Some(PART_TIMEOUT))
+                .build()
+                .send(data),
+        )
+    }
+
+    pub fn shared_complete(
+        &self,
+        id: &str,
+        obj: &str,
+        content_hash: &str,
+    ) -> Result<SharedObject, SharedError> {
+        self.shared_finish(
+            self.auth(self.agent.post(self.url(&obj_path(id, obj, "/complete"))))
+                .send_json(json!({ "content_hash": content_hash })),
+        )
+    }
+
+    // `range` is an inclusive first and last byte
+    pub fn shared_body(
+        &self,
+        id: &str,
+        obj: &str,
+        range: Option<(u64, u64)>,
+    ) -> Result<SharedBody, SharedError> {
+        let mut rb = self.auth(self.agent.get(self.url(&obj_path(id, obj, "/body"))));
+        if let Some((first, last)) = range {
+            rb = rb.header("Range", format!("bytes={first}-{last}"));
+        }
+        let r = rb
+            .config()
+            .timeout_global(None)
+            .timeout_connect(Some(TIMEOUT))
+            .timeout_recv_response(Some(TIMEOUT))
+            .timeout_recv_body(Some(BODY_TIMEOUT))
+            .build()
+            .call();
+        let mut resp =
+            r.map_err(|e| SharedError::Transport(format!("cannot reach {}: {e}", self.base)))?;
+        if !resp.status().is_success() {
+            return Err(self.shared_error(&mut resp));
+        }
+        let header = |k: &str| {
+            resp.headers()
+                .get(k)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let range = if resp.status().as_u16() == 206 {
+            Some(
+                header("content-range")
+                    .as_deref()
+                    .and_then(content_range)
+                    .ok_or_else(|| {
+                        SharedError::Decode("a partial body without a valid Content-Range".into())
+                    })?,
+            )
+        } else {
+            None
+        };
+        let etag = header("etag").map(|t| t.trim().trim_matches('"').to_owned());
+        Ok(SharedBody {
+            range,
+            etag,
+            reader: Box::new(resp.into_body().into_reader()),
+        })
+    }
+
+    pub fn shared_update(
+        &self,
+        id: &str,
+        obj: &str,
+        patch: &SharedPatch,
+    ) -> Result<SharedObject, SharedError> {
+        self.shared_finish(
+            self.auth(self.agent.patch(self.url(&obj_path(id, obj, ""))))
+                .send_json(patch),
+        )
+    }
+
+    pub fn shared_delete(&self, id: &str, obj: &str) -> Result<(), SharedError> {
+        self.shared_finish(
+            self.auth(self.agent.delete(self.url(&obj_path(id, obj, ""))))
+                .call(),
+        )
+    }
+
+    pub fn shared_keys(&self, id: &str) -> Result<SharedKeys, SharedError> {
+        self.shared_finish(
+            self.auth(self.agent.get(self.url(&shared_path(id, "/keys"))))
+                .call(),
+        )
+    }
+
+    pub fn shared_save_keys(&self, id: &str, body: &KeysPost) -> Result<KeysSaved, SharedError> {
+        self.shared_finish(
+            self.auth(self.agent.post(self.url(&shared_path(id, "/keys"))))
+                .send_json(body),
+        )
+    }
+
+    pub fn shared_settings(&self, id: &str) -> Result<SharedSettings, SharedError> {
+        self.shared_finish(
+            self.auth(self.agent.get(self.url(&shared_path(id, "/settings"))))
+                .call(),
+        )
+    }
+
+    // owner only; `keep`, `after-session:<n>h|d` or `age:<n>h|d`
+    pub fn shared_set_retention(&self, id: &str, retention: &str) -> Result<String, SharedError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            retention: String,
+        }
+        let a: Answer = self.shared_finish(
+            self.auth(self.agent.patch(self.url(&shared_path(id, "/settings"))))
+                .send_json(json!({ "retention": retention })),
+        )?;
+        Ok(a.retention)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_enrollment_request_names_its_project_and_role() {
+        assert_eq!(
+            enrollment_body("box-1", "prj_9", "editor"),
+            json!({ "label": "box-1", "project_id": "prj_9", "role": "editor" })
+        );
+        assert_eq!(enrollment_body("b", "p", "viewer")["role"], "viewer");
+    }
+
+    #[test]
+    fn a_cache_token_request_carries_its_namespace_only_when_given() {
+        assert_eq!(
+            cache_token_body("laptop web", Some("prj_9")),
+            json!({ "name": "laptop web", "namespace": "prj_9" })
+        );
+        assert_eq!(
+            cache_token_body("laptop", None),
+            json!({ "name": "laptop" })
+        );
+    }
+
+    #[test]
+    fn an_enrollment_answer_reports_the_scope_and_tolerates_older_servers() {
+        let e: Enrollment = serde_json::from_str(
+            r#"{"token":"pje_x","expires_at":"2026-12-14T10:00:00Z","expires_in":1800,"project_id":"prj_9","role":"viewer"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (e.project_id.as_str(), e.role.as_str()),
+            ("prj_9", "viewer")
+        );
+        let old: Enrollment = serde_json::from_str(r#"{"token":"pje_x"}"#).unwrap();
+        assert!(old.project_id.is_empty() && old.role.is_empty());
+    }
 
     fn proj(id: &str, name: &str, owner: &str) -> ProjectSummary {
         ProjectSummary {
@@ -858,6 +1538,17 @@ mod tests {
         let c: ConnectInfo =
             serde_json::from_str(r#"{"mode":"cloud","host_key":"AAAA","role":"editor"}"#).unwrap();
         assert!(!c.read_only);
+        assert_eq!(c.host_machine, None);
+        let null: ConnectInfo = serde_json::from_str(
+            r#"{"mode":"cloud","host_key":"AAAA","role":"editor","host_machine":null}"#,
+        )
+        .unwrap();
+        assert_eq!(null.host_machine, None);
+        let relay: ConnectInfo = serde_json::from_str(
+            r#"{"mode":"relay","host_key":"AAAA","role":"editor","host_machine":"m-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(relay.host_machine.as_deref(), Some("m-1"));
     }
 
     #[test]
@@ -885,6 +1576,368 @@ mod tests {
             serde_json::from_str::<Activity>("{}").unwrap(),
             Activity::default()
         );
+    }
+
+    fn shared(status: u16, code: &str) -> SharedError {
+        let body = json!({ "error": code, "message": format!("m-{code}") }).to_string();
+        map_shared("https://proj.sh/", status, &body, None)
+    }
+
+    #[test]
+    fn every_shared_error_code_maps_to_its_own_variant() {
+        use SharedError as E;
+        assert_eq!(shared(401, "unauthorized"), E::NotSignedIn);
+        assert_eq!(
+            shared(402, "plan_required"),
+            E::PlanRequired {
+                pricing: "https://proj.sh/pricing".into(),
+                message: "m-plan_required".into()
+            }
+        );
+        assert_eq!(shared(403, "forbidden"), E::Forbidden("m-forbidden".into()));
+        assert_eq!(shared(404, "not_found"), E::NotFound("m-not_found".into()));
+        assert_eq!(shared(408, "request_timeout"), E::RequestTimeout);
+        assert_eq!(shared(409, "no_epoch"), E::NoEpoch);
+        assert_eq!(shared(409, "rotate_required"), E::RotateRequired);
+        assert_eq!(
+            shared(409, "stale_epoch"),
+            E::StaleEpoch("m-stale_epoch".into())
+        );
+        assert_eq!(shared(409, "epoch_not_due"), E::EpochNotDue);
+        assert_eq!(
+            shared(409, "too_many_objects"),
+            E::TooManyObjects("m-too_many_objects".into())
+        );
+        assert_eq!(shared(409, "part_busy"), E::PartBusy);
+        assert_eq!(
+            shared(409, "parts_missing"),
+            E::PartsMissing("m-parts_missing".into())
+        );
+        assert_eq!(shared(409, "conflict"), E::Conflict("m-conflict".into()));
+        assert_eq!(
+            shared(400, "bad_request"),
+            E::BadRequest("m-bad_request".into())
+        );
+        assert_eq!(shared(413, "too_large"), E::TooLarge("m-too_large".into()));
+        assert_eq!(shared(416, "range_not_satisfiable"), E::RangeNotSatisfiable);
+        assert_eq!(
+            shared(422, "content_mismatch"),
+            E::ContentMismatch("m-content_mismatch".into())
+        );
+        assert_eq!(
+            shared(429, "rate_limited"),
+            E::RateLimited { retry_after: None }
+        );
+        assert_eq!(
+            map_shared("https://x", 429, r#"{"error":"rate_limited"}"#, Some(7)),
+            E::RateLimited {
+                retry_after: Some(7)
+            }
+        );
+        assert_eq!(
+            shared(507, "quota_exceeded"),
+            E::QuotaExceeded("m-quota_exceeded".into())
+        );
+        assert!(matches!(
+            shared(507, "insufficient_storage"),
+            E::Status { status: 507, .. }
+        ));
+        assert_eq!(
+            shared(503, "unavailable"),
+            E::Unavailable("m-unavailable".into())
+        );
+        assert!(matches!(
+            map_shared("https://x", 502, "<html>bad gateway</html>", None),
+            E::Unavailable(_)
+        ));
+        assert!(
+            matches!(shared(500, "internal"), E::Status { status: 500, code, .. } if code == "internal")
+        );
+    }
+
+    #[test]
+    fn only_passing_conditions_are_retried() {
+        assert_eq!(
+            SharedError::RateLimited {
+                retry_after: Some(9)
+            }
+            .retry_after(),
+            Some(Duration::from_secs(9))
+        );
+        assert_eq!(
+            SharedError::RateLimited {
+                retry_after: Some(3600)
+            }
+            .retry_after(),
+            Some(Duration::from_secs(60))
+        );
+        for e in [
+            SharedError::PartBusy,
+            SharedError::RequestTimeout,
+            SharedError::Unavailable("x".into()),
+            SharedError::Transport("x".into()),
+        ] {
+            assert!(e.retry_after().is_some(), "{e:?}");
+        }
+        for e in [
+            SharedError::NoEpoch,
+            SharedError::RotateRequired,
+            SharedError::QuotaExceeded("x".into()),
+            SharedError::ContentMismatch("x".into()),
+            SharedError::Conflict("x".into()),
+            SharedError::Forbidden("x".into()),
+        ] {
+            assert_eq!(e.retry_after(), None, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn shared_errors_tell_the_user_what_happened() {
+        let plan = shared(402, "plan_required").to_string();
+        assert!(plan.contains("m-plan_required") && plan.contains("https://proj.sh/pricing"));
+        assert!(
+            SharedError::NoEpoch
+                .to_string()
+                .contains("no shared key yet")
+        );
+        assert!(
+            SharedError::RotateRequired
+                .to_string()
+                .contains("try again")
+        );
+        assert!(
+            SharedError::RateLimited {
+                retry_after: Some(4)
+            }
+            .to_string()
+            .contains("4s")
+        );
+        assert_eq!(
+            shared(507, "quota_exceeded").to_string(),
+            "m-quota_exceeded"
+        );
+    }
+
+    #[test]
+    fn shared_request_bodies_have_the_server_shape() {
+        assert_eq!(
+            serde_json::to_value(SharedPatch::default()).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            serde_json::to_value(SharedPatch {
+                scope: Some("temp".into()),
+                expires_at: Some(None)
+            })
+            .unwrap(),
+            json!({ "scope": "temp", "expires_at": null })
+        );
+        assert_eq!(
+            serde_json::to_value(SharedPatch {
+                scope: None,
+                expires_at: Some(Some("2027-01-01T00:00:00Z".into()))
+            })
+            .unwrap(),
+            json!({ "expires_at": "2027-01-01T00:00:00Z" })
+        );
+        let body = NewSharedObject {
+            id: "ab".repeat(16),
+            scope: "project".into(),
+            size: 9,
+            epoch: 2,
+            meta: "bWV0YQ==".into(),
+            fk_wrap: "Zms=".into(),
+            content_hash: None,
+        };
+        let v = serde_json::to_value(&body).unwrap();
+        assert!(v.get("content_hash").is_none());
+        assert_eq!(v["epoch"], 2);
+        let keys = KeysPost {
+            epoch: 1,
+            new_epoch: true,
+            wraps: vec![WrapPost {
+                recipient_key_id: "r".into(),
+                wrapper_key_id: "w".into(),
+                wrap: "x".into(),
+            }],
+            fk_wraps: vec![FkWrapPost {
+                id: "o".into(),
+                fk_wrap: "f".into(),
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(&keys).unwrap(),
+            json!({ "epoch": 1, "new_epoch": true,
+                    "wraps": [{ "recipient_key_id": "r", "wrapper_key_id": "w", "wrap": "x" }],
+                    "fk_wraps": [{ "id": "o", "fk_wrap": "f" }] })
+        );
+    }
+
+    #[test]
+    fn shared_answers_decode_from_the_server_shape() {
+        let l: SharedList = serde_json::from_str(
+            r#"{"retention":"after-session:24h","epoch":null,"rotate":false,"count":1,"bytes":40,
+                "ready_count":0,"ready_bytes":0,"temp_count":1,"objects":[{"id":"0123456789abcdef0123456789abcdef",
+                "scope":"temp","state":"uploading","size":40,"parts":1,"parts_done":0,"epoch":1,"meta":"AA==",
+                "fk_wrap":"AA==","content_hash":null,"created_at":"2026-12-14T10:00:00Z","age_secs":3,
+                "expires_at":null,"session_bound":false,"publisher":{"machine_id":"m1","key_id":"k","name":null,"mine":true}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(l.epoch, None);
+        assert_eq!(l.objects[0].content_hash, None);
+        assert!(l.objects[0].publisher.mine);
+        let k: SharedKeys = serde_json::from_str(
+            r#"{"epoch":3,"rotate":true,"rotate_at":"2026-12-14T10:00:00Z",
+                "wraps":[{"epoch":3,"wrapper_key_id":"w","wrap":"x","created_at":"t"}],
+                "missing":[{"key_id":"k","machine_id":"m","name":"box","role":"editor","ephemeral":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (k.epoch, k.rotate, k.missing[0].ephemeral),
+            (Some(3), true, true)
+        );
+        let s: SharedSettings = serde_json::from_str(
+            r#"{"retention":"keep","rotate":false,"last_session_at":null,"objects":0,"bytes":0,
+                "object_max":4294967296,"objects_max":1000,"readable":true,"writable":false,"account":null}"#,
+        )
+        .unwrap();
+        assert_eq!((s.account, s.writable), (None, false));
+        assert_eq!(content_range("bytes 0-9/10"), Some((0, 9, 10)));
+        assert_eq!(content_range("bytes 5-4/10"), None);
+        assert_eq!(content_range("bytes 0-10/10"), None);
+        assert_eq!(content_range("bytes */10"), None);
+    }
+
+    type Reply = (u16, Vec<(&'static str, String)>, Vec<u8>);
+
+    // a one-shot http server answering each connection with the next canned reply
+    fn stub(replies: Vec<Reply>) -> (String, std::thread::JoinHandle<Vec<Vec<u8>>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let t = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, headers, body) in replies {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut raw = Vec::new();
+                let mut b = [0u8; 4096];
+                let head_end = loop {
+                    let n = s.read(&mut b).unwrap();
+                    assert!(n > 0, "the client closed early");
+                    raw.extend_from_slice(&b[..n]);
+                    if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end]).to_ascii_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map_or(0, |v| v.trim().parse::<usize>().unwrap());
+                while raw.len() < head_end + len {
+                    let n = s.read(&mut b).unwrap();
+                    raw.extend_from_slice(&b[..n]);
+                }
+                seen.push(raw);
+                let mut reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in headers {
+                    reply.push_str(&format!("{k}: {v}\r\n"));
+                }
+                reply.push_str("\r\n");
+                s.write_all(reply.as_bytes()).unwrap();
+                s.write_all(&body).unwrap();
+            }
+            seen
+        });
+        (url, t)
+    }
+
+    #[test]
+    fn the_roster_reads_members_and_pending_invites_and_withdraws_one() {
+        let ctype = ("Content-Type", "application/json".to_owned());
+        let list = br#"{"members":[{"user_id":"u1","email":"a@b.io","name":"A","role":"owner","since":"x"}],"invites":[{"id":"i 1","email":"c@d.io","role":"editor","expires_at":"x"}]}"#;
+        let (url, t) = stub(vec![
+            (200, vec![ctype.clone()], list.to_vec()),
+            (200, vec![ctype], br#"{"status":"withdrawn"}"#.to_vec()),
+        ]);
+        let api = Api::new(&CloudCfg::new(&url).unwrap(), Some("tok".into()));
+        let r = api.roster("p 1").unwrap();
+        assert_eq!(r.members.len(), 1);
+        assert_eq!(r.members[0].role, "owner");
+        assert_eq!(
+            (r.invites[0].email.as_str(), r.invites[0].role.as_str()),
+            ("c@d.io", "editor")
+        );
+        api.withdraw_invite("p 1", &r.invites[0].id).unwrap();
+        let seen = t.join().unwrap();
+        let first = String::from_utf8_lossy(&seen[0]).to_string();
+        let second = String::from_utf8_lossy(&seen[1]).to_string();
+        assert!(
+            first.starts_with("GET /v1/projects/p%201/members "),
+            "{first}"
+        );
+        assert!(
+            second.starts_with("DELETE /v1/projects/p%201/invites/i%201 "),
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn shared_routes_send_exact_parts_ranges_and_read_retry_after() {
+        use std::io::Read;
+        let obj = "0123456789abcdef0123456789abcdef";
+        let ack = br#"{"n":2,"parts_done":1,"duplicate":false}"#.to_vec();
+        let ctype = ("Content-Type", "application/json".to_owned());
+        let (url, t) = stub(vec![
+            (200, vec![ctype.clone()], ack),
+            (
+                206,
+                vec![
+                    ("Content-Range", "bytes 3-7/10".to_owned()),
+                    ("ETag", "\"abc\"".to_owned()),
+                ],
+                b"34567".to_vec(),
+            ),
+            (
+                429,
+                vec![ctype, ("Retry-After", "7".to_owned())],
+                br#"{"error":"rate_limited","message":"too many requests"}"#.to_vec(),
+            ),
+            (204, vec![], Vec::new()),
+        ]);
+        let api = Api::new(&CloudCfg::new(&url).unwrap(), Some("tok".into()));
+        let a = api.shared_put_part("p 1", obj, 2, b"hello").unwrap();
+        assert_eq!((a.n, a.duplicate), (2, false));
+        let mut body = api.shared_body("p 1", obj, Some((3, 7))).unwrap();
+        assert_eq!(body.range, Some((3, 7, 10)));
+        assert_eq!(body.etag.as_deref(), Some("abc"));
+        let mut got = Vec::new();
+        body.reader.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"34567");
+        assert_eq!(
+            api.shared_keys("p 1").unwrap_err(),
+            SharedError::RateLimited {
+                retry_after: Some(7)
+            }
+        );
+        api.shared_delete("p 1", obj).unwrap();
+        let seen = t.join().unwrap();
+        let text: Vec<String> = seen
+            .iter()
+            .map(|r| String::from_utf8_lossy(r).to_ascii_lowercase())
+            .collect();
+        assert!(text[0].starts_with(&format!("put /v1/projects/p%201/shared/{obj}/parts/2 ")));
+        assert!(text[0].contains("content-length: 5\r\n"));
+        assert!(text[0].contains("authorization: bearer tok"));
+        assert!(seen[0].ends_with(b"\r\n\r\nhello"));
+        assert!(text[1].starts_with(&format!("get /v1/projects/p%201/shared/{obj}/body ")));
+        assert!(text[1].contains("range: bytes=3-7\r\n"));
+        assert!(text[2].starts_with("get /v1/projects/p%201/shared/keys "));
+        assert!(text[3].starts_with(&format!("delete /v1/projects/p%201/shared/{obj} ")));
     }
 
     #[test]

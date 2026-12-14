@@ -16,10 +16,11 @@ use toml::{Table, Value};
 
 pub const FILE: &str = "config.toml";
 const FILE_MAX: u64 = 64 << 10;
-const SECTIONS: [&str; 7] = [
+const SECTIONS: [&str; 8] = [
     "cache",
     "mount",
     "network",
+    "relay",
     "ui",
     "updates",
     "build_cache",
@@ -44,6 +45,9 @@ const TEMPLATE: &str = "\
 # [network]
 # all_interfaces = false
 
+# [relay]
+# vouch = \"ask\"             # ask or auto: a sandbox an editor guest vouches for is prompted for, or approved at once
+
 # [ui]
 # motion = \"full\"           # full, reduced or off
 # theme = \"auto\"            # auto, dark or light
@@ -52,7 +56,7 @@ const TEMPLATE: &str = "\
 # check = true              # a once-a-day hint on host and join; never installs anything
 
 # [build_cache]
-# enabled = true
+# enabled = true            # opt-in: the build cache is off unless this is true
 # tools = [\"sccache\", \"go\"]
 
 # [build]
@@ -145,6 +149,25 @@ impl Theme {
     }
 }
 
+// how a relay host takes a machine one of its editor guests vouches for, such as a sandbox it created;
+// a sandbox this host's own machine creates is approved over the control socket and never asks
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vouch {
+    Auto,
+    #[default]
+    Ask,
+}
+
+impl Vouch {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "ask" => Some(Self::Ask),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UiPrefs {
     pub motion: Motion,
@@ -175,6 +198,7 @@ fn is_retired_backend(v: &Value) -> bool {
     matches!(v, Value::String(s) if s.trim().eq_ignore_ascii_case("kext"))
 }
 const MOTIONS: &[&str] = &["full", "reduced", "off"];
+const VOUCHES: &[&str] = &["auto", "ask"];
 const THEMES: &[&str] = &["auto", "dark", "light"];
 
 pub const SPECS: &[Spec] = &[
@@ -221,6 +245,12 @@ pub const SPECS: &[Spec] = &[
         help: "advertise and discover on VPN and point-to-point interfaces",
     },
     Spec {
+        key: "relay.vouch",
+        kind: Kind::Choice(VOUCHES),
+        default: "ask",
+        help: "relay host: a sandbox an editor guest creates is prompted for (ask) or approved at once (auto); one this machine creates never asks",
+    },
+    Spec {
         key: "ui.motion",
         kind: Kind::Choice(MOTIONS),
         default: "full",
@@ -241,8 +271,8 @@ pub const SPECS: &[Spec] = &[
     Spec {
         key: "build_cache.enabled",
         kind: Kind::Bool,
-        default: "true",
-        help: "wire the build cache in `proj run`, `shell` and `env`",
+        default: "false",
+        help: "wire the build cache in `proj run`, `shell`, `env` and the Builds view; off unless enabled",
     },
     Spec {
         key: "build_cache.tools",
@@ -570,6 +600,12 @@ impl Settings {
         self.bool_of("network.all_interfaces").unwrap_or(false)
     }
 
+    pub fn relay_vouch(&self) -> Vouch {
+        self.text_of("relay.vouch")
+            .and_then(Vouch::parse)
+            .unwrap_or_default()
+    }
+
     pub fn motion(&self) -> Motion {
         self.text_of("ui.motion")
             .and_then(Motion::parse)
@@ -795,6 +831,23 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_vouch_is_asked_about_unless_auto_is_set() {
+        assert_eq!(Vouch::default(), Vouch::Ask);
+        assert_eq!(parse("").unwrap().relay_vouch(), Vouch::Ask);
+        assert_eq!(
+            parse("[relay]\nvouch = \"ask\"\n").unwrap().relay_vouch(),
+            Vouch::Ask
+        );
+        assert_eq!(
+            parse("[relay]\nvouch = \"auto\"\n").unwrap().relay_vouch(),
+            Vouch::Auto
+        );
+        let spec = SPECS.iter().find(|s| s.key == "relay.vouch").unwrap();
+        assert_eq!(spec.default, "ask");
+        assert!(TEMPLATE.contains("# vouch = \"ask\""));
+    }
+
+    #[test]
     fn every_macos_backend_word_parses_and_round_trips() {
         for (word, b) in [
             ("auto", MacBackend::Auto),
@@ -848,6 +901,17 @@ mod tests {
             Settings::load(&scratch("missing")).unwrap(),
             Settings::default()
         );
+    }
+
+    #[test]
+    fn the_build_cache_is_off_by_default_and_on_only_when_set() {
+        let s = Settings::default();
+        assert_eq!(spec("build_cache.enabled").unwrap().default, "false");
+        assert_eq!(s.get_or_default("build_cache.enabled").unwrap(), "false");
+        assert_eq!(s.build_defaults().enabled, None);
+        let mut s = Settings::default();
+        s.set("build_cache.enabled", "true").unwrap();
+        assert_eq!(s.build_defaults().enabled, Some(true));
     }
 
     #[test]
@@ -1021,7 +1085,7 @@ mod tests {
         );
         assert_eq!(
             find(&rows, "build_cache.enabled"),
-            ("true".into(), Source::Default)
+            ("false".into(), Source::Default)
         );
     }
 

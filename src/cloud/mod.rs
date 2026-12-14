@@ -14,6 +14,8 @@ pub mod rt;
 pub mod sandbox;
 pub mod secret;
 pub mod session;
+pub mod shared;
+pub mod uplink;
 
 use crate::config::{self, Dirs};
 use crate::settings::Source;

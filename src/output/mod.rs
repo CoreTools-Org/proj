@@ -6,6 +6,7 @@ pub mod layout;
 pub mod live;
 pub mod local;
 pub mod problem;
+pub mod remote;
 pub mod sandbox;
 pub mod status;
 pub mod style;

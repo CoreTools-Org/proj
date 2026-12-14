@@ -201,6 +201,24 @@ impl Encoder {
         Ok(())
     }
 
+    // lz4 into seg at CHUNK_HDR when that pays, returning the segment's end; None means the chunk goes out raw
+    fn pack_chunk(&mut self, id: ReqId, data: &[u8]) -> Option<usize> {
+        if data.len() < LZ4_MIN || self.nolz.contains(&id) {
+            return None;
+        }
+        match try_lz4(data, &mut self.seg, CHUNK_HDR) {
+            Some(n) if worth(n, data.len()) => Some(CHUNK_HDR + n),
+            Some(n) if n * 10 > data.len() * 9 => {
+                if self.nolz.len() >= NOLZ_MAX {
+                    self.nolz.clear();
+                }
+                self.nolz.insert(id);
+                None
+            }
+            _ => None,
+        }
+    }
+
     pub fn chunk(
         &mut self,
         id: ReqId,
@@ -213,38 +231,66 @@ impl Encoder {
             return Err(FrameError::TooLarge);
         }
         let mut flags = F_CHUNK | if last { F_LAST } else { 0 };
-        let mut end = 0;
-        if data.len() >= LZ4_MIN && !self.nolz.contains(&id) {
-            match try_lz4(data, &mut self.seg, CHUNK_HDR) {
-                Some(n) if worth(n, data.len()) => {
-                    flags |= F_LZ4;
-                    end = CHUNK_HDR + n;
-                }
-                Some(n) if n * 10 > data.len() * 9 => {
-                    if self.nolz.len() >= NOLZ_MAX {
-                        self.nolz.clear();
-                    }
-                    self.nolz.insert(id);
-                }
-                _ => {}
+        let end = match self.pack_chunk(id, data) {
+            Some(end) => {
+                flags |= F_LZ4;
+                end
             }
-        }
-        if end == 0 {
-            end = CHUNK_HDR + data.len();
-            if self.seg.len() < end {
-                self.seg.resize(end, 0);
+            None => {
+                let end = CHUNK_HDR + data.len();
+                if self.seg.len() < end {
+                    self.seg.resize(end, 0);
+                }
+                self.seg[CHUNK_HDR..end].copy_from_slice(data);
+                end
             }
-            self.seg[CHUNK_HDR..end].copy_from_slice(data);
-        }
-        self.seg[0] = flags;
-        self.seg[1..5].copy_from_slice(&id.to_le_bytes());
-        self.seg[5..CHUNK_HDR].copy_from_slice(&off.to_le_bytes());
+        };
+        self.seg[..CHUNK_HDR].copy_from_slice(&chunk_header(flags, id, off));
         emit(&self.seg[..end]);
         if last {
             self.nolz.remove(&id);
         }
         Ok(())
     }
+
+    // the same segment `chunk` emits, appended to `dst`; a raw chunk is copied once, with no staging in seg
+    pub fn chunk_to(
+        &mut self,
+        id: ReqId,
+        off: u64,
+        last: bool,
+        data: &[u8],
+        dst: &mut Vec<u8>,
+    ) -> Result<(), FrameError> {
+        if data.len() > CHUNK_MAX {
+            return Err(FrameError::TooLarge);
+        }
+        let mut flags = F_CHUNK | if last { F_LAST } else { 0 };
+        match self.pack_chunk(id, data) {
+            Some(end) => {
+                flags |= F_LZ4;
+                self.seg[..CHUNK_HDR].copy_from_slice(&chunk_header(flags, id, off));
+                dst.extend_from_slice(&self.seg[..end]);
+            }
+            None => {
+                dst.reserve(CHUNK_HDR + data.len());
+                dst.extend_from_slice(&chunk_header(flags, id, off));
+                dst.extend_from_slice(data);
+            }
+        }
+        if last {
+            self.nolz.remove(&id);
+        }
+        Ok(())
+    }
+}
+
+fn chunk_header(flags: u8, id: ReqId, off: u64) -> [u8; CHUNK_HDR] {
+    let mut h = [0u8; CHUNK_HDR];
+    h[0] = flags;
+    h[1..5].copy_from_slice(&id.to_le_bytes());
+    h[5..].copy_from_slice(&off.to_le_bytes());
+    h
 }
 
 #[derive(Default)]
@@ -470,6 +516,51 @@ mod tests {
             enc.chunk(1, 0, false, &vec![0; CHUNK_MAX + 1], &mut |_| {}),
             Err(FrameError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn chunk_to_appends_the_segment_chunk_emits() {
+        let mut via_emit = Encoder::default();
+        let mut via_dst = Encoder::default();
+        let mut dec = Decoder::default();
+        let mut dst = b"keep".to_vec();
+        let cases: [(ReqId, u64, bool, Vec<u8>); 7] = [
+            (5, 1 << 40, true, vec![7u8; CHUNK_MAX]),
+            (6, 0, false, noise(4096, 2)),
+            (6, 4096, false, vec![0u8; 4096]),
+            (6, 8192, true, vec![0u8; 4096]),
+            (7, 0, false, b"tiny".to_vec()),
+            (8, 0, true, Vec::new()),
+            (9, 3, false, noise(CHUNK_MAX, 3)),
+        ];
+        for (id, off, last, data) in cases {
+            let mut want = Vec::new();
+            via_emit
+                .chunk(id, off, last, &data, &mut |s| want = s.to_vec())
+                .unwrap();
+            let at = dst.len();
+            via_dst.chunk_to(id, off, last, &data, &mut dst).unwrap();
+            assert_eq!(&dst[at..], &want[..]);
+            match dec.push(&dst[at..]).unwrap() {
+                Some(Frame::Chunk {
+                    id: i,
+                    off: o,
+                    last: l,
+                    data: got,
+                }) => {
+                    assert_eq!((i, o, l), (id, off, last));
+                    assert_eq!(got, &data[..]);
+                }
+                _ => panic!("expected chunk"),
+            }
+        }
+        assert_eq!(&dst[..4], b"keep");
+        let before = dst.len();
+        assert!(matches!(
+            via_dst.chunk_to(1, 0, false, &vec![0; CHUNK_MAX + 1], &mut dst),
+            Err(FrameError::TooLarge)
+        ));
+        assert_eq!(dst.len(), before);
     }
 
     #[test]

@@ -20,7 +20,7 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Ok(n) = Name::new(s) {
         assert!(!s.contains('/') && s.len() <= NAME_MAX);
-        let _ = n.fold_key(true);
+        let _ = n.fold_key(true, true);
         assert_eq!(RelPath::root().join(&n).map(|p| p.depth()), Ok(1));
     }
     if let Ok(t) = LinkTarget::new(s) {

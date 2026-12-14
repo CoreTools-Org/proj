@@ -160,12 +160,28 @@ enum Metrics {
         static let foreground: Duration = .seconds(1)
         static let background: Duration = .seconds(5)
         static let module: Duration = .seconds(2)
+        static let remoteForeground: Duration = .seconds(3)
+        static let remoteBackground: Duration = .seconds(15)
         static let staleAfter: TimeInterval = 60
         static let historyLength = 40
     }
 
     enum Sheet {
         static let width: CGFloat = 480
+    }
+
+    enum Policy {
+        static let auditTail = 20
+    }
+
+    enum Remote {
+        static let logWidth: CGFloat = 760
+        static let logHeight: CGFloat = 520
+        static let approvalWidth: CGFloat = 520
+        static let nodeColumns: CGFloat = 220
+        static let gaugeWidth: CGFloat = 72
+        static let dropStroke: CGFloat = 2
+        static let dropDash: CGFloat = 6
     }
 
     enum Updates {

@@ -1,8 +1,11 @@
 use super::route::Started;
 use crate::{
+    cli::{
+        ApproveFn, ForgetFn, ctl_handler, guest_approvals, host_approve, host_forget, node_spec,
+        transport_of,
+    },
     cloud::{
         self,
-        api::{ProjectMode, ProjectPatch},
         dialer::CloudDialer,
         driver::PathHandle,
         path::CarrierId,
@@ -10,10 +13,14 @@ use crate::{
         rt,
     },
     config::{self, Dirs, GuestCfg},
-    crypto::trust::{Identity, PeerKey, Trust},
+    crypto::{
+        approvals::Approvals,
+        trust::{Identity, PeerKey, PublicKeys, Trust},
+    },
     ctl::{self, CtlReq},
     doctor, links,
     net::conn::NetError,
+    peer::{Transport, live::NodeSpec},
     proto::{Name, hs::Role},
     settings,
     tui::{ConnState, GitUi, PeerPath, PeerView, UiBus, UiCmd, UiSnapshot, Via, unescape},
@@ -466,27 +473,16 @@ fn spawn_work(
     Ok((rx, h))
 }
 
-type Forget = Box<dyn Fn(&str) -> io::Result<usize> + Send>;
-
 fn serve_ctl(
     dirs: &Dirs,
     role: &str,
     id: &str,
     bus: &Arc<UiBus>,
-    forget: Forget,
+    forget: ForgetFn,
+    approve: Option<ApproveFn>,
 ) -> io::Result<ctl::CtlServer> {
     let paths = dirs.ctl_socket_candidates(role, id)?;
-    let b = bus.clone();
-    ctl::serve_first(
-        &paths,
-        Box::new(move |req| match req {
-            CtlReq::Status => crate::tui::report(&b.read()),
-            CtlReq::Forget(sel) => match forget(&sel) {
-                Ok(n) => format!("forgot {n}\n"),
-                Err(e) => format!("error {e}\n"),
-            },
-        }),
-    )
+    ctl::serve_first(&paths, ctl_handler(bus.clone(), forget, approve, None))
 }
 
 fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
@@ -501,37 +497,20 @@ fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
     let identity = Arc::new(
         Identity::load_or_create(dirs.trust_dir()).map_err(|e| format!("identity key: {e}"))?,
     );
+    let approvals =
+        Arc::new(Approvals::load(dirs.trust_dir()).map_err(|e| format!("approvals store: {e}"))?);
+    let vouch = settings::load_default()
+        .map(|(s, _)| s.relay_vouch())
+        .unwrap_or_default();
     let acct = cloud::require_account(dirs).map_err(|e| e.to_string())?;
-    let api = acct.api();
     let pname = if name.trim().is_empty() {
         config::project_name(&root).as_str().to_owned()
     } else {
         name.trim().to_owned()
     };
-    let existing = api
-        .projects()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|p| p.role == "owner" && p.name == pname);
-    let project = match existing {
-        Some(p) if p.mode == "relay" => {
-            let patch = ProjectPatch {
-                host_machine_id: Some(acct.machine_id.clone()),
-                ..ProjectPatch::default()
-            };
-            api.update_project(&p.id, &patch)
-                .map_err(|e| e.to_string())?;
-            p
-        }
-        Some(_) => {
-            return Err(format!(
-                "'{pname}' is a cloud project; hosting from this machine needs a relay project"
-            ));
-        }
-        None => api
-            .create_project(&pname, ProjectMode::Relay)
-            .map_err(|e| e.to_string())?,
-    };
+    let project =
+        cloud::session::register_relay_project(&acct, &pname).map_err(|e| e.to_string())?;
+    let approvals = relay_host::host_approvals(&approvals, &acct, &pname);
     let label = format!("{}/{}", url_host(&acct.url), project.name);
     // dropped on every way out, including the early errors below
     let end = cloud::session::EndGuard::new(dirs, &acct, &root, &project.id);
@@ -545,6 +524,17 @@ fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
         s.root = Some(root.clone());
         s.host_addr = Some(label.clone());
     });
+    let spec = node_spec(
+        dirs,
+        &bus,
+        identity.clone(),
+        approvals.clone(),
+        config::machine_name(None)?,
+        root.clone(),
+        project.id.clone(),
+        Transport::Relay,
+        Some(acct.clone()),
+    );
     let (cmd_tx, cmd_rx) = bounded(CMD_QUEUE);
     let (end_dirs, end_project, end_key) = (
         dirs.clone(),
@@ -556,6 +546,8 @@ fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
         project_id: project.id,
         project: proj_name.clone(),
         identity,
+        approvals,
+        vouch,
         bus: bus.clone(),
         quit: cmd_tx.clone(),
     })
@@ -564,21 +556,21 @@ fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
     relay.watch_paths(Arc::new(move |k: PeerKey, h: PathHandle| {
         watch_path(hb.clone(), Some(k.fpr()), h, false)
     }));
+    let (hctl_tx, hctl_rx) = bounded(4);
     let ctl = serve_ctl(
         dirs,
         "host",
         &config::path_id(&root),
         &bus,
-        Box::new(|_| {
-            Err(io::Error::other(
-                "guests of a cloud project are managed with `proj share` and `proj unshare`",
-            ))
-        }),
+        host_forget(hctl_tx.clone()),
+        Some(host_approve(hctl_tx)),
     )
     .map_err(|e| format!("control socket: {e}"))?;
     let mut cfg = crate::host::HostCfg::new(root, dirs.config.clone(), state_dir);
     cfg.project = Some(proj_name);
     cfg.front = front;
+    cfg.ctl = Some(hctl_rx);
+    cfg.peer = Some(spec);
     let (b, r) = (bus.clone(), relay.clone());
     let (done, handle) = spawn_work(move || {
         let out = crate::host::run(cfg, b.clone(), cmd_rx);
@@ -602,25 +594,6 @@ fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
         done,
         keep: Box::new((ctl, relay, handle)),
     })
-}
-
-fn mount_dir_name(project: &Name) -> String {
-    let s: String = project
-        .as_str()
-        .chars()
-        .map(|c| {
-            if crate::tui::view::is_hidden_char(c) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    if s.starts_with('-') {
-        format!("_{s}")
-    } else {
-        s
-    }
 }
 
 #[cfg(unix)]
@@ -677,13 +650,23 @@ fn prepare_mount(p: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn run_guest(cfg: GuestCfg, bus: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
-    crate::guest::run(cfg, bus, cmds)
+fn run_guest(
+    cfg: GuestCfg,
+    bus: Arc<UiBus>,
+    cmds: Receiver<UiCmd>,
+    peer: Option<NodeSpec>,
+) -> io::Result<()> {
+    crate::guest::run_with(cfg, bus, cmds, peer)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn run_guest(cfg: GuestCfg, bus: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
-    let _ = (cfg, bus, cmds);
+fn run_guest(
+    cfg: GuestCfg,
+    bus: Arc<UiBus>,
+    cmds: Receiver<UiCmd>,
+    peer: Option<NodeSpec>,
+) -> io::Result<()> {
+    let _ = (cfg, bus, cmds, peer);
     Err(io::Error::other(
         "proj join mounts with FUSE and runs on Linux, macOS or Windows only",
     ))
@@ -725,11 +708,15 @@ fn join_cloud(dirs: &Dirs, spec: &str, mount: Option<&Path>) -> Result<Started, 
         Identity::load_or_create(dirs.trust_dir()).map_err(|e| format!("identity key: {e}"))?,
     );
     let trust = Arc::new(Trust::load(dirs.trust_dir()).map_err(|e| format!("trust store: {e}"))?);
+    let approvals =
+        Arc::new(Approvals::load(dirs.trust_dir()).map_err(|e| format!("approvals store: {e}"))?);
     let acct = cloud::require_account(dirs).map_err(|e| e.to_string())?;
     let project = acct
         .api()
         .resolve_project(spec)
         .map_err(|e| e.to_string())?;
+    let node_acct = acct.clone();
+    let transport = transport_of(&project.mode);
     let label = format!("{}/{}", url_host(&acct.url), project.name);
     let acct_url = acct.url.clone();
     let cache_cap = match central.cache_size() {
@@ -744,7 +731,7 @@ fn join_cloud(dirs: &Dirs, spec: &str, mount: Option<&Path>) -> Result<Started, 
         move |h: PathHandle, mode: &str| watch_path(gb.clone(), None, h, mode != "relay"),
     ));
     let info = dialer.connect_info().map_err(net_text)?;
-    let host_key = PeerKey::from_b64(&info.host_key)
+    let host_key = PublicKeys::from_export(&info.host_key)
         .ok_or_else(|| "the server sent an unusable host key".to_owned())?;
     let read_only = info.read_only || info.role == "viewer";
     bus.update(|s| {
@@ -769,7 +756,8 @@ fn join_cloud(dirs: &Dirs, spec: &str, mount: Option<&Path>) -> Result<Started, 
                 let dir = Name::new(&pname).map_err(|_| {
                     io::Error::other("the project name cannot name a folder; pass a mount point")
                 })?;
-                prepare_mount(Path::new(&mount_dir_name(&dir))).map_err(|e| {
+                let dir = crate::cli::mount_dir_name(&dir).map_err(io::Error::other)?;
+                prepare_mount(Path::new(&dir)).map_err(|e| {
                     io::Error::other(with_help(e.to_string(), mount_help(&dirs, None)))
                 })?
             }
@@ -777,7 +765,7 @@ fn join_cloud(dirs: &Dirs, spec: &str, mount: Option<&Path>) -> Result<Started, 
         b.update(|s| s.mount = Some(mount.clone()));
         let _ = links::record(&dirs, &mount, &project_id, &pname, &acct_url);
         let (fb, ft) = (b.clone(), trust.clone());
-        let forget: Forget = Box::new(move |sel| {
+        let forget: ForgetFn = Box::new(move |sel| {
             let gone = ft.forget(sel)?;
             let snap = fb.read();
             for e in &gone {
@@ -788,7 +776,26 @@ fn join_cloud(dirs: &Dirs, spec: &str, mount: Option<&Path>) -> Result<Started, 
             }
             Ok(gone.len())
         });
-        let _ctl = serve_ctl(&dirs, "guest", &config::path_id(&mount), &b, forget)?;
+        let _ctl = serve_ctl(&dirs, "guest", &config::path_id(&mount), &b, forget, None)?;
+        let approvals = guest_approvals(
+            &approvals,
+            transport,
+            Some(&acct_url),
+            &project_id,
+            &pname,
+            Some(&host_key),
+        )?;
+        let spec = node_spec(
+            &dirs,
+            &b,
+            identity.clone(),
+            approvals,
+            name.clone(),
+            mount.clone(),
+            project_id.clone(),
+            transport,
+            Some(node_acct),
+        );
         let cfg = GuestCfg {
             mount: mount.clone(),
             dialer: Arc::new(dialer),
@@ -802,8 +809,12 @@ fn join_cloud(dirs: &Dirs, spec: &str, mount: Option<&Path>) -> Result<Started, 
             identity,
             trust,
             dirs: dirs.clone(),
+            #[cfg(windows)]
+            base: None,
+            #[cfg(windows)]
+            on_mount: None,
         };
-        let out = run_guest(cfg, b.clone(), cmd_rx);
+        let out = run_guest(cfg, b.clone(), cmd_rx, Some(spec));
         match out {
             Err(e) if !b.read().mounted => Err(io::Error::other(with_help(
                 e.to_string(),
@@ -909,8 +920,9 @@ mod tests {
             s.pairing = Some(PairPrompt {
                 peer: 1,
                 name: Name::new("g").unwrap(),
-                sas: *b"AB12CD34",
+                sas: Some(*b"AB12CD34"),
                 expires_ms: 5,
+                relay: None,
             });
         });
         let p = parse_report(&report(&bus.read())).unwrap();
@@ -952,7 +964,10 @@ mod tests {
             "cannot mount\nFSKit module: off\n  fix: enable it"
         );
         assert_eq!(url_host("https://proj.sh/"), "proj.sh");
-        assert_eq!(mount_dir_name(&Name::new("-site").unwrap()), "_-site");
+        assert_eq!(
+            crate::cli::mount_dir_name(&Name::new("-site").unwrap()).unwrap(),
+            "_-site"
+        );
     }
 
     #[test]

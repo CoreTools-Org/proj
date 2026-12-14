@@ -218,7 +218,7 @@ impl Access {
         };
         match (s.role, &s.git) {
             (Role::Host, _) => Self::open(),
-            (Role::Guest, GitUi::Off) => Self {
+            (Role::Guest | Role::Peer, GitUi::Off) => Self {
                 write: Err("commits are made on the host".to_owned()),
                 banner: Some((
                     Level::Warn,
@@ -226,7 +226,7 @@ impl Access {
                 )),
                 held: false,
             },
-            (Role::Guest, GitUi::Busy(name)) => {
+            (Role::Guest | Role::Peer, GitUi::Busy(name)) => {
                 let why = format!("git claim held by {name}");
                 Self {
                     write: Err(why.clone()),
@@ -234,12 +234,12 @@ impl Access {
                     held: false,
                 }
             }
-            (Role::Guest, GitUi::Held) => Self {
+            (Role::Guest | Role::Peer, GitUi::Held) => Self {
                 write: Ok(()),
                 banner: Some((Level::Ok, "you hold the git claim · g release".to_owned())),
                 held: true,
             },
-            (Role::Guest, GitUi::Free) => Self::open(),
+            (Role::Guest | Role::Peer, GitUi::Free) => Self::open(),
         }
     }
 }
@@ -3568,9 +3568,9 @@ impl View for GitView {
             s.left = Some((text, Tone::Dim));
         }
         let claim = ui.snap.and_then(|sn| match (sn.role, &sn.git) {
-            (Role::Guest, GitUi::Held) => Some(Seg::kv("claim", Tone::Ok, "held")),
-            (Role::Guest, GitUi::Free) => Some(Seg::kv("claim", Tone::Accent, "free")),
-            (Role::Guest, GitUi::Busy(name)) => Some(Seg::kv(
+            (Role::Guest | Role::Peer, GitUi::Held) => Some(Seg::kv("claim", Tone::Ok, "held")),
+            (Role::Guest | Role::Peer, GitUi::Free) => Some(Seg::kv("claim", Tone::Accent, "free")),
+            (Role::Guest | Role::Peer, GitUi::Busy(name)) => Some(Seg::kv(
                 "claim",
                 Tone::Err,
                 format!("held by {}", clean(name, 24)),
@@ -3582,7 +3582,7 @@ impl View for GitView {
                     format!("held by {}", clean(name, 24)),
                 )
             }),
-            (Role::Guest, GitUi::Off) => None,
+            (Role::Guest | Role::Peer, GitUi::Off) => None,
         });
         s.top.extend(claim);
         if let Some(pr) = &self.current_pr {

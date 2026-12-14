@@ -583,6 +583,21 @@ impl Tree {
         self.walk_nodes(|id, _, name, e| f(id, name, e));
     }
 
+    // as walk, with the interned name id in place of the name; copy_names resolves the ids
+    pub(crate) fn walk_name_ids(&self, f: &mut dyn FnMut(u32, u32, &Entry)) {
+        self.walk_nodes(|id, node, _, e| f(id, self.nodes[node as usize].name, e));
+    }
+
+    // every interned name appended to text, with spans[id] its (start, len); a free id gets an empty span
+    pub(crate) fn copy_names(&self, text: &mut String, spans: &mut Vec<(usize, usize)>) {
+        spans.reserve(self.names.slots.len());
+        for s in &self.names.slots {
+            let n = s.name.as_ref().map_or("", |n| n.as_str());
+            spans.push((text.len(), n.len()));
+            text.push_str(n);
+        }
+    }
+
     pub(crate) fn walk_matching_paths(
         &self,
         keep: impl Fn(&Name, &Entry) -> bool,

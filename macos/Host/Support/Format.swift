@@ -47,6 +47,22 @@ enum Format {
         Date(timeIntervalSince1970: TimeInterval(unix)).formatted(date: .omitted, time: .standard)
     }
 
+    static func duration(milliseconds: UInt64) -> String {
+        let seconds = milliseconds / 1_000
+        if seconds < 1 { return "\(milliseconds) ms" }
+        if seconds < 60 { return String(format: "%.1f s", Double(milliseconds) / 1_000) }
+        if seconds < 3_600 { return "\(seconds / 60) min \(seconds % 60) s" }
+        return "\(seconds / 3_600) h \(seconds % 3_600 / 60) min"
+    }
+
+    // how long ago a beacon was heard, as the CLI words it
+    static func ago(milliseconds: UInt64?) -> String {
+        guard let milliseconds else { return "never" }
+        if milliseconds < 1_000 { return "just now" }
+        if milliseconds < 120_000 { return "\(milliseconds / 1_000) s ago" }
+        return "\(milliseconds / 60_000) min ago"
+    }
+
     static func shortPath(_ path: String) -> String {
         (path as NSString).abbreviatingWithTildeInPath
     }

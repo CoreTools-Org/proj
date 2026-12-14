@@ -86,11 +86,12 @@ impl LocalClient {
         let (a, b) = crate::sys::ipc::pair()?;
         let host = Identity::generate()?;
         let guest = Identity::generate()?;
-        let (host_key, key) = (host.public, guest.public);
+        let (host_key, key) = (host.public.clone(), guest.id());
         let host_hello = HsHello {
             proto: PROTO,
             role: Role::Host,
             name: engine.core().project.clone(),
+            verify: false,
         };
         let accepting = thread::Builder::new()
             .name("proj-local-hs".into())
@@ -99,6 +100,7 @@ impl LocalClient {
             proto: PROTO,
             role: Role::Guest,
             name: who.name.clone(),
+            verify: false,
         };
         let dialed = dial_stream(a, &guest, Dial::Resume(host_key), &me);
         let accepted = accepting

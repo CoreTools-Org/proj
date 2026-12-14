@@ -36,6 +36,7 @@ struct StreamRecord: Equatable, Sendable {
     static let kinds: Set<String> = [
         "session", "mounted", "unmounted", "peer", "gitclaim", "pairing",
         "found", "notice", "stats", "hint", "error", "signal", "help",
+        "exec_request", "verify", "remote",
     ]
 
     let kind: String
@@ -78,6 +79,21 @@ extension SessionReport {
             } else {
                 peers.append(peer)
             }
+        case "pairing" where fields["ask"] == "peer":
+            applyPeerAsk(fields)
+        case "verify":
+            applyPeerAsk(fields)
+        case "exec_request":
+            let request = ExecRequest(fields: fields)
+            if fields["state"] == "closed" {
+                execRequests.removeAll { $0.id == request.id }
+            } else if let index = execRequests.firstIndex(where: { $0.id == request.id }) {
+                execRequests[index] = request
+            } else {
+                execRequests.append(request)
+            }
+        case "remote":
+            remote = RemoteCounts(fields: fields)
         case "pairing":
             pairing = fields["state"] == "closed" ? nil : PairingPrompt(fields: fields)
         case "found":
@@ -98,6 +114,17 @@ extension SessionReport {
             if let text = fields.optionalText("text"), !hints.contains(text) { hints.append(text) }
         default:
             break
+        }
+    }
+
+    private mutating func applyPeerAsk(_ fields: Fields) {
+        let ask = PeerAsk(fields: fields)
+        if fields["state"] == "closed" {
+            peerAsks.removeAll { $0.id == ask.id }
+        } else if let index = peerAsks.firstIndex(where: { $0.id == ask.id }) {
+            peerAsks[index] = ask
+        } else {
+            peerAsks.append(ask)
         }
     }
 }

@@ -1,0 +1,1482 @@
+// shared files this node offers to its project's machines on relay and lan projects, and pulling them from others
+use super::{
+    tmp::{NodeDir, private_dirs, sweep},
+    types::Tx,
+};
+use crate::{
+    config::{read_private, write_private},
+    crypto::trust::{PeerKey, hex, now_unix},
+    guest::wipe::Summary,
+    net::conn::chunk_buf,
+    proto::{
+        Body, CHUNK_MAX, Name, RANGE_FILE_MIN, RANGE_UNIT, ReqId,
+        peer::{KeyIdB, OBJ_MAX, ObjId, Offer, PeerErr, PeerMsg, PeerReply, Scope},
+    },
+    sys::{self, fd::AsFd, lock, private},
+};
+use crossbeam_channel::bounded;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+pub const SHARED_DIR: &str = "shared";
+const TEMP_DIR: &str = "temp";
+const META_EXT: &str = ".offer";
+const META_MAX: u64 = 64 << 10;
+// ranges of one pull asked for beyond the one being written
+const PULL_AHEAD: usize = 2;
+// two ranged pulls of one caller at once, each with its ranges ahead; the node's worker caps still bound the rest
+pub const PULLS_PER_CALLER: usize = 2 * (PULL_AHEAD + 1);
+// a range refused as busy is asked again after a growing pause, for at most this long in all
+const BUSY_WAIT: Duration = Duration::from_secs(3);
+const BUSY_PAUSE: Duration = Duration::from_millis(20);
+pub const PART_PREFIX: &str = ".proj~pull-";
+const PART_SUFFIX: &str = ".part";
+const COPY_BUF: usize = 256 << 10;
+const UNIQUE_TRIES: u32 = 1000;
+
+#[derive(Debug)]
+pub enum Error {
+    Name(String),
+    NotFile(PathBuf),
+    TooLarge(u64),
+    Closed,
+    Io(io::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Name(why) => write!(f, "invalid shared name: {why}"),
+            Self::NotFile(p) => write!(f, "{} is not a regular file", p.display()),
+            Self::TooLarge(n) => write!(
+                f,
+                "{n} bytes is more than the {OBJ_MAX} a shared file may hold"
+            ),
+            Self::Closed => f.write_str("the node is shutting down"),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+fn bad_name(s: &str, why: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{s:?} cannot be a file name on every machine: {why}"),
+    )
+}
+
+// a name every os can create: proto name rules, nothing ntfs refuses, no device names
+pub fn file_name(s: &str) -> io::Result<Name> {
+    file_name_on(s, true)
+}
+
+// a name this machine can create as one plain directory entry; `windows` adds what ntfs and win32 refuse
+pub fn file_name_on(s: &str, windows: bool) -> io::Result<Name> {
+    let n = Name::new(s).map_err(|e| bad_name(s, &e.to_string()))?;
+    if s.chars().any(|c| c.is_control() || c == '\\') {
+        return Err(bad_name(s, "it holds a separator or a control character"));
+    }
+    if !windows {
+        return Ok(n);
+    }
+    if s.contains(['<', '>', ':', '"', '|', '?', '*']) {
+        return Err(bad_name(s, "it holds a separator or a reserved character"));
+    }
+    if s.ends_with('.') || s.ends_with(' ') {
+        return Err(bad_name(s, "it ends with a dot or a space"));
+    }
+    let stem = s.split('.').next().unwrap_or(s).trim_end_matches(' ');
+    let up = stem.to_ascii_uppercase();
+    let numbered = |p: &str| {
+        up.strip_prefix(p).is_some_and(|d| {
+            matches!(
+                d,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    };
+    if matches!(
+        up.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || numbered("COM")
+        || numbered("LPT")
+    {
+        return Err(bad_name(s, "it is a reserved device name"));
+    }
+    Ok(n)
+}
+
+// a project id is used as one directory name only when it is plainly one
+fn project_component(project: &str) -> String {
+    let plain = (1..=64).contains(&project.len())
+        && project
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if plain {
+        project.to_owned()
+    } else {
+        hex(&blake3::hash(project.as_bytes()).as_bytes()[..16])
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Meta {
+    offer: Offer,
+    mtime_ns: i64,
+}
+
+enum Stored {
+    Held(Held),
+    Foreign,
+    Bad,
+}
+
+#[derive(Clone)]
+struct Held {
+    offer: Offer,
+    path: PathBuf,
+    mtime_ns: i64,
+}
+
+impl Held {
+    fn expired(&self, now: u64) -> bool {
+        self.offer.expires.is_some_and(|e| now >= e)
+    }
+
+    fn remove_files(&self) {
+        let _ = fs::remove_file(&self.path);
+        if self.offer.scope == Scope::Project {
+            let _ = fs::remove_file(meta_path(&self.path));
+        }
+    }
+}
+
+fn meta_path(data: &Path) -> PathBuf {
+    let mut s = data.as_os_str().to_owned();
+    s.push(META_EXT);
+    PathBuf::from(s)
+}
+
+fn open_nofollow(p: &Path) -> io::Result<File> {
+    sys::open_nofollow(OpenOptions::new().read(true), p, false)
+}
+
+// one pull a caller has running; the count drops with it
+pub struct PullSlot {
+    map: Arc<Mutex<HashMap<KeyIdB, usize>>>,
+    key: KeyIdB,
+}
+
+impl Drop for PullSlot {
+    fn drop(&mut self) {
+        let mut m = lock(&self.map);
+        if let Some(n) = m.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.key);
+            }
+        }
+    }
+}
+
+// a body ready to stream: the file was opened without following links and matched its offer
+pub struct Served {
+    pub offer: Offer,
+    file: File,
+    pub start: u64,
+    pub len: u64,
+}
+
+impl Served {
+    // the body bytes alone, for a reader on this machine
+    pub fn into_reader(mut self) -> io::Result<impl Read + Send> {
+        self.file.seek(SeekFrom::Start(self.start))?;
+        Ok(self.file.take(self.len))
+    }
+
+    // the reply, then the bytes in chunks at their file offsets; false once the session is gone or the file fails
+    pub fn send(mut self, id: ReqId, tx: &dyn Tx) -> bool {
+        let reply = PeerReply::SharedBody {
+            offer: self.offer.clone(),
+            body: Body::Stream { len: self.len },
+        };
+        if !tx.send(PeerMsg::Resp { id, res: Ok(reply) }) {
+            return false;
+        }
+        if self.file.seek(SeekFrom::Start(self.start)).is_err() {
+            return false;
+        }
+        let end = self.start + self.len;
+        let mut off = self.start;
+        while off < end {
+            let n = (end - off).min(CHUNK_MAX as u64) as usize;
+            let mut buf = chunk_buf(n);
+            if self.file.read_exact(&mut buf).is_err() {
+                return false;
+            }
+            let at = off;
+            off += n as u64;
+            if !tx.chunk(id, at, buf, off == end) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub struct Offers {
+    dir: PathBuf,
+    temp: NodeDir,
+    publisher: KeyIdB,
+    held: Mutex<HashMap<ObjId, Held>>,
+    pulls: Arc<Mutex<HashMap<KeyIdB, usize>>>,
+    closed: AtomicBool,
+}
+
+impl Offers {
+    // temp trees of dead nodes go first; project-scope offers that still match their copies come back
+    pub fn open(state: &Path, project: &str, publisher: KeyIdB) -> io::Result<Self> {
+        let dir = private_dirs(state, &[SHARED_DIR, &project_component(project)])?;
+        let temp_root = private_dirs(&dir, &[TEMP_DIR])?;
+        sweep(&temp_root);
+        let temp = NodeDir::create(&temp_root)?;
+        let o = Self {
+            dir,
+            temp,
+            publisher,
+            held: Mutex::new(HashMap::new()),
+            pulls: Arc::new(Mutex::new(HashMap::new())),
+            closed: AtomicBool::new(false),
+        };
+        o.load();
+        Ok(o)
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn temp_dir(&self) -> &Path {
+        self.temp.path()
+    }
+
+    fn load_one(&self, id: ObjId, data: &Path) -> Stored {
+        let Some(m) = read_private(&meta_path(data), META_MAX)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Meta>(&raw).ok())
+        else {
+            return Stored::Bad;
+        };
+        let o = &m.offer;
+        let fits = o.id == id
+            && o.scope == Scope::Project
+            && o.validate().is_ok()
+            && file_name(o.name.as_str()).is_ok();
+        if !fits {
+            return Stored::Bad;
+        }
+        if o.publisher != self.publisher {
+            return Stored::Foreign;
+        }
+        let Ok(k) = sys::stat_key_path(data, false) else {
+            return Stored::Bad;
+        };
+        let regular = sys::kind_of_mode(k.mode) == Some(crate::proto::Kind::File);
+        let expired = o.expires.is_some_and(|e| now_unix() >= e);
+        if !regular || k.size != o.size || k.mtime_ns != m.mtime_ns || expired {
+            return Stored::Bad;
+        }
+        Stored::Held(Held {
+            offer: m.offer.clone(),
+            path: data.to_path_buf(),
+            mtime_ns: m.mtime_ns,
+        })
+    }
+
+    // anything that does not load cleanly is a leftover of a crash or an edit, and goes
+    fn load(&self) {
+        let Ok(rd) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut found = Vec::new();
+        let mut stray = Vec::new();
+        for e in rd.flatten() {
+            let Some(name) = e.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let stem = name.strip_suffix(META_EXT).unwrap_or(&name);
+            match ObjId::from_hex(stem) {
+                Some(id) if name.ends_with(META_EXT) => found.push(id),
+                Some(_) => {}
+                None => continue,
+            }
+            stray.push(self.dir.join(&name));
+        }
+        let mut held = lock(&self.held);
+        // another identity's offers under the same state dir are left alone, never served
+        let mut kept = Vec::new();
+        for id in found {
+            let data = self.dir.join(id.to_hex());
+            match self.load_one(id, &data) {
+                Stored::Held(h) => {
+                    held.insert(id, h);
+                }
+                Stored::Foreign => {}
+                Stored::Bad => continue,
+            }
+            kept.push(meta_path(&data));
+            kept.push(data);
+        }
+        for p in stray.iter().filter(|p| !kept.contains(*p)) {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    pub fn publish(
+        &self,
+        src: &Path,
+        name: Name,
+        scope: Scope,
+        keep: Option<Duration>,
+    ) -> Result<Offer, Error> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::Closed);
+        }
+        file_name(name.as_str()).map_err(|e| Error::Name(e.to_string()))?;
+        let src = sys::paths::canonicalize(src)?;
+        let m = fs::metadata(&src)?;
+        if !m.is_file() {
+            return Err(Error::NotFile(src));
+        }
+        if m.len() > OBJ_MAX {
+            return Err(Error::TooLarge(m.len()));
+        }
+        let (parent, leaf) = match (src.parent(), src.file_name().map(|n| n.to_str())) {
+            (Some(p), Some(Some(n))) => (p, n),
+            (Some(_), Some(None)) => {
+                return Err(Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is not a utf-8 path", src.display()),
+                )));
+            }
+            _ => return Err(Error::NotFile(src.clone())),
+        };
+        let dir = match scope {
+            Scope::Project => self.dir.clone(),
+            Scope::Temp => self.temp.path().to_path_buf(),
+        };
+        let id = ObjId::random().map_err(|_| io::Error::other("system random source failed"))?;
+        let data = dir.join(id.to_hex());
+        let flags = sys::fs::OFlags::RDONLY | sys::fs::OFlags::DIRECTORY | sys::fs::OFlags::CLOEXEC;
+        let src_dir =
+            sys::fs::open(parent, flags, sys::fs::Mode::empty()).map_err(io::Error::from)?;
+        let dst_dir =
+            sys::fs::open(&dir, flags, sys::fs::Mode::empty()).map_err(io::Error::from)?;
+        sys::clone_at(src_dir.as_fd(), leaf, dst_dir.as_fd(), &id.to_hex())?;
+        match self.record(id, &data, name, scope, keep) {
+            Ok(o) => Ok(o),
+            Err(e) => {
+                let _ = fs::remove_file(&data);
+                let _ = fs::remove_file(meta_path(&data));
+                Err(e)
+            }
+        }
+    }
+
+    // the copy is what peers get, so its own bytes are hashed and its version kept
+    fn record(
+        &self,
+        id: ObjId,
+        data: &Path,
+        name: Name,
+        scope: Scope,
+        keep: Option<Duration>,
+    ) -> Result<Offer, Error> {
+        let mut f = open_nofollow(data)?;
+        let k = sys::stat_key(f.as_fd())?;
+        if k.size > OBJ_MAX {
+            return Err(Error::TooLarge(k.size));
+        }
+        let mut h = blake3::Hasher::new();
+        let n = io::copy(&mut (&mut f).take(k.size + 1), &mut h)?;
+        if n != k.size || sys::stat_key(f.as_fd())?.mtime_ns != k.mtime_ns {
+            return Err(Error::Io(io::Error::other(
+                "the shared copy changed while it was hashed",
+            )));
+        }
+        let created = now_unix();
+        let offer = Offer {
+            id,
+            name,
+            size: k.size,
+            hash: *h.finalize().as_bytes(),
+            scope,
+            created,
+            expires: keep.map(|d| created.saturating_add(d.as_secs())),
+            publisher: self.publisher,
+        };
+        if scope == Scope::Project {
+            let meta = Meta {
+                offer: offer.clone(),
+                mtime_ns: k.mtime_ns,
+            };
+            let text = serde_json::to_vec(&meta).map_err(io::Error::other)?;
+            let dir = data.parent().unwrap_or(&self.dir);
+            write_private(dir, &format!("{}{META_EXT}", id.to_hex()), &text)?;
+        }
+        let held = Held {
+            offer: offer.clone(),
+            path: data.to_path_buf(),
+            mtime_ns: k.mtime_ns,
+        };
+        lock(&self.held).insert(id, held);
+        Ok(offer)
+    }
+
+    pub fn unpublish(&self, id: &ObjId) -> bool {
+        let gone = lock(&self.held).remove(id);
+        gone.inspect(Held::remove_files).is_some()
+    }
+
+    // drops what expired, then looks at what is left under the same lock; nothing is copied but what `f` takes
+    fn unexpired<T>(&self, f: impl FnOnce(&HashMap<ObjId, Held>) -> T) -> T {
+        let now = now_unix();
+        let mut held = lock(&self.held);
+        held.retain(|_, h| {
+            let dead = h.expired(now);
+            if dead {
+                h.remove_files();
+            }
+            !dead
+        });
+        f(&held)
+    }
+
+    pub fn list(&self) -> Vec<Offer> {
+        let mut v: Vec<Offer> = self.unexpired(|m| m.values().map(|h| h.offer.clone()).collect());
+        v.sort_by_key(|a| (a.created, a.id.0));
+        v
+    }
+
+    pub fn stat(&self, id: &ObjId) -> Option<Offer> {
+        self.unexpired(|m| m.get(id).map(|h| h.offer.clone()))
+    }
+
+    // at most PULLS_PER_CALLER at once for one caller
+    pub fn pull_slot(&self, caller: &PeerKey) -> Option<PullSlot> {
+        let mut m = lock(&self.pulls);
+        let n = m.entry(caller.0).or_insert(0);
+        if *n >= PULLS_PER_CALLER {
+            return None;
+        }
+        *n += 1;
+        Some(PullSlot {
+            map: self.pulls.clone(),
+            key: caller.0,
+        })
+    }
+
+    // files of RANGE_FILE_MIN or more only go out in ranges; a copy changed since it was published is refused
+    pub fn open_body(&self, id: &ObjId, range: Option<(u64, u32)>) -> Result<Served, PeerErr> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PeerErr::NotFound);
+        }
+        let (offer, path, mtime_ns) = self
+            .unexpired(|m| {
+                m.get(id)
+                    .map(|h| (h.offer.clone(), h.path.clone(), h.mtime_ns))
+            })
+            .ok_or(PeerErr::NotFound)?;
+        let file = open_nofollow(&path).map_err(|_| PeerErr::Io)?;
+        let k = sys::stat_key(file.as_fd()).map_err(|_| PeerErr::Io)?;
+        let regular = sys::kind_of_mode(k.mode) == Some(crate::proto::Kind::File);
+        if !regular || k.size != offer.size || k.mtime_ns != mtime_ns {
+            return Err(PeerErr::Io);
+        }
+        let size = offer.size;
+        let (start, len) = match range {
+            None if size >= RANGE_FILE_MIN => return Err(PeerErr::Invalid),
+            None => (0, size),
+            Some((_, n)) if n > RANGE_UNIT => return Err(PeerErr::Invalid),
+            Some((off, _)) if off > size => return Err(PeerErr::Invalid),
+            Some((off, n)) => (off, u64::from(n).min(size - off)),
+        };
+        Ok(Served {
+            offer,
+            file,
+            start,
+            len,
+        })
+    }
+
+    // temp-scope offers and their copies end with the node; project-scope ones stay on disk
+    pub fn shutdown(&self) -> io::Result<Summary> {
+        self.closed.store(true, Ordering::Release);
+        lock(&self.held).retain(|_, h| h.offer.scope == Scope::Project);
+        self.temp.wipe()
+    }
+}
+
+// where a pulled file goes
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PullDest {
+    // a directory takes the offer's name; anything else is the file to write; the bool replaces an existing one
+    Path(PathBuf, bool),
+    Downloads,
+    // a fresh directory in the node's temp tree, with this name or the offer's
+    Tmp(Option<String>),
+}
+
+// the other machine's side of a pull; the peer client implements it over a peer session. ranges are fetched
+// from a second thread while an earlier one is written
+pub trait PullSource: Sync {
+    fn stat(&self, id: ObjId) -> io::Result<Offer>;
+    // the body bytes of the whole file, or of one range of at most RANGE_UNIT
+    fn fetch(&self, id: ObjId, range: Option<(u64, u32)>) -> io::Result<Box<dyn Read + Send>>;
+}
+
+// this node's own store as the other machine's side of a pull
+pub struct LocalSource<'a>(pub &'a Offers);
+
+impl PullSource for LocalSource<'_> {
+    fn stat(&self, id: ObjId) -> io::Result<Offer> {
+        self.0
+            .stat(&id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such shared file"))
+    }
+
+    fn fetch(&self, id: ObjId, range: Option<(u64, u32)>) -> io::Result<Box<dyn Read + Send>> {
+        let served = self.0.open_body(&id, range).map_err(|e| {
+            let kind = match e {
+                PeerErr::NotFound => io::ErrorKind::NotFound,
+                PeerErr::Invalid => io::ErrorKind::InvalidInput,
+                PeerErr::Busy => io::ErrorKind::ResourceBusy,
+                _ => io::ErrorKind::Other,
+            };
+            io::Error::new(kind, "the shared file cannot be read")
+        })?;
+        Ok(Box::new(served.into_reader()?))
+    }
+}
+
+pub fn downloads_dir() -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        crate::sys::paths::known_folder(crate::sys::paths::Known::Downloads).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "the downloads folder is unknown")
+        })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(p) = crate::config::abs_env("XDG_DOWNLOAD_DIR") {
+            return Ok(p);
+        }
+        Ok(crate::config::home()?.join("Downloads"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(crate::config::home()?.join("Downloads"))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Existing {
+    Refuse,
+    Replace,
+    // `name (1).ext` and so on, as a browser saves downloads
+    Number,
+}
+
+fn numbered(name: &str, i: u32) -> String {
+    if i == 0 {
+        return name.to_owned();
+    }
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({i}).{ext}"),
+        _ => format!("{name} ({i})"),
+    }
+}
+
+fn part_name(id: &ObjId) -> String {
+    format!("{PART_PREFIX}{}{PART_SUFFIX}", id.to_hex())
+}
+
+fn exists_nofollow(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+fn refuse_existing(p: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("{} already exists; pass --force to replace it", p.display()),
+    )
+}
+
+// a part file of ours left by an earlier pull, or a fresh one created exclusively without following links
+fn open_part(path: &Path, resume: bool, size: u64) -> io::Result<(File, u64)> {
+    if resume {
+        let mut o = OpenOptions::new();
+        o.read(true).write(true);
+        // anything else at the part name, a planted link included, is removed below and never opened
+        if let Ok(f) = sys::open_nofollow(&mut o, path, false) {
+            let m = f.metadata()?;
+            if m.is_file() && private::is_mine(path) && m.len() <= size {
+                return Ok((f, m.len()));
+            }
+        }
+    }
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut o = OpenOptions::new();
+    o.read(true).write(true).create_new(true);
+    Ok((sys::open_nofollow(&mut o, path, false)?, 0))
+}
+
+fn copy_exact(r: &mut dyn Read, w: &mut File, h: &mut blake3::Hasher, n: u64) -> io::Result<()> {
+    let mut buf = vec![0u8; COPY_BUF];
+    let mut left = n;
+    while left > 0 {
+        let want = left.min(COPY_BUF as u64) as usize;
+        let got = match r.read(&mut buf[..want]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the other machine sent less than it offered",
+                ));
+            }
+            Ok(k) => k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        w.write_all(&buf[..got])?;
+        h.update(&buf[..got]);
+        left -= got as u64;
+    }
+    let mut extra = [0u8; 1];
+    loop {
+        match r.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the other machine sent more than it offered",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+type Fetched = io::Result<Box<dyn Read + Send>>;
+
+// the ranges from `have` on, written in order while up to PULL_AHEAD more are asked for; what was written before
+// an error stays in the file in order, so a later pull resumes from it
+fn pull_ranges(
+    src: &dyn PullSource,
+    offer: &Offer,
+    have: u64,
+    f: &mut File,
+    h: &mut blake3::Hasher,
+) -> io::Result<()> {
+    let ranges: Vec<(u64, u64)> = (have..offer.size)
+        .step_by(RANGE_UNIT as usize)
+        .map(|off| (off, (offer.size - off).min(u64::from(RANGE_UNIT))))
+        .collect();
+    thread::scope(|s| {
+        let (tx, rx) = bounded::<Fetched>(PULL_AHEAD - 1);
+        let asks = &ranges;
+        s.spawn(move || {
+            for &(off, n) in asks {
+                let r = fetch_busy(src, offer.id, (off, n as u32));
+                let failed = r.is_err();
+                if tx.send(r).is_err() || failed {
+                    return;
+                }
+            }
+        });
+        for &(_, n) in &ranges {
+            let mut r = rx
+                .recv()
+                .map_err(|_| io::Error::other("the range fetcher stopped"))??;
+            copy_exact(&mut r, f, h, n)?;
+        }
+        Ok(())
+    })
+}
+
+// one range, asked again while the other machine is busy with this one's other pulls, up to BUSY_WAIT
+fn fetch_busy(src: &dyn PullSource, id: ObjId, range: (u64, u32)) -> Fetched {
+    let until = std::time::Instant::now() + BUSY_WAIT;
+    let mut pause = BUSY_PAUSE;
+    loop {
+        match src.fetch(id, Some(range)) {
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(e);
+                }
+                thread::sleep(pause.min(left));
+                pause = (pause * 2).min(BUSY_WAIT / 4);
+            }
+            r => return r,
+        }
+    }
+}
+
+fn mismatch() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "the pulled file does not match the offer's hash; it was deleted",
+    )
+}
+
+// fetches into `.proj~pull-<id>.part` beside the destination, verifies the hash, then renames without following a link
+pub fn pull_into(
+    dir: &Path,
+    name: &str,
+    existing: Existing,
+    offer: &Offer,
+    src: &dyn PullSource,
+) -> io::Result<PathBuf> {
+    offer
+        .validate()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if name.starts_with(crate::proto::path::TMP_PREFIX) {
+        return Err(bad_name(name, "proj keeps that prefix for its own files"));
+    }
+    let target = dir.join(name);
+    if existing == Existing::Refuse && exists_nofollow(&target) {
+        return Err(refuse_existing(&target));
+    }
+    if existing == Existing::Replace && fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is a directory", target.display()),
+        ));
+    }
+    let part = dir.join(part_name(&offer.id));
+    let ranged = offer.size >= RANGE_FILE_MIN;
+    let (mut f, have) = open_part(&part, ranged, offer.size)?;
+    let mut h = blake3::Hasher::new();
+    let got = (|| -> io::Result<()> {
+        if have > 0 {
+            f.seek(SeekFrom::Start(0))?;
+            let n = io::copy(&mut (&mut f).take(have), &mut h)?;
+            if n != have {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the partial file shrank while it was read",
+                ));
+            }
+        }
+        f.seek(SeekFrom::Start(have))?;
+        if ranged {
+            pull_ranges(src, offer, have, &mut f, &mut h)?;
+        } else {
+            let mut r = src.fetch(offer.id, None)?;
+            copy_exact(&mut r, &mut f, &mut h, offer.size)?;
+        }
+        f.sync_all()
+    })();
+    drop(f);
+    if let Err(e) = got {
+        // a ranged pull keeps what arrived intact so the next attempt resumes from it
+        if !ranged || e.kind() == io::ErrorKind::InvalidData {
+            let _ = fs::remove_file(&part);
+        }
+        return Err(e);
+    }
+    if *h.finalize().as_bytes() != offer.hash {
+        let _ = fs::remove_file(&part);
+        return Err(mismatch());
+    }
+    finish(dir, &part, name, existing).inspect_err(|_| {
+        let _ = fs::remove_file(&part);
+    })
+}
+
+fn finish(dir: &Path, part: &Path, name: &str, existing: Existing) -> io::Result<PathBuf> {
+    let flags = sys::fs::OFlags::RDONLY | sys::fs::OFlags::DIRECTORY | sys::fs::OFlags::CLOEXEC;
+    let dfd = sys::fs::open(dir, flags, sys::fs::Mode::empty())?;
+    let part_leaf = part
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::other("part file name"))?;
+    match existing {
+        Existing::Refuse => {
+            sys::rename_noreplace(dfd.as_fd(), part_leaf, name).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    refuse_existing(&dir.join(name))
+                } else {
+                    e
+                }
+            })?;
+            Ok(dir.join(name))
+        }
+        // rename replaces whatever entry is there, a link included, and never writes through it
+        Existing::Replace => {
+            if fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.is_dir()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} is a directory", dir.join(name).display()),
+                ));
+            }
+            fs::rename(part, dir.join(name))?;
+            Ok(dir.join(name))
+        }
+        Existing::Number => {
+            for i in 0..UNIQUE_TRIES {
+                let n = numbered(name, i);
+                match sys::rename_noreplace(dfd.as_fd(), part_leaf, &n) {
+                    Ok(()) => return Ok(dir.join(n)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(refuse_existing(&dir.join(name)))
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::peer::tmp::tests::state;
+    use std::sync::atomic::AtomicUsize;
+
+    pub(crate) const ME: KeyIdB = [7; 32];
+
+    pub(crate) type Chunk = (ReqId, u64, Vec<u8>, bool);
+
+    // a tx that keeps everything it is handed
+    #[derive(Default)]
+    pub(crate) struct Sink {
+        pub msgs: Mutex<Vec<PeerMsg>>,
+        pub chunks: Mutex<Vec<Chunk>>,
+        pub closed: AtomicBool,
+    }
+
+    impl Tx for Sink {
+        fn send(&self, msg: PeerMsg) -> bool {
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            lock(&self.msgs).push(msg);
+            true
+        }
+
+        fn chunk(&self, id: ReqId, off: u64, data: Vec<u8>, last: bool) -> bool {
+            if self.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            lock(&self.chunks).push((id, off, data, last));
+            true
+        }
+    }
+
+    // serves pulls straight from another node's offers, through the same Served path a session uses
+    pub(crate) struct Direct<'a> {
+        pub from: &'a Offers,
+        pub fetches: AtomicUsize,
+        // the byte at this offset of every body is flipped
+        pub corrupt: Option<u64>,
+        // fetches past this many fail
+        pub fail_after: Option<usize>,
+    }
+
+    impl<'a> Direct<'a> {
+        pub(crate) fn new(from: &'a Offers) -> Self {
+            Self {
+                from,
+                fetches: AtomicUsize::new(0),
+                corrupt: None,
+                fail_after: None,
+            }
+        }
+    }
+
+    impl PullSource for Direct<'_> {
+        fn stat(&self, id: ObjId) -> io::Result<Offer> {
+            self.from
+                .stat(&id)
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        }
+
+        fn fetch(&self, id: ObjId, range: Option<(u64, u32)>) -> io::Result<Box<dyn Read + Send>> {
+            let n = self.fetches.fetch_add(1, Ordering::SeqCst);
+            if self.fail_after.is_some_and(|max| n >= max) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "link dropped",
+                ));
+            }
+            let served = self
+                .from
+                .open_body(&id, range)
+                .map_err(|e| io::Error::other(format!("{e:?}")))?;
+            let sink = Sink::default();
+            assert!(served.send(9, &sink));
+            let mut body = Vec::new();
+            for (_, off, data, _) in lock(&sink.chunks).iter() {
+                assert_eq!(*off, range.map_or(0, |r| r.0) + body.len() as u64);
+                body.extend_from_slice(data);
+            }
+            if let Some(at) = self.corrupt {
+                let start = range.map_or(0, |r| r.0);
+                if at >= start && at < start + body.len() as u64 {
+                    body[(at - start) as usize] ^= 0xff;
+                }
+            }
+            Ok(Box::new(io::Cursor::new(body)))
+        }
+    }
+
+    pub(crate) fn content(n: usize, seed: u8) -> Vec<u8> {
+        (0..n)
+            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
+
+    fn name(s: &str) -> Name {
+        Name::new(s).unwrap()
+    }
+
+    #[test]
+    fn names_that_some_machine_cannot_create_are_refused() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a\\b",
+            "CON",
+            "con.txt",
+            "Lpt1",
+            "COM9.log",
+            "nul",
+            "aux.tar.gz",
+            "x:y",
+            "q?",
+            "trail.",
+            "trail ",
+            "tab\tname",
+            ".proj~pull-x",
+        ] {
+            assert!(file_name(bad).is_err(), "{bad:?} was accepted");
+        }
+        for good in [
+            "report.txt",
+            "a b.tar.gz",
+            "con-fig",
+            "COM10",
+            "lpt",
+            "é.bin",
+            ".hidden",
+        ] {
+            assert!(file_name(good).is_ok(), "{good:?} was refused");
+        }
+    }
+
+    #[test]
+    fn publish_copies_hashes_lists_and_stats() {
+        let st = state("offers-publish");
+        let o = Offers::open(&st, "proj-1", ME).unwrap();
+        let src = st.join("src.bin");
+        let data = content(200_000, 3);
+        fs::write(&src, &data).unwrap();
+        let offer = o
+            .publish(
+                &src,
+                name("src.bin"),
+                Scope::Project,
+                Some(Duration::from_secs(60)),
+            )
+            .unwrap();
+        assert_eq!(offer.size, data.len() as u64);
+        assert_eq!(offer.hash, *blake3::hash(&data).as_bytes());
+        assert_eq!(offer.publisher, ME);
+        assert_eq!(offer.expires, Some(offer.created + 60));
+        let copy = o.dir().join(offer.id.to_hex());
+        assert_eq!(fs::read(&copy).unwrap(), data);
+        assert!(
+            st.join(SHARED_DIR)
+                .join("proj-1")
+                .join(format!("{}.offer", offer.id.to_hex()))
+                .exists()
+        );
+        fs::write(&src, b"changed after publishing").unwrap();
+        assert_eq!(o.stat(&offer.id), Some(offer.clone()));
+        assert_eq!(o.list(), vec![offer.clone()]);
+        assert!(matches!(
+            o.publish(&st, name("dir"), Scope::Temp, None),
+            Err(Error::NotFile(_))
+        ));
+        assert!(matches!(
+            o.publish(&src, name("CON"), Scope::Temp, None),
+            Err(Error::Name(_))
+        ));
+        assert!(o.unpublish(&offer.id));
+        assert!(!copy.exists());
+        assert!(o.list().is_empty());
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn bodies_stream_in_chunks_and_ranges() {
+        let st = state("offers-serve");
+        let o = Offers::open(&st, "p", ME).unwrap();
+        let src = st.join("f");
+        let data = content(150_000, 1);
+        fs::write(&src, &data).unwrap();
+        let offer = o.publish(&src, name("f.bin"), Scope::Temp, None).unwrap();
+        let sink = Sink::default();
+        assert!(o.open_body(&offer.id, None).unwrap().send(4, &sink));
+        let msgs = lock(&sink.msgs);
+        assert!(matches!(
+            &msgs[0],
+            PeerMsg::Resp { id: 4, res: Ok(PeerReply::SharedBody { body: Body::Stream { len }, .. }) }
+                if *len == data.len() as u64
+        ));
+        let chunks = lock(&sink.chunks);
+        assert_eq!(chunks.len(), 3);
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.2.len() <= CHUNK_MAX && c.2.len() <= 64 << 10)
+        );
+        assert!(chunks.iter().take(2).all(|c| !c.3) && chunks[2].3);
+        let joined: Vec<u8> = chunks.iter().flat_map(|c| c.2.clone()).collect();
+        assert_eq!(joined, data);
+        drop((msgs, chunks));
+        let sink = Sink::default();
+        assert!(
+            o.open_body(&offer.id, Some((100_000, 70_000)))
+                .unwrap()
+                .send(5, &sink)
+        );
+        let chunks = lock(&sink.chunks);
+        assert_eq!(chunks[0].1, 100_000);
+        let joined: Vec<u8> = chunks.iter().flat_map(|c| c.2.clone()).collect();
+        assert_eq!(joined, &data[100_000..]);
+        assert!(matches!(
+            o.open_body(&offer.id, Some((200_000, 1))),
+            Err(PeerErr::Invalid)
+        ));
+        assert!(matches!(
+            o.open_body(&ObjId([1; 16]), None),
+            Err(PeerErr::NotFound)
+        ));
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_modified_copy_is_refused() {
+        let st = state("offers-modified");
+        let o = Offers::open(&st, "p", ME).unwrap();
+        let src = st.join("f");
+        fs::write(&src, b"original contents").unwrap();
+        let offer = o.publish(&src, name("f"), Scope::Project, None).unwrap();
+        let copy = o.dir().join(offer.id.to_hex());
+        fs::write(&copy, b"tampered contents!").unwrap();
+        assert!(matches!(o.open_body(&offer.id, None), Err(PeerErr::Io)));
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_caller_has_at_most_four_pulls_at_once() {
+        let st = state("offers-cap");
+        let o = Offers::open(&st, "p", ME).unwrap();
+        let (a, b) = (PeerKey([1; 32]), PeerKey([2; 32]));
+        let slots: Vec<PullSlot> = (0..PULLS_PER_CALLER)
+            .map(|_| o.pull_slot(&a).unwrap())
+            .collect();
+        assert!(o.pull_slot(&a).is_none());
+        let other = o.pull_slot(&b).unwrap();
+        drop(slots.into_iter().next());
+        assert!(o.pull_slot(&a).is_some());
+        drop(other);
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn temp_offers_end_with_the_node_and_project_ones_come_back() {
+        let st = state("offers-life");
+        let src = st.join("f");
+        fs::write(&src, b"kept across runs").unwrap();
+        let o = Offers::open(&st, "p", ME).unwrap();
+        let t = o.publish(&src, name("t"), Scope::Temp, None).unwrap();
+        let p = o.publish(&src, name("p"), Scope::Project, None).unwrap();
+        let temp_copy = o.temp_dir().join(t.id.to_hex());
+        assert!(temp_copy.exists());
+        o.shutdown().unwrap();
+        assert!(!temp_copy.exists() && !o.temp_dir().exists());
+        let again = Offers::open(&st, "p", ME).unwrap();
+        assert_eq!(again.list(), vec![p.clone()]);
+        assert!(again.open_body(&p.id, None).is_ok());
+        let foreign = Offers::open(&st, "p", [8; 32]).unwrap();
+        assert!(
+            foreign.list().is_empty(),
+            "another identity's offers were served"
+        );
+        again.shutdown().unwrap();
+        foreign.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_crashed_nodes_temp_offers_are_swept_at_the_next_start() {
+        let st = state("offers-crash");
+        let first = Offers::open(&st, "p", ME).unwrap();
+        let temp_root = first.temp_dir().parent().unwrap().to_path_buf();
+        first.shutdown().unwrap();
+        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "true" })
+            .args(if cfg!(windows) {
+                &["/C", "exit"][..]
+            } else {
+                &[][..]
+            })
+            .spawn()
+            .unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        // what a node killed mid-run leaves: no lock held, its owner pid gone, a temp copy inside
+        let node = temp_root.join("0123456789abcdef");
+        private::create_new_dir(&node).unwrap();
+        let owner = format!("pid {dead}\nstarted 1\n");
+        write_private(&node, crate::peer::tmp::OWNER_FILE, owner.as_bytes()).unwrap();
+        fs::write(node.join(ObjId([3; 16]).to_hex()), b"temp copy").unwrap();
+        let next = Offers::open(&st, "p", ME).unwrap();
+        assert!(!node.exists(), "the dead node's temp offers survived");
+        assert!(next.list().is_empty());
+        next.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn expired_offers_disappear() {
+        let st = state("offers-expiry");
+        let src = st.join("f");
+        fs::write(&src, b"brief").unwrap();
+        let o = Offers::open(&st, "p", ME).unwrap();
+        let x = o
+            .publish(&src, name("x"), Scope::Project, Some(Duration::ZERO))
+            .unwrap();
+        assert!(o.list().is_empty());
+        assert!(!o.dir().join(x.id.to_hex()).exists());
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    fn pull_fixture(tag: &str, size: usize) -> (PathBuf, Offers, Offer, Vec<u8>) {
+        let st = state(tag);
+        let o = Offers::open(&st, "p", ME).unwrap();
+        let src = st.join("src");
+        let data = content(size, 9);
+        fs::write(&src, &data).unwrap();
+        let offer = o
+            .publish(&src, name("data.bin"), Scope::Temp, None)
+            .unwrap();
+        (st, o, offer, data)
+    }
+
+    fn dest(st: &Path) -> PathBuf {
+        let d = st.join("dest");
+        fs::create_dir(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_pull_lands_verified_and_refuses_an_existing_file() {
+        let (st, o, offer, data) = pull_fixture("pull-basic", 100_000);
+        let d = dest(&st);
+        let src = Direct::new(&o);
+        let got = pull_into(&d, "data.bin", Existing::Refuse, &offer, &src).unwrap();
+        assert_eq!(got, d.join("data.bin"));
+        assert_eq!(fs::read(&got).unwrap(), data);
+        assert!(!d.join(part_name(&offer.id)).exists());
+        let e = pull_into(&d, "data.bin", Existing::Refuse, &offer, &src).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        fs::write(&got, b"old").unwrap();
+        pull_into(&d, "data.bin", Existing::Replace, &offer, &src).unwrap();
+        assert_eq!(fs::read(&got).unwrap(), data);
+        let n = pull_into(&d, "data.bin", Existing::Number, &offer, &src).unwrap();
+        assert_eq!(n, d.join("data (1).bin"));
+        assert_eq!(fs::read(&n).unwrap(), data);
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_hash_mismatch_deletes_the_partial_file() {
+        let (st, o, offer, _) = pull_fixture("pull-mismatch", 70_000);
+        let d = dest(&st);
+        let mut src = Direct::new(&o);
+        src.corrupt = Some(12_345);
+        let e = pull_into(&d, "data.bin", Existing::Refuse, &offer, &src).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(!d.join("data.bin").exists());
+        assert!(!d.join(part_name(&offer.id)).exists());
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_large_pull_resumes_after_truncation_and_a_dropped_link() {
+        let size = RANGE_FILE_MIN as usize + 3 * RANGE_UNIT as usize / 2;
+        let (st, o, offer, data) = pull_fixture("pull-resume", size);
+        let d = dest(&st);
+        let mut src = Direct::new(&o);
+        src.fail_after = Some(5);
+        let e = pull_into(&d, "data.bin", Existing::Refuse, &offer, &src).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+        let part = d.join(part_name(&offer.id));
+        let have = fs::metadata(&part).unwrap().len();
+        assert_eq!(have, 5 * u64::from(RANGE_UNIT));
+        // a torn tail: the partial file is cut short of a range boundary
+        let f = OpenOptions::new().write(true).open(&part).unwrap();
+        f.set_len(have - 1000).unwrap();
+        drop(f);
+        let src = Direct::new(&o);
+        let got = pull_into(&d, "data.bin", Existing::Refuse, &offer, &src).unwrap();
+        let fetched = src.fetches.load(Ordering::SeqCst);
+        let total = size.div_ceil(RANGE_UNIT as usize);
+        assert!(
+            fetched < total,
+            "{fetched} fetches for {total} ranges: nothing was resumed"
+        );
+        assert_eq!(fs::read(&got).unwrap(), data);
+        assert!(!part.exists());
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    // a source whose bodies count as in flight from their fetch until they are dropped, and are slow to start
+    struct Window<'a> {
+        inner: Direct<'a>,
+        open: Arc<AtomicUsize>,
+        max: AtomicUsize,
+    }
+
+    struct Counted {
+        body: Box<dyn Read + Send>,
+        open: Arc<AtomicUsize>,
+        started: bool,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.started {
+                self.started = true;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.body.read(buf)
+        }
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.open.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl PullSource for Window<'_> {
+        fn stat(&self, id: ObjId) -> io::Result<Offer> {
+            self.inner.stat(id)
+        }
+
+        fn fetch(&self, id: ObjId, range: Option<(u64, u32)>) -> io::Result<Box<dyn Read + Send>> {
+            let body = self.inner.fetch(id, range)?;
+            let now = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(now, Ordering::SeqCst);
+            Ok(Box::new(Counted {
+                body,
+                open: self.open.clone(),
+                started: false,
+            }))
+        }
+    }
+
+    // a source that holds the serving node's pull slot for each body until it is dropped, and is busy past the cap
+    struct Slotted<'a> {
+        inner: Direct<'a>,
+        caller: PeerKey,
+        busy: AtomicUsize,
+        // fetches refused as busy before any slot is looked at
+        refuse_first: usize,
+    }
+
+    struct SlotBody {
+        body: Box<dyn Read + Send>,
+        _slot: PullSlot,
+        started: bool,
+    }
+
+    impl Read for SlotBody {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.started {
+                self.started = true;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.body.read(buf)
+        }
+    }
+
+    impl PullSource for Slotted<'_> {
+        fn stat(&self, id: ObjId) -> io::Result<Offer> {
+            self.inner.stat(id)
+        }
+
+        fn fetch(&self, id: ObjId, range: Option<(u64, u32)>) -> io::Result<Box<dyn Read + Send>> {
+            let busy = || {
+                self.busy.fetch_add(1, Ordering::SeqCst);
+                io::Error::new(io::ErrorKind::ResourceBusy, "the target is busy")
+            };
+            if self.busy.load(Ordering::SeqCst) < self.refuse_first {
+                return Err(busy());
+            }
+            let slot = self.inner.from.pull_slot(&self.caller).ok_or_else(busy)?;
+            Ok(Box::new(SlotBody {
+                body: self.inner.fetch(id, range)?,
+                _slot: slot,
+                started: false,
+            }))
+        }
+    }
+
+    #[test]
+    fn two_ranged_pulls_of_one_caller_at_once_both_complete() {
+        let size = RANGE_FILE_MIN as usize + 2 * RANGE_UNIT as usize + 3;
+        let (st, o, offer, data) = pull_fixture("pull-two", size);
+        let src = Slotted {
+            inner: Direct::new(&o),
+            caller: PeerKey([4; 32]),
+            busy: AtomicUsize::new(0),
+            refuse_first: 0,
+        };
+        let (d1, d2) = (st.join("one"), st.join("two"));
+        fs::create_dir(&d1).unwrap();
+        fs::create_dir(&d2).unwrap();
+        let (r1, r2) = std::thread::scope(|s| {
+            let a = s.spawn(|| pull_into(&d1, "data.bin", Existing::Refuse, &offer, &src));
+            let b = s.spawn(|| pull_into(&d2, "data.bin", Existing::Refuse, &offer, &src));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_eq!(fs::read(r1.unwrap()).unwrap(), data);
+        assert_eq!(fs::read(r2.unwrap()).unwrap(), data);
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_busy_range_is_asked_again_and_a_source_busy_for_too_long_ends_the_pull() {
+        let size = RANGE_FILE_MIN as usize + 5;
+        let (st, o, offer, data) = pull_fixture("pull-busy", size);
+        let d = dest(&st);
+        let src = Slotted {
+            inner: Direct::new(&o),
+            caller: PeerKey([5; 32]),
+            busy: AtomicUsize::new(0),
+            refuse_first: 3,
+        };
+        let got = pull_into(&d, "data.bin", Existing::Refuse, &offer, &src).unwrap();
+        assert_eq!(fs::read(&got).unwrap(), data);
+        assert!(src.busy.load(Ordering::SeqCst) >= 3);
+
+        let src = Slotted {
+            inner: Direct::new(&o),
+            caller: PeerKey([6; 32]),
+            busy: AtomicUsize::new(0),
+            refuse_first: usize::MAX,
+        };
+        let t0 = std::time::Instant::now();
+        let e = pull_into(&d, "again.bin", Existing::Refuse, &offer, &src).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ResourceBusy);
+        assert!(t0.elapsed() >= BUSY_WAIT && t0.elapsed() < BUSY_WAIT * 3);
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_large_pull_keeps_a_bounded_window_of_ranges_in_flight_and_writes_them_in_order() {
+        let size = RANGE_FILE_MIN as usize + 3 * RANGE_UNIT as usize + 17;
+        let (st, o, offer, data) = pull_fixture("pull-window", size);
+        let d = dest(&st);
+        let src = Window {
+            inner: Direct::new(&o),
+            open: Arc::new(AtomicUsize::new(0)),
+            max: AtomicUsize::new(0),
+        };
+        let got = pull_into(&d, "data.bin", Existing::Refuse, &offer, &src).unwrap();
+        assert_eq!(fs::read(&got).unwrap(), data);
+        assert_eq!(
+            src.inner.fetches.load(Ordering::SeqCst),
+            size.div_ceil(RANGE_UNIT as usize),
+            "each range is asked for once"
+        );
+        assert_eq!(
+            src.max.load(Ordering::SeqCst),
+            1 + PULL_AHEAD,
+            "the one being written and the ones asked for ahead of it"
+        );
+        assert_eq!(src.open.load(Ordering::SeqCst), 0);
+        const { assert!(PULL_AHEAD < PULLS_PER_CALLER) };
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_destination_is_replaced_never_followed() {
+        let (st, o, offer, data) = pull_fixture("pull-link", 5_000);
+        let d = dest(&st);
+        let victim = st.join("victim");
+        fs::write(&victim, b"must survive").unwrap();
+        std::os::unix::fs::symlink(&victim, d.join("data.bin")).unwrap();
+        let src = Direct::new(&o);
+        let e = pull_into(&d, "data.bin", Existing::Refuse, &offer, &src).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        pull_into(&d, "data.bin", Existing::Replace, &offer, &src).unwrap();
+        assert!(
+            !fs::symlink_metadata(d.join("data.bin"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(d.join("data.bin")).unwrap(), data);
+        assert_eq!(fs::read(&victim).unwrap(), b"must survive");
+        // a link planted at the part name is removed, not written through
+        std::os::unix::fs::symlink(&victim, d.join(part_name(&offer.id))).unwrap();
+        pull_into(&d, "again.bin", Existing::Refuse, &offer, &src).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"must survive");
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+}

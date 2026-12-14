@@ -718,6 +718,7 @@ struct Shared {
     wiring: Option<Wiring>,
     notices: Vec<String>,
     cache_tools: Vec<&'static str>,
+    cache_off: bool,
     prepared: bool,
 }
 
@@ -813,11 +814,14 @@ impl RunManager {
                 return;
             }
             let prepared = crate::settings::load_default().and_then(|(central, _)| {
-                buildcache::prepare(&dirs, &root, &central.build_defaults())
+                let defaults = central.build_defaults();
+                let off = !buildcache::effective_config(&root, &defaults)?.enabled;
+                buildcache::prepare(&dirs, &root, &defaults).map(|p| (p, off))
             });
             let ev = match prepared {
-                Ok(p) => {
+                Ok((p, off)) => {
                     let mut g = lock(&shared);
+                    g.cache_off = off;
                     g.cache_tools = p.tools.iter().map(|t| t.name()).collect();
                     g.wiring = p.wiring;
                     g.notices = p.notices.clone();
@@ -992,6 +996,11 @@ impl RunManager {
     // true once the cache wiring is known and runs started with env_cache use it
     pub fn cache_ready(&self) -> bool {
         lock(&self.shared).wiring.is_some()
+    }
+
+    // true once the cache is known to be switched off, which is its default
+    pub fn cache_off(&self) -> bool {
+        lock(&self.shared).cache_off
     }
 
     pub fn cache_tools(&self) -> Vec<&'static str> {

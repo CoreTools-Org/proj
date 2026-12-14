@@ -1,4 +1,4 @@
-use crate::crypto::trust::{self, Identity, PeerKey, Trust};
+use crate::crypto::trust::{self, Identity, PeerKey, PublicKeys, Trust};
 use crate::net::conn::Dialer;
 use crate::proto::Name;
 use std::{
@@ -423,7 +423,7 @@ pub fn machine_name(arg: Option<&str>) -> Result<Name, String> {
 pub struct GuestCfg {
     pub mount: PathBuf,
     pub dialer: Arc<dyn Dialer>,
-    pub host_key: Option<PeerKey>,
+    pub host_key: Option<PublicKeys>,
     pub repair: bool,
     // a viewer: the host refuses its writes, and the mount refuses them before they are sent
     pub read_only: bool,
@@ -435,6 +435,12 @@ pub struct GuestCfg {
     pub identity: Arc<Identity>,
     pub trust: Arc<Trust>,
     pub dirs: Dirs,
+    // a padded volume this session attaches to as one project folder, instead of mounting at `mount`
+    #[cfg(windows)]
+    pub base: Option<Arc<crate::guest::base::Base>>,
+    // told where a padded project shows once it is mounted there, which only the base's table decides
+    #[cfg(windows)]
+    pub on_mount: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
 }
 
 #[cfg(test)]

@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 pub mod frame;
 pub mod hs;
 pub mod path;
+pub mod peer;
 pub use path::{LinkTarget, Name, PathError, RelPath};
 
-pub const PROTO: u16 = 2;
+pub const PROTO: u16 = 3;
 pub const FRAME_MAX: usize = 4 << 20;
 pub const CHUNK_MAX: usize = 64_000;
 pub const INLINE_MAX: usize = 48 << 10;
@@ -338,6 +339,15 @@ pub enum Msg {
     },
     Rekey,
     Bye(Bye),
+    // a guest vouches for another machine's public keys (crypto::trust::PublicKeys bytes) up to a ceiling
+    Vouch {
+        public: Bytes,
+        ceiling: hs::Ceiling,
+    },
+    // valid only on a LAN sync session between a host and a guest
+    Signal(peer::Signal),
+    // valid only on a session whose hello role is `Role::Peer`
+    Peer(peer::PeerMsg),
 }
 
 fn ensure(ok: bool, why: &'static str) -> Result<(), &'static str> {
@@ -495,6 +505,11 @@ impl Msg {
             Self::Req { op, .. } => op.validate(),
             Self::Resp { res: Ok(r), .. } => r.validate(),
             Self::Push(p) => p.validate(),
+            Self::Vouch { public, .. } => {
+                ensure(public.0.len() == crate::crypto::kem::PUB_LEN, "vouch key")
+            }
+            Self::Signal(s) => s.validate(),
+            Self::Peer(p) => p.validate(),
             _ => Ok(()),
         }
     }
@@ -837,6 +852,28 @@ mod tests {
             kind: NoticeKind::GitClaimed,
             path: RelPath::new("alice").unwrap(),
         })));
+    }
+
+    #[test]
+    fn vouch_carries_exactly_one_public_key_pair() {
+        let ok = Msg::Vouch {
+            public: Bytes(vec![7; crate::crypto::kem::PUB_LEN]),
+            ceiling: hs::Ceiling::Viewer,
+        };
+        roundtrip(&ok);
+        for n in [
+            0,
+            32,
+            crate::crypto::kem::PUB_LEN - 1,
+            crate::crypto::kem::PUB_LEN + 1,
+        ] {
+            let bad = Msg::Vouch {
+                public: Bytes(vec![7; n]),
+                ceiling: hs::Ceiling::Editor,
+            };
+            assert!(bad.validate().is_err(), "{n}");
+        }
+        roundtrip(&Msg::Pair(hs::PairStep::Verify));
     }
 
     #[test]

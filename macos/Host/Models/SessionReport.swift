@@ -8,6 +8,9 @@ struct SessionReport: Decodable, Equatable, Sendable {
     var git: GitClaim?
     var peers: [Peer] = []
     var pairing: PairingPrompt?
+    var execRequests: [ExecRequest] = []
+    var peerAsks: [PeerAsk] = []
+    var remote = RemoteCounts()
     var hosts: [FoundHost] = []
     var notices: [Notice] = []
     var hints: [String] = []
@@ -17,7 +20,9 @@ struct SessionReport: Decodable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case session, stats, guest, gitclaim, peers, pairing, hosts, notices, hints
+        case session, stats, guest, gitclaim, peers, pairing, hosts, notices, hints, remote
+        case execRequests = "exec_requests"
+        case peerAsks = "verifys"
     }
 
     init(from decoder: Decoder) throws {
@@ -28,6 +33,9 @@ struct SessionReport: Decodable, Equatable, Sendable {
         git = try? c.decode(GitClaim.self, forKey: .gitclaim)
         peers = c.lossyList(Peer.self, forKey: .peers)
         pairing = try? c.decode(PairingPrompt.self, forKey: .pairing)
+        execRequests = c.lossyList(ExecRequest.self, forKey: .execRequests)
+        peerAsks = c.lossyList(PeerAsk.self, forKey: .peerAsks)
+        remote = (try? c.decode(RemoteCounts.self, forKey: .remote)) ?? RemoteCounts()
         hosts = c.lossyList(FoundHost.self, forKey: .hosts)
         notices = c.lossyList(Notice.self, forKey: .notices)
         hints = c.lossyList(FieldBag.self, forKey: .hints).compactMap { $0.fields.optionalText("text") }
@@ -111,6 +119,8 @@ extension SessionReport {
     static func merged(stream: SessionReport, polled: SessionReport?) -> SessionReport {
         guard var report = polled else { return stream }
         report.pairing = stream.pairing
+        report.execRequests = stream.execRequests
+        report.peerAsks = stream.peerAsks
         report.hosts = report.session.host.isEmpty ? stream.hosts : []
         if report.hints.isEmpty { report.hints = stream.hints }
         return report

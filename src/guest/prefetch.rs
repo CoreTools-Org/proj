@@ -8,7 +8,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -20,9 +20,14 @@ const OPEN_BATCH_BYTES: u64 = BATCH_BYTES;
 // a FetchMany reply is one frame the host builds before sending, so batches stay small and several fly at once
 const BATCH_BYTES: u64 = 1 << 20;
 const BATCH_ITEMS: usize = 512;
-// background batches in flight; scan-driven ones may use the larger window
+// background batches in flight on a low-latency path; scan-driven ones may use the larger window
 const DEPTH: usize = 3;
 const HOT_DEPTH: usize = 8;
+// the background window widens with the path's round trip, never past the scan window (8 MiB of the relay's 16 MiB unacked cap)
+const DEPTH_MAX: usize = HOT_DEPTH;
+// below this batch latency the path needs no more than DEPTH batches in flight
+const LAT_LOW: Duration = Duration::from_millis(20);
+const LAT_TTL: Duration = Duration::from_secs(30);
 // by-version batches are blocking round trips, so this many run side by side
 const VER_PAR: usize = DEPTH;
 const BURST_N: usize = 8;
@@ -216,9 +221,7 @@ impl TreeView for RwLock<GTree> {
         self.read().unwrap_or_else(|e| e.into_inner()).files()
     }
     fn learn(&self, node: NodeId, ver: Seq, hash: Hash32) -> bool {
-        self.write()
-            .unwrap_or_else(|e| e.into_inner())
-            .learn_hash(node, ver, hash)
+        super::fs::tree_write(self).learn_hash(node, ver, hash)
     }
 }
 
@@ -263,10 +266,52 @@ enum Job {
     Ver(Vec<PendingWant>),
 }
 
-// a batch reply for the worker to store, or the count a lander left once it stored one
+// a batch reply for the worker to store, or the count a lander left once it stored one; `lat` is the
+// request-to-reply time of a batch that came back with blobs
 enum Landed {
-    Reply(Batch, Result<Reply, RpcError>),
-    Stored { n: u64, closed: bool },
+    Reply(Batch, Result<Reply, RpcError>, Option<Duration>),
+    Stored {
+        n: u64,
+        closed: bool,
+        lat: Option<Duration>,
+    },
+}
+
+// how many background batches the path keeps in flight: the lowest batch latency seen stands for the round
+// trip, and the window grows while batches still come back near it and shrinks once they queue behind each other
+struct Window {
+    depth: usize,
+    floor: Option<(Duration, Instant)>,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            depth: DEPTH,
+            floor: None,
+        }
+    }
+}
+
+impl Window {
+    fn depth(&self) -> usize {
+        self.depth
+    }
+
+    fn sample(&mut self, lat: Duration, now: Instant) {
+        let renew = self
+            .floor
+            .is_none_or(|(f, at)| lat <= f || now.saturating_duration_since(at) > LAT_TTL);
+        if renew {
+            self.floor = Some((lat, now));
+        }
+        let floor = self.floor.map_or(lat, |(f, _)| f);
+        if lat > floor * 2 {
+            self.depth = self.depth.saturating_sub(1).max(DEPTH);
+        } else if lat <= floor * 3 / 2 && floor >= LAT_LOW {
+            self.depth = (self.depth + 1).min(DEPTH_MAX);
+        }
+    }
 }
 
 struct State {
@@ -276,7 +321,7 @@ struct State {
     idle: bool,
 }
 
-fn lower_priority() {
+pub(super) fn lower_priority() {
     #[cfg(target_os = "linux")]
     {
         let _ = rustix::process::setpriority_process(Some(rustix::thread::gettid()), NICE);
@@ -443,6 +488,7 @@ struct Worker {
     cache: Arc<BlobCache>,
     tree: Arc<dyn TreeView>,
     walk: Walk,
+    win: Window,
     inflight: usize,
     prog: Arc<Progress>,
 }
@@ -454,6 +500,23 @@ pub struct Prefetch {
     cache: Arc<BlobCache>,
     tree: Arc<dyn TreeView>,
     demand_only: AtomicBool,
+    // pending files a cold open's burst is already fetching by version, so later opens do not ask again
+    opening: Arc<Mutex<FxHashSet<NodeId>>>,
+}
+
+// takes pending files out of the opening set however their fetch ends
+struct Opening {
+    set: Arc<Mutex<FxHashSet<NodeId>>>,
+    nodes: Vec<NodeId>,
+}
+
+impl Drop for Opening {
+    fn drop(&mut self) {
+        let mut set = lock(&self.set);
+        for n in &self.nodes {
+            set.remove(n);
+        }
+    }
 }
 
 impl Prefetch {
@@ -477,6 +540,7 @@ impl Prefetch {
             cache: cache.clone(),
             tree: tree.clone(),
             walk: Walk::default(),
+            win: Window::default(),
             inflight: 0,
             prog: progress.clone(),
         };
@@ -490,6 +554,7 @@ impl Prefetch {
             cache,
             tree,
             demand_only: AtomicBool::new(false),
+            opening: Arc::default(),
         })
     }
 
@@ -497,12 +562,16 @@ impl Prefetch {
         self.demand_only.store(true, Relaxed);
     }
 
-    // a cold open fetches its small siblings with its own bytes and lands them, so their readers wait on one burst
+    // a cold open sends for its small siblings in one burst and returns: its own bytes come by their own request,
+    // which no sibling's bytes hold up, and the siblings land on another thread while their readers wait on them
     pub fn open_batch(&self, dir: NodeId, node: NodeId, deadline: Instant) {
         let Some(own) = self.tree.item(node) else {
             return;
         };
-        if own.size == 0 || own.size > SIBLING_MAX || own.hash.is_some_and(|h| self.cache.held(&h))
+        if own.size == 0
+            || own.size > SIBLING_MAX
+            || own.hash.is_some_and(|h| self.cache.held(&h))
+            || lock(&self.opening).contains(&node)
         {
             return;
         }
@@ -510,12 +579,14 @@ impl Prefetch {
         if !self.tree.list_fetchable(dir, node, SIBLING_MAX, &mut items) {
             return;
         }
-        let (mut hashed, mut pending, mut total) = (Vec::new(), Vec::new(), 0u64);
+        // the opener's own bytes still count against the burst, as they share its round trip
+        let (mut hashed, mut pending, mut total) = (Vec::new(), Vec::new(), own.size);
         let siblings = items
             .into_iter()
             .filter(|i| i.node != node && !i.dir && !i.skip);
-        for i in std::iter::once(own).chain(siblings) {
-            if hashed.len() + pending.len() >= BATCH_ITEMS.min(BATCH_MAX) {
+        let busy = lock(&self.opening);
+        for i in siblings {
+            if hashed.len() + pending.len() + 1 >= BATCH_ITEMS.min(BATCH_MAX) {
                 break;
             }
             if i.size == 0 || total + i.size > OPEN_BATCH_BYTES {
@@ -523,12 +594,13 @@ impl Prefetch {
             }
             match (i.hash, i.ver) {
                 (Some(h), _) if !self.cache.contains(&h) => hashed.push((i.path, h, i.size)),
-                (None, Some(k)) => pending.push((i.node, i.path, k)),
+                (None, Some(k)) if !busy.contains(&i.node) => pending.push((i.node, i.path, k)),
                 _ => continue,
             }
             total += i.size;
         }
-        if hashed.len() + pending.len() < 2 {
+        drop(busy);
+        if hashed.is_empty() && pending.is_empty() {
             return;
         }
         let (used, cap) = self.cache.usage();
@@ -538,37 +610,75 @@ impl Prefetch {
         let Some(remote) = self.cache.remote().current() else {
             return;
         };
+        let opening = {
+            let mut set = lock(&self.opening);
+            pending.retain(|(n, _, _)| set.insert(*n));
+            Opening {
+                set: self.opening.clone(),
+                nodes: pending.iter().map(|(n, _, _)| *n).collect(),
+            }
+        };
         let _busy = self.cache.gate().enter();
         let batch = self.cache.begin_batch(&hashed);
-        let (tx, rx) = mpsc::sync_channel(1);
         // a batch dropped unsent fails its fills, and their readers fetch on their own
-        let sent = !batch.is_empty() && {
+        if !batch.is_empty() {
             let op = Op::FetchMany {
                 items: batch.request(),
             };
-            let done = Box::new(move |r| {
-                let _ = tx.send(r);
+            let cache = self.cache.clone();
+            let done = Box::new(move |r: Result<Reply, RpcError>| {
+                // readers may wait on this batch, so it is stored off the network reader
+                let job = Arc::new(Mutex::new(Some((batch, r))));
+                let ljob = job.clone();
+                let lcache = cache.clone();
+                let spawned =
+                    std::thread::Builder::new()
+                        .name("proj-land".into())
+                        .spawn(move || {
+                            if let Some((b, r)) = lock(&ljob).take() {
+                                store(&lcache, b, r);
+                            }
+                        });
+                if spawned.is_err()
+                    && let Some((b, r)) = lock(&job).take()
+                {
+                    store(&cache, b, r);
+                }
             });
-            remote.submit(op, done).is_ok()
-        };
+            let _ = remote.submit(op, done);
+        }
         // files the host has not hashed yet come by version in the same burst and the tree learns their hashes
         if !pending.is_empty() {
-            let want: Vec<(RelPath, VerKey)> =
-                pending.iter().map(|(_, p, k)| (p.clone(), *k)).collect();
-            let got = self.cache.fetch_many_ver(&want, deadline);
-            for ((node, path, k), (p, r)) in pending.iter().zip(got) {
-                if *path == p
-                    && let Ok(v) = r
-                {
-                    self.tree.learn(*node, k.ver, v.hash);
+            let (cache, tree) = (self.cache.clone(), self.tree.clone());
+            let fetch = move || {
+                let _opening = opening;
+                let want: Vec<(RelPath, VerKey)> =
+                    pending.iter().map(|(_, p, k)| (p.clone(), *k)).collect();
+                let got = cache.fetch_many_ver(&want, deadline);
+                for ((node, path, k), (p, r)) in pending.iter().zip(got) {
+                    if *path == p
+                        && let Ok(v) = r
+                    {
+                        tree.learn(*node, k.ver, v.hash);
+                    }
                 }
+                cache.evict();
+            };
+            let job = Arc::new(Mutex::new(Some(fetch)));
+            let ljob = job.clone();
+            let spawned = std::thread::Builder::new()
+                .name("proj-land".into())
+                .spawn(move || {
+                    if let Some(f) = lock(&ljob).take() {
+                        f();
+                    }
+                });
+            if spawned.is_err()
+                && let Some(f) = lock(&job).take()
+            {
+                f();
             }
         }
-        let wait = deadline.saturating_duration_since(Instant::now());
-        if sent && let Ok(Ok(Reply::Blobs { items })) = rx.recv_timeout(wait) {
-            batch.land(items);
-        }
-        self.cache.evict();
     }
 
     // a demand-only guest skips the whole-tree warm and fetches what reads and scans reach
@@ -655,19 +765,26 @@ impl Worker {
                 if !self.walk.objects && self.walk.scan_until.is_some_and(|t| Instant::now() < t) {
                     return self.inflight < HOT_DEPTH;
                 }
-                self.inflight < DEPTH && self.cache.gate().idle_or_arm()
+                self.inflight < self.win.depth() && self.cache.gate().idle_or_arm()
             }
         }
     }
 
     fn land(&mut self, l: Landed) {
         self.inflight = self.inflight.saturating_sub(1);
-        let (n, closed) = match l {
-            Landed::Reply(b, r) => store(&self.cache, b, r),
-            Landed::Stored { n, closed } => (n, closed),
+        let (n, closed, lat) = match l {
+            Landed::Reply(b, r, lat) => {
+                let (n, closed) = store(&self.cache, b, r);
+                (n, closed, lat)
+            }
+            Landed::Stored { n, closed, lat } => (n, closed, lat),
         };
+        if let Some(lat) = lat {
+            self.win.sample(lat, Instant::now());
+        }
         if closed {
             self.walk.halt();
+            self.win = Window::default();
         }
         if self.walk.phase == Phase::Warm {
             self.prog.done.fetch_add(n, Relaxed);
@@ -706,6 +823,7 @@ impl Worker {
                 self.prog.done.store(0, Relaxed);
                 self.prog.total.store(0, Relaxed);
                 w.phase = Phase::Rules;
+                self.win = Window::default();
                 w.queue.push_back(ROOT);
                 w.seen.clear();
                 w.seen_ver.clear();
@@ -1147,7 +1265,9 @@ impl Worker {
             items: batch.request(),
         };
         let (sh, cache) = (self.sh.clone(), self.cache.clone());
+        let sent_at = Instant::now();
         let done = Box::new(move |r: Result<Reply, RpcError>| {
+            let lat = matches!(r, Ok(Reply::Blobs { .. })).then(|| sent_at.elapsed());
             // readers may wait on this batch, so it is stored off the network reader and the prefetch thread
             let job = Arc::new(Mutex::new(Some((batch, r))));
             let (lsh, ljob) = (sh.clone(), job.clone());
@@ -1159,13 +1279,13 @@ impl Worker {
                     }
                     if let Some((b, r)) = lock(&ljob).take() {
                         let (n, closed) = store(&cache, b, r);
-                        lsh.landed(Landed::Stored { n, closed });
+                        lsh.landed(Landed::Stored { n, closed, lat });
                     }
                 });
             if spawned.is_err()
                 && let Some((b, r)) = lock(&job).take()
             {
-                sh.landed(Landed::Reply(b, r));
+                sh.landed(Landed::Reply(b, r, lat));
             }
         });
         match remote.submit(op, done) {
@@ -1213,6 +1333,9 @@ mod tests {
         vers: Mutex<FxHashMap<Seq, Vec<u8>>>,
         ver_rounds: Mutex<Vec<Vec<RelPath>>>,
         hash_rounds: AtomicUsize,
+        // submitted requests wait here until the test answers them
+        park: AtomicBool,
+        parked: Mutex<Vec<(Op, Done)>>,
     }
 
     impl Host {
@@ -1260,6 +1383,11 @@ mod tests {
             Err(RpcError::Closed)
         }
         fn submit(&self, op: Op, done: Done) -> Result<ReqId, RpcError> {
+            if self.park.load(Relaxed) {
+                let mut q = lock(&self.parked);
+                q.push((op, done));
+                return Ok(q.len() as ReqId);
+            }
             done(self.serve(op));
             Ok(1)
         }
@@ -1391,6 +1519,7 @@ mod tests {
             cache,
             tree: tree.clone(),
             walk: Walk::default(),
+            win: Window::default(),
             inflight: 0,
             prog: Arc::new(Progress::default()),
         };
@@ -1404,6 +1533,113 @@ mod tests {
 
     fn land_all(w: &mut Worker) {
         assert!(w.drain());
+    }
+
+    fn wait_for(f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !f() {
+            assert!(Instant::now() < end, "condition not reached");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn opens_in_one_directory_ask_for_each_pending_sibling_once() {
+        let (a, b, c, d) = (
+            &b"file a"[..],
+            &b"file b"[..],
+            &b"file c"[..],
+            &b"file d"[..],
+        );
+        let r = rig(
+            vec![
+                pending(1, "a.txt", 11, a),
+                pending(2, "b.txt", 12, b),
+                pending(3, "c.txt", 13, c),
+                pending(4, "d.txt", 14, d),
+            ],
+            &[(11, a), (12, b), (13, c), (14, d)],
+        );
+        r.host.park.store(true, Relaxed);
+        let p = Prefetch::start(r.w.cache.clone(), r.tree.clone()).unwrap();
+        let soon = || Instant::now() + Duration::from_secs(5);
+        p.open_batch(ROOT, 1, soon());
+        wait_for(|| lock(&r.host.parked).len() == 1);
+        // b is on its way already, and a's burst covers every sibling it could have asked for
+        p.open_batch(ROOT, 2, soon());
+        p.open_batch(ROOT, 1, soon());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(lock(&r.host.parked).len(), 1);
+        let parked: Vec<_> = lock(&r.host.parked).drain(..).collect();
+        for (op, done) in parked {
+            done(r.host.serve(op));
+        }
+        wait_for(|| lock(&r.tree.learned).len() == 3 && lock(&p.opening).is_empty());
+        assert_eq!(
+            *lock(&r.host.ver_rounds),
+            vec![
+                ["b.txt", "c.txt", "d.txt"]
+                    .map(|n| RelPath::new(n).unwrap())
+                    .to_vec()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cold_open_returns_before_its_siblings_land_and_leaves_its_own_bytes_out_of_their_burst() {
+        let (own, a, b, c) = (
+            &b"own bytes"[..],
+            &b"sibling a"[..],
+            &b"sibling b"[..],
+            &b"pending c"[..],
+        );
+        let r = rig(
+            vec![
+                known(1, "own.txt", own),
+                known(2, "a.txt", a),
+                known(3, "b.txt", b),
+                pending(4, "c.txt", 5, c),
+            ],
+            &[(100, own), (101, a), (102, b), (5, c)],
+        );
+        r.host.park.store(true, Relaxed);
+        let p = Prefetch {
+            sh: r.w.sh.clone(),
+            join: Mutex::new(None),
+            progress: Arc::new(Progress::default()),
+            cache: r.w.cache.clone(),
+            tree: r.tree.clone(),
+            demand_only: AtomicBool::new(false),
+            opening: Arc::default(),
+        };
+        // nothing is answered yet, so a call that waited for the burst could not return here
+        p.open_batch(ROOT, 1, Instant::now() + Duration::from_secs(5));
+        wait_for(|| lock(&r.host.parked).len() == 2);
+        let asked: Vec<Vec<String>> = lock(&r.host.parked)
+            .iter()
+            .map(|(op, _)| match op {
+                Op::FetchMany { items } => {
+                    let mut v: Vec<String> =
+                        items.iter().map(|(p, _)| p.as_str().to_owned()).collect();
+                    v.sort();
+                    v
+                }
+                _ => panic!("unexpected op"),
+            })
+            .collect();
+        assert!(asked.contains(&vec!["a.txt".to_owned(), "b.txt".to_owned()]));
+        assert!(asked.contains(&vec!["c.txt".to_owned()]));
+        assert!(!r.w.cache.held(&hash_of(own)));
+        assert!(r.w.cache.held(&hash_of(a)) && !r.w.cache.contains(&hash_of(a)));
+        let parked: Vec<_> = lock(&r.host.parked).drain(..).collect();
+        for (op, done) in parked {
+            done(r.host.serve(op));
+        }
+        wait_for(|| {
+            [a, b, c].iter().all(|d| r.w.cache.contains(&hash_of(d)))
+                && lock(&r.tree.learned).contains(&(4, 5, hash_of(c)))
+        });
+        assert!(!r.w.cache.contains(&hash_of(own)));
     }
 
     #[test]
@@ -1651,6 +1887,108 @@ mod tests {
         assert!(!r.w.can_step());
     }
 
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn the_window_stays_at_the_base_depth_on_a_low_latency_path() {
+        let mut w = Window::default();
+        let now = Instant::now();
+        for _ in 0..100 {
+            w.sample(ms(5), now);
+        }
+        assert_eq!(w.depth(), DEPTH);
+    }
+
+    #[test]
+    fn the_window_widens_on_a_high_latency_path_up_to_its_cap() {
+        let mut w = Window::default();
+        let now = Instant::now();
+        for _ in 0..3 {
+            w.sample(ms(100), now);
+        }
+        assert_eq!(w.depth(), DEPTH + 3);
+        for _ in 0..100 {
+            w.sample(ms(110), now);
+        }
+        assert_eq!(w.depth(), DEPTH_MAX);
+        const { assert!(DEPTH_MAX <= HOT_DEPTH) };
+    }
+
+    #[test]
+    fn the_window_shrinks_when_batches_queue_and_holds_in_between() {
+        let mut w = Window::default();
+        let now = Instant::now();
+        for _ in 0..100 {
+            w.sample(ms(100), now);
+        }
+        assert_eq!(w.depth(), DEPTH_MAX);
+        w.sample(ms(175), now);
+        assert_eq!(w.depth(), DEPTH_MAX);
+        w.sample(ms(250), now);
+        assert_eq!(w.depth(), DEPTH_MAX - 1);
+        for _ in 0..100 {
+            w.sample(ms(400), now);
+        }
+        assert_eq!(w.depth(), DEPTH);
+    }
+
+    #[test]
+    fn the_latency_floor_is_renewed_once_it_is_old() {
+        let mut w = Window::default();
+        let t0 = Instant::now();
+        w.sample(ms(100), t0);
+        w.sample(ms(400), t0 + LAT_TTL + ms(1));
+        // 400 ms is the new floor, so it is not read as queueing behind the old one
+        assert_eq!(w.depth(), DEPTH + 2);
+    }
+
+    #[test]
+    fn the_background_window_follows_the_measured_depth_and_yields_to_foreground() {
+        let a = &b"alpha"[..];
+        let mut r = rig(vec![known(2, "a.txt", a)], &[(1, a)]);
+        r.w.walk.phase = Phase::Warm;
+        r.w.walk.ready.push_back((
+            Job::Hash(vec![(RelPath::new("a.txt").unwrap(), hash_of(a), 5)]),
+            false,
+        ));
+        r.w.inflight = DEPTH;
+        assert!(!r.w.can_step());
+        r.w.win.depth = DEPTH + 2;
+        assert!(r.w.can_step());
+        r.w.inflight = DEPTH + 2;
+        assert!(!r.w.can_step());
+        r.w.inflight = 0;
+        let _busy = r.w.cache.gate().enter();
+        assert!(!r.w.can_step());
+    }
+
+    #[test]
+    fn a_landed_batch_feeds_the_window_and_a_closed_link_resets_it() {
+        let mut r = rig(Vec::new(), &[]);
+        r.w.inflight = 2;
+        r.w.land(Landed::Stored {
+            n: 1,
+            closed: false,
+            lat: Some(ms(100)),
+        });
+        assert_eq!(r.w.win.depth(), DEPTH + 1);
+        r.w.land(Landed::Stored {
+            n: 1,
+            closed: false,
+            lat: None,
+        });
+        assert_eq!(r.w.win.depth(), DEPTH + 1);
+        r.w.inflight = 1;
+        r.w.land(Landed::Stored {
+            n: 1,
+            closed: true,
+            lat: None,
+        });
+        assert_eq!(r.w.win.depth(), DEPTH);
+    }
+
     #[test]
     fn a_cold_open_lands_its_hashed_and_pending_siblings_in_one_burst() {
         let (a, b, c) = (&b"alpha"[..], &b"bravo"[..], &b"charlie"[..]);
@@ -1663,14 +2001,17 @@ mod tests {
         let p = Prefetch::start(r.w.cache.clone(), r.tree.clone()).unwrap();
         p.open_batch(ROOT, 2, Instant::now() + Duration::from_secs(30));
 
+        // the siblings land on their own threads; the opener's bytes are its own request, not part of the burst
+        wait_for(|| {
+            [b, c].iter().all(|d| r.w.cache.contains(&hash_of(d)))
+                && !lock(&r.tree.learned).is_empty()
+        });
         assert_eq!(r.host.hash_rounds.load(Relaxed), 1);
         assert_eq!(
             *lock(&r.host.ver_rounds),
             vec![vec![RelPath::new("c.txt").unwrap()]]
         );
-        for d in [a, b, c] {
-            assert!(r.w.cache.contains(&hash_of(d)));
-        }
+        assert!(!r.w.cache.held(&hash_of(a)));
         assert_eq!(*lock(&r.tree.learned), vec![(4, 5, hash_of(c))]);
     }
 

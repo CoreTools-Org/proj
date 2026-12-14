@@ -4,12 +4,15 @@ use super::{
     INDEX_FILE, LIGHT_THREADS, LOCK_FILE, SessionCtx, apply, commit, content, hasher, lock, peek,
     prime_rules, rules_from_tree, serve, spawn, sweep_temps, write,
 };
-use crate::crypto::trust::{PeerKey, Trust, ensure_private_dir};
+use crate::crypto::trust::{PeerKey, PublicKeys, Trust, ensure_private_dir};
 use crate::ignore::rules::{Class, Rules};
 use crate::index::persist;
 use crate::index::scan::{SCANNED_DIRS, SCANNED_ENTRIES};
 use crate::net::conn::{CloseReason, Session};
-use crate::proto::{Bye, Change, Hello, Meta, Msg, Name, RelPath, Seq, WireErr, hs::Role};
+use crate::proto::{
+    Bye, Change, Hello, Meta, Msg, Name, RelPath, Seq, WireErr,
+    hs::{Ceiling, Role},
+};
 use crate::sys::fd::{AsFd, OwnedFd};
 use crate::sys::fs::{FlockOperation, Mode, OFlags};
 use crate::sys::{self, WatchEvent};
@@ -60,6 +63,32 @@ pub type Recover = Box<dyn FnOnce() -> io::Result<Rebuild> + Send>;
 pub struct Attach {
     pub name: Name,
     pub read_only: bool,
+}
+
+// what a relay host asks its user before a guest attaches
+#[derive(Clone, Debug)]
+pub enum Approve {
+    // first contact, or a guest that asked to see the code: approved by the code at the role the roster grants
+    Code {
+        name: Name,
+        role: Ceiling,
+        plan_read_only: bool,
+    },
+    // an approved key whose roster role is above its ceiling: it attaches at the ceiling and the user may raise it
+    Raise {
+        attach: Attach,
+        from: Ceiling,
+        to: Ceiling,
+    },
+}
+
+// another machine's keys a guest vouched for over its own session
+#[derive(Clone, Debug)]
+pub struct Vouched {
+    pub from: PeerKey,
+    pub from_name: Name,
+    pub public: PublicKeys,
+    pub ceiling: Ceiling,
 }
 
 // answers whether a peer key may attach, and how; consulted again when a session arrives, so a revoked key is refused
@@ -181,6 +210,27 @@ pub struct Ask {
 // asked before a write that creates, grows or stages; an Err refuses it before anything is staged
 pub type AdmitWrite = Arc<dyn Fn(&RelPath, Ask) -> Result<Box<dyn Grant>, WireErr> + Send + Sync>;
 
+// worker threads an engine keeps for its whole life; a pool never has fewer than one, or its queue would stall
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pools {
+    // large fetches, ranges and streams
+    pub fetch: usize,
+    // small fetches, batches, resolves and hash checks, so they never queue behind a stream
+    pub light: usize,
+    // fills in the hashes of pending entries
+    pub hash: usize,
+}
+
+impl Default for Pools {
+    fn default() -> Self {
+        Self {
+            fetch: FETCH_THREADS,
+            light: LIGHT_THREADS,
+            hash: HASH_THREADS,
+        }
+    }
+}
+
 pub struct EngineCfg {
     pub root: PathBuf,
     pub state_dir: PathBuf,
@@ -213,6 +263,8 @@ struct Live {
     h: JoinHandle<()>,
     key: PeerKey,
     link: crate::net::conn::Link,
+    // admitted through a relay front, so it ends with that front and never reaches the lan hub
+    relayed: bool,
 }
 
 // the index, the watcher, the committer and the serving pools of one project root; front doors hand it sessions
@@ -269,23 +321,37 @@ fn lock_state_dir(dir: &Path) -> io::Result<OwnedFd> {
 
 impl Engine {
     pub fn start(cfg: EngineCfg) -> io::Result<Engine> {
-        Self::start_inner(cfg, None, None)
+        Self::start_pooled(cfg, Pools::default())
+    }
+
+    pub fn start_pooled(cfg: EngineCfg, pools: Pools) -> io::Result<Engine> {
+        Self::start_inner(cfg, None, None, pools)
     }
 
     pub fn start_lazy(cfg: EngineCfg, open: Lazy, source: ContentSource) -> io::Result<Engine> {
+        Self::start_lazy_pooled(cfg, open, source, Pools::default())
+    }
+
+    pub fn start_lazy_pooled(
+        cfg: EngineCfg,
+        open: Lazy,
+        source: ContentSource,
+        pools: Pools,
+    ) -> io::Result<Engine> {
         if cfg.watch || !cfg.untrusted_tree {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "lazy content requires an exclusive untrusted tree",
             ));
         }
-        Self::start_inner(cfg, Some(open), Some(source))
+        Self::start_inner(cfg, Some(open), Some(source), pools)
     }
 
     fn start_inner(
         cfg: EngineCfg,
         open: Option<Lazy>,
         source: Option<ContentSource>,
+        pools: Pools,
     ) -> io::Result<Engine> {
         let started = SystemTime::now();
         sys::keep_dataless();
@@ -441,15 +507,20 @@ impl Engine {
             spawn("proj-commit", move || commit::run(&c, &job_rx))?
         };
         let (fetch_tx, fetch_rx) = bounded::<serve::FetchJob>(FETCH_QUEUE);
-        let mut fetch_hs = Vec::with_capacity(FETCH_THREADS);
-        for _ in 0..FETCH_THREADS {
+        let pools = Pools {
+            fetch: pools.fetch.max(1),
+            light: pools.light.max(1),
+            hash: pools.hash.max(1),
+        };
+        let mut fetch_hs = Vec::with_capacity(pools.fetch);
+        for _ in 0..pools.fetch {
             let (c, rx) = (core.clone(), fetch_rx.clone());
             fetch_hs.push(spawn("proj-fetch", move || serve::run(&c, &rx))?);
         }
         drop(fetch_rx);
         let (light_tx, light_rx) = bounded::<serve::FetchJob>(FETCH_QUEUE);
-        let mut light_hs = Vec::with_capacity(LIGHT_THREADS);
-        for _ in 0..LIGHT_THREADS {
+        let mut light_hs = Vec::with_capacity(pools.light);
+        for _ in 0..pools.light {
             let (c, rx) = (core.clone(), light_rx.clone());
             light_hs.push(spawn("proj-light", move || serve::run(&c, &rx))?);
         }
@@ -458,7 +529,7 @@ impl Engine {
             let c = core.clone();
             spawn("proj-sweep", move || sweep_temps(&c, started))?;
         }
-        let hasher = hasher::start(core.clone(), HASH_THREADS);
+        let hasher = hasher::start(core.clone(), pools.hash);
 
         Ok(Engine {
             core,
@@ -511,6 +582,26 @@ impl Engine {
         who: Attach,
         early: Option<Hello>,
     ) -> Result<GuestId, Bye> {
+        self.attach_from(sess, who, early, false)
+    }
+
+    // a session a relay front admitted: it is cut when that front goes, and carries no lan peer signalling
+    pub(crate) fn attach_relayed(
+        &self,
+        sess: Session,
+        who: Attach,
+        early: Option<Hello>,
+    ) -> Result<GuestId, Bye> {
+        self.attach_from(sess, who, early, true)
+    }
+
+    fn attach_from(
+        &self,
+        sess: Session,
+        who: Attach,
+        early: Option<Hello>,
+        relayed: bool,
+    ) -> Result<GuestId, Bye> {
         let mut live = lock(&self.live);
         live.retain(|l| !l.h.is_finished());
         let Session { link, inbox, .. } = sess;
@@ -522,6 +613,7 @@ impl Engine {
         let id = self.next_id();
         let mut guest = Guest::new(id, link, who.name);
         guest.read_only = who.read_only;
+        guest.relayed = relayed;
         let g = Arc::new(guest);
         let view = PeerView {
             id,
@@ -552,6 +644,7 @@ impl Engine {
                     h,
                     key: g.key,
                     link: g.link.clone(),
+                    relayed,
                 });
                 Ok(id)
             }
@@ -565,14 +658,58 @@ impl Engine {
 
     // sessions of this key end as revoked; how many were still running
     pub fn drop_key(&self, key: &PeerKey) -> usize {
+        self.close_key(key, CloseReason::Revoked)
+    }
+
+    // ends every session a relay front admitted; lan sessions stay. how many were still running
+    pub fn close_relayed(&self, why: CloseReason) -> usize {
         let mut live = lock(&self.live);
         live.retain(|l| !l.h.is_finished());
         let mut n = 0;
-        for l in live.iter().filter(|l| l.key == *key) {
+        for l in live.iter().filter(|l| l.relayed) {
+            l.link.close(why.clone());
+            n += 1;
+        }
+        n
+    }
+
+    // the server revoked a machine on the relay: only the sessions the relay admitted end, so a lan guest that
+    // shares the key keeps the trust this host gave it locally
+    pub fn drop_relayed_key(&self, key: &PeerKey) -> usize {
+        let mut live = lock(&self.live);
+        live.retain(|l| !l.h.is_finished());
+        let mut n = 0;
+        for l in live.iter().filter(|l| l.relayed && l.key == *key) {
             l.link.close(CloseReason::Revoked);
             n += 1;
         }
         n
+    }
+
+    // a local close tells the guest to dial again, so it attaches with the rights it has now
+    pub fn reattach_key(&self, key: &PeerKey) -> usize {
+        self.close_key(key, CloseReason::Local)
+    }
+
+    fn close_key(&self, key: &PeerKey, why: CloseReason) -> usize {
+        let mut live = lock(&self.live);
+        live.retain(|l| !l.h.is_finished());
+        let mut n = 0;
+        for l in live.iter().filter(|l| l.key == *key) {
+            l.link.close(why.clone());
+            n += 1;
+        }
+        n
+    }
+
+    // a relay host hears here of every machine a guest vouches for
+    pub fn on_vouch(&self, tx: Sender<Vouched>) {
+        *lock(&self.core.vouch) = Some(tx);
+    }
+
+    // a host that took its relay front down hears of no more vouches
+    pub fn clear_vouch(&self) {
+        *lock(&self.core.vouch) = None;
     }
 
     // every guest's mutations are refused while on; fetches keep working
@@ -724,6 +861,8 @@ impl Engine {
         hasher.stop();
         let _ = stop_tx.send(());
         let _ = apply_h.join();
+        // a child forked mid-spawn shares the description until it execs, so closing alone can leave it locked
+        let _ = crate::sys::fs::flock(&lock, FlockOperation::Unlock);
         drop(lock);
         core.ui(|s| s.peers.clear());
         if core.is_lost() {
@@ -841,6 +980,35 @@ pub(crate) mod tests {
             have: None,
             range: None,
         })
+    }
+
+    #[test]
+    fn pool_sizes_default_to_the_built_in_counts_and_never_drop_below_one() {
+        assert_eq!(
+            Pools::default(),
+            Pools {
+                fetch: FETCH_THREADS,
+                light: LIGHT_THREADS,
+                hash: HASH_THREADS
+            }
+        );
+        let t = tmp();
+        let e = Engine::start(cfg(&t, None)).unwrap();
+        assert_eq!(
+            (e.fetch_hs.len(), e.light_hs.len()),
+            (FETCH_THREADS, LIGHT_THREADS)
+        );
+        e.stop().unwrap();
+
+        let t = tmp();
+        let small = Pools {
+            fetch: 0,
+            light: 1,
+            hash: 0,
+        };
+        let e = Engine::start_pooled(cfg(&t, None), small).unwrap();
+        assert_eq!((e.fetch_hs.len(), e.light_hs.len()), (1, 1));
+        e.stop().unwrap();
     }
 
     #[test]
@@ -2222,6 +2390,18 @@ pub(crate) mod tests {
         crate::sys::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
         drop(lock);
         Engine::start(cfg(&t, None)).unwrap().stop().unwrap();
+    }
+
+    #[test]
+    fn stop_frees_the_state_dir_even_while_a_forked_child_shares_the_lock() {
+        let t = tmp();
+        let e = Engine::start(cfg(&t, None)).unwrap();
+        // the same open description a child forked mid-spawn inherits until it execs
+        let inherited = e.lock.try_clone().unwrap();
+        e.stop().unwrap();
+        let lock = std::fs::File::open(t.0.join("state").join(LOCK_FILE)).unwrap();
+        crate::sys::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        drop((lock, inherited));
     }
 
     #[test]

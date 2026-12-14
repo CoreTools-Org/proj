@@ -94,7 +94,11 @@ pub fn keymap() -> &'static [(&'static str, &'static str, &'static str)] {
             "i",
             "session details: addresses, claim, queues and caches",
         ),
-        ("Sync", "a / r", "accept or reject a pairing request (host)"),
+        (
+            "Sync",
+            "a / v / r",
+            "accept a pairing or approval, approve a relay machine as a viewer, or reject (host)",
+        ),
         (
             "Sync",
             "x",
@@ -399,7 +403,7 @@ impl SyncView {
             self.tel.observe(s, ui.now, ui.wall_ms);
             let len = match s.role {
                 Role::Host => s.peers.len(),
-                Role::Guest => s.hosts.len(),
+                Role::Guest | Role::Peer => s.hosts.len(),
             };
             self.vs.sel = self.vs.sel.min(len.saturating_sub(1));
         }
@@ -713,10 +717,10 @@ impl SyncView {
         match k.code {
             KeyCode::Char('s' | 'S') if !own.stopping => {
                 let what = match (own.snap.role, &own.snap.mount) {
-                    (Role::Guest, Some(m)) => {
+                    (Role::Guest | Role::Peer, Some(m)) => {
                         format!("unmounts {} and stops the session", short_path(m, 60))
                     }
-                    (Role::Guest, None) => "stops joining".to_owned(),
+                    (Role::Guest | Role::Peer, None) => "stops joining".to_owned(),
                     (Role::Host, _) => "stops serving the project to its guests".to_owned(),
                 };
                 fx.push(Effect::Modal(Modal::Confirm {
@@ -1219,7 +1223,7 @@ impl SyncView {
                     _ => (g.on, t.warn, text),
                 }
             }
-            Role::Guest => {
+            Role::Guest | Role::Peer => {
                 let host = s
                     .peers
                     .first()
@@ -1317,7 +1321,7 @@ impl SyncView {
                         .as_deref()
                         .is_some_and(|c| clean(c, 40) == name)
                         .then(|| "git claim".to_owned()),
-                    Role::Guest => match &s.git {
+                    Role::Guest | Role::Peer => match &s.git {
                         GitUi::Held => Some("git claim yours".to_owned()),
                         GitUi::Busy(who) => Some(format!("claim: {}", clean(who, 24))),
                         GitUi::Off | GitUi::Free => None,
@@ -1649,7 +1653,7 @@ impl SyncView {
         let mut v = Vec::new();
         let role = match s.role {
             Role::Host => "host",
-            Role::Guest => "guest",
+            Role::Guest | Role::Peer => "guest",
         };
         v.push(("role", role.to_owned(), t.text));
         if let Some(p) = &s.project {
@@ -1670,6 +1674,17 @@ impl SyncView {
         }
         let (claim, cst) = telemetry::claim_text(s, t);
         v.push(("git claim", claim, cst));
+        let r = s.remote;
+        if r != crate::tui::RemoteCounts::default() {
+            v.push((
+                "remote",
+                format!(
+                    "{} jobs here · {} sessions in · {} out",
+                    r.jobs, r.incoming, r.outgoing
+                ),
+                t.text,
+            ));
+        }
         if s.stats.skew_ms != 0 {
             v.push((
                 "clock skew",
@@ -2609,8 +2624,9 @@ mod tests {
             s.pairing = Some(crate::tui::PairPrompt {
                 peer: 4,
                 name: Name::new("g").unwrap(),
-                sas: *b"AB12CD34",
+                sas: Some(*b"AB12CD34"),
                 expires_ms: u64::MAX,
+                relay: None,
             });
         });
         let snap = bus.read();
@@ -2623,10 +2639,23 @@ mod tests {
             text.contains("pairing AB12-CD34") && text.contains("a accept  r reject"),
             "{text}"
         );
+        // just up, the card takes no answer yet; drawn a while ago, it does
+        v.update(&key('a'), &u, &mut fx);
+        assert!(
+            !fx.list
+                .iter()
+                .any(|e| matches!(e, Effect::Ui(crate::tui::UiCmd::Accept(..))))
+        );
+        v.vs.node_card = None;
+        v.vs.observe(
+            &snap,
+            Instant::now().checked_sub(Duration::from_secs(2)).unwrap(),
+            0,
+        );
         assert!(v.update(&key('a'), &u, &mut fx));
         assert!(matches!(
             fx.list.pop(),
-            Some(Effect::Ui(crate::tui::UiCmd::Accept(4)))
+            Some(Effect::Ui(crate::tui::UiCmd::Accept(4, None)))
         ));
     }
 

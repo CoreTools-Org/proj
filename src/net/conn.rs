@@ -1,6 +1,8 @@
-use crate::crypto::noise::{self, Established, Gate, HsError, Opener, Reject, Sealer};
-use crate::crypto::trust::{Identity, PeerKey, Trust, TrustEntry};
-use crate::host::engine::Attach;
+use crate::crypto::noise::{
+    self, Established, Gate, HsError, Opener, Reject, SealBuf, SealOut, Sealer,
+};
+use crate::crypto::trust::{Identity, PeerKey, PublicKeys, Trust, TrustEntry};
+use crate::host::engine::{Approve, Attach};
 use crate::net::rpc::Rpc;
 use crate::proto::{
     BATCH_MAX, Body, Bye, CHUNK_MAX, Change, FILE_MAX, FRAME_MAX, INFLIGHT_MAX, Meta, Msg, Name,
@@ -25,6 +27,9 @@ use std::{
 
 const CTL_CAP: usize = 1_024;
 const BULK_CAP: usize = 512;
+const INTER_CAP: usize = 256;
+// a chunk-less reply this small goes with control traffic; a bigger one queues ahead of streams only
+const CTL_INLINE_MAX: usize = 4 << 10;
 const INBOX_CAP: usize = 4_096;
 const BATCH_BYTES: usize = 1 << 20;
 // keep bulk data near the priority queues until the path driver has room
@@ -49,6 +54,8 @@ const LIMIT_TABLE_MAX: usize = 4_096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prio {
     Ctl,
+    // file bytes a reader waits on, sent after control traffic and before streamed chunks
+    Inter,
     Bulk,
 }
 pub enum Out {
@@ -110,6 +117,35 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+const CHUNK_BUFS_MAX: usize = 64;
+static CHUNK_BUFS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+// `n` bytes of stale contents from an earlier chunk: the caller overwrites all of them before sending
+pub(crate) fn chunk_buf(n: usize) -> Vec<u8> {
+    match lock(&CHUNK_BUFS).pop() {
+        Some(mut v) => {
+            v.resize(n, 0);
+            v
+        }
+        None => {
+            let mut v = Vec::with_capacity(CHUNK_MAX.max(n));
+            v.resize(n, 0);
+            v
+        }
+    }
+}
+
+// the writer hands a chunk's buffer back once it is framed
+fn recycle_chunk(v: Vec<u8>) {
+    if !(CHUNK_MAX..=2 * CHUNK_MAX).contains(&v.capacity()) {
+        return;
+    }
+    let mut pool = lock(&CHUNK_BUFS);
+    if pool.len() < CHUNK_BUFS_MAX {
+        pool.push(v);
+    }
+}
+
 fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     match m.try_lock() {
         Ok(g) => Some(g),
@@ -124,6 +160,8 @@ struct Shared {
     peer_inflight: AtomicUsize,
     unacked: Mutex<VecDeque<Seq>>,
     router: OnceLock<Weak<Rpc>>,
+    // a lan sync session whose ends run peer nodes carries their signalling; every other one refuses it
+    signals: AtomicBool,
 }
 
 impl Shared {
@@ -164,8 +202,10 @@ impl Signal {
 
 struct LinkInner {
     sig: Signal,
+    inter: Sender<Out>,
     bulk: Sender<Out>,
     peer: PeerKey,
+    peer_keys: PublicKeys,
     tx: Arc<Mutex<Tx>>,
     kick: Sender<()>,
 }
@@ -181,7 +221,7 @@ impl LinkInner {
             self.sig.close(CloseReason::Protocol(e), false);
             return Err(Closed);
         }
-        let done = match send_now(&t.sock, &t.out) {
+        let done = match send_now(&t.sock, t.out.as_slice()) {
             Ok(n) => n,
             Err(e) => {
                 let _ = t.sock.shutdown(Shutdown::Both);
@@ -190,8 +230,8 @@ impl LinkInner {
                 return Err(Closed);
             }
         };
-        if done < t.out.len() {
-            t.spill.extend_from_slice(&t.out[done..]);
+        if done < t.out.as_slice().len() {
+            t.spill.extend_from_slice(&t.out.as_slice()[done..]);
             let _ = self.kick.try_send(());
         }
         t.trim();
@@ -212,10 +252,23 @@ pub struct Link {
 
 fn prio_of(m: &Msg) -> Prio {
     match m {
-        Msg::Resp {
-            res: Ok(Reply::Blob { .. } | Reply::Blobs { .. }),
+        Msg::Resp { res: Ok(r), .. } => reply_prio(r),
+        _ => Prio::Ctl,
+    }
+}
+
+// only a body with chunks of its own must keep its place behind them; a chunk-less blob is not held up by other files
+pub(crate) fn reply_prio(r: &Reply) -> Prio {
+    match r {
+        Reply::Blob {
+            body: Body::Stream { .. } | Body::Delta { .. },
             ..
-        } => Prio::Bulk,
+        }
+        | Reply::Blobs { .. } => Prio::Bulk,
+        Reply::Blob {
+            body: Body::Inline(b),
+            ..
+        } if b.0.len() > CTL_INLINE_MAX => Prio::Inter,
         _ => Prio::Ctl,
     }
 }
@@ -223,6 +276,10 @@ fn prio_of(m: &Msg) -> Prio {
 impl Link {
     pub fn peer(&self) -> PeerKey {
         self.inner.peer
+    }
+
+    pub fn peer_keys(&self) -> &PublicKeys {
+        &self.inner.peer_keys
     }
 
     pub fn send(&self, m: Msg) -> Result<(), Closed> {
@@ -246,6 +303,7 @@ impl Link {
         }
         let q = match &o {
             Out::Msg(Prio::Ctl, _) => &self.inner.sig.ctl,
+            Out::Msg(Prio::Inter, _) => &self.inner.inter,
             _ => &self.inner.bulk,
         };
         q.send(o).map_err(|_| Closed)
@@ -292,6 +350,37 @@ impl Link {
         self.inner.bulk.len()
     }
 
+    // queues behind file data without waiting; a full queue hands the message back, a closed link drops it
+    pub fn offer_bulk(&self, m: Msg) -> Result<(), Option<Box<Msg>>> {
+        if self.is_closed() {
+            return Err(None);
+        }
+        self.inner
+            .bulk
+            .try_send(Out::Msg(Prio::Bulk, m))
+            .map_err(|e| match e {
+                crossbeam_channel::TrySendError::Full(Out::Msg(_, m)) => Some(Box::new(m)),
+                _ => None,
+            })
+    }
+
+    // from now on `Msg::Signal` reaches the inbox instead of ending the session
+    pub fn accept_signals(&self) {
+        self.inner.sig.shared.signals.store(true, Ordering::Release);
+    }
+
+    // a control message that never waits: Err when the control queue is full or the link is closed
+    pub fn try_send_ctl(&self, m: Msg) -> Result<(), Full> {
+        if self.is_closed() {
+            return Err(Full);
+        }
+        self.inner
+            .sig
+            .ctl
+            .try_send(Out::Msg(Prio::Ctl, m))
+            .map_err(|_| Full)
+    }
+
     pub(crate) fn attach_router(&self, rpc: &Arc<Rpc>) -> bool {
         self.inner
             .sig
@@ -310,13 +399,23 @@ pub struct Session {
 }
 pub enum Dial {
     Pair,
-    Resume(PeerKey),
+    Resume(PublicKeys),
 }
 pub enum Incoming {
     Known(Session, TrustEntry),
     Pairing(Session),
     // a session whose peer was already vouched for by whoever carried it in
     Admitted(Session, Attach),
+    // a relay guest the host's user must approve first
+    Approval(Session, Approve),
+    // a paired lan guest's peer node dialing this host's peer node; only its handshake has run
+    Peer(PeerIn),
+}
+
+pub struct PeerIn {
+    pub stream: PairStream,
+    pub est: Established,
+    pub hello: HsHello,
 }
 
 // how a guest reaches its host; the guest redials through it after every lost session
@@ -326,6 +425,17 @@ pub trait Dialer: Send + Sync {
 
     fn fetch_on_demand(&self) -> bool {
         false
+    }
+
+    // the last dial asked the host to show the code because no host key is pinned; the user must compare it
+    fn verifying(&self) -> bool {
+        false
+    }
+
+    // both sides confirmed the code of that dial, so its host key is pinned now
+    fn verified(&self, host: &PublicKeys) -> Result<(), NetError> {
+        let _ = host;
+        Ok(())
     }
 }
 
@@ -485,10 +595,13 @@ fn start(stream: impl Into<Sock>, est: Established, hello: HsHello) -> io::Resul
     tune(&stream)?;
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-    let sas = (est.mode == HsMode::Pair).then(|| est.sas());
+    // a resume is shown a code too: a relay host asks its user to approve a guest key by it
+    let sas = Some(est.sas());
     let peer = est.remote;
+    let peer_keys = est.remote_keys.clone();
     let (sealer, opener) = est.split();
     let (ctl_tx, ctl_rx) = bounded(CTL_CAP);
+    let (inter_tx, inter_rx) = bounded(INTER_CAP);
     let (bulk_tx, bulk_rx) = bounded(BULK_CAP);
     let (stop_tx, stop_rx) = bounded(1);
     let (in_tx, in_rx) = bounded(INBOX_CAP);
@@ -498,6 +611,7 @@ fn start(stream: impl Into<Sock>, est: Established, hello: HsHello) -> io::Resul
         peer_inflight: AtomicUsize::new(0),
         unacked: Mutex::new(VecDeque::new()),
         router: OnceLock::new(),
+        signals: AtomicBool::new(false),
     });
     let sig = Signal {
         ctl: ctl_tx,
@@ -509,6 +623,7 @@ fn start(stream: impl Into<Sock>, est: Established, hello: HsHello) -> io::Resul
     let w = Writer {
         tx: tx.clone(),
         ctl: ctl_rx,
+        inter: inter_rx,
         bulk: bulk_rx,
         stop: stop_rx,
         kick: kick_rx,
@@ -533,8 +648,10 @@ fn start(stream: impl Into<Sock>, est: Established, hello: HsHello) -> io::Resul
     let link = Link {
         inner: Arc::new(LinkInner {
             sig,
+            inter: inter_tx,
             bulk: bulk_tx,
             peer,
+            peer_keys,
             tx,
             kick: kick_tx,
         }),
@@ -547,9 +664,9 @@ fn start(stream: impl Into<Sock>, est: Established, hello: HsHello) -> io::Resul
     })
 }
 
-fn seal_with(
+fn seal_with<B: SealBuf + ?Sized>(
     sealer: &mut Sealer,
-    out: &mut Vec<u8>,
+    out: &mut B,
     f: impl FnOnce(&mut dyn FnMut(&[u8])) -> Result<(), FrameError>,
 ) -> Result<(), &'static str> {
     let mut bad = false;
@@ -575,7 +692,7 @@ struct Tx {
     sock: Sock,
     sealer: Sealer,
     enc: Encoder,
-    out: Vec<u8>,
+    out: SealOut,
     // a batch is framed into plain first and sealed in one go, so a large one is sealed on all cores
     plain: Vec<u8>,
     spans: Vec<(usize, usize)>,
@@ -589,7 +706,7 @@ impl Tx {
             sock,
             sealer,
             enc: Encoder::default(),
-            out: Vec::with_capacity(BATCH_BYTES + NOISE_MAX + 2),
+            out: SealOut::with_capacity(BATCH_BYTES + NOISE_MAX + 2),
             plain: Vec::with_capacity(BATCH_BYTES + NOISE_MAX),
             spans: Vec::new(),
             spill: Vec::new(),
@@ -603,11 +720,6 @@ impl Tx {
     }
 
     fn put(&mut self, o: Out, shared: &Shared) -> Result<(), &'static str> {
-        let (plain, spans) = (&mut self.plain, &mut self.spans);
-        let mut emit = |seg: &[u8]| {
-            spans.push((plain.len(), seg.len()));
-            plain.extend_from_slice(seg);
-        };
         match o {
             // rekeys are only emitted by seal, in step with sealer.rekey()
             Out::Msg(_, Msg::Rekey) => Ok(()),
@@ -628,6 +740,11 @@ impl Tx {
                         }
                     }
                 }
+                let (plain, spans) = (&mut self.plain, &mut self.spans);
+                let mut emit = |seg: &[u8]| {
+                    spans.push((plain.len(), seg.len()));
+                    plain.extend_from_slice(seg);
+                };
                 self.enc
                     .msg(&m, &mut emit)
                     .map_err(|_| "frame encode failed")
@@ -641,9 +758,13 @@ impl Tx {
                 if data.len() > CHUNK_MAX {
                     return Err("chunk too large");
                 }
+                let at = self.plain.len();
                 self.enc
-                    .chunk(id, off, last, &data, &mut emit)
-                    .map_err(|_| "frame encode failed")
+                    .chunk_to(id, off, last, &data, &mut self.plain)
+                    .map_err(|_| "frame encode failed")?;
+                self.spans.push((at, self.plain.len() - at));
+                recycle_chunk(data);
+                Ok(())
             }
         }
     }
@@ -662,7 +783,7 @@ impl Tx {
 
     fn trim(&mut self) {
         if self.out.capacity() > 2 * (BATCH_BYTES + NOISE_MAX) {
-            self.out = Vec::with_capacity(BATCH_BYTES + NOISE_MAX + 2);
+            self.out = SealOut::with_capacity(BATCH_BYTES + NOISE_MAX + 2);
         }
         if self.plain.capacity() > 2 * (BATCH_BYTES + NOISE_MAX) {
             self.plain = Vec::with_capacity(BATCH_BYTES + NOISE_MAX);
@@ -703,6 +824,7 @@ fn send_now(_: &Sock, _: &[u8]) -> io::Result<usize> {
 struct Writer {
     tx: Arc<Mutex<Tx>>,
     ctl: Receiver<Out>,
+    inter: Receiver<Out>,
     bulk: Receiver<Out>,
     stop: Receiver<()>,
     kick: Receiver<()>,
@@ -714,6 +836,7 @@ impl Writer {
         let Writer {
             tx,
             ctl,
+            inter,
             bulk,
             stop,
             kick,
@@ -723,6 +846,7 @@ impl Writer {
         let mut sel = Select::new();
         sel.recv(&stop);
         sel.recv(&ctl);
+        sel.recv(&inter);
         sel.recv(&bulk);
         sel.recv(&kick);
         let why = loop {
@@ -755,6 +879,17 @@ impl Writer {
                 if stopping {
                     break;
                 }
+                match inter.try_recv() {
+                    Ok(o) => {
+                        res = t.put(o, &shared);
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => stopping = true,
+                    Err(TryRecvError::Empty) => {}
+                }
+                if stopping {
+                    break;
+                }
                 match bulk.try_recv() {
                     Ok(o) => res = t.put(o, &shared),
                     Err(TryRecvError::Disconnected) => stopping = true,
@@ -765,7 +900,7 @@ impl Writer {
                 break Some(CloseReason::Protocol(e));
             }
             if !t.out.is_empty()
-                && let Err(e) = t.sock.write_all(&t.out)
+                && let Err(e) = t.sock.write_all(t.out.as_slice())
             {
                 break Some(CloseReason::Io(e.kind()));
             }
@@ -976,6 +1111,12 @@ fn on_msg(msg: Msg, opener: &mut Opener, inbox: &Sender<In>, sig: &Signal) -> Op
                 }
             }
             let _ = inbox.send(In::Msg(Msg::Ack { seq }));
+        }
+        Msg::Signal(s) if sh.signals.load(Ordering::Acquire) => {
+            let _ = inbox.send(In::Msg(Msg::Signal(s)));
+        }
+        Msg::Signal(_) | Msg::Peer(_) => {
+            return Some(CloseReason::Protocol("peer message on a sync session"));
         }
         Msg::Bye(b) => {
             let _ = inbox.send(In::Msg(Msg::Bye(b)));
@@ -1297,6 +1438,8 @@ struct Ctx {
     id: Arc<Identity>,
     trust: Arc<Trust>,
     allow_pairing: bool,
+    // a peer node runs on this host and takes paired guests' peer sessions
+    peers: AtomicBool,
     hello: Mutex<HsHello>,
     limits: Mutex<Limits>,
     inflight: Mutex<Inflight>,
@@ -1365,6 +1508,9 @@ impl Gate for ListenGate<'_> {
     }
 
     fn peer(&mut self, m: HsMode, key: &PeerKey, hello: &HsHello) -> Result<(), Reject> {
+        if hello.role == Role::Peer {
+            return self.peer_node(m, key);
+        }
         if hello.role != Role::Guest {
             return Err(Reject::Refused);
         }
@@ -1383,6 +1529,60 @@ impl Gate for ListenGate<'_> {
             _ => Err(Reject::UnknownPeer),
         }
     }
+}
+
+impl ListenGate<'_> {
+    // only a guest paired with this host reaches its peer node; a first contact spends the pairing budget
+    fn peer_node(&mut self, m: HsMode, key: &PeerKey) -> Result<(), Reject> {
+        if !self.ctx.peers.load(Ordering::Acquire) {
+            return Err(Reject::Refused);
+        }
+        let Some(e) = self.ctx.trust.get(key).filter(|e| e.role == Role::Guest) else {
+            return Err(Reject::UnknownPeer);
+        };
+        if m == HsMode::Pair && !lock(&self.ctx.limits).pairing(self.ip) {
+            return self.pair_limited();
+        }
+        self.entry = Some(e);
+        Ok(())
+    }
+}
+
+// a tcp connection as one end of a stream pair, for code that runs over stream pairs; when either side closes,
+// both are shut down and the copying threads end
+pub(crate) fn bridge_tcp(tcp: TcpStream) -> io::Result<PairStream> {
+    let (mine, theirs) = crate::sys::ipc::pair()?;
+    tcp.set_nodelay(true)?;
+    let (t1, p1) = (tcp.try_clone()?, theirs.try_clone()?);
+    let (t2, p2) = (tcp, theirs);
+    let up = move || {
+        let _ = io::copy(&mut &p1, &mut &t1);
+        let _ = t1.shutdown(Shutdown::Both);
+        let _ = p1.shutdown(Shutdown::Both);
+    };
+    let (t3, p3) = (t2.try_clone()?, p2.try_clone()?);
+    let down = move || {
+        let _ = io::copy(&mut &t2, &mut &p2);
+        let _ = t2.shutdown(Shutdown::Both);
+        let _ = p2.shutdown(Shutdown::Both);
+    };
+    if let Err(e) = thread::Builder::new()
+        .name("proj-peer-pipe".into())
+        .spawn(down)
+    {
+        let _ = t3.shutdown(Shutdown::Both);
+        let _ = p3.shutdown(Shutdown::Both);
+        return Err(e);
+    }
+    if let Err(e) = thread::Builder::new()
+        .name("proj-peer-pipe".into())
+        .spawn(up)
+    {
+        let _ = t3.shutdown(Shutdown::Both);
+        let _ = p3.shutdown(Shutdown::Both);
+        return Err(e);
+    }
+    Ok(mine)
 }
 
 fn reject(s: &TcpStream, r: Reject) {
@@ -1407,6 +1607,15 @@ fn handshake_in(s: TcpStream, ip: IpAddr, ctx: &Ctx) -> Result<Incoming, NetErro
         Err(_) if gate.pair_limited => return Err(NetError::PairingLimited),
         Err(e) => return Err(hs_err(e)),
     };
+    if hello.role == Role::Peer {
+        let Sock::Tcp(tcp) = s else {
+            return Err(NetError::Handshake("a peer session needs a tcp connection"));
+        };
+        tcp.set_read_timeout(None).map_err(NetError::Io)?;
+        tcp.set_write_timeout(None).map_err(NetError::Io)?;
+        let stream = bridge_tcp(tcp).map_err(NetError::Io)?;
+        return Ok(Incoming::Peer(PeerIn { stream, est, hello }));
+    }
     let mode = est.mode;
     let entry = gate.entry.take();
     let sess = start(s, est, hello).map_err(NetError::Io)?;
@@ -1494,7 +1703,7 @@ impl Listener {
         sock.listen(128)?;
         let l: TcpListener = sock.into();
         let local = l.local_addr()?;
-        let name = Name::new(&format!("proj-{}", &id.public.fpr_hex()[..8]))
+        let name = Name::new(&format!("proj-{}", &id.id().fpr_hex()[..8]))
             .map_err(|_| io::Error::other("host name"))?;
         let (tx, rx) = bounded(ACCEPT_QUEUE);
         let now = Instant::now();
@@ -1502,10 +1711,12 @@ impl Listener {
             id,
             trust,
             allow_pairing,
+            peers: AtomicBool::new(false),
             hello: Mutex::new(HsHello {
                 proto: PROTO,
                 role: Role::Host,
                 name,
+                verify: false,
             }),
             limits: Mutex::new(Limits {
                 hs: HashMap::new(),
@@ -1538,6 +1749,11 @@ impl Listener {
 
     pub fn set_hello(&self, me: HsHello) {
         *lock(&self.ctx.hello) = me;
+    }
+
+    // whether paired guests' peer nodes may open sessions with this host's peer node
+    pub fn accept_peers(&self, on: bool) {
+        self.ctx.peers.store(on, Ordering::Release);
     }
 
     pub fn accept(&self) -> Result<Incoming, NetError> {
@@ -1585,6 +1801,7 @@ pub(crate) mod tests {
             proto: PROTO,
             role,
             name: Name::new("t").unwrap(),
+            verify: false,
         }
     }
 
@@ -1598,7 +1815,7 @@ pub(crate) mod tests {
     fn handshake(a: &TcpStream, b: TcpStream) -> (Established, (Established, HsHello)) {
         let host = Identity::generate().unwrap();
         let guest = Identity::generate().unwrap();
-        let hk = host.public;
+        let hk = host.public.clone();
         let t = thread::spawn(move || {
             let mut io = &b;
             noise::respond(&mut io, &host, &hello(Role::Host), &mut AllowAll).unwrap()
@@ -1606,6 +1823,26 @@ pub(crate) mod tests {
         let mut io = a;
         let (g, _) = noise::initiate(&mut io, &guest, Some(&hk), &hello(Role::Guest)).unwrap();
         (g, t.join().unwrap())
+    }
+
+    // a guest-side and a host-side session over tcp between these two identities
+    pub(crate) fn pair_between(host: &Identity, guest: &Identity) -> (Session, Session) {
+        let (a, b) = tcp_pair();
+        let b2 = b.try_clone().unwrap();
+        let hk = host.public.clone();
+        let (g, (h, hh)) = thread::scope(|sc| {
+            let t = sc.spawn(|| {
+                let mut io = &b;
+                noise::respond(&mut io, host, &hello(Role::Host), &mut AllowAll).unwrap()
+            });
+            let mut io = &a;
+            let (g, _) = noise::initiate(&mut io, guest, Some(&hk), &hello(Role::Guest)).unwrap();
+            (g, t.join().unwrap())
+        });
+        (
+            start(a, g, hello(Role::Host)).unwrap(),
+            start(b2, h, hh).unwrap(),
+        )
     }
 
     pub(crate) fn test_pair() -> (Session, Session) {
@@ -1690,6 +1927,34 @@ pub(crate) mod tests {
                 x as u8
             })
             .collect()
+    }
+
+    #[test]
+    fn a_chunk_buffer_has_exactly_the_length_asked_even_when_recycled_longer() {
+        let mut v = chunk_buf(CHUNK_MAX);
+        v.fill(0xAA);
+        recycle_chunk(v);
+        for n in [0, 1, 4096, CHUNK_MAX] {
+            let v = chunk_buf(n);
+            assert_eq!(v.len(), n);
+            assert!(v.capacity() >= n);
+            recycle_chunk(v);
+        }
+    }
+
+    #[test]
+    fn the_chunk_buffer_pool_is_bounded_and_refuses_foreign_sizes() {
+        for _ in 0..2 * CHUNK_BUFS_MAX {
+            recycle_chunk(Vec::with_capacity(CHUNK_MAX));
+        }
+        recycle_chunk(Vec::with_capacity(16));
+        recycle_chunk(Vec::with_capacity(8 * CHUNK_MAX));
+        assert!(lock(&CHUNK_BUFS).len() <= CHUNK_BUFS_MAX);
+        assert!(
+            lock(&CHUNK_BUFS)
+                .iter()
+                .all(|v| (CHUNK_MAX..=2 * CHUNK_MAX).contains(&v.capacity()))
+        );
     }
 
     #[test]
@@ -1877,6 +2142,92 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    fn a_chunkless_blob_reply_overtakes_queued_chunks_and_a_streamed_one_keeps_its_place() {
+        let (g, h) = test_pair();
+        let meta = Meta {
+            kind: crate::proto::Kind::File,
+            perm: 0o644,
+            size: 1,
+            mtime_ns: 0,
+            ctime_ns: 0,
+            hash: None,
+            link: None,
+            git_ro: false,
+        };
+        let blob = |body| Reply::Blob {
+            meta: meta.clone(),
+            body,
+        };
+        assert_eq!(reply_prio(&blob(Body::Empty)), Prio::Ctl);
+        assert_eq!(
+            reply_prio(&blob(Body::Inline(crate::proto::Bytes(vec![1])))),
+            Prio::Ctl
+        );
+        assert_eq!(reply_prio(&blob(Body::Stream { len: 1 })), Prio::Bulk);
+        assert_eq!(
+            reply_prio(&blob(Body::Delta {
+                ops: Vec::new(),
+                data_len: 0
+            })),
+            Prio::Bulk
+        );
+        assert_eq!(reply_prio(&Reply::Blobs { items: Vec::new() }), Prio::Bulk);
+        let inline = |n: usize| blob(Body::Inline(crate::proto::Bytes(vec![1; n])));
+        assert_eq!(reply_prio(&inline(CTL_INLINE_MAX)), Prio::Ctl);
+        assert_eq!(reply_prio(&inline(CTL_INLINE_MAX + 1)), Prio::Inter);
+        // holding the sending half keeps everything queued until the writer takes it in one go
+        let held = lock(&h.link.inner.tx);
+        let n = 4u64;
+        for i in 0..n {
+            h.link
+                .send_out(Out::Chunk {
+                    id: 1,
+                    off: i * CHUNK_MAX as u64,
+                    last: i + 1 == n,
+                    data: vec![7; CHUNK_MAX],
+                })
+                .unwrap();
+        }
+        h.link
+            .send(Msg::Resp {
+                id: 1,
+                res: Ok(blob(Body::Stream {
+                    len: n * CHUNK_MAX as u64,
+                })),
+            })
+            .unwrap();
+        // a larger inline reply skips the chunks but stays behind control traffic queued after it
+        h.link
+            .send(Msg::Resp {
+                id: 3,
+                res: Ok(inline(crate::proto::INLINE_MAX)),
+            })
+            .unwrap();
+        h.link
+            .send(Msg::Resp {
+                id: 2,
+                res: Ok(blob(Body::Inline(crate::proto::Bytes(vec![1])))),
+            })
+            .unwrap();
+        drop(held);
+        let mut order = Vec::new();
+        while order.len() < n as usize + 3 {
+            match recv(&g) {
+                In::Msg(Msg::Resp { id, .. }) => order.push(format!("r{id}")),
+                In::Chunk { id, off, .. } => {
+                    order.push(format!("c{id}@{}", off / CHUNK_MAX as u64))
+                }
+                In::Closed(r) => panic!("closed {r:?}"),
+                In::Msg(_) => {}
+            }
+        }
+        assert_eq!(
+            order,
+            ["r2", "r3", "c1@0", "c1@1", "c1@2", "c1@3", "r1"].map(String::from)
+        );
+    }
+
     fn expect_protocol_close(g: &Session) {
         loop {
             match recv(g) {
@@ -1951,6 +2302,123 @@ pub(crate) mod tests {
         assert_eq!(bye, Some(Bye::Limit));
     }
 
+    #[test]
+    fn peer_and_signal_messages_close_a_sync_session() {
+        use crate::proto::peer::{JobEvent, PeerMsg, Signal};
+        let (g, mut raw) = raw_pair();
+        raw.send_msg(&Msg::Peer(PeerMsg::Event(JobEvent::Started {
+            job: 1,
+            pid: 1,
+        })));
+        expect_protocol_close(&g);
+
+        let (g, mut raw) = raw_pair();
+        raw.send_msg(&Msg::Signal(Signal::Close { session: [0; 16] }));
+        expect_protocol_close(&g);
+    }
+
+    #[test]
+    fn a_session_that_accepts_signals_passes_them_on_and_still_refuses_peer_messages() {
+        use crate::proto::peer::{JobEvent, PeerMsg, Signal};
+        let (g, mut raw) = raw_pair();
+        g.link.accept_signals();
+        raw.send_msg(&Msg::Signal(Signal::Close { session: [5; 16] }));
+        assert!(matches!(
+            recv(&g),
+            In::Msg(Msg::Signal(Signal::Close { session })) if session == [5; 16]
+        ));
+        raw.send_msg(&Msg::Peer(PeerMsg::Event(JobEvent::Started {
+            job: 1,
+            pid: 1,
+        })));
+        expect_protocol_close(&g);
+    }
+
+    #[test]
+    fn a_listener_with_a_peer_node_hands_a_paired_guests_peer_session_over_and_refuses_strangers() {
+        use crate::peer::{Timeouts, session};
+        let (l, d) = test_listener(true, HS_TIMING);
+        let guest = Identity::generate().unwrap();
+        let t = Timeouts::default();
+        let dial_peer = |id: &Identity| {
+            let tcp = TcpStream::connect(l.local_addr()).unwrap();
+            let s = bridge_tcp(tcp).unwrap();
+            session::dial(s, id, None, &Name::new("g").unwrap(), Role::Host, &t)
+        };
+        // an xx initiator finishes before the responder judges it, so a refusal arrives as the first frame
+        let refused = |id: &Identity| match dial_peer(id) {
+            Err(_) => true,
+            Ok(s) => {
+                let r = session::opening(&s, Duration::from_secs(5)).is_err();
+                s.conn.join();
+                r
+            }
+        };
+        assert!(refused(&guest), "no node runs here yet");
+        l.accept_peers(true);
+        assert!(refused(&guest), "a key this host never paired");
+        while let Ok(r) = l.incoming().try_recv() {
+            assert!(r.is_err(), "nothing was handed over");
+        }
+        l.ctx
+            .trust
+            .add(TrustEntry {
+                key: guest.id(),
+                public: guest.public.clone(),
+                role: Role::Guest,
+                name: Name::new("laptop").unwrap(),
+                added_unix: 1,
+            })
+            .unwrap();
+        let g = dial_peer(&guest).unwrap();
+        let p = loop {
+            match l.incoming().recv_timeout(Duration::from_secs(5)).unwrap() {
+                Ok(Incoming::Peer(p)) => break p,
+                Ok(_) => panic!("expected a peer session"),
+                Err(_) => continue,
+            }
+        };
+        assert_eq!(p.est.remote, guest.id());
+        assert_eq!(p.hello.role, Role::Peer);
+        g.conn.close(CloseReason::Local);
+        g.conn.join();
+        drop(p);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_peer_role_hello_is_refused_by_the_listen_gate_and_by_the_dialer() {
+        let (l, d) = test_listener(true, HS_TIMING);
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut gate = ListenGate {
+            ctx: &l.ctx,
+            ip,
+            entry: None,
+            pair_limited: false,
+        };
+        let (k, peer, guest) = (PeerKey([1; 32]), hello(Role::Peer), hello(Role::Guest));
+        for m in [HsMode::Pair, HsMode::Resume] {
+            assert_eq!(gate.peer(m, &k, &peer), Err(Reject::Refused));
+        }
+        assert_eq!(
+            gate.peer(HsMode::Resume, &k, &guest),
+            Err(Reject::UnknownPeer)
+        );
+        std::fs::remove_dir_all(d).unwrap();
+
+        let (a, b) = crate::sys::ipc::pair().unwrap();
+        let host = Identity::generate().unwrap();
+        let dialer = Identity::generate().unwrap();
+        let pin = host.public.clone();
+        let t = thread::spawn(move || accept_stream(b, &host, &hello(Role::Peer), &mut AllowAll));
+        let r = dial_stream(a, &dialer, Dial::Resume(pin), &hello(Role::Guest));
+        assert!(matches!(
+            r,
+            Err(NetError::Handshake("peer is not a proj host"))
+        ));
+        let _ = t.join().unwrap();
+    }
+
     fn test_listener(pairing: bool, timing: HsTiming) -> (Listener, std::path::PathBuf) {
         let mut r = [0u8; 8];
         getrandom::fill(&mut r).unwrap();
@@ -1965,6 +2433,56 @@ pub(crate) mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    #[test]
+    fn lan_pairing_then_resume_with_the_learned_keys() {
+        let (l, d) = test_listener(true, HS_TIMING);
+        let host_keys = l.ctx.id.public.clone();
+        let guest = Identity::generate().unwrap();
+        let g = dial(l.local_addr(), &guest, Dial::Pair, &hello(Role::Guest)).unwrap();
+        let h = match l.accept() {
+            Ok(Incoming::Pairing(h)) => h,
+            _ => panic!("expected a pairing session"),
+        };
+        assert!(g.sas.is_some());
+        assert_eq!(g.sas, h.sas);
+        assert_eq!(g.link.peer_keys(), &host_keys);
+        assert_eq!(h.link.peer_keys(), &guest.public);
+        assert_eq!(h.link.peer(), guest.id());
+        l.ctx
+            .trust
+            .add(TrustEntry {
+                key: h.link.peer(),
+                public: h.link.peer_keys().clone(),
+                role: Role::Guest,
+                name: Name::new("laptop").unwrap(),
+                added_unix: 1,
+            })
+            .unwrap();
+        let pin = g.link.peer_keys().clone();
+        drop((g, h));
+        let g = dial(
+            l.local_addr(),
+            &guest,
+            Dial::Resume(pin),
+            &hello(Role::Guest),
+        )
+        .unwrap();
+        match l.accept() {
+            Ok(Incoming::Known(h, e)) => {
+                assert_eq!(e.key, guest.id());
+                assert_eq!(e.name.as_str(), "laptop");
+                assert!(h.sas.is_some(), "a resume carries a code to approve by");
+                assert_eq!(h.sas, g.sas);
+                g.link.send(Msg::Ping { t_ns: 3 }).unwrap();
+                assert!(matches!(recv(&g), In::Msg(Msg::Pong { t_ns: 3, .. })));
+                h.link.send(Msg::Ack { seq: 9 }).unwrap();
+                assert!(matches!(recv(&g), In::Msg(Msg::Ack { seq: 9 })));
+            }
+            _ => panic!("expected a known guest"),
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     // true once the host has dropped the connection
@@ -2140,14 +2658,17 @@ pub(crate) mod tests {
         let (a, b) = crate::sys::ipc::pair().unwrap();
         let host = Identity::generate().unwrap();
         let guest = Identity::generate().unwrap();
-        let pin = host.public;
+        let pin = host.public.clone();
         let t = serve_stream(host, b, AllowAll);
-        let g = dial_stream(a, &guest, Dial::Resume(pin), &hello(Role::Guest)).unwrap();
+        let g = dial_stream(a, &guest, Dial::Resume(pin.clone()), &hello(Role::Guest)).unwrap();
         let (h, mode) = t.join().unwrap().unwrap();
         assert_eq!(mode, HsMode::Resume);
-        assert_eq!(h.link.peer(), guest.public);
-        assert_eq!(g.link.peer(), pin);
-        assert!(g.sas.is_none() && h.sas.is_none());
+        assert_eq!(h.link.peer(), guest.id());
+        assert_eq!(h.link.peer_keys(), &guest.public);
+        assert_eq!(g.link.peer(), pin.id());
+        assert_eq!(g.link.peer_keys(), &pin);
+        assert!(g.sas.is_some());
+        assert_eq!(g.sas, h.sas);
 
         g.link.send(Msg::Ping { t_ns: 7 }).unwrap();
         assert!(matches!(recv(&g), In::Msg(Msg::Pong { t_ns: 7, .. })));
@@ -2219,7 +2740,7 @@ pub(crate) mod tests {
     fn a_dialer_that_reaches_a_non_host_is_refused() {
         let (a, b) = crate::sys::ipc::pair().unwrap();
         let (x, y) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-        let pin = x.public;
+        let pin = x.public.clone();
         let t = thread::spawn(move || {
             accept_stream(b, &x, &hello(Role::Guest), &mut AllowAll).map(|(s, _)| s)
         });

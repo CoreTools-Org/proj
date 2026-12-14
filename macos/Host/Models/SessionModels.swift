@@ -21,6 +21,7 @@ struct SessionInfo: FieldDecodable, Equatable, Sendable {
     var root = ""
     var listen = ""
     var host = ""
+    var online = false
     var mount = ""
     var mounted = false
     var backend = ""
@@ -37,6 +38,7 @@ struct SessionInfo: FieldDecodable, Equatable, Sendable {
         root = fields.text("root")
         listen = fields.text("listen")
         host = fields.text("host")
+        online = fields.flag("online")
         mount = fields.text("mount")
         mounted = fields.flag("mounted")
         backend = fields.text("backend")

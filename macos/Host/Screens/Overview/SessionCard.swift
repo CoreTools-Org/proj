@@ -13,6 +13,17 @@ struct SessionCard: View {
                 if let pairing = row.report.pairing {
                     PairingBanner(pairing: pairing, isHost: row.report.isHost, owned: row.owned)
                 }
+                if row.owned == nil, !row.report.execRequests.isEmpty || !row.report.peerAsks.isEmpty {
+                    InlineBanner(
+                        tone: .warning,
+                        symbol: "hand.raised",
+                        title: "A remote request is waiting",
+                        message: "Answer in the terminal that runs this session."
+                    )
+                }
+                if !row.report.remote.isIdle {
+                    RemoteActivity(counts: row.report.remote)
+                }
                 if let owned = row.owned, owned.isAlive, !row.report.hosts.isEmpty {
                     FoundHostsList(hosts: row.report.hosts, owned: owned)
                 }
@@ -39,6 +50,7 @@ struct SessionCard: View {
 
 private struct SessionHeader: View {
     let row: SessionRow
+    @Environment(ProjStore.self) private var store
 
     var body: some View {
         let report = row.report
@@ -63,6 +75,13 @@ private struct SessionHeader: View {
                 Spacer(minLength: Metrics.Spacing.m)
                 StatusPill(text: report.isHost ? "Host" : "Guest")
                 phasePill
+                if canChangeOnline {
+                    Button(report.session.online ? "Go offline" : "Go online") {
+                        Task { await store.setOnline(!report.session.online, for: report) }
+                    }
+                    .buttonStyle(.proj())
+                    .disabled(store.isBusy(store.hostActionKey(report)))
+                }
                 if let owned = row.owned, owned.isAlive {
                     Button(owned.phase == .stopping ? "Stopping..." : "Stop") {
                         owned.stop()
@@ -77,12 +96,20 @@ private struct SessionHeader: View {
         }
     }
 
+    // only a host with a lan front of its own can take its cloud front up and down
+    private var canChangeOnline: Bool {
+        let session = row.report.session
+        return row.report.isHost && !session.listen.isEmpty && !session.root.isEmpty && (row.owned?.isAlive ?? true)
+    }
+
     private var subtitle: String {
         let report = row.report
         let origin = row.owned == nil ? "Started outside Proj" : "Started here"
         let place: String
         if report.isHost {
-            place = report.session.listen.isEmpty ? report.session.host : "Listening on \(report.session.listen)"
+            let lan = report.session.listen.isEmpty ? "" : "Listening on \(report.session.listen)"
+            let cloud = report.session.online ? "Online as \(report.session.host)" : ""
+            place = [lan, cloud].filter { !$0.isEmpty }.joined(separator: "  \u{00B7}  ")
         } else {
             place = report.session.host.isEmpty ? "Looking for a host" : "Host \(report.session.host)"
         }
@@ -100,6 +127,24 @@ private struct SessionHeader: View {
         } else {
             StatusPill(text: row.report.health.title, tone: row.report.health.tone)
         }
+    }
+}
+
+private struct RemoteActivity: View {
+    let counts: RemoteCounts
+
+    var body: some View {
+        Label(text, systemImage: "terminal")
+            .font(.ui(Metrics.Size.caption))
+            .foregroundStyle(Theme.secondaryText.color)
+    }
+
+    private var text: String {
+        var parts: [String] = []
+        if counts.jobs > 0 { parts.append(counts.jobs == 1 ? "1 remote job running here" : "\(counts.jobs) remote jobs running here") }
+        if counts.incoming > 0 { parts.append(counts.incoming == 1 ? "1 machine connected to this one" : "\(counts.incoming) machines connected to this one") }
+        if counts.outgoing > 0 { parts.append(counts.outgoing == 1 ? "connected to 1 machine" : "connected to \(counts.outgoing) machines") }
+        return parts.joined(separator: "  \u{00B7}  ")
     }
 }
 

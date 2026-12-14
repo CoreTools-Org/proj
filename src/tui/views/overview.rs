@@ -356,7 +356,7 @@ impl OverviewView {
         };
         let (glyph, word) = match s.role {
             crate::proto::hs::Role::Host => ("host", "guests"),
-            crate::proto::hs::Role::Guest => ("join", "peers"),
+            crate::proto::hs::Role::Guest | crate::proto::hs::Role::Peer => ("join", "peers"),
         };
         let live = s
             .peers
@@ -568,7 +568,9 @@ impl OverviewView {
             Tile::Sync => match self.snap(ui).map(|s| s.role) {
                 None => "not syncing".to_owned(),
                 Some(crate::proto::hs::Role::Host) => "hosting".to_owned(),
-                Some(crate::proto::hs::Role::Guest) => "joined".to_owned(),
+                Some(crate::proto::hs::Role::Guest | crate::proto::hs::Role::Peer) => {
+                    "joined".to_owned()
+                }
             },
             Tile::Git => self
                 .git_summary()

@@ -48,3 +48,31 @@ path = "fuzz_targets/merge3.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "hs_payload"
+path = "fuzz_targets/hs_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "trust_files"
+path = "fuzz_targets/trust_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_ctl"
+path = "fuzz_targets/relay_ctl.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peer_msg"
+path = "fuzz_targets/peer_msg.rs"
+test = false
+doc = false
+bench = false

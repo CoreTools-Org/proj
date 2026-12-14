@@ -1,5 +1,279 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+* Protocol version 3 is a hard cut with no classical fallback and no mixed-version sessions. A host and a guest on
+  different sides of it refuse each other, and the older side is told to run `proj update`; update every machine of a
+  project together.
+* Identity files are version 3: an X25519 key plus an ML-KEM-768 key, with a new fingerprint. The first proj command
+  after the update sets the old `identity` and `peers` aside as `identity.v2` and `peers.v2`, creates a new identity
+  and prints a notice. Run `proj login` again, pair LAN peers again, and expect the first join of each relay host to
+  compare a code again.
+* `proj key show --export` prints a `proj-pub3:` line with both public keys, and `proj trust add` refuses the bare
+  32-byte key of an older proj with exit code 2.
+* The build cache is opt-in and off by default everywhere: `proj run`, `proj shell`, `proj env` and the Builds view run
+  plainly until `build_cache.enabled` or a project's `enabled = true` turns it on.
+* Membership of a cloud project is by invitation only: `proj share` invites an address, and membership starts when the
+  invitee accepts. Nothing is shared with an address before that.
+* Sandbox machines are limited to one project and to the editor role at most, and a relay host approves each guest
+  machine itself: a guest attaches only with the host's approval of its key.
+
+### Windows
+
+* On Windows, `proj join` no longer makes the project the mount point, because tools such as Claude refuse to run when
+  their working directory is a mount point. A plain `proj join` mounts a base volume at `.\<project>` and shows the
+  project as the folder `.\<project>\<project>` inside it; `proj join --into DIR` (also with `--cloud`, and a drive such
+  as `--into X:`) picks the base. A second `proj join` into a base that is already mounted attaches its project to the
+  terminal that owns the base over the control socket and shows it in the same full console, with the owner running the
+  session and mirroring its screen (diffs open only in the owner's terminal); quitting the owner unmounts the base and
+  ends every project in it, and the other terminals then exit with a message (exit code 5, also when the owner is
+  killed). `proj join PATH` keeps mounting the project at `PATH`. `proj doctor` gains a `base mounts` check that lists
+  the running bases and their projects, and `--mount` recognises a base. Terminals of one base must run the same proj
+  version.
+
+### Going online from a LAN host
+
+* A running LAN host can go online without restarting: `proj host --upgrade [NAME]`, the `o` key in the host console,
+  the `online` stdin command, the Go online button in Proj.app and the control socket's `go_online` all register the
+  folder as a relay project and add that front beside the LAN one, so cloud-only machines such as a sandbox can join it
+  while LAN guests stay connected and nothing re-pairs (it needs `proj login`). `proj host --offline [NAME]`, `o` again,
+  `offline` and `go_offline` end only the relay front and delete its project; going online works again afterwards. A
+  relay project is still a session: quitting the host ends it. `proj sandbox up` offers the upgrade for a LAN-only host,
+  or prints the command when it has no terminal. The host's `session` record gains `online`, and `revoke` and `forget`
+  now act on the LAN trust store and the relay approvals together.
+
+### Build cache
+
+* The build cache is now opt-in and off by default. `proj run`, `proj shell`, `proj env` and the Builds view run plainly
+  (no cache token, no network call) until you enable it with `proj config set build_cache.enabled true` or
+  `enabled = true` under `[cache]` in a project's `.proj`; a `.proj` that sets only `tools` or `namespace` stays off.
+  `proj env` prints nothing on stdout and one line on stderr while it is off, and `proj doctor` reports it as off
+  (opt-in). The installed agent skill now tells agents never to use the cache unless the user asks for it, so run
+  `proj skills install` again to update the agent guide.
+
+### Post-quantum transport and identity
+
+* Post-quantum transport, protocol version 3. A host answers a guest from before version 3 with the new reject code
+  `Outdated`, and the guest tells the user to run `proj update`. The handshake is Noise `XXpsk3` for pairing and `IKpsk2` plus a
+  confirm message for resume, with ML-KEM-768 mixed in through the Noise pre-shared key slot, so session keys stay
+  secret if either X25519 or ML-KEM-768 holds and recorded traffic cannot be decrypted later by a quantum computer.
+  Handshake messages are now up to 8,192 bytes, and the mDNS `v` field is 3.
+* A machine identity is now an X25519 key plus an ML-KEM-768 key (an identity file of 104 bytes). The key id is a hash
+  over both public keys and the fingerprint is its first 8 bytes, still 16 hex digits. The first proj command after the
+  update keeps the old identity and trust file as `identity.v2` and `peers.v2`, creates a new identity and prints a
+  notice: run `proj login` again and pair LAN peers again. The `peers` file now stores each peer's key id and both
+  public keys.
+* `proj key show` prints the fingerprint; `proj key show --export` prints the `proj-pub3:` line with both public keys.
+  `proj trust add` takes that line and refuses a bare 32-byte key with a usage error. `--fingerprint` is kept as an
+  option that changes nothing.
+* The 8-character pairing code can no longer be ground offline by a man in the middle: the guest commits to its keys,
+  hello and nonce in its first message, so an attacker gets one guess per attempt.
+* A replayed resume message no longer occupies a guest slot: a session exists only after the final confirm message
+  verifies.
+
+### Relay trust root
+
+* A relay host is now the trust root for its guests. A guest attaches only when its key is approved on the host machine,
+  not denied, and on the server's roster, at the lower of its roster role and the ceiling the host set; the server can
+  remove or downgrade a key but never add one or raise a role. Approvals live in `approved` and `denied` beside `peers`
+  (both 0600, checked by `proj doctor`). An approval holds in one place only: a relay project by its server, its
+  owner (the hosting account on the host, the verified host machine on a guest) and its name, which outlive the
+  session's id; a cloud project by its server and id; or the LAN. Hosting refuses a server that creates the project
+  under another name than the one asked for. The server therefore cannot list a machine
+  approved for one project on another's roster and have it attach, call or get a key there without a fresh approval.
+  A deny holds everywhere. Approvals written by earlier builds of this release have no scope: they count only for LAN
+  peer sessions, so relay guests and cloud machines approved with them compare the code once more. Writers of the
+  approvals hold `approvals.lock`, so a running host and `proj trust` or `proj forget` never drop each other's change.
+* First contact on a relay project uses the pairing code in both directions. The host shows the machine's name,
+  fingerprint, roster role and code; `a` approves at the role shown, `v` approves as a viewer, `r` rejects and `d`
+  rejects and denies the machine until `proj trust allow` (line protocol: `accept [ID] [viewer|editor]`, `reject [ID]`,
+  `deny [ID]`). The guest shows the same code and confirms it with `y` or `confirm yes`. Only one approval is open at a
+  time; another new machine is turned away with "the host is approving another machine" and retries. A rejected machine
+  is not prompted for again for 10 minutes, doubling with each reject up to 24 hours, and the third reject denies it; a
+  prompt that times out or that the machine drops keeps it out for a minute, so no machine can hold the only prompt. A
+  roster role above the stored ceiling asks the host, without a code, whether to raise it.
+* Guests pin a relay host per account and host machine (`cloud-pins/v3/<account>/<machine>`) instead of per relay
+  session, so a new session id keeps the pin. A guest with no pin asks the host to show the code and pins the host only
+  after both sides confirmed it; a changed host key is refused and the pin kept. The guest also records which host
+  machine each relay project was verified with (`cloud-pins/v3/.hosts/<project>`) and refuses a later answer from the
+  server that calls the project cloud-hosted or names another host machine, so the server cannot swap the host without
+  a code. A reconnect is accepted only from the host keys the user verified; a reconnect that would need the code
+  compared again ends the guest with a hint to run `proj join` again. `proj trust reset-cloud PROJECT` clears a relay
+  pin and that record too. The account part of the pin path is now a domain-separated hash over the length-prefixed server
+  URL and user id; pins written under the earlier tag are not found, so the first join after the update compares the code again.
+* Revoking a relay guest (`x` in the host view, or `proj forget` while the host runs) removes its approval, denies its
+  key and drops its sessions, and does the same for every machine approved through its vouches, directly or through
+  another vouched machine; the host view and the line protocol name the machines removed with it. A machine name with
+  control characters is stored with spaces in their place, so a revoke never fails on the name, and a revoke that
+  cannot be saved still drops the sessions and says so. `proj forget` on a relay host also denies a machine it never
+  approved, by fingerprint while the host runs or by full key id. `proj trust allow SELECTOR` lifts a deny; the machine
+  then needs a fresh approval. `proj trust list` shows approved and denied relay machines with how each was approved.
+* A relay host keeps at most 256 approved machines, at most 32 approved through one guest's vouches, and takes at most 4
+  vouches a minute from one guest, so a flood of vouches cannot grow the approvals file past what proj reads back.
+* A relay host that loses its control channel to the server for 60 s cuts every guest session, on the relay and on a
+  direct QUIC path, and admits nobody until the first roster after it reconnects.
+
+### Membership and sandboxes
+
+* Sharing a cloud project is by invitation only. `proj share PROJECT EMAIL` and the dashboard invite any address that is
+  not a member yet; the invitation expires after 7 days and membership starts when the invitee signs in with that
+  address, verifies it and accepts the invite in the console, the web dashboard or Proj.app. The server answers every
+  address the same way, so an invitation does not reveal whether an account exists, and an address that already is a
+  member changes role at once.
+* A sandbox machine is scoped to the project its enrollment key was made for and holds at most the editor role there,
+  never more than the machine that enrolled it. Every other project looks missing to it, and an ephemeral machine
+  cannot enroll others. `proj sandbox up` asks for the editor role.
+* `proj sandbox up` approves the box before it joins a relay project: the setup now runs in two phases, prints the
+  box's `proj-pub3:` key after sign-in, and pins the relay host in the box with the new `proj trust pin-host ACCOUNT
+  MACHINE KEY` before `login`. When this machine is the host it approves the box over the control socket (`approve`
+  request); when it is a guest it vouches for the box over its own session, which the host takes from an editor or
+  owner up to its own ceiling. The new config key `relay.vouch` (`ask` or `auto`, default `ask`) decides whether a
+  guest's vouch is shown on the host as a prompt for a sandbox that guest is creating, or approved at once; a box this
+  machine creates as the host is approved over the control socket and never asks. The creating machine must have
+  joined the project once to verify the host, and refuses to set up a box when the server no longer names the host it
+  verified. A vouch prompt checks its voucher again when it is accepted and ends when the voucher is denied, and the
+  approvals refuse a vouch from a denied voucher. A box's approval, made over the control socket or through a vouch,
+  holds for that relay project only and
+  lapses 24 hours after it was made, renewed every 10 minutes while the box is attached.
+
+### Remote machines: exec, jobs and machines
+
+* `proj host`, `proj join` (also with `--cloud`) and the sessions the console starts now run a peer node once the
+  session is up. It answers other machines of the project (inventory, remote jobs, shared files) under this machine's
+  approvals and exec policy, and stops before the session ends: its remote jobs are killed and temporary offers and
+  pulls are removed. Relay and cloud projects signal through the proj server.
+* LAN projects signal through the host, over the existing sync sessions: guests announce their node, the host fans out
+  presence and beacons, sets sessions up (at most 20 opens a minute per guest, 8 sessions per machine and 2 per pair)
+  and splices the session's encrypted segments between two guests under a 2 MiB credit window per session, until a
+  direct QUIC path over the local interfaces takes over. A guest reaches the host's own node at the host's listener,
+  which takes only guests paired with it. The sync sessions of relay and cloud projects still refuse peer signalling,
+  and peer messages stay refused on every sync session.
+* Another machine's exec request that the policy leaves to the user shows a card with the caller, its fingerprint and
+  role, the command escaped (the start and the end of one too long for the card, with how many bytes are hidden
+  between them), its folder, environment names, pty, whether the job takes input, and limits: `a` allows once, `A`
+  allows and remembers the exact command and is off while any of it is hidden, `r` rejects, `d` rejects and denies the
+  machine. Proj.app's approval card shows the command the same way, never in a scroll view, and keeps Allow and
+  Remember off while any of it is hidden. A first session with a machine shows
+  the pairing card with both codes: `a` approves (as viewer when the other machine opened the session, which then
+  needs `e` to approve it as editor), `v` approves as viewer, `r` rejects. A session that did not resume against a
+  pinned key always shows the code, even for an approved machine: only a resume proves the caller holds both its
+  X25519 and its ML-KEM-768 key. A card answers only the key pressed for the card already on screen, and an exec,
+  code compare or pairing card takes no answer for 750 ms after it comes up or takes another's place, in the console
+  and in Proj.app. On the line protocol these are
+  `exec_request id=N caller=.. fpr=.. role=.. argv=.. shell=0|1 cwd=.. pty=0|1 stdin=0|1 env=.. truncated=0|1`
+  (`truncated=1` when the session cut the request on its way, which may then be allowed but not remembered) answered
+  with `exec allow N
+  [remember]` or `exec deny N [forever]`, and `pairing ... ask=peer` answered with `accept N [viewer|editor]`, `reject
+  N` or `confirm yes|no`; `remote jobs=.. incoming=.. outgoing=..` reports the node's work. With no console attached
+  and the line input closed, a request the policy would ask about is refused.
+* New commands for the machines of a project, found from the current directory (`--project` to pick another):
+  `proj machines live` and `proj machines show M`, `proj exec --on M|auto [...] -- ARGV` (or `--shell 'STRING'`),
+  `proj jobs` with `logs`, `attach`, `input`, `signal`, `kill`, `wait` and `forget`, and `proj shared put|get|ls|rm|tmp|
+  usage|clean`. `exec` and `jobs wait` exit with the remote exit code (128 + a signal) and 255 when proj itself failed;
+  `--json` prints one JSON object per line for streams. `proj machines` and its `--json` output are unchanged.
+* Exec is opt-in per machine: `exec-policy.toml` starts in mode `off`, and a machine runs another's command only for a
+  key it approved itself as an editor. Modes are `off`, `ask` (always prompt), `allow-list` and `allow-all`, as the
+  default or per caller, with allow and deny patterns and exact shell strings. A sandbox box starts in `allow-all` for
+  approved editors, so its creator runs commands there without a prompt. Jobs belong to the machine they run on and end
+  when its `proj host` or `proj join` quits (reason `node-quit`); revoking or denying a caller kills its running jobs
+  (`caller-revoked`). A node keeps at most 64 jobs and a finished job's output for an hour, and logs every decision and
+  exit to `state/audit/exec.jsonl`. `--on auto` places a job on the machine with the most free CPU that takes exec and
+  matches `--os` and `--arch`; `-d` detaches and `proj jobs` follows the job.
+* `proj exec policy show|mode|allow|deny|shell|rm|test|init|audit` edits and explains this machine's local
+  `exec-policy.toml`; it is never changed over the network. A sandbox box runs `proj exec policy init --sandbox` with
+  its creator's key id before its join service starts, so the creator runs commands there without a prompt.
+* Exec hardening: a bare pattern (`git **`) matches only a bare argv[0] found through the node's `PATH`; a program named
+  by a path needs a pattern that spells out its canonical path, a program inside the project needs `./path`, and an
+  argv[0] with `..` or one that does not resolve to an absolute file is refused as invalid. `A` remembers a program
+  named by a path by that path. The canonical file runs. Deny rules now also apply inside `env -S`, `nice`, `timeout`,
+  `sudo`, `sh -c` and other wrappers, to shell strings in every mode, and fold case on macOS and Windows; new built-in
+  denies cover git `-C`, `--git-dir`, `--work-tree`, `--upload-pack`, `--receive-pack`, `--exec`, `--output`,
+  `fetch -u`, `grep -O`, `rebase -x`, `bisect run`, `submodule foreach` and `filter-branch`, cargo `-Z` and a
+  `--manifest-path` outside the working directory, `ssh`/`scp`/`sftp` `-S -o -F`, `vim -c +cmd`, `emacs --eval`,
+  `less +cmd` and `man -P`, `git config --edit`, a `git config --global|--system|--file` write of any key but
+  `user.name`, `user.email`, `init.defaultBranch` and `color.ui`, and a repository `git config` write of a key that
+  runs a program or loads config (`core.fsmonitor`, `core.pager`, `core.editor`, `core.sshCommand`, `core.hooksPath`,
+  `alias.*`, `url.*`, `protocol.*`, `diff.external`, `credential.helper`, `filter.*`, `include.path`,
+  `submodule.*.update` and the like); `awk` and `watch` are wrappers. Shell substitutions
+  nested more than 8 deep are refused instead of followed. A project program reached through a `PATH` entry inside
+  the project counts as inside it even when it links out. A caller may no longer set code-loading variables such as
+  `MAKEFLAGS`, `NPM_CONFIG_*`, `RUSTFLAGS`, `CARGO_TARGET_*_RUNNER`, `PYTHONPATH`, `PERL5OPT`, `JAVA_TOOL_OPTIONS`,
+  `HOME`, `EDITOR`, `BASH_FUNC_*` or the proxy and certificate variables, and an `[env] caller` glob that could reach
+  one, such as `*`, is a policy error. On Windows the default pass list adds `SystemRoot`, `PATHEXT`, `TEMP`, `TMP`,
+  `USERPROFILE`, `COMSPEC`, `ProgramData`, `APPDATA` and `LOCALAPPDATA`. A prompt left unanswered holds its caller off
+  for a minute and counts toward the hour's ban with rejections. A job that runs git gets proj's hardened git config and
+  `GIT_CEILING_DIRECTORIES`, so git no longer reads a local or `ext` remote there, plus `core.sshCommand=ssh`, no
+  credential helper and `core.pager=cat`; every job gets `LESSSECURE=1`. The home folder as a working directory needs
+  `cwd_any`, and `limits.wall` is at most 30 days. Processes a job started are killed with it even after `setsid`: a
+  kill, wall limit or revocation looks for them again at once and shortly after, and the final kill stops what it
+  finds before killing it. On Linux jobs die with the node. A kill nobody asked for is reported as
+  `killed`, not `cpu`. The audit log keeps ten 8 MiB files, logs at most 20 refusals a minute per key with the command
+  capped and digested, and is rotated under a lock. At most 4 code compares opened by other machines are shown at once
+  and 6 an hour; a card names the machine as this one stored it, or marks the server's name as unverified.
+* The control socket of a session also takes JSON requests, one per line, answered by event lines that end with
+  `{"t":"end"}`; a quiet stream gets a keepalive every 10 seconds and is cut after 60 seconds without a line.
+* The console has two new views, Machines (key `5`) and Jobs (key `6`); Account and Help move to `7` and `8`. Machines
+  lists the project's online machines with their load and edits this machine's exec policy rules (`m` mode, `n`
+  pattern, `S` shell string, `x` remove), and exec requests from other machines are answered there. Jobs follows the
+  output of a job and signals, kills or forgets it; a quiet job's output is asked for less often, down to every 4.8
+  seconds. While a console is open, only machines this one started jobs on are asked for them, never one this machine
+  has not approved, and a machine that does not answer is asked less often each time, up to every 5 minutes.
+  `proj jobs --all` asks a machine this one started no job on only over a session already open to it and otherwise
+  names it as not asked, so a listing never starts a code compare; `proj jobs --on M` still asks it. A session op
+  judges which machines are approved by the approvals of its own project, as the node admits them.
+* `proj doctor` checks `approvals.lock` and `shared-epochs` in the trust directory as it checks `approved` and
+  `denied`: a regular file of this user, mode 0600.
+* A second terminal of a base hears only the feed rows that changed since the last frame, and a command it answers
+  from an exec request it was shown cut is allowed but never remembered.
+* The agent skill gains a section on remote machines and shared files and a reference, `references/remote.md`, and the
+  line protocol reference now covers `exec_request`, `exec allow|deny`, `ask=peer` and `remote`. It tells agents to put
+  `--` before the remote command, to use `--json`, to leave exec policy and approval prompts to the user, never to
+  target a machine the user did not name and to prefer detached jobs for long work. Run `proj skills install` again to
+  update it.
+
+### Shared files
+
+* `proj shared put|get|ls|rm|tmp|usage|clean` shares files between the machines of a project. They are not part of the
+  synced tree and do not appear in the mount. A file is at most 4 GiB.
+* On relay and LAN projects a file stays on the machine that shared it, under its state directory, and is served while
+  that machine's session runs. `--tmp` files go when the session ends; `--keep DUR` gives one an expiry. A pull goes to
+  a `.proj~pull-...part` file beside its destination and is renamed into place only when its BLAKE3 hash matches.
+* On a cloud project a file is sealed on the sending machine before it is uploaded: XChaCha20-Poly1305 in 1 MiB chunks
+  under a random per-file key, with the name, size and hash in a separate sealed record, so the proj server holds
+  ciphertext and no names. The file key is wrapped under a project key, which is wrapped for each machine with an
+  X25519 plus ML-KEM-768 hybrid wrap; a machine opens a wrap only from itself or from a key it approved for that
+  project, and wraps the key only for those. When a member or machine loses access the key rotates to a new epoch and
+  file keys are wrapped again without re-encrypting content. A node also starts a new epoch when a machine that may
+  hold the current key is denied on it, where the server allows one.
+* A machine keeps the highest key epoch it held for each project in `shared-epochs` beside its identity (0600) and
+  refuses to seal a file or start an epoch when the server names an older one, so a server cannot roll a project back
+  to a key a removed machine still holds. A machine handed the key by another stores its own wrap of it, at most every
+  30 minutes per epoch, so the key does not go with the machine that handed it over.
+* Cloud shared files need the project owner's `cache` plan as an entitlement only: the build cache stays opt-in and
+  these commands never use it. The limits are 1000 files per project and the owner's cache allowance, in a counter of
+  its own beside the build cache's. The project owner sets the retention in the web dashboard: `keep` (until deleted),
+  `after-session:<n>h|d` (the default is `after-session:24h`: temporary files go that long after the project's last
+  session closed, other files stay) or `age:<n>h|d` (files go that long after they were shared). The dashboard lists
+  each file's id, size, scope, age, expiry and publisher machine and can delete files; names are encrypted, so only
+  the CLI and Proj.app show them.
+* The node keeps the shared storage key without a command: at start, when the roster or the machines online change, on
+  a rotation notice and every 5 minutes. It hands the key to machines it has approved; a machine it has not approved
+  gets the code compare when both are online, and a machine without the key waits for it, with `put` and `get` exiting
+  5 meanwhile. What the keeper did or could not do shows as a hint line.
+* A downloaded shared file keeps its shared name only when this machine can create it as one plain entry, by the same
+  rule peer offers use; on Windows that refuses every device name, `CONIN$` and `COM¹` included, and names ending in a
+  dot or a space.
+* Pulls go to the current directory or `--to PATH` (never cleaned up by proj), the downloads folder with `--downloads`,
+  or with `--tmp` a private path under the state directory that the running session deletes when it ends.
+* `proj shared put` of a file on a cloud project no longer writes an encrypted copy to the state directory first: it
+  hashes the file, then seals it 8 chunks at a time on all cores and sends each part as it fills. A chunk that no
+  longer matches the hash taken for the sealed record stops the upload before it is sealed, and the upload is removed;
+  an interrupted upload seals the same bytes again and sends only the parts the server is missing. Downloads fetch up
+  to 3 ranges at once, open 8 chunks at a time on all cores and still verify both hashes before the file is renamed
+  into place. Pulls of large files from another machine keep up to 3 ranges in flight.
+
 ## 0.3.2
 
 * On Windows, proj no longer needs `HOME`: from PowerShell or cmd, where it is unset, every command failed with "cannot

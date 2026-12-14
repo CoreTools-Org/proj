@@ -14,16 +14,20 @@ pub enum Route {
     Sync,
     Git,
     Builds,
+    Machines,
+    Jobs,
     Account,
     Help,
 }
 
 impl Route {
-    pub const ALL: [Route; 6] = [
+    pub const ALL: [Route; 8] = [
         Route::Overview,
         Route::Sync,
         Route::Git,
         Route::Builds,
+        Route::Machines,
+        Route::Jobs,
         Route::Account,
         Route::Help,
     ];
@@ -38,6 +42,8 @@ impl Route {
             Route::Sync => "Sync",
             Route::Git => "Git",
             Route::Builds => "Builds",
+            Route::Machines => "Machines",
+            Route::Jobs => "Jobs",
             Route::Account => "Account",
             Route::Help => "Help",
         }
@@ -48,6 +54,7 @@ impl Route {
         match self {
             Route::Overview => "Over",
             Route::Builds => "Build",
+            Route::Machines => "Mach",
             Route::Account => "Acct",
             other => other.label(),
         }
@@ -101,6 +108,8 @@ pub enum Page {
     Sync,
     Git,
     Builds,
+    Machines,
+    Jobs,
     Account,
     Help,
 }
@@ -113,6 +122,8 @@ impl Page {
             Route::Sync => Page::Sync,
             Route::Git => Page::Git,
             Route::Builds => Page::Builds,
+            Route::Machines => Page::Machines,
+            Route::Jobs => Page::Jobs,
             Route::Account => Page::Account,
             Route::Help => Page::Help,
         }
@@ -124,6 +135,8 @@ impl Page {
             Page::Sync => Route::Sync,
             Page::Git => Route::Git,
             Page::Builds => Route::Builds,
+            Page::Machines => Route::Machines,
+            Page::Jobs => Route::Jobs,
             Page::Account => Route::Account,
             Page::Help => Route::Help,
         }
@@ -137,7 +150,7 @@ impl Page {
     }
 
     // the tab labels in tab order for a scope
-    pub fn tab_labels(scope: &Scope) -> [&'static str; 6] {
+    pub fn tab_labels(scope: &Scope) -> [&'static str; 8] {
         Route::ALL.map(|r| Page::of(r, scope).label())
     }
 }
@@ -198,7 +211,7 @@ mod tests {
             assert_eq!(Route::from_digit(r.digit()), Some(r));
         }
         assert_eq!(Route::from_digit('0'), None);
-        assert_eq!(Route::from_digit('7'), None);
+        assert_eq!(Route::from_digit('9'), None);
         assert_eq!(Route::from_digit('x'), None);
     }
 
@@ -207,6 +220,8 @@ mod tests {
         assert_eq!(Route::Help.step(1), Route::Overview);
         assert_eq!(Route::Overview.step(-1), Route::Help);
         assert_eq!(Route::Sync.step(2), Route::Builds);
+        assert_eq!(Route::Builds.step(1), Route::Machines);
+        assert_eq!(Route::Machines.step(1), Route::Jobs);
     }
 
     #[test]
@@ -233,11 +248,15 @@ mod tests {
         assert_eq!(Page::of(Route::Overview, &inside), Page::Overview);
         assert_eq!(
             Page::tab_labels(&outside),
-            ["Home", "Sync", "Git", "Builds", "Account", "Help"]
+            [
+                "Home", "Sync", "Git", "Builds", "Machines", "Jobs", "Account", "Help"
+            ]
         );
         assert_eq!(
             Page::tab_labels(&inside),
-            ["Overview", "Sync", "Git", "Builds", "Account", "Help"]
+            [
+                "Overview", "Sync", "Git", "Builds", "Machines", "Jobs", "Account", "Help"
+            ]
         );
         for r in Route::ALL {
             assert_eq!(Page::of(r, &inside).route(), r);

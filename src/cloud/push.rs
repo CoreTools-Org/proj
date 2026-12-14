@@ -987,12 +987,13 @@ mod tests {
         fn guest(e: &Engine) -> Session {
             let (a, b) = pair().unwrap();
             let (host, me) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-            let (host_key, key) = (host.public, me.public);
+            let (host_key, key) = (host.public.clone(), me.id());
             let name = Name::new("pusher").unwrap();
             let host_hello = HsHello {
                 proto: PROTO,
                 role: Role::Host,
                 name: Name::new("t").unwrap(),
+                verify: false,
             };
             let accepting =
                 thread::spawn(move || accept_stream(b, &host, &host_hello, &mut Only(key)));
@@ -1000,6 +1001,7 @@ mod tests {
                 proto: PROTO,
                 role: Role::Guest,
                 name: name.clone(),
+                verify: false,
             };
             let sess = dial_stream(a, &me, Dial::Resume(host_key), &hello).unwrap();
             let (host_side, _) = accepting.join().unwrap().unwrap();
@@ -1030,17 +1032,19 @@ mod tests {
             let back = guest(e);
             let (a, b) = pair().unwrap();
             let (relay, me) = (Identity::generate().unwrap(), Identity::generate().unwrap());
-            let (relay_key, key) = (relay.public, me.public);
+            let (relay_key, key) = (relay.public.clone(), me.id());
             let hello = HsHello {
                 proto: PROTO,
                 role: Role::Host,
                 name: Name::new("t").unwrap(),
+                verify: false,
             };
             let accepting = thread::spawn(move || accept_stream(b, &relay, &hello, &mut Only(key)));
             let mine = HsHello {
                 proto: PROTO,
                 role: Role::Guest,
                 name: Name::new("pusher").unwrap(),
+                verify: false,
             };
             let sess = dial_stream(a, &me, Dial::Resume(relay_key), &mine).unwrap();
             let (front, _) = accepting.join().unwrap().unwrap();

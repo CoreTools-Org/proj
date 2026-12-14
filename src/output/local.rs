@@ -350,6 +350,35 @@ pub fn trust_list(out: &Out, rows: &[(String, String, String)]) -> String {
     out.lines(&table(&cols, &cells, out.width, INDENT, t, &out.glyphs))
 }
 
+// relay approvals and denies: state is the ceiling or "denied", via how the key was approved
+pub fn relay_list(out: &Out, rows: &[(String, String, String, String)]) -> String {
+    if !out.styled() {
+        return rows
+            .iter()
+            .map(|(st, f, n, v)| format!("{st:<6}  {f}  {n}  {v}\n"))
+            .collect();
+    }
+    let t = &out.theme;
+    let cells: Vec<Vec<Seg>> = rows
+        .iter()
+        .map(|(st, f, n, v)| {
+            vec![
+                seg(st.clone(), if st == "denied" { t.warn } else { t.info }),
+                seg(f.clone(), t.dim),
+                seg(n.clone(), t.bold),
+                seg(v.clone(), t.dim),
+            ]
+        })
+        .collect();
+    let cols = [
+        Col::new("RELAY"),
+        Col::new("FINGERPRINT"),
+        Col::new("NAME").shrink(10),
+        Col::new("VIA"),
+    ];
+    out.lines(&table(&cols, &cells, out.width, INDENT, t, &out.glyphs))
+}
+
 pub fn trusted(out: &Out, verb: &str, role: &str, name: &str, fpr: &str) -> String {
     if !out.styled() {
         return format!("{verb} {role} {name} {fpr}\n");

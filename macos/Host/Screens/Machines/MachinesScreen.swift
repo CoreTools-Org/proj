@@ -7,31 +7,40 @@ struct MachinesScreen: View {
         ScreenScaffold("Machines", subtitle: subtitle) {
             RefreshButton()
         } content: {
-            if !store.isSignedIn {
-                signedOut
-            } else if let machines = store.machines.value {
-                if machines.isEmpty {
-                    EmptyState(
-                        glyph: .symbol("desktopcomputer"),
-                        title: "No machines yet",
-                        message: "Machines appear here once they sign in to your account."
-                    )
-                    .frame(minHeight: Metrics.Window.minHeight / 2)
-                } else {
-                    SettingsGroup {
-                        ForEach(machines) { machine in
-                            MachineRow(machine: machine)
-                        }
+            LiveNodesSection()
+            VStack(alignment: .leading, spacing: Metrics.Spacing.s) {
+                SectionHeader("Signed in to your account")
+                accountMachines
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var accountMachines: some View {
+        if !store.isSignedIn {
+            signedOut
+        } else if let machines = store.machines.value {
+            if machines.isEmpty {
+                EmptyState(
+                    glyph: .symbol("desktopcomputer"),
+                    title: "No machines yet",
+                    message: "Machines appear here once they sign in to your account."
+                )
+                .frame(minHeight: Metrics.Window.minHeight / 2)
+            } else {
+                SettingsGroup {
+                    ForEach(machines) { machine in
+                        MachineRow(machine: machine)
                     }
                 }
-            } else if let error = store.machines.error {
-                InlineBanner(tone: .failure, symbol: "xmark.octagon.fill", title: "Could not load machines", message: error) {
-                    Button("Try Again") { Task { await store.refreshCloud() } }
-                        .buttonStyle(.proj())
-                }
-            } else {
-                SkeletonList()
             }
+        } else if let error = store.machines.error {
+            InlineBanner(tone: .failure, symbol: "xmark.octagon.fill", title: "Could not load machines", message: error) {
+                Button("Try Again") { Task { await store.refreshCloud() } }
+                    .buttonStyle(.proj())
+            }
+        } else {
+            SkeletonList()
         }
     }
 

@@ -37,7 +37,7 @@ const WALK_BUDGET: usize = 100_000;
 const EMPTY_ENV: &str = "PROJ_GIT_EMPTY";
 
 // a shared tree runs nothing others wrote: no hooks, fsmonitor, bare-repo discovery, local or ext transport, submodule recursion or bundle uri
-const SHARED_CONFIG: [&str; 11] = [
+pub(crate) const SHARED_CONFIG: [&str; 11] = [
     "core.hooksPath=/dev/null",
     "core.fsmonitor=false",
     "safe.bareRepository=explicit",
@@ -49,6 +49,14 @@ const SHARED_CONFIG: [&str; 11] = [
     "push.recurseSubmodules=no",
     "fetch.bundleURI=",
     "transfer.bundleURI=false",
+];
+
+// for exec jobs only, after SHARED_CONFIG: ssh, credential helpers and the pager never come from a
+// repository. core.sshCommand is reset to plain ssh because an empty one makes git fail
+pub(crate) const JOB_CONFIG: [&str; 3] = [
+    "core.sshCommand=ssh",
+    "credential.helper=",
+    "core.pager=cat",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

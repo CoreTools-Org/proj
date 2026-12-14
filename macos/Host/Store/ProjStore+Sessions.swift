@@ -45,6 +45,27 @@ extension ProjStore {
         }
     }
 
+    func hostActionKey(_ report: SessionReport) -> String {
+        "hostOnline-\(report.session.pid)"
+    }
+
+    // the host keeps serving its lan guests either way; going online needs the account
+    func setOnline(_ online: Bool, for report: SessionReport) async {
+        let root = report.session.root
+        guard !root.isEmpty else { return }
+        let done = await run(hostActionKey(report)) { client in
+            if online {
+                try await client.hostOnline(root: root)
+            } else {
+                try await client.hostOffline(root: root)
+            }
+        }
+        guard done else { return }
+        announce(online ? "\(report.displayName) is online." : "\(report.displayName) is offline.", tone: .success)
+        await pollStatus()
+        await refreshLinks()
+    }
+
     func dismiss(_ session: ManagedSession) {
         owned.removeAll { $0.id == session.id }
     }

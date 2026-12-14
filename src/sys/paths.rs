@@ -122,6 +122,7 @@ pub enum Known {
     Profile,
     RoamingAppData,
     LocalAppData,
+    Downloads,
 }
 
 // a shell known folder: the same answer from powershell, cmd, git bash and a service, whatever HOME says
@@ -131,14 +132,15 @@ pub fn known_folder(which: Known) -> Option<PathBuf> {
     use windows_sys::Win32::{
         System::Com::CoTaskMemFree,
         UI::Shell::{
-            FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT,
-            SHGetKnownFolderPath,
+            FOLDERID_Downloads, FOLDERID_LocalAppData, FOLDERID_Profile, FOLDERID_RoamingAppData,
+            KF_FLAG_DEFAULT, SHGetKnownFolderPath,
         },
     };
     let id = match which {
         Known::Profile => &FOLDERID_Profile,
         Known::RoamingAppData => &FOLDERID_RoamingAppData,
         Known::LocalAppData => &FOLDERID_LocalAppData,
+        Known::Downloads => &FOLDERID_Downloads,
     };
     let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
     // safety: id is a known folder guid and raw receives a string the shell allocates.

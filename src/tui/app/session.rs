@@ -156,6 +156,7 @@ impl State {
             } => format!("connecting: {}{}", step.word(), retry(retry_at_ms)),
             State::Discovering { found: 0 } => "discovering".into(),
             State::Discovering { found } => format!("discovering: {found} found"),
+            State::Pairing { code } if code.is_empty() => "approval".into(),
             State::Pairing { code } => format!("pairing {code}"),
             State::Degraded { retry_at_ms, .. } => format!("reconnecting{}", retry(retry_at_ms)),
             other => other.word().into(),
@@ -229,7 +230,7 @@ pub fn derive(s: &UiSnapshot, stopping: bool) -> State {
         Role::Host => {
             if let Some(p) = &s.pairing {
                 return State::Pairing {
-                    code: view::sas_text(&p.sas),
+                    code: p.sas.as_ref().map(view::sas_text).unwrap_or_default(),
                 };
             }
             if s.hints.contains(&crate::cloud::relay_host::HINT_OFFLINE) {
@@ -257,7 +258,7 @@ pub fn derive(s: &UiSnapshot, stopping: bool) -> State {
                 busy,
             })
         }
-        Role::Guest => match view::phase(s) {
+        Role::Guest | Role::Peer => match view::phase(s) {
             Phase::Pick if s.discovering => State::Discovering {
                 found: s.hosts.len(),
             },
@@ -1008,8 +1009,9 @@ mod tests {
         s.pairing = Some(PairPrompt {
             peer: 1,
             name: Name::new("g").unwrap(),
-            sas: *b"ABCDEFGH",
+            sas: Some(*b"ABCDEFGH"),
             expires_ms: 0,
+            relay: None,
         });
         assert_eq!(
             derive(&s, false),

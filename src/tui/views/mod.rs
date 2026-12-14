@@ -14,7 +14,10 @@ pub mod dashboard;
 pub mod git;
 pub mod help;
 pub mod home;
+pub mod jobs;
+pub mod machines;
 pub mod overview;
+pub mod remote;
 pub mod sync;
 pub mod telemetry;
 

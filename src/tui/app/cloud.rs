@@ -12,7 +12,7 @@ use crate::{
         push,
     },
     config::{self, Dirs},
-    crypto::trust::{Identity, PeerKey},
+    crypto::trust::{Identity, PublicKeys},
     links,
     net::conn::{Dial, Dialer},
     proto::{
@@ -343,7 +343,7 @@ fn push_project(
         Ok(i) => i,
         Err(e) => return fail(WHAT, format!("{e:?}")),
     };
-    let Some(host_key) = PeerKey::from_b64(&info.host_key) else {
+    let Some(host_key) = PublicKeys::from_export(&info.host_key) else {
         return fail(WHAT, "the server sent an unusable host key");
     };
     let hello = match config::machine_name(None) {
@@ -351,6 +351,7 @@ fn push_project(
             proto: PROTO,
             role: Role::Guest,
             name,
+            verify: false,
         },
         Err(m) => return fail(WHAT, m),
     };

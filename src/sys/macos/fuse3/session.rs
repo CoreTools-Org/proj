@@ -33,7 +33,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-const LOOP_THREADS: c_uint = 8;
+// a cold open blocks its thread for a round trip, so there are enough of them for a burst of opens
+const LOOP_THREADS: c_uint = 32;
 const JOIN_DEADLINE: Duration = Duration::from_secs(5);
 const DISKUTIL_DEADLINE: Duration = Duration::from_secs(10);
 

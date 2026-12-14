@@ -4,7 +4,7 @@ use super::live::fmt_dur;
 use super::style::{Line, Seg, seg};
 use super::{Mark, Out, pretty};
 use crate::cloud::{
-    api::{CacheToken, MachineInfo, Me, Member, ProjectSummary},
+    api::{CacheToken, MachineInfo, Me, Member, PendingInvite, ProjectSummary},
     login::DeviceCode,
 };
 use crate::tui::{
@@ -724,7 +724,7 @@ pub fn push_refused(out: &Out, paths: &[String]) -> String {
         .collect()
 }
 
-pub fn members(out: &Out, list: &[Member]) -> String {
+pub fn members(out: &Out, list: &[Member], pending: &[PendingInvite]) -> String {
     let who = |m: &Member| {
         if m.email.is_empty() {
             m.user_id.clone()
@@ -733,30 +733,41 @@ pub fn members(out: &Out, list: &[Member]) -> String {
         }
     };
     if !out.styled() {
-        return list
+        let mut s: String = list
             .iter()
             .map(|m| format!("{:<8} {}\n", m.role, who(m)))
             .collect();
+        for i in pending {
+            s.push_str(&format!("{:<8} {} (invited)\n", i.role, i.email));
+        }
+        return s;
     }
     let t = &out.theme;
-    if list.is_empty() {
+    if list.is_empty() && pending.is_empty() {
         return one(out, Mark::Info, vec![seg("nobody has access yet", t.text)]);
     }
-    let rows: Vec<Vec<Seg>> = list
+    let role_color = |role: &str| match role {
+        "owner" => t.accent,
+        "editor" => t.text,
+        _ => t.dim,
+    };
+    let mut rows: Vec<Vec<Seg>> = list
         .iter()
         .map(|m| {
-            let role = match m.role.as_str() {
-                "owner" => t.accent,
-                "editor" => t.text,
-                _ => t.dim,
-            };
             vec![
-                seg(clean(&m.role, 12), role),
+                seg(clean(&m.role, 12), role_color(&m.role)),
                 seg(clean(&who(m), 96), t.text),
                 seg(clean(&m.name, 48), t.dim),
             ]
         })
         .collect();
+    rows.extend(pending.iter().map(|i| {
+        vec![
+            seg(clean(&i.role, 12), role_color(&i.role)),
+            seg(clean(&i.email, 96), t.text),
+            seg("invited", t.dim),
+        ]
+    }));
     let cols = [
         Col::new("ROLE"),
         Col::new("EMAIL").shrink(16),
@@ -765,40 +776,28 @@ pub fn members(out: &Out, list: &[Member]) -> String {
     out.lines(&table(&cols, &rows, out.width, INDENT, t, &out.glyphs))
 }
 
-pub fn shared(out: &Out, email: &str, project: &str, role: &str, invited: bool) -> String {
+pub fn shared(out: &Out, email: &str, project: &str, role: &str) -> String {
     if !out.styled() {
-        return if invited {
-            format!("{email} has no account yet: an invitation was sent and expires in 7 days\n")
-        } else {
-            format!("shared '{project}' with {email} as {role}\n")
-        };
+        return format!(
+            "invited {email} to '{project}' as {role}: access starts when they accept, and the invitation expires in 7 days\n"
+        );
     }
     let t = &out.theme;
-    if invited {
-        let l = out.status_line(
-            Mark::Info,
-            vec![
-                seg(clean(email, 96), t.bold),
-                seg(" has no account yet", t.text),
-            ],
-        );
-        return out.lines(&[
-            l,
-            out.hint_line("an invitation was sent and expires in 7 days"),
-        ]);
-    }
-    one(
-        out,
+    let l = out.status_line(
         Mark::Ok,
         vec![
-            seg("shared ", t.text),
-            seg(clean(project, 64), t.bold),
-            seg(" with ", t.text),
+            seg("invited ", t.text),
             seg(clean(email, 96), t.bold),
+            seg(" to ", t.text),
+            seg(clean(project, 64), t.bold),
             seg(" as ", t.text),
-            seg(role.to_owned(), t.accent),
+            seg(clean(role, 16), t.bold),
         ],
-    )
+    );
+    out.lines(&[
+        l,
+        out.hint_line("access starts when they accept; the invitation expires in 7 days"),
+    ])
 }
 
 pub fn unshared(out: &Out, email: &str, project: &str) -> String {
@@ -1128,6 +1127,28 @@ mod tests {
         assert_eq!(machines(&Out::plain(true), &[], "", 0), "[]\n");
     }
 
+    // the macos app decodes this exact shape; `machines live` and `machines show` must never change it
+    #[test]
+    fn machines_json_shape_is_golden() {
+        let all = [machine("a1", "laptop", Some("2026-02-03T04:05:06Z"), true)];
+        assert_eq!(
+            machines(&Out::plain(true), &all, "", 0),
+            concat!(
+                "[\n",
+                "  {\n",
+                "    \"arch\": \"arm64\",\n",
+                "    \"created_at\": \"2026-01-01T00:00:00Z\",\n",
+                "    \"current\": true,\n",
+                "    \"id\": \"a1\",\n",
+                "    \"last_seen_at\": \"2026-02-03T04:05:06Z\",\n",
+                "    \"name\": \"laptop\",\n",
+                "    \"os\": \"macos\"\n",
+                "  }\n",
+                "]\n"
+            )
+        );
+    }
+
     #[test]
     fn plain_projects_keep_the_fixed_width_line() {
         let o = Out::plain(false);
@@ -1336,29 +1357,32 @@ mod tests {
                 role: "viewer".into(),
             },
         ];
-        assert_eq!(members(&o, &list), "owner    a@b.io\nviewer   u2\n");
+        assert_eq!(members(&o, &list, &[]), "owner    a@b.io\nviewer   u2\n");
+        let waiting = [PendingInvite {
+            id: "i1".into(),
+            email: "c@d.io".into(),
+            role: "editor".into(),
+        }];
         assert_eq!(
-            shared(&o, "a@b.io", "web", "editor", false),
-            "shared 'web' with a@b.io as editor\n"
+            members(&o, &list, &waiting),
+            "owner    a@b.io\nviewer   u2\neditor   c@d.io (invited)\n"
         );
         assert_eq!(
-            shared(&o, "a@b.io", "web", "editor", true),
-            "a@b.io has no account yet: an invitation was sent and expires in 7 days\n"
+            shared(&o, "a@b.io", "web", "editor"),
+            "invited a@b.io to 'web' as editor: access starts when they accept, and the invitation expires in 7 days\n"
         );
         assert_eq!(unshared(&o, "a@b.io", "web"), "removed a@b.io from 'web'\n");
         let s = styled(80);
-        let t = shown(&members(&s, &list));
+        let t = shown(&members(&s, &list, &[]));
         assert!(
             t.contains("ROLE") && t.contains("owner") && t.contains("a@b.io") && t.contains("u2"),
             "{t}"
         );
-        assert_eq!(
-            shown(&shared(&s, "a@b.io", "web", "editor", false)),
-            "  ✓ shared web with a@b.io as editor\n"
-        );
+        let t = shown(&shared(&s, "a@b.io", "web", "editor"));
         assert!(
-            shown(&shared(&s, "a@b.io", "web", "editor", true))
-                .contains("› an invitation was sent and expires in 7 days")
+            t.contains("✓ invited a@b.io to web as editor")
+                && t.contains("› access starts when they accept; the invitation expires in 7 days"),
+            "{t}"
         );
         assert_eq!(
             shown(&unshared(&s, "a@b.io", "web")),
@@ -1496,8 +1520,13 @@ mod tests {
                     name: evil.into(),
                     role: evil.into(),
                 }],
+                &[PendingInvite {
+                    id: evil.into(),
+                    email: evil.into(),
+                    role: evil.into(),
+                }],
             ),
-            shared(&o, evil, evil, evil, false),
+            shared(&o, evil, evil, evil),
             unshared(&o, evil, evil),
             machine_revoked(&o, evil),
             token_revoked(&o, evil),

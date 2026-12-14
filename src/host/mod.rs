@@ -8,8 +8,11 @@ pub mod local;
 pub(crate) mod peek;
 pub mod serve;
 
-use self::engine::{Admission, Admit, Ask, Attach, Engine, EngineCfg, Tap};
-use crate::crypto::trust::{Identity, PeerKey, Trust, TrustEntry, now_unix};
+use self::engine::{Admission, Admit, Approve, Ask, Attach, Engine, EngineCfg, Tap, Vouched};
+use crate::cloud::{relay_host::RelayAdmit, uplink::Uplink};
+use crate::crypto::approvals::{Approval, Standing, Via, key_selected};
+use crate::crypto::noise::Reject;
+use crate::crypto::trust::{Identity, PeerKey, PublicKeys, Trust, TrustEntry, now_unix};
 use crate::ignore::{
     repo,
     rules::{Class, Rules},
@@ -22,11 +25,16 @@ use crate::net::conn::{
     CloseReason, Closed, In, Incoming, Link, Listener, NetError, PushError, Session,
 };
 use crate::net::discover;
+use crate::peer::{
+    Node, SignalCfg,
+    lan::LanHub,
+    live::{NodeRun, NodeSpec},
+};
 use crate::proto::{
     BATCH_MAX, Body, Bye, Change, DeltaOp, ExcludeSrc, FILE_MAX, FRAME_MAX, FsTraits, Hash32,
     Hello, INLINE_MAX, IndexId, Kind, LinkTarget, Meta, Msg, Name, Notice, NoticeKind, Op, PROTO,
     Push, RelPath, Reply, ReqId, Seq, SnapEntry, UNACKED_PUSH_MAX, Welcome, WireErr,
-    hs::{HsHello, PAIR_TIMEOUT_S, PairStep, Role},
+    hs::{Ceiling, HsHello, PAIR_TIMEOUT_S, PairStep, Role},
     path::TMP_PREFIX,
 };
 use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -35,10 +43,8 @@ use crate::sys::{self, WatchEvent, wflag};
 #[cfg(test)]
 use crate::tui::PeerView;
 use crate::tui::feed::{By, Entry, What};
-use crate::tui::{ConnState, PairPrompt, UiBus, UiCmd, UiSnapshot};
-#[cfg(test)]
-use crossbeam_channel::bounded;
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, at, never, select};
+use crate::tui::{AskKind, ConnState, PairPrompt, RelayAsk, UiBus, UiCmd, UiSnapshot};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, at, bounded, never, select, tick};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::{
@@ -97,16 +103,45 @@ pub(crate) const PUSH_BYTES: usize = FRAME_MAX / 2;
 const MDNS_HINT: &str = "mdns advertising failed: guests must join by address";
 const PAIR_LIMIT_HINT: &str =
     "pairing is rate limited: too many recent pairing attempts, new requests are refused for now";
+const OUTDATED_GUEST_HINT: &str =
+    "a guest runs an older proj and was refused: run `proj update` on it, then connect again";
+const VOUCH_QUEUE: usize = 8;
+const VOUCHED_HINT: &str =
+    "an editor guest vouched for a new machine and it was approved; `proj trust list` shows it";
+const VOUCH_BUSY_HINT: &str =
+    "a vouch arrived while another approval was open and was dropped; the guest can vouch again";
+const VOUCH_RATE_HINT: &str =
+    "a vouch was refused: that guest vouched for too many machines in the last minute";
+// vouches one guest may send per window
+const VOUCH_RATE: usize = 4;
+const VOUCH_WINDOW: Duration = Duration::from_secs(60);
+// a machine the user turned down is not asked about again for this long, doubling with each reject
+const REJECT_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+// a sandbox key is approved for its project this long, renewed while it is attached
+pub(crate) const BOX_APPROVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const BOX_RENEW_EVERY: Duration = Duration::from_secs(10 * 60);
+const COOLDOWN_MAX: Duration = Duration::from_secs(24 * 60 * 60);
+// the reject that becomes a deny
+const REJECTS_TO_DENY: u32 = 3;
+// a prompt that lapsed, or that the machine dropped, keeps that machine out briefly so it cannot hold the only prompt
+const LAPSED_COOLDOWN: Duration = Duration::from_secs(60);
 
-// where guests come from: this machine's own listener, or a carrier that hands over sessions it already admitted
+// the relay side of a host: the sessions its carrier already admitted, the roster and approvals that decide
+// who attaches, and the keys the carrier revoked
+pub struct RelayFront {
+    pub incoming: Receiver<Result<Incoming, NetError>>,
+    pub relay: Arc<RelayAdmit>,
+    pub revoke: Receiver<PeerKey>,
+}
+
+// where guests come from: this machine's own listener, a carrier that hands over sessions it already admitted, or both
 pub enum Front {
     // listens on HostCfg.listen and pairs by SAS, as a plain `proj host` does
     Lan,
-    Cloud {
-        incoming: Receiver<Result<Incoming, NetError>>,
-        admit: Arc<dyn Admit>,
-        revoke: Receiver<PeerKey>,
-    },
+    // a relay host: the roster and this machine's approvals both decide who attaches
+    Cloud(RelayFront),
+    // a lan host that is also a relay project; a running `Lan` host reaches this state through HostCtl::GoOnline
+    Both(RelayFront),
 }
 
 pub struct HostCfg {
@@ -120,6 +155,10 @@ pub struct HostCfg {
     pub all_ifaces: bool,
     pub ctl: Option<Receiver<HostCtl>>,
     pub front: Front,
+    // the peer node this host runs while it serves; None runs none
+    pub peer: Option<NodeSpec>,
+    // what takes this lan host online and offline again; None on a host that cannot
+    pub uplink: Option<Arc<Uplink>>,
 }
 
 impl HostCfg {
@@ -136,14 +175,33 @@ impl HostCfg {
             all_ifaces: false,
             ctl: None,
             front: Front::Lan,
+            peer: None,
+            uplink: None,
         }
     }
 }
 
 pub enum HostCtl {
+    // how many peers it forgot; a relay host denies them as well
     Forget {
         selector: String,
-        reply: Sender<io::Result<Vec<TrustEntry>>>,
+        reply: Sender<io::Result<usize>>,
+    },
+    // a relay host approves a key without a code, such as a sandbox this machine created
+    Approve {
+        public: PublicKeys,
+        ceiling: Ceiling,
+        name: Name,
+        reply: Sender<io::Result<()>>,
+    },
+    // a running lan host takes on a relay front; lan guests stay attached and nothing re-pairs
+    GoOnline {
+        front: RelayFront,
+        reply: Sender<io::Result<()>>,
+    },
+    // ends only the relay front: its sessions are cut and the lan front keeps serving
+    GoOffline {
+        reply: Sender<io::Result<()>>,
     },
 }
 
@@ -609,6 +667,8 @@ pub(crate) struct Guest {
     pub(crate) link: Link,
     // a viewer: every mutation it asks for is refused
     pub(crate) read_only: bool,
+    // admitted through a relay front, which never carries the lan hub's peer signalling
+    pub(crate) relayed: bool,
     feed: Mutex<Feed>,
     // in-flight fetch ids, true once cancelled
     fetches: Mutex<FxHashMap<ReqId, bool>>,
@@ -627,6 +687,7 @@ impl Guest {
             name,
             link,
             read_only: false,
+            relayed: false,
             feed: Mutex::new(Feed {
                 sent: 0,
                 lagging: false,
@@ -825,6 +886,10 @@ pub(crate) struct Core {
     pub(crate) git_claim: GitClaim,
     // when the last guest session ended
     pub(crate) last_guest: Mutex<Instant>,
+    // where a relay host hears the machines its guests vouch for; empty while the host has no relay front
+    pub(crate) vouch: Mutex<Option<Sender<engine::Vouched>>>,
+    // a lan host's switchboard for its guests' peer nodes; unset on a relay host, whose sessions refuse signals
+    pub(crate) lan: std::sync::OnceLock<LanHub>,
     tmp_seed: u64,
     tmp_n: AtomicU64,
     root_id: (u64, u64),
@@ -875,6 +940,8 @@ impl Core {
             read_only: AtomicBool::new(false),
             git_claim: GitClaim::new(),
             last_guest: Mutex::new(Instant::now()),
+            vouch: Mutex::new(None),
+            lan: std::sync::OnceLock::new(),
             tmp_seed,
             tmp_n: AtomicU64::new(0),
         })
@@ -1412,6 +1479,10 @@ fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> io::Result<JoinHandl
     thread::Builder::new().name(name.into()).spawn(f)
 }
 
+fn box_until() -> u64 {
+    now_unix().saturating_add(BOX_APPROVAL.as_secs())
+}
+
 pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Result<()> {
     let root_path = crate::sys::paths::canonicalize(&cfg.root)?;
     let project = match cfg.project.take() {
@@ -1425,13 +1496,17 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
                 Ok,
             )?,
     };
-    let lan = match &cfg.front {
-        Front::Lan => {
-            let id = Arc::new(Identity::load_or_create(&cfg.config_dir)?);
-            let trust = Arc::new(Trust::load(&cfg.config_dir)?);
-            Some((id, trust))
-        }
-        Front::Cloud { .. } => None,
+    let (lan_front, relay_front) = match cfg.front {
+        Front::Lan => (true, None),
+        Front::Cloud(f) => (false, Some(f)),
+        Front::Both(f) => (true, Some(f)),
+    };
+    let lan = if lan_front {
+        let id = Arc::new(Identity::load_or_create(&cfg.config_dir)?);
+        let trust = Arc::new(Trust::load(&cfg.config_dir)?);
+        Some((id, trust))
+    } else {
+        None
     };
     ui.update(|s| {
         s.role = Role::Host;
@@ -1457,20 +1532,28 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
 
     let mut listener = None;
     let mut advert = None;
-    let (trust, admit, inc_rx, mut revoke_rx): (_, Arc<dyn Admit>, _, _) = match cfg.front {
-        Front::Lan => {
-            let (id, trust) = lan.ok_or_else(|| io::Error::other("host identity"))?;
-            let l = Listener::bind(cfg.listen, id.clone(), trust.clone(), cfg.allow_pairing)?;
+    let mut signal = None;
+    let mut trust = None;
+    let mut lan_rx: Receiver<Result<Incoming, NetError>> = never();
+    match lan {
+        Some((id, t)) => {
+            let hub = LanHub::new(id.id(), true);
+            let _ = core.lan.set(hub.clone());
+            if let Some(spec) = &cfg.peer {
+                signal = Some(SignalCfg::With(Arc::new(hub.host_sig(spec.name.clone()))));
+            }
+            let l = Listener::bind(cfg.listen, id.clone(), t.clone(), cfg.allow_pairing)?;
             l.set_hello(HsHello {
                 proto: PROTO,
                 role: Role::Host,
                 name: project.clone(),
+                verify: false,
             });
             if cfg.advertise {
                 advert = match discover::advertise(
                     &project,
                     l.local_addr().port(),
-                    &id.public,
+                    &id.id(),
                     cfg.all_ifaces,
                 ) {
                     Ok(a) => Some(a),
@@ -1484,55 +1567,86 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
                     }
                 };
             }
-            let rx = l.incoming().clone();
+            lan_rx = l.incoming().clone();
             listener = Some(l);
-            (Some(trust.clone()), trust as Arc<dyn Admit>, rx, never())
+            trust = Some(t);
         }
-        Front::Cloud {
-            incoming,
-            admit,
-            revoke,
-        } => (None, admit, incoming, revoke),
+        None => {
+            signal = cfg
+                .peer
+                .as_ref()
+                .and_then(|p| p.account.clone())
+                .map(SignalCfg::Server);
+        }
+    }
+    let node = match (cfg.peer.take(), signal) {
+        (Some(spec), Some(signal)) => match NodeRun::start(spec, signal) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                core.ui(|s| s.alert(format!("the peer node did not start: {e}")));
+                None
+            }
+        },
+        _ => None,
     };
-
-    let mut host = Host {
-        engine: &engine,
-        core: core.clone(),
-        trust,
-        admit,
-        pending: None,
+    if let (Some(_), Some(l)) = (&node, &listener) {
+        l.accept_peers(true);
+    }
+    let peers = node.as_ref().map(|n| n.handle().node().clone());
+    let mut host = Host::new(&engine, trust, peers);
+    host.uplink = cfg.uplink.take();
+    let mut rx = match relay_front {
+        Some(f) => host.attach_relay(f),
+        None => RelayRx::off(),
     };
     let mut ctl_rx: Receiver<HostCtl> = cfg.ctl.take().unwrap_or_else(never);
     let mut ui_due: Option<Instant> = busy.then(|| Instant::now() + UI_EVERY);
+    let renew = tick(BOX_RENEW_EVERY);
     loop {
         let pair_rx = host
             .pending
             .as_ref()
-            .map_or_else(never, |p| p.sess.inbox.clone());
+            .and_then(Pairing::sess)
+            .map_or_else(never, |s| s.inbox.clone());
         let pair_tick = host.pending.as_ref().map_or_else(never, |p| at(p.deadline));
         let ui_tick = ui_due.map_or_else(never, at);
         select! {
-            recv(inc_rx) -> r => match r {
-                Ok(Ok(inc)) => host.incoming(inc),
-                Ok(Err(NetError::PairingLimited)) => core.ui(|s| s.hint(PAIR_LIMIT_HINT)),
-                Ok(Err(_)) => {}
+            recv(lan_rx) -> r => match r {
+                Ok(r) => host.arrived(r),
                 Err(_) => break,
+            },
+            recv(rx.incoming) -> r => match r {
+                Ok(r) => host.arrived(r),
+                Err(_) if host.trust.is_none() => break,
+                Err(_) => {
+                    host.detach_relay();
+                    rx = RelayRx::off();
+                }
             },
             recv(cmds) -> c => match c {
                 Ok(UiCmd::Quit) | Err(_) => break,
+                Ok(c) if node.as_ref().is_some_and(|n| n.answer(&c)) => {}
                 Ok(c) => host.command(c),
             },
             recv(pair_rx) -> m => host.pairing_msg(m.ok()),
-            recv(pair_tick) -> _ => host.pairing_end(true),
+            recv(pair_tick) -> _ => host.lapse(),
             recv(ctl_rx) -> m => match m {
-                Ok(c) => host.ctl(c),
+                Ok(c) => {
+                    if let Some(next) = host.ctl(c) {
+                        rx = next;
+                    }
+                }
                 Err(_) => ctl_rx = never(),
             },
-            recv(revoke_rx) -> k => match k {
+            recv(rx.revoke) -> k => match k {
                 Ok(k) => {
-                    engine.drop_key(&k);
+                    engine.drop_relayed_key(&k);
                 }
-                Err(_) => revoke_rx = never(),
+                Err(_) => rx.revoke = never(),
+            },
+            recv(rx.vouch) -> v => match v {
+                Ok(v) => host.vouch(v),
+                Err(_) => rx.vouch = never(),
             },
             recv(kick_rx) -> _ => {
                 if core.is_lost() {
@@ -1545,9 +1659,14 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
             recv(ui_tick) -> _ => {
                 ui_due = core.stats_to_ui().then(|| Instant::now() + UI_EVERY);
             },
+            recv(renew) -> _ => host.renew_boxes(),
         }
     }
 
+    // the node's jobs and sessions end while the engine still serves
+    if let Some(n) = node {
+        n.stop();
+    }
     drop(advert);
     drop(listener);
     host.pairing_end(true);
@@ -1559,30 +1678,180 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
 
 struct Pairing {
     id: u64,
-    sess: Session,
+    ask: Asked,
     deadline: Instant,
     host_ok: bool,
     guest_ok: bool,
     early: Option<Hello>,
+    // the ceiling the user picked when approving; None takes the role shown
+    ceiling: Option<Ceiling>,
 }
 
-// the front door of a lan host: pairing, trust and the revoke commands, handing sessions to the engine
+// what the one open prompt is about
+enum Asked {
+    // lan pairing, remembered in the trust store
+    Lan(Session),
+    // a relay guest compared by its code, remembered in the approvals
+    Relay {
+        sess: Session,
+        role: Ceiling,
+        name: Name,
+    },
+    // no code: an approved key whose roster role is above its ceiling
+    Raise {
+        key: PeerKey,
+        name: Name,
+        to: Ceiling,
+    },
+    // no code: a machine an editor guest vouched for
+    Vouch(Vouched),
+}
+
+impl Pairing {
+    fn sess(&self) -> Option<&Session> {
+        match &self.ask {
+            Asked::Lan(s) | Asked::Relay { sess: s, .. } => Some(s),
+            Asked::Raise { .. } | Asked::Vouch(_) => None,
+        }
+    }
+}
+
+// the front door of a host: pairing, approvals and the revoke commands, handing sessions to the engine
 struct Host<'a> {
     engine: &'a Engine,
     core: Arc<Core>,
     // None when a carrier admits peers for this host
     trust: Option<Arc<Trust>>,
-    admit: Arc<dyn Admit>,
+    // a relay host's admission and approvals; set while the host has a relay front
+    relay: Option<Arc<RelayAdmit>>,
+    // takes this host online and offline; None on a host that cannot
+    uplink: Option<Arc<Uplink>>,
     pending: Option<Pairing>,
+    // raises the user turned down, not asked again while this host runs
+    declined: Vec<(PeerKey, Ceiling)>,
+    // machines refused a prompt for now, and how often the user turned each down
+    cooling: FxHashMap<PeerKey, Cooling>,
+    // when each guest's recent vouches arrived
+    vouches: FxHashMap<PeerKey, VecDeque<Instant>>,
+    // this host's peer node, which takes paired guests' peer sessions from the listener
+    peers: Option<Arc<Node>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Cooling {
+    until: Instant,
+    rejects: u32,
+}
+
+fn prompt_deadline() -> (Instant, u64) {
+    (
+        Instant::now() + Duration::from_secs(PAIR_TIMEOUT_S),
+        now_ms() + PAIR_TIMEOUT_S * 1000,
+    )
+}
+
+fn vouched_name(key: &PeerKey) -> Name {
+    Name::new(&format!("vouched-{}", &key.fpr_hex()[..8])).unwrap_or_else(|_| unnamed_guest())
+}
+
+fn key_name(key: &PeerKey) -> Name {
+    Name::new(&key.fpr_hex()).unwrap_or_else(|_| unnamed_guest())
+}
+
+fn shown(name: &Name, key: &PeerKey) -> String {
+    format!(
+        "{} ({})",
+        crate::tui::view::clean(name.as_str(), 40),
+        key.fpr_hex()
+    )
+}
+
+// the channels of a host's relay front, which the select loop reads while the front is up
+struct RelayRx {
+    incoming: Receiver<Result<Incoming, NetError>>,
+    revoke: Receiver<PeerKey>,
+    vouch: Receiver<Vouched>,
+}
+
+impl RelayRx {
+    fn off() -> Self {
+        Self {
+            incoming: never(),
+            revoke: never(),
+            vouch: never(),
+        }
+    }
+}
+
+impl<'a> Host<'a> {
+    fn new(engine: &'a Engine, trust: Option<Arc<Trust>>, peers: Option<Arc<Node>>) -> Self {
+        Self {
+            engine,
+            core: engine.core().clone(),
+            trust,
+            relay: None,
+            uplink: None,
+            pending: None,
+            declined: Vec::new(),
+            cooling: FxHashMap::default(),
+            vouches: FxHashMap::default(),
+            peers,
+        }
+    }
 }
 
 impl Host<'_> {
+    // the relay front goes up beside whatever front the host has; its guests are admitted by the roster and approvals
+    fn attach_relay(&mut self, front: RelayFront) -> RelayRx {
+        let (tx, vouch) = bounded(VOUCH_QUEUE);
+        self.engine.on_vouch(tx);
+        self.relay = Some(front.relay);
+        RelayRx {
+            incoming: front.incoming,
+            revoke: front.revoke,
+            vouch,
+        }
+    }
+
+    // only the relay front ends: its sessions, prompts and cooldowns go, and the lan front and its guests stay
+    fn detach_relay(&mut self) {
+        self.relay = None;
+        self.engine.clear_vouch();
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| !matches!(p.ask, Asked::Lan(_)))
+        {
+            self.pairing_end(true);
+        }
+        self.engine.close_relayed(CloseReason::Local);
+        self.declined.clear();
+        self.cooling.clear();
+        self.vouches.clear();
+    }
+
+    fn arrived(&mut self, r: Result<Incoming, NetError>) {
+        match r {
+            Ok(inc) => self.incoming(inc),
+            Err(NetError::PairingLimited) => self.core.ui(|s| s.hint(PAIR_LIMIT_HINT)),
+            Err(NetError::Rejected(Reject::Outdated)) => {
+                self.core.ui(|s| s.hint(OUTDATED_GUEST_HINT))
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn admitted_by_relay(&self, key: &PeerKey) -> Option<Attach> {
+        self.relay.as_ref().and_then(|r| r.admitted(key))
+    }
+
     fn incoming(&mut self, inc: Incoming) {
         match inc {
             Incoming::Known(sess, entry) => {
                 let admitted = self
-                    .admit
-                    .admitted(&sess.link.peer())
+                    .trust
+                    .as_ref()
+                    .and_then(|t| t.admitted(&sess.link.peer()))
                     .filter(|_| entry.role == Role::Guest);
                 let Some(a) = admitted else {
                     sess.link.close(CloseReason::Revoked);
@@ -1594,8 +1863,32 @@ impl Host<'_> {
                 };
                 let _ = self.engine.attach(sess, who);
             }
-            Incoming::Admitted(sess, who) => {
-                let _ = self.engine.attach(sess, who);
+            // the key may have been denied while the session waited in the queue
+            Incoming::Admitted(sess, _) => match self.admitted_by_relay(&sess.link.peer()) {
+                Some(who) => {
+                    let _ = self.engine.attach_relayed(sess, who, None);
+                }
+                None => sess.link.close(CloseReason::Revoked),
+            },
+            Incoming::Approval(sess, Approve::Code { name, role, .. }) => {
+                self.ask_code(sess, name, role);
+            }
+            Incoming::Approval(sess, Approve::Raise { from, to, .. }) => {
+                let key = sess.link.peer();
+                let Some(attach) = self.admitted_by_relay(&key) else {
+                    sess.link.close(CloseReason::Revoked);
+                    return;
+                };
+                let name = attach.name.clone();
+                if self.engine.attach_relayed(sess, attach, None).is_ok() {
+                    self.ask_raise(key, name, from, to);
+                }
+            }
+            // dropping the stream refuses it when no node runs here
+            Incoming::Peer(p) => {
+                if let Some(n) = &self.peers {
+                    n.adopt(p.stream, p.est, p.hello);
+                }
             }
             Incoming::Pairing(sess) => {
                 self.core.ui(|s| s.hints.retain(|h| *h != PAIR_LIMIT_HINT));
@@ -1610,36 +1903,161 @@ impl Host<'_> {
                     return;
                 }
                 let id = self.engine.next_id();
+                let (deadline, expires_ms) = prompt_deadline();
                 let prompt = PairPrompt {
                     peer: id,
                     name: sess.hello.name.clone(),
-                    sas,
-                    expires_ms: now_ms() + PAIR_TIMEOUT_S * 1000,
+                    sas: Some(sas),
+                    expires_ms,
+                    relay: None,
                 };
                 self.core.ui(|s| s.pairing = Some(prompt));
-                let deadline = Instant::now() + Duration::from_secs(PAIR_TIMEOUT_S);
-                self.pending = Some(Pairing {
-                    id,
-                    sess,
-                    deadline,
-                    host_ok: false,
-                    guest_ok: false,
-                    early: None,
-                });
+                self.open(id, Asked::Lan(sess), deadline);
             }
+        }
+    }
+
+    fn open(&mut self, id: u64, ask: Asked, deadline: Instant) {
+        self.pending = Some(Pairing {
+            id,
+            ask,
+            deadline,
+            host_ok: false,
+            guest_ok: false,
+            early: None,
+            ceiling: None,
+        });
+    }
+
+    // one approval at a time: a reject before any verify tells the guest the host is busy with another
+    fn ask_code(&mut self, sess: Session, name: Name, role: Ceiling) {
+        let Some(sas) = sess.sas else {
+            sess.link
+                .close(CloseReason::Protocol("approval without a code"));
+            return;
+        };
+        let cooling = self.cooling(&sess.link.peer(), Instant::now());
+        if self.relay.is_none() || self.pending.is_some() || self.engine.full() || cooling {
+            let _ = sess.link.send(Msg::Pair(PairStep::Rejected));
+            sess.link.close(CloseReason::Local);
+            return;
+        }
+        if sess.link.send(Msg::Pair(PairStep::Verify)).is_err() {
+            return;
+        }
+        let id = self.engine.next_id();
+        let (deadline, expires_ms) = prompt_deadline();
+        let prompt = PairPrompt {
+            peer: id,
+            name: name.clone(),
+            sas: Some(sas),
+            expires_ms,
+            relay: Some(RelayAsk {
+                fpr: sess.link.peer().fpr(),
+                role,
+                kind: AskKind::Approve,
+            }),
+        };
+        self.core.ui(|s| s.pairing = Some(prompt));
+        self.open(id, Asked::Relay { sess, role, name }, deadline);
+    }
+
+    // the session already runs at its ceiling; the question needs no code
+    fn ask_raise(&mut self, key: PeerKey, name: Name, from: Ceiling, to: Ceiling) {
+        if self.pending.is_some() || self.declined.contains(&(key, to)) {
+            return;
+        }
+        let id = self.engine.next_id();
+        let (deadline, expires_ms) = prompt_deadline();
+        let prompt = PairPrompt {
+            peer: id,
+            name: name.clone(),
+            sas: None,
+            expires_ms,
+            relay: Some(RelayAsk {
+                fpr: key.fpr(),
+                role: to,
+                kind: AskKind::Raise { from },
+            }),
+        };
+        self.core.ui(|s| s.pairing = Some(prompt));
+        self.open(id, Asked::Raise { key, name, to }, deadline);
+    }
+
+    fn cooling(&self, key: &PeerKey, now: Instant) -> bool {
+        self.cooling.get(key).is_some_and(|c| c.until > now)
+    }
+
+    // a reject keeps the machine away longer each time, and the third one denies it for good
+    fn turned_down(&mut self, key: PeerKey, name: &Name) {
+        let now = Instant::now();
+        self.cooling.retain(|_, c| c.until + COOLDOWN_MAX > now);
+        let c = self.cooling.entry(key).or_insert(Cooling {
+            until: now,
+            rejects: 0,
+        });
+        c.rejects += 1;
+        let rejects = c.rejects;
+        c.until = now
+            + REJECT_COOLDOWN
+                .saturating_mul(1 << (rejects - 1).min(16))
+                .min(COOLDOWN_MAX);
+        if rejects >= REJECTS_TO_DENY
+            && let Some(relay) = self.relay.clone()
+            && self.deny_key(&relay, &key, name).is_ok()
+        {
+            let who = shown(name, &key);
+            self.core.ui(|s| {
+                s.alert(format!(
+                    "{who} was turned down {REJECTS_TO_DENY} times and is denied now; `proj trust allow` lifts it"
+                ))
+            });
+        }
+    }
+
+    fn lapsed(&mut self, key: PeerKey) {
+        let until = Instant::now() + LAPSED_COOLDOWN;
+        let c = self
+            .cooling
+            .entry(key)
+            .or_insert(Cooling { until, rejects: 0 });
+        c.until = c.until.max(until);
+    }
+
+    // the relay machine the open prompt compares a code with
+    fn prompted_key(&self) -> Option<(PeerKey, Name)> {
+        match &self.pending.as_ref()?.ask {
+            Asked::Relay { sess, name, .. } => Some((sess.link.peer(), name.clone())),
+            Asked::Lan(_) | Asked::Raise { .. } | Asked::Vouch(_) => None,
+        }
+    }
+
+    // the prompt ran out of time
+    fn lapse(&mut self) {
+        let key = self.prompted_key();
+        self.pairing_end(true);
+        if let Some((k, _)) = key {
+            self.lapsed(k);
         }
     }
 
     fn pairing_end(&mut self, tell: bool) {
         let Some(p) = self.pending.take() else { return };
-        if tell {
-            let _ = p.sess.link.send(Msg::Pair(PairStep::Rejected));
+        match &p.ask {
+            Asked::Lan(sess) | Asked::Relay { sess, .. } => {
+                if tell {
+                    let _ = sess.link.send(Msg::Pair(PairStep::Rejected));
+                }
+                sess.link.close(CloseReason::Local);
+            }
+            Asked::Raise { key, to, .. } => self.declined.push((*key, *to)),
+            Asked::Vouch(_) => {}
         }
-        p.sess.link.close(CloseReason::Local);
         self.core.ui(|s| s.pairing = None);
     }
 
     fn pairing_msg(&mut self, m: Option<In>) {
+        let key = self.prompted_key();
         let Some(p) = self.pending.as_mut() else {
             return;
         };
@@ -1647,17 +2065,26 @@ impl Host<'_> {
             Some(In::Msg(Msg::Pair(PairStep::GuestConfirmed))) => {
                 p.guest_ok = true;
                 self.finish_pairing();
+                return;
             }
-            Some(In::Msg(Msg::Hello(h))) if p.early.is_none() => p.early = Some(h),
+            Some(In::Msg(Msg::Hello(h))) if p.early.is_none() => {
+                p.early = Some(h);
+                return;
+            }
             Some(In::Msg(Msg::Pair(PairStep::Rejected) | Msg::Bye(_)))
             | Some(In::Closed(_))
             | None => self.pairing_end(false),
             Some(_) => {
-                p.sess
-                    .link
-                    .close(CloseReason::Protocol("unexpected message during pairing"));
+                if let Some(s) = p.sess() {
+                    s.link
+                        .close(CloseReason::Protocol("unexpected message during pairing"));
+                }
                 self.pairing_end(false);
             }
+        }
+        // the machine dropped its own prompt
+        if let Some((k, _)) = key {
+            self.lapsed(k);
         }
     }
 
@@ -1671,75 +2098,471 @@ impl Host<'_> {
         }
         let Some(p) = self.pending.take() else { return };
         self.core.ui(|s| s.pairing = None);
-        let entry = TrustEntry {
-            key: p.sess.link.peer(),
-            role: Role::Guest,
-            name: p.sess.hello.name.clone(),
-            added_unix: now_unix(),
+        match p.ask {
+            Asked::Lan(sess) => {
+                let entry = TrustEntry {
+                    key: sess.link.peer(),
+                    public: sess.link.peer_keys().clone(),
+                    role: Role::Guest,
+                    name: sess.hello.name.clone(),
+                    added_unix: now_unix(),
+                };
+                let saved = self.trust.as_ref().is_some_and(|t| t.add(entry).is_ok());
+                if !saved {
+                    let _ = sess.link.send(Msg::Pair(PairStep::Rejected));
+                    sess.link.close(CloseReason::Local);
+                    return;
+                }
+                let who = Attach {
+                    name: sess.hello.name.clone(),
+                    read_only: false,
+                };
+                let _ = self.engine.attach_with(sess, who, p.early);
+            }
+            Asked::Relay { sess, role, name } => {
+                let Some(relay) = self.relay.clone() else {
+                    sess.link.close(CloseReason::Local);
+                    return;
+                };
+                let key = sess.link.peer();
+                let saved = relay.approvals().approve(Approval {
+                    key,
+                    public: sess.link.peer_keys().clone(),
+                    ceiling: p.ceiling.unwrap_or(role),
+                    name,
+                    added_unix: now_unix(),
+                    via: Via::Sas,
+                });
+                if saved.is_err() {
+                    let _ = sess.link.send(Msg::Pair(PairStep::Rejected));
+                    sess.link.close(CloseReason::Local);
+                    return;
+                }
+                // the roster may have changed while the user looked at the code
+                match relay.admitted(&key) {
+                    Some(who) => {
+                        let _ = self.engine.attach_relayed(sess, who, p.early);
+                    }
+                    None => sess.link.close(CloseReason::Revoked),
+                }
+            }
+            Asked::Raise { key, to, .. } => {
+                let Some(relay) = &self.relay else { return };
+                if relay
+                    .approvals()
+                    .raise(&key, p.ceiling.unwrap_or(to))
+                    .unwrap_or(false)
+                {
+                    self.engine.reattach_key(&key);
+                }
+            }
+            Asked::Vouch(v) => {
+                let Some(relay) = self.relay.clone() else {
+                    return;
+                };
+                let ceiling = p.ceiling.map_or(v.ceiling, |c| c.min(v.ceiling));
+                // the voucher may have been denied, dropped or lowered while the prompt was open
+                if let Err(why) = relay.vouch_check(&v.from, ceiling) {
+                    self.core.ui(|s| s.hint(why));
+                    return;
+                }
+                self.approve_vouched(&v, ceiling);
+            }
+        }
+    }
+
+    // an editor guest vouched for another machine; it is never used to raise a key approved already
+    fn vouch(&mut self, v: Vouched) {
+        let Some(relay) = self.relay.clone() else {
+            return;
         };
-        let saved = self.trust.as_ref().is_some_and(|t| t.add(entry).is_ok());
-        if !saved {
-            let _ = p.sess.link.send(Msg::Pair(PairStep::Rejected));
-            p.sess.link.close(CloseReason::Local);
+        if let Err(why) = relay.vouch_check(&v.from, v.ceiling) {
+            self.core.ui(|s| s.hint(why));
             return;
         }
-        let who = Attach {
-            name: p.sess.hello.name.clone(),
-            read_only: false,
+        let key = v.public.id();
+        if !matches!(relay.approvals().standing(&key), Standing::Unknown) {
+            return;
+        }
+        if !self.vouch_allowed(v.from, Instant::now()) {
+            self.core.ui(|s| s.hint(VOUCH_RATE_HINT));
+            return;
+        }
+        if !relay.vouch_asks() {
+            self.approve_vouched(&v, v.ceiling);
+            return;
+        }
+        if self.pending.is_some() {
+            self.core.ui(|s| s.hint(VOUCH_BUSY_HINT));
+            return;
+        }
+        let id = self.engine.next_id();
+        let (deadline, expires_ms) = prompt_deadline();
+        let prompt = PairPrompt {
+            peer: id,
+            name: vouched_name(&key),
+            sas: None,
+            expires_ms,
+            relay: Some(RelayAsk {
+                fpr: key.fpr(),
+                role: v.ceiling,
+                kind: AskKind::Vouch {
+                    by: v.from_name.clone(),
+                },
+            }),
         };
-        let _ = self.engine.attach_with(p.sess, who, p.early);
+        self.core.ui(|s| s.pairing = Some(prompt));
+        self.open(id, Asked::Vouch(v), deadline);
+    }
+
+    // at most VOUCH_RATE vouches per guest in any VOUCH_WINDOW, each one a rewrite of the approvals
+    fn vouch_allowed(&mut self, from: PeerKey, now: Instant) -> bool {
+        self.vouches.retain(|_, q| {
+            q.back()
+                .is_some_and(|t| now.duration_since(*t) < VOUCH_WINDOW)
+        });
+        let q = self.vouches.entry(from).or_default();
+        while q
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= VOUCH_WINDOW)
+        {
+            q.pop_front();
+        }
+        if q.len() >= VOUCH_RATE {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+
+    // a vouch is for a sandbox, so its approval lapses like one the host made
+    fn approve_vouched(&self, v: &Vouched, ceiling: Ceiling) {
+        let Some(relay) = &self.relay else { return };
+        let key = v.public.id();
+        let saved = relay.approvals().approve_until(
+            Approval {
+                key,
+                public: v.public.clone(),
+                ceiling,
+                name: vouched_name(&key),
+                added_unix: now_unix(),
+                via: Via::Vouch(v.from),
+            },
+            box_until(),
+        );
+        match saved {
+            Ok(()) => self.core.ui(|s| s.hint(VOUCHED_HINT)),
+            Err(e) => {
+                let by = shown(&v.from_name, &v.from);
+                self.core
+                    .ui(|s| s.alert(format!("a vouch from {by} was not taken: {e}")));
+            }
+        }
+    }
+
+    // denies a key with every machine its vouches led to and drops their sessions; a deny that is not saved still drops them, and says so
+    fn deny_key(
+        &mut self,
+        relay: &RelayAdmit,
+        key: &PeerKey,
+        name: &Name,
+    ) -> io::Result<Vec<PeerKey>> {
+        let chained = relay.approvals().vouched_by(key);
+        let res = relay.approvals().revoke(key, name, now_unix());
+        let vouched = match &res {
+            Ok(r) => r.vouched.clone(),
+            Err(_) => chained,
+        };
+        // a vouch still at the prompt goes with its voucher
+        let from_denied = self.pending.as_ref().is_some_and(|p| {
+            matches!(&p.ask, Asked::Vouch(v)
+                if v.from == *key || vouched.iter().any(|a| a.key == v.from))
+        });
+        if from_denied {
+            self.pairing_end(false);
+        }
+        self.engine.drop_key(key);
+        for a in &vouched {
+            self.engine.drop_key(&a.key);
+        }
+        let who = shown(name, key);
+        if !vouched.is_empty() {
+            let list: Vec<String> = vouched.iter().map(|a| shown(&a.name, &a.key)).collect();
+            self.core.ui(|s| {
+                s.alert(format!(
+                    "denying {who} also denied the machines it vouched for: {}; `proj trust allow NAME` lifts one, then it needs a fresh approval",
+                    list.join(", ")
+                ))
+            });
+        }
+        match res {
+            Ok(_) => Ok(std::iter::once(*key)
+                .chain(vouched.iter().map(|a| a.key))
+                .collect()),
+            Err(e) => {
+                self.core.ui(|s| {
+                    s.alert(format!(
+                        "revoking {who} was not saved ({e}): its session was dropped but it is still approved; retry with `proj forget {}`",
+                        key.fpr_hex()
+                    ))
+                });
+                Err(e)
+            }
+        }
+    }
+
+    // keys this relay host may deny although it never approved them: on the roster, cooling down, or at the prompt
+    fn unapproved_keys(&self, relay: &RelayAdmit) -> Vec<(PeerKey, Name)> {
+        let mut out: Vec<(PeerKey, Name)> = Vec::new();
+        let mut add = |k: PeerKey, name: Name| {
+            if !out.iter().any(|(x, _)| *x == k)
+                && matches!(relay.approvals().standing(&k), Standing::Unknown)
+            {
+                out.push((k, name));
+            }
+        };
+        if let Some((k, name)) = self.prompted_key() {
+            add(k, name);
+        }
+        for k in relay.roster().keys() {
+            add(k, key_name(&k));
+        }
+        for k in self.cooling.keys() {
+            add(*k, key_name(k));
+        }
+        out
     }
 
     fn command(&mut self, c: UiCmd) {
         match c {
-            UiCmd::Accept(id) => {
+            UiCmd::Accept(id, ceiling) => {
                 if let Some(p) = self.pending.as_mut()
                     && p.id == id
                     && !p.host_ok
                 {
                     p.host_ok = true;
-                    let _ = p.sess.link.send(Msg::Pair(PairStep::HostAccepted));
+                    p.ceiling = ceiling;
+                    match p.sess() {
+                        Some(s) => {
+                            let _ = s.link.send(Msg::Pair(PairStep::HostAccepted));
+                        }
+                        // nobody on the other side compares a code
+                        None => p.guest_ok = true,
+                    }
                     self.finish_pairing();
                 }
             }
             UiCmd::Reject(id) => {
                 if self.pending.as_ref().is_some_and(|p| p.id == id) {
+                    let key = self.prompted_key();
                     self.pairing_end(true);
+                    if let Some((k, name)) = key {
+                        self.turned_down(k, &name);
+                    }
+                }
+            }
+            UiCmd::Deny(id) => {
+                let Some(p) = self.pending.as_ref().filter(|p| p.id == id) else {
+                    return;
+                };
+                let who = match &p.ask {
+                    Asked::Relay { sess, name, .. } => Some((sess.link.peer(), name.clone())),
+                    Asked::Raise { key, name, .. } => Some((*key, name.clone())),
+                    Asked::Vouch(v) => Some((v.public.id(), vouched_name(&v.public.id()))),
+                    Asked::Lan(_) => None,
+                };
+                self.pairing_end(true);
+                if let (Some((k, name)), Some(relay)) = (who, self.relay.clone()) {
+                    let _ = self.deny_key(&relay, &k, &name);
                 }
             }
             UiCmd::Revoke(id) => {
-                let key = lock(&self.core.hub.guests)
+                let guest = lock(&self.core.hub.guests)
                     .iter()
                     .find(|g| g.id == id)
-                    .map(|g| g.key);
-                let Some(k) = key else { return };
-                match &self.trust {
-                    Some(t) => {
-                        if let Ok(gone) = t.forget(&k.to_b64()) {
-                            self.drop_keys(&gone);
-                        }
-                    }
-                    None => {
-                        self.engine.drop_key(&k);
-                    }
+                    .map(|g| (g.key, g.name.clone()));
+                let Some((k, name)) = guest else { return };
+                // a revoked relay guest needs `proj trust allow` and a fresh code before it attaches again
+                if let Some(relay) = self.relay.clone() {
+                    let _ = self.deny_key(&relay, &k, &name);
+                }
+                if let Some(t) = &self.trust
+                    && let Ok(gone) = t.forget(&k.to_b64())
+                {
+                    self.drop_keys(&gone);
+                }
+                if self.relay.is_none() && self.trust.is_none() {
+                    self.engine.drop_key(&k);
                 }
             }
-            UiCmd::Join(_) | UiCmd::Confirm(_) | UiCmd::ReleaseGit | UiCmd::Quit => {}
+            UiCmd::GoOnline => self.lifecycle(true),
+            UiCmd::GoOffline => self.lifecycle(false),
+            UiCmd::Join(_)
+            | UiCmd::Confirm(_)
+            | UiCmd::ReleaseGit
+            | UiCmd::Quit
+            | UiCmd::Exec(..)
+            | UiCmd::Verify(..) => {}
         }
     }
 
-    fn ctl(&mut self, c: HostCtl) {
+    // going online or offline takes network calls, so it runs beside the loop and says why it failed
+    fn lifecycle(&self, online: bool) {
+        let Some(up) = self.uplink.clone() else {
+            let why = if online {
+                "this host is online already"
+            } else {
+                "this host serves only through the cloud; quit it to take it offline"
+            };
+            self.core.ui(|s| s.alert(why.to_owned()));
+            return;
+        };
+        let core = self.core.clone();
+        let spawned = spawn("proj-uplink", move || {
+            let done = if online {
+                up.go_online().map(drop)
+            } else {
+                up.go_offline()
+            };
+            if let Err(e) = done {
+                let verb = if online { "go online" } else { "go offline" };
+                core.ui(|s| s.alert(format!("cannot {verb}: {e}")));
+            }
+        });
+        if spawned.is_err() {
+            self.core
+                .ui(|s| s.alert("cannot start the thread that changes the cloud front".to_owned()));
+        }
+    }
+
+    // Some when the loop must read another relay front from now on
+    fn ctl(&mut self, c: HostCtl) -> Option<RelayRx> {
         match c {
             HostCtl::Forget { selector, reply } => {
-                let r = match &self.trust {
-                    Some(t) => t.forget(&selector),
-                    None => Ok(Vec::new()),
-                };
-                if let Ok(gone) = &r {
-                    self.drop_keys(gone);
-                }
-                let _ = reply.send(r);
+                let _ = reply.send(self.forget(&selector));
+                None
             }
+            HostCtl::Approve {
+                public,
+                ceiling,
+                name,
+                reply,
+            } => {
+                let r = match &self.relay {
+                    Some(relay) => relay.approvals().approve_until(
+                        Approval {
+                            key: public.id(),
+                            public,
+                            ceiling,
+                            name,
+                            added_unix: now_unix(),
+                            via: Via::Local,
+                        },
+                        box_until(),
+                    ),
+                    None => Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "a lan host pairs by code; use `proj trust add` for a pre-shared key",
+                    )),
+                };
+                let _ = reply.send(r);
+                None
+            }
+            HostCtl::GoOnline { front, reply } => {
+                if self.relay.is_some() {
+                    let _ = reply.send(Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "this host is online already",
+                    )));
+                    return None;
+                }
+                let next = self.attach_relay(front);
+                let _ = reply.send(Ok(()));
+                Some(next)
+            }
+            HostCtl::GoOffline { reply } => {
+                let refused = if self.relay.is_none() {
+                    Some(io::Error::new(
+                        io::ErrorKind::NotConnected,
+                        "this host is not online",
+                    ))
+                } else if self.trust.is_none() {
+                    Some(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "this host serves only through the cloud; quit it to take it offline",
+                    ))
+                } else {
+                    None
+                };
+                let down = refused.is_none();
+                if down {
+                    self.detach_relay();
+                }
+                let _ = reply.send(refused.map_or(Ok(()), Err));
+                down.then(RelayRx::off)
+            }
+        }
+    }
+
+    // a relay host denies what it forgets, so the key cannot come back through the roster;
+    // a machine it never approved is named by key id or fingerprint. a host with both fronts forgets from both stores
+    fn forget(&mut self, selector: &str) -> io::Result<usize> {
+        let relayed = match self.relay.clone() {
+            Some(relay) => self.forget_relay(&relay, selector),
+            None => Ok(Vec::new()),
+        };
+        let paired = match &self.trust {
+            Some(t) => t.forget(selector).map(|gone| {
+                self.drop_keys(&gone);
+                gone.into_iter().map(|e| e.key).collect::<Vec<_>>()
+            }),
+            None => Ok(Vec::new()),
+        };
+        let mut keys = relayed?;
+        for k in paired? {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+        Ok(keys.len())
+    }
+
+    fn forget_relay(&mut self, relay: &RelayAdmit, selector: &str) -> io::Result<Vec<PeerKey>> {
+        let sel = selector.trim();
+        let mut named: Vec<(PeerKey, Name)> = relay
+            .approvals()
+            .matching(sel)
+            .into_iter()
+            .map(|a| (a.key, a.name))
+            .collect();
+        named.extend(
+            self.unapproved_keys(relay)
+                .into_iter()
+                .filter(|(k, _)| key_selected(k, sel)),
+        );
+        if named.is_empty()
+            && let Some(k) = PeerKey::from_b64(sel)
+            && !matches!(relay.approvals().standing(&k), Standing::Denied(_))
+        {
+            named.push((k, key_name(&k)));
+        }
+        let mut denied: Vec<PeerKey> = Vec::new();
+        for (k, name) in &named {
+            if denied.contains(k) {
+                continue;
+            }
+            denied.extend(self.deny_key(relay, k, name)?);
+        }
+        Ok(denied)
+    }
+
+    // a sandbox approval stays while its session is attached; one left alone lapses
+    fn renew_boxes(&self) {
+        let Some(relay) = &self.relay else { return };
+        let keys: Vec<PeerKey> = lock(&self.core.hub.guests).iter().map(|g| g.key).collect();
+        if let Err(e) = relay.approvals().renew(&keys, box_until()) {
+            self.core
+                .ui(|s| s.alert(format!("sandbox approvals were not renewed: {e}")));
         }
     }
 
@@ -1858,8 +2681,15 @@ struct SessionCtx {
 
 impl SessionCtx {
     fn run(mut self, early: Option<Hello>) {
+        let hub = self.core.lan.get().filter(|_| !self.g.relayed).cloned();
+        if let Some(h) = &hub {
+            h.joined(self.g.key, self.g.id, &self.g.link);
+        }
         if self.handshake(early) {
             self.serve();
+        }
+        if let Some(h) = &hub {
+            h.left(self.g.key, self.g.id);
         }
         self.uploads.clear();
         let id = self.g.id;
@@ -1892,6 +2722,7 @@ impl SessionCtx {
                 match self.inbox.recv_timeout(HELLO_TIMEOUT) {
                     Ok(In::Msg(Msg::Hello(h))) => break h,
                     Ok(In::Msg(Msg::Pair(_))) => {}
+                    Ok(In::Msg(Msg::Vouch { public, ceiling })) => self.vouched(&public.0, ceiling),
                     Ok(In::Msg(Msg::Bye(_)) | In::Closed(_)) | Err(_) => return false,
                     Ok(_) => {
                         self.g.link.close(CloseReason::Protocol("expected hello"));
@@ -1913,6 +2744,20 @@ impl SessionCtx {
         self.set_state(ConnState::Syncing { done: total, total });
         self.ping();
         true
+    }
+
+    // the host loop decides; a host that takes no vouches never hears of it
+    fn vouched(&self, public: &[u8], ceiling: Ceiling) {
+        let tx = lock(&self.core.vouch).clone();
+        let (Some(tx), Some(public)) = (tx, PublicKeys::from_bytes(public)) else {
+            return;
+        };
+        let _ = tx.try_send(engine::Vouched {
+            from: self.g.key,
+            from_name: self.g.name.clone(),
+            public,
+            ceiling,
+        });
     }
 
     fn ping(&mut self) {
@@ -2039,8 +2884,20 @@ impl SessionCtx {
                 | NoticeKind::GitHeld
                 | NoticeKind::GitReleased => {}
             },
+            Msg::Vouch { public, ceiling } => self.vouched(&public.0, ceiling),
+            // only a lan host carries its guests' peer signalling
+            Msg::Signal(s) => {
+                let routed = match self.core.lan.get().filter(|_| !self.g.relayed) {
+                    Some(hub) => hub.on_signal(self.g.key, self.g.id, s),
+                    None => Err("peer signalling on a session that does not carry it"),
+                };
+                if let Err(why) = routed {
+                    self.g.link.close(CloseReason::Protocol(why));
+                    return false;
+                }
+            }
             Msg::Bye(_) | Msg::Ping { .. } | Msg::Rekey | Msg::Hello(_) | Msg::Pair(_) => {}
-            Msg::Welcome(_) | Msg::Push(_) | Msg::Resp { .. } => {
+            Msg::Welcome(_) | Msg::Push(_) | Msg::Resp { .. } | Msg::Peer(_) => {
                 self.g
                     .link
                     .close(CloseReason::Protocol("unexpected message from guest"));
@@ -4019,5 +4876,1652 @@ mod tests {
             .map(|k| k.0)
             .collect();
         assert_eq!(kinds, [NoticeKind::GitMode, NoticeKind::GitReleased]);
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use crate::cloud::relay_host::{
+        Member, MemberRole, Outcome, RelayAdmit, Roster,
+        tests::{TmpDir, approval_of},
+    };
+    use crate::crypto::approvals::Approvals;
+    use crate::crypto::trust::test_keys;
+    use crate::net::conn::tests::test_pair;
+    use crate::settings::Vouch;
+
+    struct Rig {
+        relay: Arc<RelayAdmit>,
+        roster: Arc<Roster>,
+        bus: Arc<UiBus>,
+        engine: Engine,
+        dir: TmpDir,
+        _t: engine::tests::Tmp,
+    }
+
+    const RIG_PROJECT: &str = "p1";
+
+    fn rig(vouch: Vouch) -> Rig {
+        let t = engine::tests::tmp();
+        let (bus, _wake) = UiBus::new(Role::Host);
+        let engine = Engine::start(EngineCfg {
+            ui: Some(bus.clone()),
+            ..engine::tests::cfg(&t, None)
+        })
+        .unwrap();
+        let dir = TmpDir::new();
+        let roster = Arc::new(Roster::default());
+        let approvals =
+            Approvals::load(&dir.0)
+                .unwrap()
+                .in_relay("proj.test", "owner:u1", RIG_PROJECT);
+        let relay = Arc::new(RelayAdmit::new(roster.clone(), approvals, vouch));
+        Rig {
+            relay,
+            roster,
+            bus,
+            engine,
+            dir,
+            _t: t,
+        }
+    }
+
+    fn host(r: &Rig) -> Host<'_> {
+        let mut h = Host::new(&r.engine, None, None);
+        let _ = h.attach_relay(RelayFront {
+            incoming: never(),
+            relay: r.relay.clone(),
+            revoke: never(),
+        });
+        h
+    }
+
+    fn on_roster(r: &Rig, keys: &[(PeerKey, MemberRole)]) {
+        r.roster.replace(
+            keys.iter()
+                .map(|(k, role)| {
+                    (
+                        *k,
+                        Member {
+                            role: *role,
+                            name: "laptop".into(),
+                        },
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    fn next_msg(s: &Session) -> Option<Msg> {
+        loop {
+            match s.inbox.recv_timeout(Duration::from_secs(5)) {
+                Ok(In::Msg(m)) => return Some(m),
+                Ok(In::Closed(_)) | Err(_) => return None,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn code(role: Ceiling) -> Approve {
+        Approve::Code {
+            name: Name::new("laptop").unwrap(),
+            role,
+            plan_read_only: false,
+        }
+    }
+
+    // what the host loop does with the next message of the session it holds
+    fn feed_pending(h: &mut Host<'_>) {
+        let m = h
+            .pending
+            .as_ref()
+            .and_then(Pairing::sess)
+            .and_then(|s| s.inbox.recv_timeout(Duration::from_secs(5)).ok());
+        h.pairing_msg(m);
+    }
+
+    fn hello() -> Msg {
+        Msg::Hello(Hello {
+            proto: PROTO,
+            build: Name::new("t").unwrap(),
+            have: None,
+        })
+    }
+
+    fn attached(e: &Engine, key: PeerKey) -> engine::GuestInfo {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(g) = e.guests().into_iter().find(|g| g.key == key) {
+                return g;
+            }
+            assert!(Instant::now() < deadline, "the guest never attached");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn standing(r: &Rig, key: &PeerKey) -> Standing {
+        r.relay.approvals().standing(key)
+    }
+
+    #[test]
+    fn a_relay_guest_is_approved_by_its_code_and_attaches_at_the_chosen_ceiling() {
+        let r = rig(Vouch::Auto);
+        let (g, h) = test_pair();
+        let key = h.link.peer();
+        on_roster(&r, &[(key, MemberRole::Editor)]);
+        let mut host = host(&r);
+        host.incoming(Incoming::Approval(h, code(Ceiling::Editor)));
+        assert_eq!(next_msg(&g), Some(Msg::Pair(PairStep::Verify)));
+        let p = r.bus.read().pairing.unwrap();
+        assert_eq!(p.sas, g.sas, "the host shows the code the guest shows");
+        assert_eq!(
+            p.relay,
+            Some(RelayAsk {
+                fpr: key.fpr(),
+                role: Ceiling::Editor,
+                kind: AskKind::Approve,
+            })
+        );
+        host.command(UiCmd::Accept(p.peer, Some(Ceiling::Viewer)));
+        assert_eq!(next_msg(&g), Some(Msg::Pair(PairStep::HostAccepted)));
+        assert!(
+            matches!(standing(&r, &key), Standing::Unknown),
+            "nothing is stored before the guest confirms the code"
+        );
+        g.link.send(Msg::Pair(PairStep::GuestConfirmed)).unwrap();
+        feed_pending(&mut host);
+        assert!(host.pending.is_none() && r.bus.read().pairing.is_none());
+        match standing(&r, &key) {
+            Standing::Approved(a) => {
+                assert_eq!(a.ceiling, Ceiling::Viewer);
+                assert_eq!(a.via, Via::Sas);
+                assert_eq!(a.name.as_str(), "laptop");
+            }
+            other => panic!("{other:?}"),
+        }
+        g.link.send(hello()).unwrap();
+        assert!(
+            attached(&r.engine, key).read_only,
+            "the viewer ceiling holds"
+        );
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn a_rejected_or_expired_approval_closes_the_session_and_stores_nothing() {
+        let r = rig(Vouch::Auto);
+        let mut host = host(&r);
+        for expire in [false, true] {
+            let (g, h) = test_pair();
+            let key = h.link.peer();
+            on_roster(&r, &[(key, MemberRole::Editor)]);
+            host.incoming(Incoming::Approval(h, code(Ceiling::Editor)));
+            assert_eq!(next_msg(&g), Some(Msg::Pair(PairStep::Verify)));
+            let p = host.pending.as_ref().unwrap();
+            let left = p.deadline.saturating_duration_since(Instant::now());
+            assert!(left <= Duration::from_secs(PAIR_TIMEOUT_S) && !left.is_zero());
+            let id = p.id;
+            if expire {
+                // the host loop does this when the deadline passes
+                host.pairing_end(true);
+            } else {
+                host.command(UiCmd::Reject(id));
+            }
+            assert_eq!(next_msg(&g), Some(Msg::Pair(PairStep::Rejected)));
+            assert!(host.pending.is_none() && r.bus.read().pairing.is_none());
+            assert!(matches!(standing(&r, &key), Standing::Unknown));
+            assert!(r.relay.admitted(&key).is_none());
+        }
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn a_second_unknown_guest_is_told_the_host_is_busy_while_one_is_pending() {
+        let r = rig(Vouch::Auto);
+        let (g1, h1) = test_pair();
+        let (g2, h2) = test_pair();
+        on_roster(
+            &r,
+            &[
+                (h1.link.peer(), MemberRole::Editor),
+                (h2.link.peer(), MemberRole::Editor),
+            ],
+        );
+        let mut host = host(&r);
+        host.incoming(Incoming::Approval(h1, code(Ceiling::Editor)));
+        assert_eq!(next_msg(&g1), Some(Msg::Pair(PairStep::Verify)));
+        let first = host.pending.as_ref().unwrap().id;
+        host.incoming(Incoming::Approval(h2, code(Ceiling::Editor)));
+        assert_eq!(
+            next_msg(&g2),
+            Some(Msg::Pair(PairStep::Rejected)),
+            "a reject with no verify before it reads as busy"
+        );
+        assert_eq!(host.pending.as_ref().unwrap().id, first);
+        assert_eq!(r.bus.read().pairing.unwrap().peer, first);
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn revoking_a_relay_guest_denies_its_key_and_drops_its_session() {
+        let r = rig(Vouch::Auto);
+        let (g, h) = test_pair();
+        let key = h.link.peer();
+        r.relay
+            .approvals()
+            .approve(approval_of(h.link.peer_keys(), Ceiling::Editor, Via::Sas))
+            .unwrap();
+        on_roster(&r, &[(key, MemberRole::Editor)]);
+        let mut host = host(&r);
+        let who = r.relay.admitted(&key).unwrap();
+        host.incoming(Incoming::Admitted(h, who));
+        g.link.send(hello()).unwrap();
+        let id = attached(&r.engine, key).id;
+        host.command(UiCmd::Revoke(id));
+        assert!(matches!(standing(&r, &key), Standing::Denied(_)));
+        assert!(r.relay.approvals().approved().is_empty());
+        let revoked = loop {
+            match g.inbox.recv_timeout(Duration::from_secs(5)) {
+                Ok(In::Msg(Msg::Bye(Bye::Revoked)) | In::Closed(CloseReason::Revoked)) => {
+                    break true;
+                }
+                Ok(In::Closed(_)) | Err(_) => break false,
+                Ok(_) => {}
+            }
+        };
+        assert!(revoked, "the live session was not revoked");
+        assert!(matches!(r.relay.outcome(&key, false), Outcome::Refuse));
+        let reloaded =
+            Approvals::load(&r.dir.0)
+                .unwrap()
+                .in_relay("proj.test", "owner:u1", RIG_PROJECT);
+        assert!(matches!(reloaded.standing(&key), Standing::Denied(_)));
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    fn vouched(from: &PublicKeys, n: u8, ceiling: Ceiling) -> Vouched {
+        Vouched {
+            from: from.id(),
+            from_name: Name::new("alice").unwrap(),
+            public: test_keys(n),
+            ceiling,
+        }
+    }
+
+    #[test]
+    fn an_editor_vouch_approves_the_machine_and_a_viewer_vouch_is_refused() {
+        let r = rig(Vouch::Auto);
+        let (editor, viewer) = (test_keys(20), test_keys(21));
+        for p in [&editor, &viewer] {
+            r.relay
+                .approvals()
+                .approve(approval_of(p, Ceiling::Editor, Via::Sas))
+                .unwrap();
+        }
+        on_roster(
+            &r,
+            &[
+                (editor.id(), MemberRole::Editor),
+                (viewer.id(), MemberRole::Viewer),
+            ],
+        );
+        let mut host = host(&r);
+        host.vouch(vouched(&editor, 30, Ceiling::Editor));
+        match standing(&r, &test_keys(30).id()) {
+            Standing::Approved(a) => {
+                assert_eq!(a.via, Via::Vouch(editor.id()));
+                assert_eq!(a.ceiling, Ceiling::Editor);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(r.bus.read().hints.contains(&VOUCHED_HINT));
+        assert!(
+            host.pending.is_none(),
+            "auto takes a vouch without a prompt"
+        );
+
+        host.vouch(vouched(&viewer, 31, Ceiling::Viewer));
+        assert!(matches!(
+            standing(&r, &test_keys(31).id()),
+            Standing::Unknown
+        ));
+        assert!(
+            r.bus
+                .read()
+                .hints
+                .iter()
+                .any(|h| h.contains("editor or owner"))
+        );
+        // a vouch never changes a key the user approved already
+        r.relay
+            .approvals()
+            .approve(approval_of(&test_keys(32), Ceiling::Viewer, Via::Sas))
+            .unwrap();
+        host.vouch(vouched(&editor, 32, Ceiling::Editor));
+        match standing(&r, &test_keys(32).id()) {
+            Standing::Approved(a) => assert_eq!((a.ceiling, a.via), (Ceiling::Viewer, Via::Sas)),
+            other => panic!("{other:?}"),
+        }
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn with_vouch_ask_a_vouch_becomes_a_prompt_without_a_code() {
+        let r = rig(Vouch::Ask);
+        let editor = test_keys(20);
+        r.relay
+            .approvals()
+            .approve(approval_of(&editor, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        on_roster(&r, &[(editor.id(), MemberRole::Owner)]);
+        let mut host = host(&r);
+        host.vouch(vouched(&editor, 30, Ceiling::Editor));
+        let boxed = test_keys(30).id();
+        assert!(matches!(standing(&r, &boxed), Standing::Unknown));
+        let p = r.bus.read().pairing.unwrap();
+        assert_eq!(p.sas, None);
+        let ask = p.relay.unwrap();
+        assert_eq!(ask.fpr, boxed.fpr());
+        assert_eq!(
+            ask.kind,
+            AskKind::Vouch {
+                by: Name::new("alice").unwrap()
+            }
+        );
+        // only one prompt at a time: another vouch waits for the voucher to send it again
+        host.vouch(vouched(&editor, 33, Ceiling::Editor));
+        assert!(r.bus.read().hints.contains(&VOUCH_BUSY_HINT));
+        host.command(UiCmd::Accept(p.peer, Some(Ceiling::Viewer)));
+        assert!(host.pending.is_none());
+        match standing(&r, &boxed) {
+            Standing::Approved(a) => {
+                assert_eq!(a.ceiling, Ceiling::Viewer);
+                assert_eq!(a.via, Via::Vouch(editor.id()));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            standing(&r, &test_keys(33).id()),
+            Standing::Unknown
+        ));
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn a_vouch_prompt_accepted_after_its_voucher_lost_its_rights_approves_nothing() {
+        let r = rig(Vouch::Ask);
+        let editor = test_keys(20);
+        r.relay
+            .approvals()
+            .approve(approval_of(&editor, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        on_roster(&r, &[(editor.id(), MemberRole::Owner)]);
+        let mut host = host(&r);
+        let ask = |host: &mut Host<'_>, n: u8| {
+            host.vouch(vouched(&editor, n, Ceiling::Editor));
+            r.bus.read().pairing.expect("a vouch prompt").peer
+        };
+
+        // revoked here while the prompt is open: the prompt goes with it
+        let id = ask(&mut host, 30);
+        let (tx, rx) = bounded(1);
+        host.ctl(HostCtl::Forget {
+            selector: editor.id().to_b64(),
+            reply: tx,
+        });
+        rx.recv().unwrap().unwrap();
+        assert!(host.pending.is_none());
+        host.command(UiCmd::Accept(id, None));
+        assert!(matches!(
+            standing(&r, &test_keys(30).id()),
+            Standing::Unknown
+        ));
+
+        // denied by another proj process: the store refuses the vouch
+        r.relay.approvals().allow(&editor.id().to_b64()).unwrap();
+        r.relay
+            .approvals()
+            .approve(approval_of(&editor, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        let id = ask(&mut host, 31);
+        Approvals::load(&r.dir.0)
+            .unwrap()
+            .deny(&editor.id(), Name::new("alice").unwrap(), now_unix())
+            .unwrap();
+        host.command(UiCmd::Accept(id, None));
+        assert!(matches!(
+            standing(&r, &test_keys(31).id()),
+            Standing::Unknown
+        ));
+
+        // dropped from the roster: the voucher is checked again when the prompt is accepted
+        r.relay.approvals().allow(&editor.id().to_b64()).unwrap();
+        r.relay
+            .approvals()
+            .approve(approval_of(&editor, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        let id = ask(&mut host, 32);
+        on_roster(&r, &[]);
+        host.command(UiCmd::Accept(id, None));
+        assert!(matches!(
+            standing(&r, &test_keys(32).id()),
+            Standing::Unknown
+        ));
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn the_control_socket_approves_locally_and_forgetting_denies() {
+        let r = rig(Vouch::Auto);
+        let mut host = host(&r);
+        let boxed = test_keys(40);
+        let (tx, rx) = bounded(1);
+        host.ctl(HostCtl::Approve {
+            public: boxed.clone(),
+            ceiling: Ceiling::Editor,
+            name: Name::new("proj-web").unwrap(),
+            reply: tx,
+        });
+        rx.recv().unwrap().unwrap();
+        match standing(&r, &boxed.id()) {
+            Standing::Approved(a) => {
+                assert_eq!((a.ceiling, a.via), (Ceiling::Editor, Via::Local));
+                assert_eq!(a.name.as_str(), "proj-web");
+            }
+            other => panic!("{other:?}"),
+        }
+        // a sandbox is approved for this project only, and lapses unless its session renews it
+        let store = Approvals::load(&r.dir.0).unwrap();
+        let g = store.grants();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].scope.as_deref(), r.relay.approvals().scope());
+        let lapse = g[0].until.expect("a sandbox approval lapses");
+        assert!(
+            lapse.abs_diff(now_unix() + BOX_APPROVAL.as_secs()) < 60,
+            "{lapse}"
+        );
+        assert_eq!(store.ceiling(&boxed.id()), None);
+        assert_eq!(
+            store.in_project("proj.test", "p2").ceiling(&boxed.id()),
+            None
+        );
+        let (tx, rx) = bounded(1);
+        host.ctl(HostCtl::Forget {
+            selector: "proj-web".into(),
+            reply: tx,
+        });
+        assert_eq!(rx.recv().unwrap().unwrap(), 1);
+        assert!(matches!(standing(&r, &boxed.id()), Standing::Denied(_)));
+
+        host.relay = None;
+        let (tx, rx) = bounded(1);
+        host.ctl(HostCtl::Approve {
+            public: test_keys(41),
+            ceiling: Ceiling::Editor,
+            name: Name::new("x").unwrap(),
+            reply: tx,
+        });
+        assert_eq!(
+            rx.recv().unwrap().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    fn on_roster_named(r: &Rig, keys: &[(PeerKey, MemberRole, &str)]) {
+        r.roster.replace(
+            keys.iter()
+                .map(|(k, role, name)| {
+                    (
+                        *k,
+                        Member {
+                            role: *role,
+                            name: (*name).into(),
+                        },
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    fn revoked(g: &Session) -> bool {
+        loop {
+            match g.inbox.recv_timeout(Duration::from_secs(5)) {
+                Ok(In::Msg(Msg::Bye(Bye::Revoked)) | In::Closed(CloseReason::Revoked)) => {
+                    return true;
+                }
+                Ok(In::Closed(_)) | Err(_) => return false,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    // an approved editor attached through the relay
+    fn attach_editor(r: &Rig, host: &mut Host<'_>, name: &str) -> (Session, PeerKey, u64) {
+        let (g, h) = test_pair();
+        let key = h.link.peer();
+        r.relay
+            .approvals()
+            .approve(approval_of(h.link.peer_keys(), Ceiling::Editor, Via::Sas))
+            .unwrap();
+        let mut roster: Vec<(PeerKey, MemberRole, &str)> = r
+            .roster
+            .keys()
+            .into_iter()
+            .map(|k| (k, MemberRole::Editor, "other"))
+            .collect();
+        roster.push((key, MemberRole::Editor, name));
+        on_roster_named(r, &roster);
+        let who = r.relay.admitted(&key).unwrap();
+        host.incoming(Incoming::Admitted(h, who));
+        g.link.send(hello()).unwrap();
+        let id = attached(&r.engine, key).id;
+        (g, key, id)
+    }
+
+    #[test]
+    fn revoking_a_guest_whose_name_cannot_be_stored_still_denies_it() {
+        let long = format!("{}\x1b]0;x\x07", "n".repeat(crate::proto::NAME_MAX - 6));
+        for name in ["lap\ttop", "\x1b[31mred", long.as_str()] {
+            let r = rig(Vouch::Auto);
+            let mut host = host(&r);
+            let (g, key, id) = attach_editor(&r, &mut host, name);
+            assert_eq!(attached(&r.engine, key).name.as_str(), name);
+            host.command(UiCmd::Revoke(id));
+            assert!(
+                matches!(standing(&r, &key), Standing::Denied(_)),
+                "{name:?}"
+            );
+            assert!(revoked(&g), "{name:?}");
+            assert!(r.relay.admitted(&key).is_none());
+            drop(host);
+            r.engine.stop().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_revoke_that_cannot_be_saved_still_drops_the_session_and_says_so() {
+        let r = rig(Vouch::Auto);
+        let mut host = host(&r);
+        let (g, key, id) = attach_editor(&r, &mut host, "laptop");
+        crate::sys::chmod(&r.dir.0, 0o500).unwrap();
+        host.command(UiCmd::Revoke(id));
+        crate::sys::chmod(&r.dir.0, 0o700).unwrap();
+        assert!(
+            revoked(&g),
+            "the session goes even when the deny is not saved"
+        );
+        let alerts = r.bus.read().alerts;
+        assert!(
+            alerts
+                .iter()
+                .any(|a| a.contains("was not saved") && a.contains(&key.fpr_hex())),
+            "{alerts:?}"
+        );
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn revoking_a_voucher_revokes_the_machines_it_vouched_for() {
+        let r = rig(Vouch::Auto);
+        let mut host = host(&r);
+        let (g, key, id) = attach_editor(&r, &mut host, "alice");
+        let (gb, hb) = test_pair();
+        let planted = hb.link.peer();
+        host.vouch(Vouched {
+            from: key,
+            from_name: Name::new("alice").unwrap(),
+            public: hb.link.peer_keys().clone(),
+            ceiling: Ceiling::Editor,
+        });
+        assert!(matches!(standing(&r, &planted), Standing::Approved(_)));
+        on_roster(
+            &r,
+            &[(key, MemberRole::Editor), (planted, MemberRole::Editor)],
+        );
+        let who = r.relay.admitted(&planted).unwrap();
+        host.incoming(Incoming::Admitted(hb, who));
+        gb.link.send(hello()).unwrap();
+        attached(&r.engine, planted);
+
+        host.command(UiCmd::Revoke(id));
+        assert!(matches!(standing(&r, &key), Standing::Denied(_)));
+        assert!(matches!(standing(&r, &planted), Standing::Denied(_)));
+        assert!(revoked(&g) && revoked(&gb), "both live sessions go");
+        let alerts = r.bus.read().alerts;
+        assert!(
+            alerts
+                .iter()
+                .any(|a| a.contains(&planted.fpr_hex()) && a.contains("proj trust allow")),
+            "{alerts:?}"
+        );
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn forgetting_a_voucher_by_name_counts_what_its_vouches_brought_in() {
+        let r = rig(Vouch::Auto);
+        let editor = test_keys(20);
+        r.relay
+            .approvals()
+            .approve(Approval {
+                name: Name::new("alice").unwrap(),
+                ..approval_of(&editor, Ceiling::Editor, Via::Sas)
+            })
+            .unwrap();
+        on_roster(&r, &[(editor.id(), MemberRole::Editor)]);
+        let mut host = host(&r);
+        host.vouch(vouched(&editor, 30, Ceiling::Editor));
+        let (tx, rx) = bounded(1);
+        host.ctl(HostCtl::Forget {
+            selector: "alice".into(),
+            reply: tx,
+        });
+        assert_eq!(rx.recv().unwrap().unwrap(), 2);
+        assert!(matches!(
+            standing(&r, &test_keys(30).id()),
+            Standing::Denied(_)
+        ));
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn by_default_a_guest_vouch_is_a_prompt_naming_the_sandbox() {
+        let r = rig(Vouch::default());
+        let editor = test_keys(20);
+        r.relay
+            .approvals()
+            .approve(approval_of(&editor, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        on_roster(&r, &[(editor.id(), MemberRole::Editor)]);
+        let mut host = host(&r);
+        host.vouch(vouched(&editor, 30, Ceiling::Editor));
+        assert!(matches!(
+            standing(&r, &test_keys(30).id()),
+            Standing::Unknown
+        ));
+        let p = r.bus.read().pairing.unwrap();
+        assert_eq!(
+            p.relay.unwrap().kind,
+            AskKind::Vouch {
+                by: Name::new("alice").unwrap()
+            }
+        );
+        host.command(UiCmd::Accept(p.peer, None));
+        assert!(matches!(
+            standing(&r, &test_keys(30).id()),
+            Standing::Approved(_)
+        ));
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn vouches_are_rate_limited_and_capped_per_voucher() {
+        let r = rig(Vouch::Auto);
+        let editor = test_keys(20);
+        r.relay
+            .approvals()
+            .approve(approval_of(&editor, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        on_roster(&r, &[(editor.id(), MemberRole::Editor)]);
+        let mut host = host(&r);
+        for n in 0..=VOUCH_RATE as u8 {
+            host.vouch(vouched(&editor, 100 + n, Ceiling::Editor));
+        }
+        let taken = (0..=VOUCH_RATE as u8)
+            .filter(|n| {
+                matches!(
+                    standing(&r, &test_keys(100 + n).id()),
+                    Standing::Approved(_)
+                )
+            })
+            .count();
+        assert_eq!(taken, VOUCH_RATE);
+        assert!(r.bus.read().hints.contains(&VOUCH_RATE_HINT));
+        // the window slides: a minute later the guest may vouch again
+        let later = Instant::now() + VOUCH_WINDOW;
+        assert!(host.vouch_allowed(editor.id(), later));
+
+        // a guest holding its full share of vouched machines gets no more, and the user hears why
+        for n in 0..crate::crypto::approvals::VOUCHED_MAX as u8 {
+            let _ = r.relay.approvals().approve(approval_of(
+                &test_keys(150 + n),
+                Ceiling::Editor,
+                Via::Vouch(editor.id()),
+            ));
+        }
+        host.vouches.clear();
+        host.vouch(vouched(&editor, 99, Ceiling::Editor));
+        assert!(matches!(
+            standing(&r, &test_keys(99).id()),
+            Standing::Unknown
+        ));
+        let alerts = r.bus.read().alerts;
+        assert!(
+            alerts.iter().any(|a| a.contains("vouched machines")),
+            "{alerts:?}"
+        );
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn a_session_denied_after_its_handshake_never_attaches() {
+        let r = rig(Vouch::Auto);
+        let mut host = host(&r);
+        for raise in [false, true] {
+            let (g, h) = test_pair();
+            let key = h.link.peer();
+            let ceiling = if raise {
+                Ceiling::Viewer
+            } else {
+                Ceiling::Editor
+            };
+            r.relay
+                .approvals()
+                .approve(approval_of(h.link.peer_keys(), ceiling, Via::Sas))
+                .unwrap();
+            on_roster(&r, &[(key, MemberRole::Editor)]);
+            let queued = match r.relay.outcome(&key, false) {
+                Outcome::Admit(who) => Incoming::Admitted(h, who),
+                Outcome::Ask(ask) => Incoming::Approval(h, ask),
+                Outcome::Refuse => panic!("approved and listed"),
+            };
+            assert_eq!(matches!(queued, Incoming::Approval(..)), raise);
+            r.relay
+                .approvals()
+                .deny(&key, Name::new("laptop").unwrap(), 1)
+                .unwrap();
+            host.incoming(queued);
+            let _ = g.link.send(hello());
+            assert!(revoked(&g), "raise={raise}");
+            assert!(r.engine.guests().iter().all(|x| x.key != key));
+            assert!(host.pending.is_none());
+        }
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn a_rejected_machine_cools_down_longer_each_time_and_is_denied_on_the_third() {
+        let r = rig(Vouch::Auto);
+        let mut host = host(&r);
+        let (g, h) = test_pair();
+        let key = h.link.peer();
+        on_roster(&r, &[(key, MemberRole::Editor)]);
+        host.incoming(Incoming::Approval(h, code(Ceiling::Editor)));
+        assert_eq!(next_msg(&g), Some(Msg::Pair(PairStep::Verify)));
+        let id = host.pending.as_ref().unwrap().id;
+        host.command(UiCmd::Reject(id));
+        let now = Instant::now();
+        assert!(host.cooling(&key, now + REJECT_COOLDOWN - Duration::from_secs(5)));
+        assert!(!host.cooling(&key, now + REJECT_COOLDOWN + Duration::from_secs(5)));
+        assert!(matches!(standing(&r, &key), Standing::Unknown));
+
+        // while it cools down it is turned away without taking the prompt
+        let (g2, h2) = test_pair();
+        let other = h2.link.peer();
+        host.turned_down(other, &Name::new("pest").unwrap());
+        host.incoming(Incoming::Approval(h2, code(Ceiling::Editor)));
+        assert_eq!(next_msg(&g2), Some(Msg::Pair(PairStep::Rejected)));
+        assert!(host.pending.is_none() && r.bus.read().pairing.is_none());
+
+        let name = Name::new("laptop").unwrap();
+        host.turned_down(key, &name);
+        let now = Instant::now();
+        assert!(host.cooling(&key, now + REJECT_COOLDOWN * 2 - Duration::from_secs(5)));
+        assert!(matches!(standing(&r, &key), Standing::Unknown));
+        host.turned_down(key, &name);
+        assert!(matches!(standing(&r, &key), Standing::Denied(_)));
+        assert!(
+            Approvals::load(&r.dir.0)
+                .unwrap()
+                .denied()
+                .iter()
+                .any(|d| d.key == key)
+        );
+        for _ in 0..20 {
+            host.turned_down(key, &name);
+        }
+        assert!(!host.cooling(&key, Instant::now() + COOLDOWN_MAX + Duration::from_secs(5)));
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn a_lapsed_or_dropped_prompt_keeps_the_machine_out_briefly() {
+        let r = rig(Vouch::Auto);
+        let mut host = host(&r);
+        for dropped in [false, true] {
+            let (g, h) = test_pair();
+            let key = h.link.peer();
+            on_roster(&r, &[(key, MemberRole::Editor)]);
+            host.incoming(Incoming::Approval(h, code(Ceiling::Editor)));
+            assert_eq!(next_msg(&g), Some(Msg::Pair(PairStep::Verify)));
+            if dropped {
+                g.link.send(Msg::Pair(PairStep::Rejected)).unwrap();
+                feed_pending(&mut host);
+            } else {
+                host.lapse();
+            }
+            assert!(host.pending.is_none());
+            let now = Instant::now();
+            assert!(host.cooling(&key, now + LAPSED_COOLDOWN - Duration::from_secs(5)));
+            assert!(!host.cooling(&key, now + LAPSED_COOLDOWN + Duration::from_secs(5)));
+            assert!(matches!(standing(&r, &key), Standing::Unknown));
+        }
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn a_machine_never_approved_can_be_denied_by_fingerprint_or_from_its_prompt() {
+        let r = rig(Vouch::Auto);
+        let mut host = host(&r);
+        let listed = test_keys(60).id();
+        on_roster(&r, &[(listed, MemberRole::Editor)]);
+        let (tx, rx) = bounded(1);
+        host.ctl(HostCtl::Forget {
+            selector: listed.fpr_hex()[..8].to_owned(),
+            reply: tx,
+        });
+        assert_eq!(rx.recv().unwrap().unwrap(), 1);
+        assert!(matches!(standing(&r, &listed), Standing::Denied(_)));
+
+        let stranger = test_keys(61).id();
+        let (tx, rx) = bounded(1);
+        host.ctl(HostCtl::Forget {
+            selector: stranger.fpr_hex()[..8].to_owned(),
+            reply: tx,
+        });
+        assert_eq!(
+            rx.recv().unwrap().unwrap(),
+            0,
+            "an unknown fingerprint names nobody"
+        );
+        let (tx, rx) = bounded(1);
+        host.ctl(HostCtl::Forget {
+            selector: stranger.to_b64(),
+            reply: tx,
+        });
+        assert_eq!(rx.recv().unwrap().unwrap(), 1);
+        assert!(matches!(standing(&r, &stranger), Standing::Denied(_)));
+
+        let (g, h) = test_pair();
+        let key = h.link.peer();
+        on_roster(&r, &[(key, MemberRole::Editor)]);
+        host.incoming(Incoming::Approval(h, code(Ceiling::Editor)));
+        assert_eq!(next_msg(&g), Some(Msg::Pair(PairStep::Verify)));
+        let id = host.pending.as_ref().unwrap().id;
+        host.command(UiCmd::Deny(id));
+        assert_eq!(next_msg(&g), Some(Msg::Pair(PairStep::Rejected)));
+        assert!(host.pending.is_none());
+        assert!(matches!(standing(&r, &key), Standing::Denied(_)));
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn a_roster_role_above_the_ceiling_attaches_capped_and_asks_once_to_raise() {
+        let r = rig(Vouch::Auto);
+        let (g, h) = test_pair();
+        let key = h.link.peer();
+        r.relay
+            .approvals()
+            .approve(approval_of(h.link.peer_keys(), Ceiling::Viewer, Via::Sas))
+            .unwrap();
+        on_roster(&r, &[(key, MemberRole::Editor)]);
+        let Outcome::Ask(raise) = r.relay.outcome(&key, false) else {
+            panic!("expected a raise");
+        };
+        let mut host = host(&r);
+        host.incoming(Incoming::Approval(h, raise));
+        g.link.send(hello()).unwrap();
+        assert!(attached(&r.engine, key).read_only, "capped meanwhile");
+        let p = r.bus.read().pairing.unwrap();
+        assert_eq!(p.sas, None, "raising needs no code");
+        assert_eq!(
+            p.relay.unwrap().kind,
+            AskKind::Raise {
+                from: Ceiling::Viewer
+            }
+        );
+        host.command(UiCmd::Reject(p.peer));
+        host.ask_raise(
+            key,
+            Name::new("laptop").unwrap(),
+            Ceiling::Viewer,
+            Ceiling::Editor,
+        );
+        assert!(
+            host.pending.is_none(),
+            "a declined raise is not asked again"
+        );
+
+        let other = test_keys(50);
+        r.relay
+            .approvals()
+            .approve(approval_of(&other, Ceiling::Viewer, Via::Sas))
+            .unwrap();
+        host.ask_raise(
+            other.id(),
+            Name::new("ci").unwrap(),
+            Ceiling::Viewer,
+            Ceiling::Editor,
+        );
+        let id = host.pending.as_ref().unwrap().id;
+        host.command(UiCmd::Accept(id, None));
+        match standing(&r, &other.id()) {
+            Standing::Approved(a) => assert_eq!(a.ceiling, Ceiling::Editor),
+            other => panic!("{other:?}"),
+        }
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod node_tests {
+    use super::*;
+    use crate::crypto::approvals::Approvals;
+    use crate::peer::{
+        PeerError, Transport,
+        live::{
+            self, NodeSpec, lan_project,
+            tests::{dir, eventually},
+        },
+    };
+
+    #[test]
+    fn a_lan_host_runs_its_node_while_it_serves_and_stops_it_on_quit() {
+        let d = dir("host-node");
+        let (root, config, state) = (d.0.join("root"), d.0.join("config"), d.0.join("st"));
+        std::fs::create_dir(&root).unwrap();
+        for p in [&config, &state] {
+            crate::config::ensure_private_dir(p).unwrap();
+        }
+        let id = Arc::new(Identity::load_or_create(&config).unwrap());
+        let (bus, _wake) = UiBus::new(Role::Host);
+        let spec = NodeSpec {
+            project_id: lan_project(&id.id()),
+            transport: Transport::Lan,
+            name: Name::new("host").unwrap(),
+            identity: id,
+            approvals: Arc::new(Approvals::load(&config).unwrap()),
+            root: root.clone(),
+            state: d.0.clone(),
+            config: config.clone(),
+            bus: bus.clone(),
+            account: None,
+            keeper: false,
+            host_addr: None,
+        };
+        let mut cfg = HostCfg::new(root.clone(), config, state);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.advertise = false;
+        cfg.peer = Some(spec);
+        let (tx, rx) = bounded(4);
+        let b = bus.clone();
+        let serving = thread::spawn(move || run(cfg, b, rx));
+        eventually("the node to start", || {
+            live::handles().iter().any(|h| h.root() == root)
+        });
+        let h = live::handles()
+            .into_iter()
+            .find(|h| h.root() == root)
+            .unwrap();
+        assert_eq!(h.transport(), Transport::Lan);
+        eventually("the node to be online through the hub", || {
+            h.node().online()
+        });
+        tx.send(UiCmd::Quit).unwrap();
+        serving.join().unwrap().unwrap();
+        assert!(!live::handles().iter().any(|x| Arc::ptr_eq(x, &h)));
+        assert!(matches!(
+            h.node().connect(&PeerKey([3; 32])),
+            Err(PeerError::Offline(_))
+        ));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod online_tests {
+    use super::*;
+    use crate::cloud::relay_host::{
+        Member, MemberRole,
+        tests::{TmpDir, approval_of},
+    };
+    use crate::cloud::uplink::UplinkCfg;
+    use crate::config::Dirs;
+    use crate::crypto::approvals::Approvals;
+    use crate::net::conn::{Dial, Dialer, TcpDialer, tests::pair_between};
+    use crate::peer::live::tests::{Dir, dir, eventually};
+    use crate::settings::Vouch;
+    use crossbeam_channel::unbounded;
+
+    const RIG_PROJECT: &str = "p1";
+
+    // a relay front the test feeds sessions through, admitting one approved guest
+    struct Feed {
+        incoming: Receiver<Result<Incoming, NetError>>,
+        revoke: Receiver<PeerKey>,
+        revokes: Sender<PeerKey>,
+        sessions: Sender<Result<Incoming, NetError>>,
+        admit: Arc<RelayAdmit>,
+        _dir: TmpDir,
+    }
+
+    impl Feed {
+        fn new(approved: &Identity) -> Feed {
+            let dir = TmpDir::new();
+            let (sessions, incoming) = bounded(8);
+            let (revokes, revoke) = unbounded();
+            let approvals =
+                Approvals::load(&dir.0)
+                    .unwrap()
+                    .in_relay("proj.test", "owner:u1", RIG_PROJECT);
+            approvals
+                .approve(approval_of(&approved.public, Ceiling::Editor, Via::Local))
+                .unwrap();
+            let admit = Arc::new(RelayAdmit::new(
+                Arc::new(Default::default()),
+                approvals,
+                Vouch::Ask,
+            ));
+            admit.roster().replace(vec![(
+                approved.id(),
+                Member {
+                    role: MemberRole::Editor,
+                    name: "sandbox".into(),
+                },
+            )]);
+            Feed {
+                incoming,
+                revoke,
+                revokes,
+                sessions,
+                admit,
+                _dir: dir,
+            }
+        }
+
+        fn front(&self) -> RelayFront {
+            RelayFront {
+                incoming: self.incoming.clone(),
+                relay: self.admit.clone(),
+                revoke: self.revoke.clone(),
+            }
+        }
+
+        // a relay session of `guest` arrives through this front
+        fn arrive(&self, host: &Identity, guest: &Identity) -> Session {
+            let (g, h) = pair_between(host, guest);
+            let who = self.admit.admitted(&guest.id()).unwrap();
+            self.sessions.send(Ok(Incoming::Admitted(h, who))).unwrap();
+            g
+        }
+    }
+
+    fn closed(g: &Session) -> bool {
+        loop {
+            match g.inbox.recv_timeout(Duration::from_secs(5)) {
+                Ok(In::Closed(_)) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+
+    // the guest says hello, which is what makes the host list it
+    fn greet(g: &Session) {
+        g.link
+            .send(Msg::Hello(Hello {
+                proto: PROTO,
+                build: Name::new("t").unwrap(),
+                have: None,
+            }))
+            .unwrap();
+    }
+
+    fn ask(
+        tx: &Sender<HostCtl>,
+        make: impl FnOnce(Sender<io::Result<()>>) -> HostCtl,
+    ) -> io::Result<()> {
+        let (r, rx) = bounded(1);
+        tx.send(make(r)).unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+    }
+
+    // true while the session still answers pings
+    fn answers(g: &Session) -> bool {
+        if g.link.send(Msg::Ping { t_ns: 7 }).is_err() {
+            return false;
+        }
+        loop {
+            match g.inbox.recv_timeout(Duration::from_secs(5)) {
+                Ok(In::Msg(Msg::Pong { t_ns: 7, .. })) => return true,
+                Ok(In::Closed(_)) | Err(_) => return false,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    // a host started through run(), the way `proj host` starts it, with one lan guest already trusted
+    struct Running {
+        _d: Dir,
+        bus: Arc<UiBus>,
+        cmds: Sender<UiCmd>,
+        ctl: Sender<HostCtl>,
+        serving: Option<JoinHandle<io::Result<()>>>,
+        host: Identity,
+        lan_guest: Identity,
+        listen: SocketAddr,
+    }
+
+    impl Running {
+        fn start(tag: &str, front: impl FnOnce() -> Front) -> Running {
+            let d = dir(tag);
+            let (root, config, state) = (d.0.join("root"), d.0.join("config"), d.0.join("st"));
+            std::fs::create_dir(&root).unwrap();
+            for p in [&config, &state] {
+                crate::config::ensure_private_dir(p).unwrap();
+            }
+            let host = Identity::load_or_create(&config).unwrap();
+            let lan_guest = Identity::generate().unwrap();
+            Trust::load(&config)
+                .unwrap()
+                .add(TrustEntry {
+                    key: lan_guest.id(),
+                    public: lan_guest.public.clone(),
+                    role: Role::Guest,
+                    name: Name::new("laptop").unwrap(),
+                    added_unix: 1,
+                })
+                .unwrap();
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let listen = free.local_addr().unwrap();
+            drop(free);
+            let (bus, _wake) = UiBus::new(Role::Host);
+            let (ctl, ctl_rx) = bounded(4);
+            let (cmds, cmd_rx) = bounded(4);
+            let mut cfg = HostCfg::new(root, config, state);
+            cfg.listen = listen;
+            cfg.advertise = false;
+            cfg.ctl = Some(ctl_rx);
+            cfg.front = front();
+            let b = bus.clone();
+            let serving = thread::spawn(move || run(cfg, b, cmd_rx));
+            Running {
+                _d: d,
+                bus,
+                cmds,
+                ctl,
+                serving: Some(serving),
+                host,
+                lan_guest,
+                listen,
+            }
+        }
+
+        fn peers(&self) -> usize {
+            self.bus.read().peers.len()
+        }
+
+        // the lan guest dials with its stored key and is past its hello
+        fn lan_session(&self) -> Session {
+            let hello = HsHello {
+                proto: PROTO,
+                role: Role::Guest,
+                name: Name::new("laptop").unwrap(),
+                verify: false,
+            };
+            let dialer = TcpDialer(self.listen);
+            let until = Instant::now() + Duration::from_secs(10);
+            let sess = loop {
+                match dialer.dial(
+                    &self.lan_guest,
+                    Dial::Resume(self.host.public.clone()),
+                    &hello,
+                ) {
+                    Ok(s) => break s,
+                    Err(e) => {
+                        assert!(Instant::now() < until, "the lan host never answered: {e:?}");
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            };
+            greet(&sess);
+            loop {
+                match sess.inbox.recv_timeout(Duration::from_secs(5)) {
+                    Ok(In::Msg(Msg::Welcome(_))) => return sess,
+                    Ok(In::Closed(why)) => panic!("the lan session closed: {why:?}"),
+                    Ok(_) => {}
+                    Err(_) => panic!("no welcome from the lan host"),
+                }
+            }
+        }
+
+        fn stop(mut self) {
+            self.cmds.send(UiCmd::Quit).unwrap();
+            self.serving.take().unwrap().join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_running_lan_host_takes_a_relay_front_serves_both_and_drops_only_the_relay_on_offline() {
+        let run = Running::start("online-both", || Front::Lan);
+        let lan = run.lan_session();
+        eventually("the lan guest to show", || run.peers() == 1);
+
+        let sandbox = Identity::generate().unwrap();
+        let feed = Feed::new(&sandbox);
+        ask(&run.ctl, |reply| HostCtl::GoOnline {
+            front: feed.front(),
+            reply,
+        })
+        .unwrap();
+        let relay = feed.arrive(&run.host, &sandbox);
+        eventually("both guests to be attached", || run.peers() == 2);
+        assert!(answers(&lan), "the lan guest must stay connected");
+
+        let e = ask(&run.ctl, |reply| HostCtl::GoOnline {
+            front: Feed::new(&sandbox).front(),
+            reply,
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+
+        ask(&run.ctl, |reply| HostCtl::GoOffline { reply }).unwrap();
+        assert!(closed(&relay), "the relay session must end with its front");
+        eventually("only the lan guest to remain", || run.peers() == 1);
+        assert!(answers(&lan), "the lan guest outlives the relay front");
+        let e = ask(&run.ctl, |reply| HostCtl::GoOffline { reply }).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+
+        let again = Feed::new(&sandbox);
+        ask(&run.ctl, |reply| HostCtl::GoOnline {
+            front: again.front(),
+            reply,
+        })
+        .unwrap();
+        let back = again.arrive(&run.host, &sandbox);
+        eventually("the relay guest to attach after going online again", || {
+            run.peers() == 2
+        });
+        assert!(answers(&lan));
+        drop(back);
+        run.stop();
+    }
+
+    #[test]
+    fn a_relay_revoke_ends_the_relay_session_of_a_key_and_leaves_its_lan_session() {
+        let run = Running::start("online-revoke-shared-key", || Front::Lan);
+        let lan = run.lan_session();
+        let shared = &run.lan_guest;
+        let feed = Feed::new(shared);
+        ask(&run.ctl, |reply| HostCtl::GoOnline {
+            front: feed.front(),
+            reply,
+        })
+        .unwrap();
+        let relay = feed.arrive(&run.host, shared);
+        eventually("both sessions of the key to attach", || run.peers() == 2);
+        feed.revokes.send(shared.id()).unwrap();
+        assert!(
+            closed(&relay),
+            "the relay session ends on the server's revoke"
+        );
+        assert!(
+            answers(&lan),
+            "the lan session keeps the trust given on this host"
+        );
+        run.stop();
+    }
+
+    #[test]
+    fn a_host_started_with_both_fronts_merges_sessions_from_each() {
+        let sandbox = Identity::generate().unwrap();
+        let feed = Feed::new(&sandbox);
+        let run = Running::start("online-start-both", || Front::Both(feed.front()));
+        let relay = feed.arrive(&run.host, &sandbox);
+        eventually("the relay guest to attach", || run.peers() == 1);
+        let lan = run.lan_session();
+        eventually("the lan guest to attach beside it", || run.peers() == 2);
+        assert!(answers(&lan));
+        ask(&run.ctl, |reply| HostCtl::GoOffline { reply }).unwrap();
+        assert!(closed(&relay));
+        eventually("the lan guest to remain alone", || run.peers() == 1);
+        assert!(answers(&lan));
+        run.stop();
+    }
+
+    #[test]
+    fn a_relay_only_host_cannot_go_offline_and_a_relay_that_vanishes_leaves_the_lan_host_up() {
+        let sandbox = Identity::generate().unwrap();
+        let feed = Feed::new(&sandbox);
+        let (ctl_tx, ctl_rx) = bounded(4);
+        let (cmds, cmd_rx) = bounded(4);
+        let d = dir("online-relay-only");
+        let (root, config, state) = (d.0.join("root"), d.0.join("config"), d.0.join("st"));
+        std::fs::create_dir(&root).unwrap();
+        for p in [&config, &state] {
+            crate::config::ensure_private_dir(p).unwrap();
+        }
+        let (bus, _wake) = UiBus::new(Role::Host);
+        let mut cfg = HostCfg::new(root, config, state);
+        cfg.ctl = Some(ctl_rx);
+        cfg.front = Front::Cloud(feed.front());
+        let b = bus.clone();
+        let serving = thread::spawn(move || run(cfg, b, cmd_rx));
+        let e = ask(&ctl_tx, |reply| HostCtl::GoOffline { reply }).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
+        drop(feed);
+        serving.join().unwrap().unwrap();
+        drop(cmds);
+    }
+
+    #[test]
+    fn a_lan_host_whose_relay_channel_vanishes_keeps_serving_its_lan_guest() {
+        let sandbox = Identity::generate().unwrap();
+        let feed = Feed::new(&sandbox);
+        let run = Running::start("online-vanish", || Front::Both(feed.front()));
+        let lan = run.lan_session();
+        eventually("the lan guest to attach", || run.peers() == 1);
+        let relay = feed.arrive(&run.host, &sandbox);
+        eventually("the relay guest to attach", || run.peers() == 2);
+        drop(feed);
+        assert!(closed(&relay), "the relay session ends with its front");
+        eventually("the lan guest to remain", || run.peers() == 1);
+        assert!(answers(&lan));
+        let e = ask(&run.ctl, |reply| HostCtl::GoOffline { reply }).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotConnected);
+        run.stop();
+    }
+
+    // the host loop's own state, driven directly
+    struct Rig {
+        engine: Engine,
+        trust: Arc<Trust>,
+        bus: Arc<UiBus>,
+        dir: TmpDir,
+        _t: engine::tests::Tmp,
+    }
+
+    fn rig() -> Rig {
+        let t = engine::tests::tmp();
+        let (bus, _wake) = UiBus::new(Role::Host);
+        let engine = Engine::start(EngineCfg {
+            ui: Some(bus.clone()),
+            ..engine::tests::cfg(&t, None)
+        })
+        .unwrap();
+        let dir = TmpDir::new();
+        let trust = Arc::new(Trust::load(&dir.0).unwrap());
+        Rig {
+            engine,
+            trust,
+            bus,
+            dir,
+            _t: t,
+        }
+    }
+
+    fn pair_trusted(r: &Rig, host: &Identity, guest: &Identity, name: &str) -> (Session, Incoming) {
+        let entry = TrustEntry {
+            key: guest.id(),
+            public: guest.public.clone(),
+            role: Role::Guest,
+            name: Name::new(name).unwrap(),
+            added_unix: 1,
+        };
+        r.trust.add(entry.clone()).unwrap();
+        let (g, h) = pair_between(host, guest);
+        (g, Incoming::Known(h, entry))
+    }
+
+    fn attached(e: &Engine, key: PeerKey) -> engine::GuestInfo {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(g) = e.guests().into_iter().find(|g| g.key == key) {
+                return g;
+            }
+            assert!(Instant::now() < until, "the guest never attached");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn gone(e: &Engine, key: PeerKey) -> bool {
+        let until = Instant::now() + Duration::from_secs(5);
+        while e.guests().iter().any(|g| g.key == key) {
+            if Instant::now() > until {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    fn call(
+        host: &mut Host<'_>,
+        make: impl FnOnce(Sender<io::Result<()>>) -> HostCtl,
+    ) -> (Option<RelayRx>, io::Result<()>) {
+        let (reply, rx) = bounded(1);
+        let next = host.ctl(make(reply));
+        (next, rx.recv().unwrap())
+    }
+
+    fn online(host: &mut Host<'_>, feed: &Feed) -> io::Result<()> {
+        let (next, r) = call(host, |reply| HostCtl::GoOnline {
+            front: feed.front(),
+            reply,
+        });
+        assert_eq!(
+            next.is_some(),
+            r.is_ok(),
+            "the loop reads the new front only when it was taken"
+        );
+        r
+    }
+
+    fn offline(host: &mut Host<'_>) -> io::Result<()> {
+        let (next, r) = call(host, |reply| HostCtl::GoOffline { reply });
+        assert_eq!(next.is_some(), r.is_ok());
+        r
+    }
+
+    #[test]
+    fn going_offline_refuses_a_relay_session_that_is_still_queued_and_online_again_admits_it() {
+        let r = rig();
+        let (host_id, sandbox) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let mut host = Host::new(&r.engine, Some(r.trust.clone()), None);
+        let feed = Feed::new(&sandbox);
+
+        let (g, h) = pair_between(&host_id, &sandbox);
+        let who = feed.admit.admitted(&sandbox.id()).unwrap();
+        host.incoming(Incoming::Admitted(h, who));
+        assert!(
+            closed(&g),
+            "a relay session is refused while the host has no relay front"
+        );
+
+        online(&mut host, &feed).unwrap();
+        let (g, h) = pair_between(&host_id, &sandbox);
+        let who = feed.admit.admitted(&sandbox.id()).unwrap();
+        host.incoming(Incoming::Admitted(h, who));
+        greet(&g);
+        attached(&r.engine, sandbox.id());
+
+        offline(&mut host).unwrap();
+        assert!(host.relay.is_none() && host.trust.is_some());
+        assert!(gone(&r.engine, sandbox.id()));
+        assert_eq!(
+            offline(&mut host).unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        assert_eq!(
+            online(&mut host, &feed)
+                .and_then(|()| online(&mut host, &feed))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn a_host_with_no_lan_front_refuses_to_go_offline() {
+        let r = rig();
+        let sandbox = Identity::generate().unwrap();
+        let mut host = Host::new(&r.engine, None, None);
+        let feed = Feed::new(&sandbox);
+        online(&mut host, &feed).unwrap();
+        assert_eq!(
+            offline(&mut host).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(host.relay.is_some());
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn revoking_a_guest_reaches_the_lan_trust_and_the_relay_approvals() {
+        let r = rig();
+        let host_id = Identity::generate().unwrap();
+        let both = Identity::generate().unwrap();
+        let mut host = Host::new(&r.engine, Some(r.trust.clone()), None);
+        let feed = Feed::new(&both);
+        online(&mut host, &feed).unwrap();
+
+        let (lan, known) = pair_trusted(&r, &host_id, &both, "laptop");
+        host.incoming(known);
+        greet(&lan);
+        let id = attached(&r.engine, both.id()).id;
+        host.command(UiCmd::Revoke(id));
+        assert!(closed(&lan));
+        assert!(
+            r.trust.get(&both.id()).is_none(),
+            "the lan trust entry is forgotten"
+        );
+        assert!(
+            matches!(
+                feed.admit.approvals().standing(&both.id()),
+                Standing::Denied(_)
+            ),
+            "the relay approval is denied too"
+        );
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn forgetting_a_machine_in_both_stores_counts_it_once_and_clears_both() {
+        let r = rig();
+        let host_id = Identity::generate().unwrap();
+        let both = Identity::generate().unwrap();
+        let mut host = Host::new(&r.engine, Some(r.trust.clone()), None);
+        let feed = Feed::new(&both);
+        online(&mut host, &feed).unwrap();
+        let _ = pair_trusted(&r, &host_id, &both, "laptop");
+
+        let (reply, rx) = bounded(1);
+        host.ctl(HostCtl::Forget {
+            selector: both.id().fpr_hex()[..8].to_owned(),
+            reply,
+        });
+        assert_eq!(rx.recv().unwrap().unwrap(), 1);
+        assert!(r.trust.get(&both.id()).is_none());
+        assert!(matches!(
+            feed.admit.approvals().standing(&both.id()),
+            Standing::Denied(_)
+        ));
+
+        let (reply, rx) = bounded(1);
+        host.ctl(HostCtl::Forget {
+            selector: "laptop".into(),
+            reply,
+        });
+        assert_eq!(rx.recv().unwrap().unwrap(), 0, "nothing is left to forget");
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn a_relay_guest_is_not_a_member_of_the_lan_hub() {
+        let r = rig();
+        let host_id = Identity::generate().unwrap();
+        let sandbox = Identity::generate().unwrap();
+        let _ = r.engine.core().lan.set(LanHub::new(host_id.id(), true));
+        let mut host = Host::new(&r.engine, Some(r.trust.clone()), None);
+        let feed = Feed::new(&sandbox);
+        online(&mut host, &feed).unwrap();
+        let (g, h) = pair_between(&host_id, &sandbox);
+        let who = feed.admit.admitted(&sandbox.id()).unwrap();
+        host.incoming(Incoming::Admitted(h, who));
+        greet(&g);
+        attached(&r.engine, sandbox.id());
+        g.link
+            .send(Msg::Signal(crate::proto::peer::Signal::Close {
+                session: [1; 16],
+            }))
+            .unwrap();
+        assert!(
+            closed(&g),
+            "a relay session may not signal through the lan hub"
+        );
+        drop(host);
+        r.engine.stop().unwrap();
+    }
+
+    #[test]
+    fn the_console_says_why_a_signed_out_host_cannot_go_online() {
+        let r = rig();
+        let mut host = Host::new(&r.engine, Some(r.trust.clone()), None);
+        let (cx, _crx) = bounded(4);
+        let identity = Arc::new(Identity::load_or_create(&r.dir.0).unwrap());
+        host.uplink = Some(Arc::new(crate::cloud::uplink::Uplink::new(UplinkCfg {
+            dirs: Dirs::under(&r.dir.0),
+            root: r.dir.0.join("web"),
+            project: Name::new("web").unwrap(),
+            identity,
+            approvals: Arc::new(Approvals::load(&r.dir.0).unwrap()),
+            vouch: Vouch::Ask,
+            bus: r.bus.clone(),
+            host: cx,
+        })));
+        host.command(UiCmd::GoOnline);
+        eventually("the alert about the missing login", || {
+            r.bus
+                .read()
+                .alerts
+                .iter()
+                .any(|a| a.contains("cannot go online") && a.contains("proj login"))
+        });
+        host.uplink = None;
+        host.command(UiCmd::GoOffline);
+        assert!(
+            r.bus
+                .read()
+                .alerts
+                .iter()
+                .any(|a| a.contains("only through the cloud"))
+        );
+        drop(host);
+        r.engine.stop().unwrap();
     }
 }

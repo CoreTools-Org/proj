@@ -11,6 +11,7 @@ use super::{
         LockOwner, OpenFlags, Owner, RenameFlags, Request, TimeOrNow, WriteFlags,
     },
 };
+use crate::sys::pad_table;
 use crossbeam_channel::{Sender, unbounded};
 use std::{
     ffi::OsStr,
@@ -321,13 +322,32 @@ pub(super) enum Inval {
     Entry(INodeNo, String),
 }
 
+// slot names the padded project whose inode numbers the caller speaks in; 0 on a plain volume
 #[derive(Clone)]
-pub struct Notifier(Sender<Inval>);
+pub struct Notifier {
+    tx: Sender<Inval>,
+    slot: u64,
+}
 
 impl Notifier {
+    pub(super) fn scoped(&self, slot: u64) -> Notifier {
+        Notifier {
+            tx: self.tx.clone(),
+            slot,
+        }
+    }
+
+    fn outer(&self, ino: INodeNo) -> INodeNo {
+        if self.slot == 0 {
+            ino
+        } else {
+            INodeNo(pad_table::outer(self.slot, ino.0))
+        }
+    }
+
     pub fn inval_inode(&self, ino: INodeNo, _offset: i64, _len: i64) -> io::Result<()> {
-        self.0
-            .send(Inval::Inode(ino))
+        self.tx
+            .send(Inval::Inode(self.outer(ino)))
             .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))
     }
 
@@ -335,8 +355,8 @@ impl Notifier {
         let name = name
             .to_str()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        self.0
-            .send(Inval::Entry(parent, name.to_owned()))
+        self.tx
+            .send(Inval::Entry(self.outer(parent), name.to_owned()))
             .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))
     }
 }
@@ -473,7 +493,7 @@ pub fn mount<F: Filesystem>(
     };
     Ok(BackgroundSession {
         server,
-        notifier: Notifier(tx),
+        notifier: Notifier { tx, slot: 0 },
         notify_thread: Some(notify_thread),
         mount_point: at.to_path_buf(),
     })
