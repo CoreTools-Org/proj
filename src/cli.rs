@@ -3099,6 +3099,14 @@ fn cmd_enroll(
     Ok(EXIT_OK)
 }
 
+// a token the server no longer takes, or a machine an older proj registered (426): sign in again instead of failing
+fn stale_sign_in(e: &ApiError) -> bool {
+    matches!(
+        e,
+        ApiError::NotSignedIn | ApiError::Status { status: 426, .. }
+    )
+}
+
 fn cmd_login(
     out: &Out,
     url: Option<String>,
@@ -3139,7 +3147,7 @@ fn cmd_login(
                 ));
                 return Ok(EXIT_OK);
             }
-            Err(ApiError::NotSignedIn) => {}
+            Err(e) if stale_sign_in(&e) => {}
             Err(e) => return Err(api_coded(e)),
         }
     }
@@ -6194,6 +6202,21 @@ mod tests {
         );
         assert_eq!(login_coded(LoginError::Network("x".into())).code, EXIT_ENV);
         assert_eq!(login_coded(LoginError::Denied).code, EXIT_AUTH);
+    }
+
+    #[test]
+    fn login_signs_in_again_when_the_server_wants_an_upgrade() {
+        let body = r#"{"error":{"code":"upgrade_required","message":"this machine was registered by an older proj; run `proj update` then `proj login`"}}"#;
+        let upgrade = crate::cloud::api::map_status("https://proj.sh", 426, body);
+        assert!(matches!(&upgrade, ApiError::Status { status: 426, .. }));
+        assert!(stale_sign_in(&upgrade));
+        assert!(stale_sign_in(&ApiError::NotSignedIn));
+        assert!(!stale_sign_in(&ApiError::Transport("down".into())));
+        assert!(!stale_sign_in(&crate::cloud::api::map_status(
+            "https://proj.sh",
+            500,
+            ""
+        )));
     }
 
     #[test]
