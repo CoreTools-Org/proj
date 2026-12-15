@@ -3230,6 +3230,9 @@ mod tests {
         Instant::now() + Duration::from_secs(5)
     }
 
+    // landing hundreds of blobs on a shared windows runner can take longer than dl()
+    const SLOW_RUNNER: Duration = Duration::from_secs(60);
+
     #[derive(Default)]
     struct Fake {
         calls: AtomicUsize,
@@ -3249,9 +3252,14 @@ mod tests {
         // answers whatever is queued until done, each batch in reverse so replies arrive out of order
         fn serve_queued(&self, done: &dyn Fn() -> bool) -> usize {
             let mut most = 0;
-            let end = Instant::now() + Duration::from_secs(5);
+            let end = Instant::now() + SLOW_RUNNER;
             while !done() {
-                assert!(Instant::now() < end, "requests never finished");
+                assert!(
+                    Instant::now() < end,
+                    "requests never finished: {} rounds, {} queued",
+                    self.rounds.load(Ordering::SeqCst),
+                    lock(&self.queued).len()
+                );
                 let batch: Vec<_> = lock(&self.queued).drain(..).collect();
                 most = most.max(batch.len());
                 for (op, d) in batch.into_iter().rev() {
@@ -4127,7 +4135,9 @@ mod tests {
             .collect();
         let pull = {
             let (c, ask) = (c.clone(), ask.clone());
-            std::thread::spawn(move || c.pull_hashes(FAKE_INDEX, &ask, dl()))
+            std::thread::spawn(move || {
+                c.pull_hashes(FAKE_INDEX, &ask, Instant::now() + SLOW_RUNNER)
+            })
         };
         wait_for(|| lock(&fake.queued).len() == PART_WINDOW);
         assert_eq!(fake.serve_queued(&|| pull.is_finished()), PART_WINDOW);
@@ -4144,7 +4154,7 @@ mod tests {
         let items: Vec<_> = many.iter().map(|f| (f.path.clone(), key_of(f))).collect();
         let fetch = {
             let (c, items) = (c.clone(), items.clone());
-            std::thread::spawn(move || c.fetch_many_ver(&items, dl()))
+            std::thread::spawn(move || c.fetch_many_ver(&items, Instant::now() + SLOW_RUNNER))
         };
         wait_for(|| lock(&fake.queued).len() == 3);
         fake.serve_queued(&|| fetch.is_finished());
