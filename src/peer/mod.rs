@@ -2197,7 +2197,10 @@ mod tests {
         let c = a.node.connect(&b.key()).unwrap();
         let now = Instant::now();
         assert!(a.node.inner.next_wake(now, now) <= DENY_POLL);
-        assert!(a.node.live_client(&b.key()).is_some());
+        // the dispatcher may hold the slot for a moment, and live_client never waits for it
+        eventually("the live session", || {
+            a.node.live_client(&b.key()).is_some()
+        });
         drop(c);
         a.node.stop();
         assert!(
