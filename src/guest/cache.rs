@@ -4745,7 +4745,8 @@ mod tests {
         let t = told.clone();
         c.on_full(Box::new(move |p| lock(&t).push(p.to_path_buf())));
         let tries = AtomicUsize::new(0);
-        let full = || io::Error::from_raw_os_error(libc::ENOSPC);
+        // windows reports a full disk as ERROR_DISK_FULL (112), unix as ENOSPC
+        let full = || io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { libc::ENOSPC });
         let r = c.s.with_room(10, &mut || {
             if tries.fetch_add(1, Ordering::SeqCst) == 0 {
                 Err(full())

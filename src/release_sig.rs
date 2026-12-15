@@ -3,9 +3,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use ml_dsa::{MlDsa65, VerifyingKey};
 use ring::signature::{ED25519, UnparsedPublicKey};
 
-pub const MANIFEST: &str = "SHA256SUMS";
-pub const SIGNATURE: &str = "SHA256SUMS.sig";
-
 const HEADER: &str = "proj-sig-v1";
 const CONTEXT: &[u8] = b"proj-release-v1";
 pub const ED_PUBLIC: usize = 32;

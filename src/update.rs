@@ -52,6 +52,8 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const OUT_CAP: u64 = 1 << 20;
 const ERR_CAP: u64 = 4096;
+const MANIFEST: &str = "SHA256SUMS";
+const SIGNATURE: &str = "SHA256SUMS.sig";
 const MANIFEST_CAP: u64 = 64 * 1024;
 const SIGNATURE_CAP: u64 = 16 * 1024;
 
@@ -1106,8 +1108,8 @@ fn read_capped(path: &Path, cap: u64) -> Result<String, Coded> {
 // and returns the verified file's path
 fn download_verified(base: &str, tag: &str, asset: &str, scratch: &Path) -> Result<PathBuf, Coded> {
     let asset_path = scratch.join(asset);
-    let manifest_path = scratch.join(release_sig::MANIFEST);
-    let signature_path = scratch.join(release_sig::SIGNATURE);
+    let manifest_path = scratch.join(MANIFEST);
+    let signature_path = scratch.join(SIGNATURE);
 
     fetch(&format!("{base}/{asset}"), &asset_path, ARCHIVE_TIMEOUT).map_err(|e| {
         fail(
@@ -1116,12 +1118,12 @@ fn download_verified(base: &str, tag: &str, asset: &str, scratch: &Path) -> Resu
         )
     })?;
     fetch(
-        &format!("{base}/{}", release_sig::MANIFEST),
+        &format!("{base}/{}", MANIFEST),
         &manifest_path,
         SMALL_TIMEOUT,
     )?;
     fetch(
-        &format!("{base}/{}", release_sig::SIGNATURE),
+        &format!("{base}/{}", SIGNATURE),
         &signature_path,
         SMALL_TIMEOUT,
     )?;
