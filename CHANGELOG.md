@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.3
+
+### Fixes
+
+* `proj login` on a machine that an older proj registered no longer stops at the server's 426 `upgrade_required`
+  answer to its sign-in check: it signs in again, which is what that answer tells you to do.
+
 ## 0.4.2
 
 ### Added
