@@ -9,10 +9,15 @@
   public keys exactly, the session must not ask for a code, and a denied key is never admitted. Names, machine ids and
   the ephemeral or sandbox flags of the server roster grant nothing, and no other guest gains any trust. The host gets
   `editor` when the box's exec policy names it with `allow-all` (as `proj sandbox up` writes for the creating host),
-  otherwise `viewer`, and never more than its roster role.
+  otherwise `viewer`, and never more than its roster role. The pin and the policy entry are read again at every
+  decision, so `proj trust reset-cloud` or lowering the entry takes effect at once and ends the host's sessions
+  without restarting the box.
 
 ### Changed
 
+* The automatic keeper no longer uses up the hourly compare budget of the user: each machine has its own six an hour,
+  the node 60, the keeper is refused at 48, and a machine whose compare the user declined is not asked again by the
+  keeper until the user connects to it or its approval changes.
 * A code compare no longer hangs around: the card is withdrawn as soon as the session ends, a machine has at most one
   compare open in each direction, and this machine starts at most six compares an hour. The machine being asked shows
   its card up to two seconds later, after the caller's first step, so a caller that declines raises none.
@@ -34,6 +39,9 @@
   after another: the machines are asked together, each gets at most 8 seconds and is then reported as skipped with the
   code `timeout`, and a machine whose previous ask is still running is not asked again by the next listing. A machine
   that is not approved, or has not approved this one, is reported as `unpaired`.
+* A LAN session that one side closes while it is still comparing codes now ends the other side's stream too, so a
+  machine that declined a compare no longer keeps the other one's compare slot for a minute and makes its next
+  connect time out.
 * A sandbox box that this host approved no longer makes the host's code compare card appear and stack: the box
   answered every dial with a compare nobody could see. A box made by an older proj still does that until it is set up
   again with `proj sandbox up --name NAME`, but its asks are declined without a card on this machine.

@@ -1588,37 +1588,78 @@ pub(crate) fn node_spec(
     }
 }
 
-// the relay host as this guest pinned it, when the key the server reports is the pinned one; the host acts here as
-// editor only when this machine's exec policy already lets that key run anything, as a sandbox's names its creator
+// a relay guest's host pin, read again at every decision: trusted only while the host machine's pin slot holds
+// exactly these keys, and as editor only while this machine's exec policy lets that key run anything, as a sandbox's
+// names its creator. both reads are a small file and a stat-cached parse, so nothing is cached here
+pub(crate) struct PinnedHost {
+    keys: PublicKeys,
+    slot: cloud::dialer::PinSlot,
+    pins: Pins,
+    policy: crate::exec::policy::PolicyStore,
+}
+
+impl PinnedHost {
+    pub(crate) fn new(
+        keys: PublicKeys,
+        slot: cloud::dialer::PinSlot,
+        state: &Path,
+        config: &Path,
+    ) -> Self {
+        Self {
+            keys,
+            slot,
+            pins: Pins::new(state),
+            policy: crate::exec::policy::PolicyStore::new(config),
+        }
+    }
+}
+
+impl RelayHost for PinnedHost {
+    fn keys(&self) -> &PublicKeys {
+        &self.keys
+    }
+
+    fn ceiling(&self) -> Option<Ceiling> {
+        let pinned = matches!(self.slot, cloud::dialer::PinSlot::Host { .. })
+            && matches!(
+                self.pins.check_at(&self.slot, &self.keys),
+                Ok(cloud::dialer::PinCheck::Match)
+            );
+        if !pinned {
+            return None;
+        }
+        let allow_all = self
+            .policy
+            .load()
+            .ok()
+            .and_then(|l| l.policy.caller(&self.keys.id()).and_then(|c| c.mode))
+            == Some(crate::exec::policy::Mode::AllowAll);
+        Some(if allow_all {
+            Ceiling::Editor
+        } else {
+            Ceiling::Viewer
+        })
+    }
+}
+
+// the host pin a relay guest's node asks, for the host machine the server names now; None when that machine has no
+// pin slot of this account (a proj cloud host)
 pub(crate) fn pinned_relay_host(
     dirs: &Dirs,
     dialer: &CloudDialer,
     host_machine: Option<&str>,
     key: &PublicKeys,
-) -> Option<RelayHost> {
+) -> Option<Arc<dyn RelayHost>> {
     let slot = dialer.checked_slot(host_machine).ok()?;
     if !matches!(slot, cloud::dialer::PinSlot::Host { .. }) {
         return None;
     }
-    if !matches!(
-        Pins::new(&dirs.state).check_at(&slot, key),
-        Ok(cloud::dialer::PinCheck::Match)
-    ) {
-        return None;
-    }
-    let allow_all = crate::exec::policy::PolicyStore::new(&dirs.config)
-        .load()
-        .ok()
-        .and_then(|l| l.policy.caller(&key.id()).and_then(|c| c.mode))
-        == Some(crate::exec::policy::Mode::AllowAll);
-    Some(RelayHost {
-        keys: key.clone(),
-        ceiling: if allow_all {
-            Ceiling::Editor
-        } else {
-            Ceiling::Viewer
-        },
-    })
+    Some(Arc::new(PinnedHost::new(
+        key.clone(),
+        slot,
+        &dirs.state,
+        &dirs.config,
+    )))
 }
 
 // where a guest's node reads approvals: a cloud project by its server and id, a relay project by its server, the
@@ -2656,7 +2697,7 @@ struct Hosting {
     transport: Transport,
     account: Option<Account>,
     host_addr: Option<SocketAddr>,
-    relay_host: Option<RelayHost>,
+    relay_host: Option<Arc<dyn RelayHost>>,
     // a cloud project is linked to the directory it mounts on: project name and cloud url
     link: Option<(String, String)>,
     // tells one project of a base from another
@@ -4994,6 +5035,61 @@ mod tests {
     #[test]
     fn cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_pinned_relay_host_is_trusted_only_while_its_pin_holds_and_as_editor_only_while_the_policy_says_so()
+     {
+        let t = crate::cloud::relay_host::tests::TmpDir::new();
+        let (state, config) = (t.0.join("state"), t.0.join("config"));
+        for d in [&state, &config] {
+            crate::config::ensure_private_dir(d).unwrap();
+        }
+        let (host, other) = (trust::test_keys(1), trust::test_keys(2));
+        let slot = cloud::dialer::PinSlot::Host {
+            account: cloud::dialer::account_tag("https://proj.test", "u1"),
+            machine: "m_42".into(),
+        };
+        let pin = PinnedHost::new(host.clone(), slot.clone(), &state, &config);
+        assert_eq!(pin.ceiling(), None, "nothing pinned yet");
+        let pins = Pins::new(&state);
+        pins.pin_at(&slot, &host).unwrap();
+        assert_eq!(pin.ceiling(), Some(Ceiling::Viewer));
+        let policy = crate::exec::policy::PolicyStore::new(&config);
+        policy
+            .edit(|p| {
+                p.init_sandbox(Some((host.id(), None)), false);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pin.ceiling(), Some(Ceiling::Editor), "the box's creator");
+        policy.remove(&host.id(), None).unwrap();
+        assert_eq!(
+            pin.ceiling(),
+            Some(Ceiling::Viewer),
+            "the policy no longer lets it run anything"
+        );
+        pins.reset_at(&slot).unwrap();
+        assert_eq!(
+            pin.ceiling(),
+            None,
+            "`proj trust reset-cloud` cleared the pin"
+        );
+        pins.pin_at(&slot, &other).unwrap();
+        assert_eq!(pin.ceiling(), None, "the slot pins another key");
+        let project = PinnedHost::new(
+            host.clone(),
+            cloud::dialer::PinSlot::Project("prj_1".into()),
+            &state,
+            &config,
+        );
+        pins.pin_at(&cloud::dialer::PinSlot::Project("prj_1".into()), &host)
+            .unwrap();
+        assert_eq!(
+            project.ceiling(),
+            None,
+            "a proj cloud pin is not a relay host"
+        );
     }
 
     #[test]

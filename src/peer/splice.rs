@@ -25,7 +25,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf},
     sync::{Semaphore, mpsc, watch},
-    task::JoinHandle,
+    task::AbortHandle,
 };
 
 const PIPE_BUF: usize = 256 << 10;
@@ -107,7 +107,7 @@ pub struct SpliceIn {
     segs: Inbox,
     credit: Arc<Semaphore>,
     cands: watch::Sender<Option<Cand>>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: Mutex<Vec<AbortHandle>>,
 }
 
 impl SpliceIn {
@@ -129,7 +129,7 @@ impl SpliceIn {
         }
     }
 
-    // the pipe and the upgrade stop; the path session then ends with the node's session over it
+    // the pipe, the upgrade and the path session stop, so the node's stream ends even before the node closes it
     pub fn close(&self) {
         for t in lock(&self.tasks).drain(..) {
             t.abort();
@@ -157,7 +157,7 @@ pub fn open(
     let _in_rt = h.enter();
     let (app, drv) = crate::sys::ipc::pair()?;
     let (handle, carriers) = driver::channel();
-    driver::spawn_session(drv, carriers, role)?;
+    let path = driver::spawn_session(drv, carriers, role)?.abort_handle();
     let (near, far) = tokio::io::duplex(PIPE_BUF);
     let (nr, nw) = tokio::io::split(near);
     handle.attach(CarrierId::Relay, driver::stream_link(nr, nw));
@@ -166,8 +166,9 @@ pub fn open(
     let (inbox, seg_rx, held) = Inbox::new();
     let (cand_tx, cand_rx) = watch::channel(None);
     let mut tasks = vec![
-        tokio::spawn(send_segs(session, fr, credit.clone(), out.clone())),
-        tokio::spawn(take_segs(session, fw, seg_rx, held, out.clone())),
+        path,
+        tokio::spawn(send_segs(session, fr, credit.clone(), out.clone())).abort_handle(),
+        tokio::spawn(take_segs(session, fw, seg_rx, held, out.clone())).abort_handle(),
     ];
     if upgrade {
         let (sig_tx, mut sig_rx) = mpsc::channel::<String>(direct::OUT_QUEUE);
@@ -181,22 +182,28 @@ pub fn open(
             tx: sig_tx,
             rx: cand_rx,
         };
-        tasks.push(tokio::spawn(direct::run(params, handle.clone(), signals)));
+        tasks.push(tokio::spawn(direct::run(params, handle.clone(), signals)).abort_handle());
         let o = out.clone();
-        tasks.push(tokio::spawn(async move {
-            while let Some(text) = sig_rx.recv().await {
-                if text.len() <= SIGNAL_MAX && !o.ctl(Signal::Cand { session, text }) {
-                    return;
+        tasks.push(
+            tokio::spawn(async move {
+                while let Some(text) = sig_rx.recv().await {
+                    if text.len() <= SIGNAL_MAX && !o.ctl(Signal::Cand { session, text }) {
+                        return;
+                    }
                 }
-            }
-        }));
+            })
+            .abort_handle(),
+        );
     }
     let o = out;
-    tasks.push(tokio::spawn(async move {
-        direct::ended(&handle).await;
-        o.ctl(Signal::Close { session });
-        ended();
-    }));
+    tasks.push(
+        tokio::spawn(async move {
+            direct::ended(&handle).await;
+            o.ctl(Signal::Close { session });
+            ended();
+        })
+        .abort_handle(),
+    );
     Ok((
         app,
         Arc::new(SpliceIn {

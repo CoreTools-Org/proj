@@ -806,20 +806,45 @@ pub(crate) enum Side {
     Target,
 }
 
+// why a code compare ended without both users agreeing; `declined` when a user said no or let it lapse, rather
+// than the session failing under it
+pub(crate) struct NotConfirmed {
+    pub err: PeerError,
+    pub declined: bool,
+}
+
+fn declined(err: PeerError) -> NotConfirmed {
+    NotConfirmed {
+        err,
+        declined: true,
+    }
+}
+
+fn failed(err: PeerError) -> NotConfirmed {
+    NotConfirmed {
+        err,
+        declined: false,
+    }
+}
+
+fn not_confirmed_there() -> NotConfirmed {
+    declined(PeerError::Denied(
+        "the other machine's user did not confirm the code".into(),
+    ))
+}
+
 // the other machine may have refused and closed while this user was still deciding; its answer is in the inbox
-fn said_before_closing(sess: &Session) -> PeerError {
+fn said_before_closing(sess: &Session) -> NotConfirmed {
     while let Ok(m) = sess.inbox.try_recv() {
         match m {
-            Inbound::Msg(Msg::Pair(PairStep::Rejected)) => {
-                return PeerError::Denied(
-                    "the other machine's user did not confirm the code".into(),
-                );
-            }
-            Inbound::Closed(r) => return closed_err(&r),
+            Inbound::Msg(Msg::Pair(PairStep::Rejected)) => return not_confirmed_there(),
+            Inbound::Closed(r) => return failed(closed_err(&r)),
             _ => {}
         }
     }
-    PeerError::Offline("the session closed during the code compare".into())
+    failed(PeerError::Offline(
+        "the session closed during the code compare".into(),
+    ))
 }
 
 // both users compare the code; it completes once this user accepted and the other machine said its user did,
@@ -829,7 +854,7 @@ pub(crate) fn confirm(
     verifier: &Arc<dyn Verifier>,
     ask: PeerVerify,
     side: Side,
-) -> Result<Ceiling, PeerError> {
+) -> Result<Ceiling, NotConfirmed> {
     let started = Instant::now();
     let wait = ask.timeout;
     let deadline = after(wait);
@@ -843,22 +868,22 @@ pub(crate) fn confirm(
         match sess.inbox.recv_timeout(PROMPT_GRACE.min(wait)) {
             Ok(Inbound::Msg(Msg::Pair(s))) if s == theirs => them_ok = true,
             Ok(Inbound::Msg(Msg::Pair(PairStep::Rejected))) => {
-                return Err(PeerError::Denied(
+                return Err(declined(PeerError::Denied(
                     "the other machine did not take up the code compare".into(),
-                ));
+                )));
             }
-            Ok(Inbound::Closed(r)) => return Err(closed_err(&r)),
+            Ok(Inbound::Closed(r)) => return Err(failed(closed_err(&r))),
             Ok(_) => {
-                return Err(violation(
+                return Err(failed(violation(
                     &sess.conn,
                     PeerError::Protocol("an unexpected message during the code compare".into()),
-                ));
+                )));
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(PeerError::Offline(
+                return Err(failed(PeerError::Offline(
                     "the session closed during the code compare".into(),
-                ));
+                )));
             }
         }
     }
@@ -876,10 +901,10 @@ pub(crate) fn confirm(
         .spawn(move || {
             let _ = vtx.send(v.verify(ask));
         })
-        .map_err(|e| PeerError::Offline(e.to_string()))?;
+        .map_err(|e| failed(PeerError::Offline(e.to_string())))?;
     let refuse = |e: PeerError| {
         let _ = sess.conn.send(Msg::Pair(PairStep::Rejected));
-        e
+        declined(e)
     };
     let mut granted = None;
     let gone = never();
@@ -899,19 +924,21 @@ pub(crate) fn confirm(
             },
             recv(sess.inbox) -> m => match m {
                 Ok(Inbound::Msg(Msg::Pair(s))) if s == theirs && !them_ok => them_ok = true,
-                Ok(Inbound::Msg(Msg::Pair(PairStep::Rejected))) => {
-                    return Err(PeerError::Denied("the other machine's user did not confirm the code".into()));
-                }
-                Ok(Inbound::Closed(r)) => return Err(closed_err(&r)),
-                Err(_) => return Err(PeerError::Offline("the session closed during the code compare".into())),
+                Ok(Inbound::Msg(Msg::Pair(PairStep::Rejected))) => return Err(not_confirmed_there()),
+                Ok(Inbound::Closed(r)) => return Err(failed(closed_err(&r))),
+                Err(_) => return Err(failed(PeerError::Offline("the session closed during the code compare".into()))),
                 Ok(_) => {
-                    return Err(violation(&sess.conn, PeerError::Protocol("an unexpected message during the code compare".into())));
+                    return Err(failed(violation(&sess.conn, PeerError::Protocol("an unexpected message during the code compare".into()))));
                 }
             },
             recv(deadline) -> _ => return Err(refuse(PeerError::Timeout)),
         }
     }
-    granted.ok_or_else(|| PeerError::Denied("the code was not confirmed on this machine".into()))
+    granted.ok_or_else(|| {
+        declined(PeerError::Denied(
+            "the code was not confirmed on this machine".into(),
+        ))
+    })
 }
 
 // the reply side handed to the services: output and events keep their order on the bulk queue, replies overtake them

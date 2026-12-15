@@ -1814,6 +1814,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_session_the_other_guest_gives_up_ends_this_guests_stream_at_once() {
+        let host = Lan::new();
+        let (a, b) = (Guest::join(&host, "a"), Guest::join(&host, "b"));
+        let (ra, rb) = (a.events(), b.events());
+        let all = [a.key(), b.key()];
+        presence_of(&ra, &all, None);
+        presence_of(&rb, &all, None);
+        let offer = a.lan.open(&b.key(), live_wait()).unwrap();
+        let theirs = offers(&rb, Duration::from_secs(2)).pop().unwrap();
+        let app = a.lan.stream(&offer, PathRole::Guest).unwrap();
+        let theirs_app = b.lan.stream(&theirs, PathRole::Host).unwrap();
+        (&theirs_app).write_all(b"verify").unwrap();
+        app.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut got = [0u8; 6];
+        (&app).read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"verify");
+        // the target refuses while its own end is still open, as a node in a code compare does; the path would
+        // otherwise wait for a carrier long past any handshake timeout
+        b.lan.close(&theirs.id);
+        let mut rest = Vec::new();
+        let r = (&app).read_to_end(&mut rest);
+        assert!(r.is_ok(), "the caller's stream did not end: {r:?}");
+        drop(theirs_app);
+    }
+
+    #[test]
     fn a_guest_approved_as_viewer_is_refused_exec_on_a_lan() {
         let host = Lan::new();
         let (ga, gb) = (Guest::join(&host, "a"), Guest::join(&host, "b"));

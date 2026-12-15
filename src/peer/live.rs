@@ -86,19 +86,22 @@ pub struct NodeSpec {
     // a lan guest reaches its host's own node at the host's listener here
     pub host_addr: Option<std::net::SocketAddr>,
     // a relay guest's host as it pinned it; see `NodeCfg::relay_host`
-    pub relay_host: Option<RelayHost>,
+    pub relay_host: Option<Arc<dyn RelayHost>>,
 }
 
-// the services admit a relay guest's pinned host as its node does, up to the same ceiling
+// the services admit a relay guest's pinned host as its node does, up to the ceiling it has at each request
 struct HostTrust {
     approvals: Arc<Approvals>,
-    host: RelayHost,
+    host: Arc<dyn RelayHost>,
 }
 
 impl ApprovalsView for HostTrust {
     fn admission(&self, key: &PeerKey) -> Admission {
         match self.approvals.admission(key) {
-            Admission::Unknown if self.host.is(key) => Admission::Approved(self.host.ceiling),
+            Admission::Unknown if self.host.is(key) => self
+                .host
+                .ceiling()
+                .map_or(Admission::Unknown, Admission::Approved),
             a => a,
         }
     }
@@ -144,7 +147,7 @@ impl KeyApprover for NodeApprover {
         if !online(&node.presence(), who) {
             return false;
         }
-        let _ = node.connect(who);
+        let _ = node.connect_auto(who);
         matches!(self.approvals.standing(who), Standing::Approved(_))
     }
 }
@@ -580,18 +583,20 @@ impl Worker {
         changed
     }
 
-    // a machine waiting for the key that came online gets its code compare now, then the keeper runs again
+    // a machine waiting for the key that came online gets its code compare now, then the keeper runs again; one
+    // whose compare was declined or let lapse waits until someone connects to it
     fn retry_needs(&mut self) -> bool {
-        let nodes = self.handle.node.presence();
+        let node = &self.handle.node;
+        let nodes = node.presence();
         let ready: Vec<PeerKey> = self
             .needs
             .keys()
-            .filter(|k| online(&nodes, k))
+            .filter(|k| online(&nodes, k) && !node.declined(k))
             .copied()
             .collect();
         let mut approved = false;
         for k in ready {
-            let _ = self.handle.node.connect(&k);
+            let _ = self.handle.node.connect_auto(&k);
             if matches!(self.approvals.standing(&k), Standing::Approved(_)) {
                 self.needs.remove(&k);
                 approved = true;
@@ -1206,23 +1211,48 @@ pub(crate) mod tests {
         run.stop();
     }
 
+    struct Pinned(crate::crypto::trust::PublicKeys, Mutex<Option<Ceiling>>);
+
+    impl RelayHost for Pinned {
+        fn keys(&self) -> &crate::crypto::trust::PublicKeys {
+            &self.0
+        }
+        fn ceiling(&self) -> Option<Ceiling> {
+            *lock(&self.1)
+        }
+    }
+
     #[test]
-    fn the_services_admit_the_pinned_relay_host_by_its_key_until_it_is_denied() {
+    fn the_services_admit_the_pinned_relay_host_while_its_pin_holds_and_until_it_is_denied() {
         let d = dir("host-trust");
         let approvals = Arc::new(Approvals::load(&d.0).unwrap());
         let (host, other) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let pin = Arc::new(Pinned(
+            host.public.clone(),
+            Mutex::new(Some(Ceiling::Editor)),
+        ));
         let trust = HostTrust {
             approvals: approvals.clone(),
-            host: RelayHost {
-                keys: host.public.clone(),
-                ceiling: Ceiling::Viewer,
-            },
+            host: pin.clone(),
         };
         assert_eq!(
             trust.admission(&host.id()),
-            Admission::Approved(Ceiling::Viewer)
+            Admission::Approved(Ceiling::Editor)
         );
         assert_eq!(trust.admission(&other.id()), Admission::Unknown);
+        *lock(&pin.1) = Some(Ceiling::Viewer);
+        assert_eq!(
+            trust.admission(&host.id()),
+            Admission::Approved(Ceiling::Viewer),
+            "a lowered ceiling applies to the next request"
+        );
+        *lock(&pin.1) = None;
+        assert_eq!(
+            trust.admission(&host.id()),
+            Admission::Unknown,
+            "a cleared pin admits nothing"
+        );
+        *lock(&pin.1) = Some(Ceiling::Editor);
         approvals
             .deny(&host.id(), Name::new("host").unwrap(), 1)
             .unwrap();
