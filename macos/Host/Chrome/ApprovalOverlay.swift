@@ -92,13 +92,19 @@ private struct ApprovalCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         case .peer(let ask):
-            HStack(spacing: Metrics.Spacing.s) {
-                if ask.role != "viewer" {
-                    answer("Accept as Editor", .accept(role: "editor"), kind: .primary)
+            VStack(alignment: .leading, spacing: Metrics.Spacing.s) {
+                HStack(spacing: Metrics.Spacing.s) {
+                    if ask.role != "viewer" {
+                        answer("Accept as Editor", .accept(role: "editor"), kind: .primary)
+                    }
+                    answer("Accept as Viewer", .accept(role: "viewer"), kind: ask.role == "viewer" ? .primary : .secondary)
+                    Spacer(minLength: 0)
+                    answer("Reject", .refuse, kind: .destructive)
                 }
-                answer("Accept as Viewer", .accept(role: "viewer"), kind: ask.role == "viewer" ? .primary : .secondary)
-                Spacer(minLength: 0)
-                answer("Reject", .refuse, kind: .destructive)
+                Text(peerChoices(ask))
+                    .font(.ui(Metrics.Size.small))
+                    .foregroundStyle(Theme.secondaryText.color)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -112,10 +118,17 @@ private struct ApprovalCard: View {
         .disabled(!ready)
     }
 
+    private func peerChoices(_ ask: PeerAsk) -> String {
+        let editor = "Editor can change the project's files and can run commands only where the remote command policy allows."
+        let viewer = "Viewer can only read."
+        let reject = "Reject refuses the connection."
+        return ask.role == "viewer" ? "\(viewer) \(reject)" : "\(editor) \(viewer) \(reject)"
+    }
+
     private var title: String {
         switch approval.question {
         case .exec(let request): "\(request.callerName) wants to run a command"
-        case .peer(let ask): ask.incoming ? "\(ask.displayName) wants to connect" : "Compare codes with \(ask.displayName)"
+        case .peer(let ask): ask.incoming ? "A machine wants to connect" : "Compare codes to connect"
         }
     }
 
@@ -204,20 +217,54 @@ private struct PeerContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.Spacing.m) {
+            Text(ask.summary)
+                .font(.ui(Metrics.Size.body, .medium))
+                .foregroundStyle(Theme.text.color)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
             Text(ask.sas)
                 .font(.mono(Metrics.Size.code, .semibold))
                 .foregroundStyle(Theme.text.color)
                 .textSelection(.enabled)
                 .accessibilityLabel("Code \(ask.sas)")
-            Text("The same code must appear on \(ask.displayName) before you accept. An editor can change the project and a viewer can only read. Running commands here is a separate rule in the remote command policy.")
-                .font(.ui(Metrics.Size.caption))
-                .foregroundStyle(Theme.secondaryText.color)
-                .fixedSize(horizontal: false, vertical: true)
-            if !ask.fpr.isEmpty {
-                SettingsGroup {
+            note("The same code must appear on \(ask.displayName) before you accept.")
+            if ask.sandbox {
+                note("A sandbox box shows its code in its own terminal only.")
+            }
+            if let earlier = ask.approvedEarlier {
+                note(earlier)
+            }
+            SettingsGroup {
+                DetailRow(label: "Machine", value: ask.unverified ? "\(ask.displayName) (unverified name)" : ask.displayName)
+                if !ask.machineID.isEmpty {
+                    DetailRow(label: "Machine ID", value: ask.machineID, monospaced: true)
+                }
+                if !ask.platform.isEmpty {
+                    DetailRow(label: "Platform", value: ask.platform)
+                }
+                if let kind = ask.kind {
+                    DetailRow(label: "Kind", value: kind)
+                }
+                if !ask.projectName.isEmpty {
+                    DetailRow(label: "Project", value: ask.projectName)
+                }
+                if !ask.fpr.isEmpty {
                     DetailRow(label: "Fingerprint", value: ask.fpr, monospaced: true)
                 }
             }
+            if ask.unverified {
+                Text("The server reports this name and this Mac has not seen it before. Only the code and the fingerprint are checked.")
+                    .font(.ui(Metrics.Size.small))
+                    .foregroundStyle(Theme.warning.color)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.ui(Metrics.Size.caption))
+            .foregroundStyle(Theme.secondaryText.color)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

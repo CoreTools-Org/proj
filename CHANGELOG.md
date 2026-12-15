@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.4.4
+
+### Security
+
+* A relay guest node, a sandbox box included, accepts the relay host it has pinned (`proj trust pin-host`) without a code
+  compare, and only on a resumed handshake that proves both static keys: the offering key must equal the pinned host's
+  public keys exactly, the session must not ask for a code, and a denied key is never admitted. Names, machine ids and
+  the ephemeral or sandbox flags of the server roster grant nothing, and no other guest gains any trust. The host gets
+  `editor` when the box's exec policy names it with `allow-all` (as `proj sandbox up` writes for the creating host),
+  otherwise `viewer`, and never more than its roster role.
+
+### Changed
+
+* A code compare no longer hangs around: the card is withdrawn as soon as the session ends, a machine has at most one
+  compare open in each direction, and this machine starts at most six compares an hour. The machine being asked shows
+  its card up to two seconds later, after the caller's first step, so a caller that declines raises none.
+* The compare card says who is asking: the machine name and whether the server reported it, its platform, whether it is
+  a sandbox box, the project, how this machine approved it before and what Editor and Viewer allow. The line record
+  carries `machine`, `os`, `arch`, `ephemeral`, `sandbox`, `project`, `unverified` and `via`, and a `UiSnapshot` from an
+  older proj no longer parses.
+* Proj.app: Shared lists every project with a session on this Mac in its own section, refreshed every 15 seconds in
+  the foreground and not again while a refresh is still running, with a Refresh button. A project that fails or has
+  machines it could not ask shows that on its own, and a relay project without a session shows what it needs.
+* `proj shared ls --json` prints `{"files": [...], "skipped": [...]}` instead of a plain array, and `proj jobs --json`
+  prints `{"jobs": [...], "skipped": [...]}`. Each skipped machine is `{"machine", "name", "code", "message"}` with a
+  `code` of `unpaired`, `offline`, `timeout`, `denied` or `error`. A partial list still exits 0.
+* `proj jobs --all` asks every approved machine online, not only those this machine started a job on.
+
+### Fixes
+
+* Listing shared files or jobs on other machines no longer starts a code compare, and no longer waits on one machine
+  after another: the machines are asked together, each gets at most 8 seconds and is then reported as skipped with the
+  code `timeout`, and a machine whose previous ask is still running is not asked again by the next listing. A machine
+  that is not approved, or has not approved this one, is reported as `unpaired`.
+* A sandbox box that this host approved no longer makes the host's code compare card appear and stack: the box
+  answered every dial with a compare nobody could see. A box made by an older proj still does that until it is set up
+  again with `proj sandbox up --name NAME`, but its asks are declined without a card on this machine.
+
 ## 0.4.3
 
 ### Fixes

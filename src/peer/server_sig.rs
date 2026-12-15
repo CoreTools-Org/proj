@@ -902,10 +902,10 @@ mod tests {
         ));
 
         let errors = [
-            ("unknown", "not_found"),
+            ("unknown", "error"),
             ("offline", "offline"),
-            ("busy", "limit"),
-            ("rate", "limit"),
+            ("busy", "error"),
+            ("rate", "error"),
             ("internal", "offline"),
         ];
         for (code, want) in errors {

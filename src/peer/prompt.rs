@@ -2,10 +2,11 @@
 // bus and answered by the commands its console or line client sends
 
 use super::types::{ExecAsk, PeerVerify, Prompter, Verifier};
+use crate::crypto::approvals::Via;
 use crate::exec::policy::{Cmd, Cwd, Reply, ReqLimits};
 use crate::proto::{hs::Ceiling, peer::Access};
 use crate::tui::{ExecCmd, ExecPrompt, PeerPrompt, UiBus, UiCmd, now_ms};
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{Sender, bounded, select};
 use std::{
     collections::VecDeque,
     sync::{
@@ -76,6 +77,14 @@ fn limits_text(l: &ReqLimits) -> String {
         ));
     }
     v.join(" ")
+}
+
+fn via_word(v: &Via) -> &'static str {
+    match v {
+        Via::Local => "local",
+        Via::Vouch(_) => "vouch",
+        Via::Sas => "sas",
+    }
 }
 
 // the 8 code characters of a code text, whatever separators it carries
@@ -210,7 +219,7 @@ impl Verifier for Prompts {
             w.verifies.push((id, tx, ask.incoming));
             id
         };
-        let p = PeerPrompt {
+        let mut p = PeerPrompt {
             id,
             name: ask.name.clone(),
             unverified: !ask.name_local,
@@ -223,9 +232,27 @@ impl Verifier for Prompts {
             },
             incoming: ask.incoming,
             expires_ms: now_ms() + u64::try_from(ask.timeout.as_millis()).unwrap_or(u64::MAX),
+            machine: ask.machine.clone(),
+            os: ask.os.clone(),
+            arch: ask.arch.clone(),
+            ephemeral: ask.ephemeral,
+            sandbox: ask.sandbox,
+            project: String::new(),
+            via: ask.via.as_ref().map_or("", via_word).to_owned(),
         };
-        self.bus.update(|s| s.peer_asks.push(p));
-        let granted = rx.recv_timeout(ask.timeout).ok().flatten();
+        self.bus.update(|s| {
+            p.project = s
+                .project
+                .as_ref()
+                .map(|n| n.as_str().to_owned())
+                .unwrap_or_default();
+            s.peer_asks.push(p);
+        });
+        let granted = select! {
+            recv(rx) -> v => v.ok().flatten(),
+            recv(ask.cancel) -> _ => None,
+            default(ask.timeout) => None,
+        };
         lock(&self.waiting).verifies.retain(|(i, _, _)| *i != id);
         self.bus.update(|s| s.peer_asks.retain(|p| p.id != id));
         granted
@@ -250,7 +277,74 @@ mod tests {
             sas: "ABCD-EFGH".into(),
             incoming,
             timeout,
+            machine: String::new(),
+            os: String::new(),
+            arch: String::new(),
+            ephemeral: false,
+            sandbox: false,
+            via: None,
+            cancel: crossbeam_channel::never(),
         }
+    }
+
+    fn first_card(bus: &UiBus) -> PeerPrompt {
+        loop {
+            if let Some(c) = bus.read().peer_asks.first().cloned() {
+                break c;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_compare_takes_its_card_down_at_once() {
+        let (bus, _wake) = UiBus::new(Role::Guest);
+        let p = Prompts::new(bus.clone());
+        let (withdraw, cancel) = bounded::<()>(0);
+        let q = p.clone();
+        let t = thread::spawn(move || {
+            q.verify(PeerVerify {
+                cancel,
+                ..ask(false, true, Duration::from_secs(60))
+            })
+        });
+        first_card(&bus);
+        let at = Instant::now();
+        drop(withdraw);
+        assert_eq!(t.join().unwrap(), None);
+        assert!(
+            at.elapsed() < Duration::from_secs(5),
+            "it waited out its timeout"
+        );
+        assert!(bus.read().peer_asks.is_empty());
+        assert!(lock(&p.waiting).verifies.is_empty());
+    }
+
+    #[test]
+    fn a_card_carries_the_context_of_the_compare_and_the_sessions_project() {
+        let (bus, _wake) = UiBus::new(Role::Guest);
+        bus.update(|s| s.project = Name::new("web").ok());
+        let p = Prompts::new(bus.clone());
+        let q = p.clone();
+        let t = thread::spawn(move || {
+            q.verify(PeerVerify {
+                machine: "m_42".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                ephemeral: true,
+                sandbox: true,
+                via: Some(Via::Local),
+                ..ask(false, true, Duration::from_secs(60))
+            })
+        });
+        let card = first_card(&bus);
+        assert_eq!(card.machine, "m_42");
+        assert_eq!((card.os.as_str(), card.arch.as_str()), ("linux", "x86_64"));
+        assert!(card.ephemeral && card.sandbox);
+        assert_eq!(card.project, "web");
+        assert_eq!(card.via, "local");
+        p.answer(&UiCmd::Verify(card.id, None));
+        assert_eq!(t.join().unwrap(), None);
     }
 
     #[test]

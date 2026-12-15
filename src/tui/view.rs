@@ -1165,6 +1165,46 @@ fn node_keys(a: &NodeAsk<'_>, vs: &ViewState) -> Vec<(&'static str, &'static str
     v
 }
 
+// who asks and what accepting allows; all of it is what the server or the machine says, only the code is checked
+fn peer_facts(p: &PeerPrompt) -> Vec<String> {
+    let mut about = Vec::new();
+    if !p.machine.is_empty() {
+        about.push(format!("machine {}", clean(&p.machine, 40)));
+    }
+    let platform: Vec<String> = [p.os.as_str(), p.arch.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| clean(s, 24))
+        .collect();
+    if !platform.is_empty() {
+        about.push(platform.join(" "));
+    }
+    if p.sandbox {
+        about.push("sandbox".to_owned());
+    }
+    if p.ephemeral {
+        about.push("ephemeral".to_owned());
+    }
+    let mut facts = Vec::new();
+    if !about.is_empty() {
+        facts.push(about.join("  "));
+    }
+    if !p.project.is_empty() {
+        facts.push(format!("project {}", clean(&p.project, 48)));
+    }
+    let earlier = match p.via.as_str() {
+        "local" => Some("approved here locally"),
+        "vouch" => Some("approved here by a vouch"),
+        "sas" => Some("approved here by code"),
+        _ => None,
+    };
+    if let Some(how) = earlier.filter(|_| !p.incoming) {
+        facts.push(format!("{how}; it has not approved this machine"));
+    }
+    facts.push("as viewer it may only look here; as editor it may also run commands".to_owned());
+    facts
+}
+
 fn peer_pairing(p: &PeerPrompt) -> Pairing<'_> {
     let role = crate::tui::ceiling_word(p.role);
     let (title, how) = if p.incoming {
@@ -1183,6 +1223,7 @@ fn peer_pairing(p: &PeerPrompt) -> Pairing<'_> {
         code: Some(sas_text(&p.sas)),
         title,
         detail: Some(format!("{}  {how}, as {role}{named}", fpr_text(&p.fpr))),
+        facts: peer_facts(p),
         expires_ms: (p.expires_ms > 0).then_some(p.expires_ms),
         keys: if p.incoming { PEER_IN_KEYS } else { PEER_KEYS },
         hint: "approve only if the other machine shows the same code",
@@ -2212,6 +2253,9 @@ fn centre_keys(buf: &mut Buffer, area: Rect, y: u16, items: &[(&str, &str)], t: 
     );
 }
 
+// a context line never widens a card past this
+const FACT_COLS: usize = 72;
+
 struct Pairing<'a> {
     who: &'a str,
     name: &'a str,
@@ -2220,6 +2264,8 @@ struct Pairing<'a> {
     title: &'a str,
     // a dim line under the name: fingerprint, role and who vouched
     detail: Option<String>,
+    // dim context lines under the detail, shown only as far as the card has room beside the code
+    facts: Vec<String>,
     expires_ms: Option<u64>,
     keys: &'a [(&'a str, &'a str)],
     hint: &'a str,
@@ -2233,10 +2279,19 @@ fn pairing_card(f: &mut Frame, area: Rect, p: &Pairing<'_>, vs: &ViewState) {
         .and_then(big_width)
         .filter(|w| w + 6 <= area.width && area.height >= 14);
     let detail_w = p.detail.as_deref().map_or(0, str_width) as u16;
+    let facts_w = p
+        .facts
+        .iter()
+        .map(String::as_str)
+        .map(str_width)
+        .max()
+        .unwrap_or(0)
+        .min(FACT_COLS) as u16;
     let inner_w = big
         .map_or(34, |w| w.max(44))
         .max(str_width(p.hint) as u16)
-        .max(detail_w);
+        .max(detail_w)
+        .max(facts_w);
     let hint_lines = wrap(
         p.hint,
         usize::from((inner_w + 6).min(area.width).saturating_sub(6)),
@@ -2247,6 +2302,7 @@ fn pairing_card(f: &mut Frame, area: Rect, p: &Pairing<'_>, vs: &ViewState) {
         - u16::from(p.expires_ms.is_none())
         - 2 * u16::from(code.is_none())
         + detail_rows
+        + p.facts.len() as u16
         + hint_rows.saturating_sub(1);
     let inner = card(f, area, inner_w + 6, h, p.title, vs);
     // on a short card the blank rows go first, then the countdown, then the hint; the key row always stays
@@ -2268,6 +2324,8 @@ fn pairing_card(f: &mut Frame, area: Rect, p: &Pairing<'_>, vs: &ViewState) {
         }
         l[i] = 0;
     }
+    let kept = 2 + detail_rows + code_rows + l.iter().sum::<u16>();
+    let fact_rows = (p.facts.len() as u16).min(inner.height.saturating_sub(kept));
     let [gap_name, gap_code, gap_keys, exp_rows, hint_rows] = l;
     let buf = f.buffer_mut();
     let r = inner.right();
@@ -2292,6 +2350,20 @@ fn pairing_card(f: &mut Frame, area: Rect, p: &Pairing<'_>, vs: &ViewState) {
             inner.x,
             y,
             &mid_trunc(d, usize::from(inner.width)),
+            r,
+            t.dim,
+        );
+        y += 1;
+    }
+    for fact in p.facts.iter().take(usize::from(fact_rows)) {
+        if y >= bottom {
+            break;
+        }
+        put(
+            buf,
+            inner.x,
+            y,
+            &mid_trunc(fact, usize::from(inner.width)),
             r,
             t.dim,
         );
@@ -2491,6 +2563,7 @@ fn host_pairing(p: &PairPrompt) -> Pairing<'_> {
             code: p.sas.as_ref().map(sas_text),
             title: "Pairing request",
             detail: None,
+            facts: Vec::new(),
             expires_ms,
             keys: &[("a", "accept"), ("r", "reject")],
             hint: "accept only if the guest shows the same code",
@@ -2527,6 +2600,7 @@ fn host_pairing(p: &PairPrompt) -> Pairing<'_> {
         code: p.sas.as_ref().map(sas_text),
         title,
         detail: Some(detail),
+        facts: Vec::new(),
         expires_ms,
         keys: RELAY_KEYS,
         hint,
@@ -3191,6 +3265,7 @@ fn guest_modal(f: &mut Frame, area: Rect, s: &UiSnapshot, vs: &ViewState) {
             code: Some(sas_text(sas)),
             title: "Pairing request",
             detail: None,
+            facts: Vec::new(),
             expires_ms: s
                 .pairing
                 .as_ref()
@@ -3839,6 +3914,13 @@ mod tests {
             unverified: true,
             incoming: true,
             expires_ms: 0,
+            machine: String::new(),
+            os: String::new(),
+            arch: String::new(),
+            ephemeral: false,
+            sandbox: false,
+            project: String::new(),
+            via: String::new(),
         });
         let mut vs = ViewState::new(Depth::True, Instant::now());
         assert!(prompt_open(&s, &vs));
@@ -3853,6 +3935,46 @@ mod tests {
         s.peer_asks[0].incoming = false;
         let keys: Vec<&str> = key_hints(&s, &vs).iter().map(|(k, _)| *k).collect();
         assert_eq!(keys, ["a", "v", "r", "q"]);
+    }
+
+    #[test]
+    fn a_code_compare_card_says_which_machine_asks_in_which_project_and_what_accepting_allows() {
+        let mut s = snaps()[1].clone();
+        s.peer_asks.push(PeerPrompt {
+            id: 1 << 40,
+            name: Name::new("mxci-builder").unwrap(),
+            fpr: [0xcd; 8],
+            sas: *b"ABCDEFGH",
+            role: crate::proto::hs::Ceiling::Editor,
+            unverified: false,
+            incoming: false,
+            expires_ms: 0,
+            machine: "m_42".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            ephemeral: true,
+            sandbox: true,
+            project: "web".into(),
+            via: "local".into(),
+        });
+        let mut vs = ViewState::new(Depth::True, Instant::now());
+        let t = text(&render(&s, &mut vs, 120, 40));
+        assert!(
+            t.contains("machine m_42  linux x86_64  sandbox  ephemeral"),
+            "{t}"
+        );
+        assert!(t.contains("project web"), "{t}");
+        assert!(
+            t.contains("approved here locally; it has not approved this machine"),
+            "{t}"
+        );
+        assert!(t.contains("as editor it may also run commands"), "{t}");
+        s.peer_asks[0].incoming = true;
+        let t = text(&render(&s, &mut vs, 120, 40));
+        assert!(
+            !t.contains("approved here locally"),
+            "a machine that asks this one has no earlier approval to show: {t}"
+        );
     }
 
     #[test]

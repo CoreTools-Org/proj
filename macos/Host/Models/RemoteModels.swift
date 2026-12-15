@@ -346,7 +346,75 @@ struct SharedUsage: Decodable, Equatable, Sendable {
     var isCloud: Bool { store == "cloud" }
 }
 
-// `proj shared ls --json` answers a bare array; the path commands answer `{"path": ...}`
+// a machine `proj shared ls` could not ask, and why
+struct SharedSkip: Decodable, Equatable, Sendable {
+    var machine: String
+    var name: String
+    var code: String
+    var message: String
+
+    private enum CodingKeys: String, CodingKey { case machine, name, code, message }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        machine = c.text(.machine)
+        name = c.text(.name)
+        code = c.text(.code)
+        message = c.text(.message)
+    }
+
+    var displayName: String { name.isEmpty ? machine : name }
+
+    var reason: String {
+        switch code {
+        case "unpaired": "has not approved this Mac yet"
+        case "offline": "is offline"
+        case "timeout": "did not answer in time"
+        case "denied": "denied the request"
+        case "error": "returned an error"
+        default: "could not be asked"
+        }
+    }
+
+    var line: String {
+        message.isEmpty ? "\(displayName) \(reason)" : "\(displayName) \(reason): \(message)"
+    }
+}
+
+// `proj shared ls --json` answers the files it could list and the machines it could not ask
+struct SharedListing: Decodable, Equatable, Sendable {
+    var files: [SharedFile]
+    var skipped: [SharedSkip]
+
+    private enum CodingKeys: String, CodingKey { case files, skipped }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        files = try c.decode([Lossy<SharedFile>].self, forKey: .files).compactMap(\.value)
+        skipped = c.lossyList(SharedSkip.self, forKey: .skipped)
+    }
+}
+
+// `proj jobs --json` answers the jobs it could list and the machines it could not ask
+struct JobListing: Decodable, Equatable, Sendable {
+    var jobs: [RemoteJob]
+
+    private enum CodingKeys: String, CodingKey { case jobs }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        jobs = try c.decode([Lossy<RemoteJob>].self, forKey: .jobs).compactMap(\.value)
+    }
+}
+
+// what the Shared screen knows about one project; each project loads and fails on its own
+struct SharedProjectState: Equatable {
+    var files = Remote<[SharedFile]>()
+    var usage = Remote<SharedUsage>()
+    var skipped: [SharedSkip] = []
+}
+
+// the path commands answer `{"path": ...}`
 struct PathAnswer: Decodable, Equatable, Sendable {
     var path: String
 

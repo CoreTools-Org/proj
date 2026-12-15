@@ -69,7 +69,7 @@ extension ProjClient {
     }
 
     func jobs(project: String?) async throws -> [RemoteJob] {
-        try await json([Lossy<RemoteJob>].self, scoped(["jobs", "--all", "--json"], project: project), timeout: Timeout.network).compactMap(\.value)
+        try await json(JobListing.self, scoped(["jobs", "--all", "--json"], project: project), timeout: Timeout.network).jobs
     }
 
     func killJob(_ reference: String, project: String?) async throws {
@@ -101,8 +101,8 @@ extension ProjClient {
         throw CliError.failed(code: result.status, message: result.status == 124 ? "The job is still running." : result.failureText)
     }
 
-    func sharedFiles(project: String?) async throws -> [SharedFile] {
-        try await json([Lossy<SharedFile>].self, scoped(["shared", "ls", "--json"], project: project), timeout: Timeout.network).compactMap(\.value)
+    func sharedFiles(project: String?) async throws -> SharedListing {
+        try await json(SharedListing.self, scoped(["shared", "ls", "--json"], project: project), timeout: Timeout.network)
     }
 
     func sharedUsage(project: String?) async throws -> SharedUsage {

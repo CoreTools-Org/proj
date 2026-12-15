@@ -140,6 +140,15 @@ pub struct PeerPrompt {
     // true when the other machine opened the session
     pub incoming: bool,
     pub expires_ms: u64,
+    // context only, as the server or the other machine states it; empty when unknown
+    pub machine: String,
+    pub os: String,
+    pub arch: String,
+    pub ephemeral: bool,
+    pub sandbox: bool,
+    pub project: String,
+    // how this machine approved the other one earlier: "", "local", "vouch" or "sas"
+    pub via: String,
 }
 
 // what the peer node of this session is doing for other machines right now
@@ -1354,6 +1363,14 @@ fn peer_ask_fields(p: &PeerPrompt) -> Vec<(&'static str, String)> {
         ("ask", "peer".to_owned()),
         ("role", ceiling_word(p.role).to_owned()),
         ("dir", if p.incoming { "in" } else { "out" }.to_owned()),
+        ("machine", p.machine.clone()),
+        ("os", p.os.clone()),
+        ("arch", p.arch.clone()),
+        ("ephemeral", p.ephemeral.to_string()),
+        ("sandbox", p.sandbox.to_string()),
+        ("project", p.project.clone()),
+        ("unverified", p.unverified.to_string()),
+        ("via", p.via.clone()),
         (
             "reply",
             format!("accept {0} [viewer|editor]|reject {0}|confirm yes|no", p.id),
@@ -2485,6 +2502,13 @@ mod tests {
             role: Ceiling::Editor,
             incoming: true,
             expires_ms: 9,
+            machine: String::new(),
+            os: String::new(),
+            arch: String::new(),
+            ephemeral: false,
+            sandbox: false,
+            project: String::new(),
+            via: String::new(),
         }
     }
 
@@ -2681,6 +2705,57 @@ mod tests {
         em.emit(&s, &mut out);
         assert!(out.contains("exec_request id=1 state=closed"), "{out}");
         assert!(out.contains("ask=peer state=closed"), "{out}");
+    }
+
+    #[test]
+    fn a_code_compare_record_says_who_asks_and_for_what() {
+        let blank = peer_ask_fields(&peer_ask(7));
+        let get = |f: &[(&'static str, String)], k: &str| {
+            f.iter()
+                .find(|(key, _)| *key == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_else(|| panic!("no {k} in {f:?}"))
+        };
+        for (k, want) in [
+            ("machine", ""),
+            ("os", ""),
+            ("arch", ""),
+            ("ephemeral", "false"),
+            ("sandbox", "false"),
+            ("project", ""),
+            ("unverified", "false"),
+            ("via", ""),
+        ] {
+            assert_eq!(get(&blank, k), want, "{k} is always present");
+        }
+        let p = PeerPrompt {
+            unverified: true,
+            incoming: false,
+            machine: "m_42".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            ephemeral: true,
+            sandbox: true,
+            project: "web".into(),
+            via: "local".into(),
+            ..peer_ask(8)
+        };
+        let f = peer_ask_fields(&p);
+        for (k, want) in [
+            ("machine", "m_42"),
+            ("os", "linux"),
+            ("arch", "x86_64"),
+            ("ephemeral", "true"),
+            ("sandbox", "true"),
+            ("project", "web"),
+            ("unverified", "true"),
+            ("via", "local"),
+            ("dir", "out"),
+            ("sas", "ABCD-EFGH"),
+            ("ask", "peer"),
+        ] {
+            assert_eq!(get(&f, k), want, "{k}");
+        }
     }
 
     #[test]

@@ -353,6 +353,27 @@ pub struct SharedRow {
     pub online: bool,
 }
 
+// a machine a listing did not get an answer from; `code` is one of unpaired, offline, timeout, denied or error
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    pub machine: String,
+    pub name: String,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct JobList {
+    pub jobs: Vec<JobRow>,
+    pub skipped: Vec<Skipped>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct FileList {
+    pub files: Vec<SharedRow>,
+    pub skipped: Vec<Skipped>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct UsageView {
     // where the files live: "cloud" on the proj server, "node" on the publishing machine
@@ -467,10 +488,11 @@ pub fn inventory(out: &Out, v: &InvView) -> String {
     rows.iter().map(|(k, v)| format!("{k:<13} {v}\n")).collect()
 }
 
-pub fn jobs(out: &Out, rows: &[JobRow]) -> String {
+pub fn jobs(out: &Out, list: &JobList) -> String {
     if out.json() {
-        return json_pretty(&rows);
+        return json_pretty(list);
     }
+    let rows = &list.jobs;
     if rows.is_empty() {
         return "no jobs\n".into();
     }
@@ -494,6 +516,14 @@ pub fn jobs(out: &Out, rows: &[JobRow]) -> String {
         ));
     }
     s
+}
+
+// the files of `shared ls`, and the machines that could not be asked for theirs
+pub fn shared_list(out: &Out, list: &FileList) -> String {
+    if out.json() {
+        return json_pretty(list);
+    }
+    shared(out, &list.files)
 }
 
 pub fn shared(out: &Out, rows: &[SharedRow]) -> String {
@@ -803,7 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_ls_has_the_documented_json_array_and_a_plain_table() {
+    fn shared_ls_has_the_documented_json_object_and_a_plain_table() {
         let rows = vec![
             SharedRow {
                 id: "00112233445566778899aabbccddeeff".into(),
@@ -828,12 +858,36 @@ mod tests {
                 online: false,
             },
         ];
-        let text = shared(&Out::plain(true), &rows);
-        let back: Vec<SharedRow> = serde_json::from_str(&text).unwrap();
-        assert_eq!(back, rows);
-        let keys: Vec<String> =
-            serde_json::from_str::<Vec<serde_json::Map<String, serde_json::Value>>>(&text).unwrap()
-                [0]
+        let list = FileList {
+            files: rows.clone(),
+            skipped: vec![Skipped {
+                machine: "m_far".into(),
+                name: "desk".into(),
+                code: "timeout".into(),
+                message: "no answer within 8 s".into(),
+            }],
+        };
+        let text = shared_list(&Out::plain(true), &list);
+        let back: FileList = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, list);
+        let top: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).unwrap();
+        assert_eq!(top.keys().collect::<Vec<_>>(), ["files", "skipped"]);
+        assert!(text.find("\"files\"").unwrap() < text.find("\"skipped\"").unwrap());
+        let skipped = &top["skipped"][0];
+        assert_eq!(
+            skipped.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["code", "machine", "message", "name"]
+        );
+        let (m, n, c, why) = (
+            text.find("\"machine\"").unwrap(),
+            text.find("\"name\": \"desk\"").unwrap(),
+            text.find("\"code\"").unwrap(),
+            text.find("\"message\"").unwrap(),
+        );
+        assert!(m < n && n < c && c < why, "{text}");
+        let keys: Vec<String> = top["files"][0]
+            .as_object()
+            .unwrap()
             .keys()
             .cloned()
             .collect();
@@ -857,8 +911,15 @@ mod tests {
         assert!(l[1].starts_with("001122334455 notes.txt"), "{plain}");
         assert!(l[1].ends_with("online"));
         assert!(l[2].contains("(locked)") && l[2].ends_with("offline"));
+        assert_eq!(shared_list(&Out::plain(false), &list), plain);
         assert_eq!(shared(&Out::plain(false), &[]), "no shared files\n");
         assert_eq!(shared(&Out::plain(true), &[]), "[]\n");
+        let empty = FileList::default();
+        assert_eq!(
+            shared_list(&Out::plain(true), &empty),
+            "{\n  \"files\": [],\n  \"skipped\": []\n}\n"
+        );
+        assert_eq!(shared_list(&Out::plain(false), &empty), "no shared files\n");
     }
 
     #[test]
@@ -880,7 +941,16 @@ mod tests {
             first: 0,
             end: 3,
         };
-        let t = jobs(&Out::plain(false), std::slice::from_ref(&r));
+        let list = JobList {
+            jobs: vec![r],
+            skipped: vec![Skipped {
+                machine: "m_far".into(),
+                name: "desk".into(),
+                code: "unpaired".into(),
+                message: "not paired".into(),
+            }],
+        };
+        let t = jobs(&Out::plain(false), &list);
         assert!(
             t.lines()
                 .nth(1)
@@ -888,10 +958,9 @@ mod tests {
                 .starts_with("m_abcdef123:0123456789abcdef "),
             "{t}"
         );
-        assert_eq!(
-            serde_json::from_str::<Vec<JobRow>>(&jobs(&Out::plain(true), std::slice::from_ref(&r)))
-                .unwrap(),
-            vec![r]
-        );
+        let text = jobs(&Out::plain(true), &list);
+        assert_eq!(serde_json::from_str::<JobList>(&text).unwrap(), list);
+        assert!(text.find("\"jobs\"").unwrap() < text.find("\"skipped\"").unwrap());
+        assert_eq!(jobs(&Out::plain(false), &JobList::default()), "no jobs\n");
     }
 }

@@ -1,6 +1,11 @@
 import AppKit
 import Foundation
 
+private enum SharedPolling {
+    static let foreground: Duration = .seconds(15)
+    static let background: Duration = .seconds(60)
+}
+
 // the machines, jobs and shared files of one project, and the exec policy of this machine
 extension ProjStore {
     // projects with a running session here come first: exec, jobs and relay shared files need a node
@@ -29,7 +34,8 @@ extension ProjStore {
                 reference: project.reference,
                 title: project.name,
                 detail: "No session on this Mac",
-                hasSession: false
+                hasSession: false,
+                needsSession: project.isRelay
             ))
         }
         return choices
@@ -51,6 +57,24 @@ extension ProjStore {
     // polling is quick while a window is in front and slow behind it
     var remoteInterval: Duration {
         pollInterval == Metrics.Polling.foreground ? Metrics.Polling.remoteForeground : Metrics.Polling.remoteBackground
+    }
+
+    // shared files poll slower than the other remote screens: every project is asked, and each ask reaches several machines
+    var sharedInterval: Duration {
+        pollInterval == Metrics.Polling.foreground ? SharedPolling.foreground : SharedPolling.background
+    }
+
+    // the projects the CLI can list shared files for from this Mac
+    var sharedTargets: [RemoteProject] {
+        remoteProjects.filter { !$0.needsSession }
+    }
+
+    func isSharing(into project: String) -> Bool {
+        isBusy(Self.sharedPutAction(project))
+    }
+
+    private static func sharedPutAction(_ project: String) -> String {
+        "sharedPut-\(project)"
     }
 
     // a different project than last time empties the resource first, so nothing of the old one shows
@@ -96,32 +120,57 @@ extension ProjStore {
         }
     }
 
+    // every project is asked at once; one that is slow or fails never holds back or blanks another
     func refreshShared() async {
+        let targets = sharedTargets
+        let known = Set(remoteProjects.map(\.reference))
+        sharedProjects = sharedProjects.filter { known.contains($0.key) }
+        await withTaskGroup(of: Void.self) { group in
+            for project in targets {
+                group.addTask { await self.loadShared(project.reference, queueRerun: false) }
+            }
+        }
+    }
+
+    // after a change the project is read again even when a read is running, since that read may predate the change
+    func refreshShared(project: String) async {
+        await loadShared(project, queueRerun: true)
+    }
+
+    private func loadShared(_ project: String, queueRerun: Bool) async {
         guard let client else { return }
-        guard let project = activeRemoteProject?.reference else {
-            sharedFiles.reset()
-            sharedUsage.reset()
+        if sharedInFlight.contains(project) {
+            if queueRerun { sharedRerun.insert(project) }
             return
         }
-        if enter("shared", project: project) {
-            sharedFiles.reset()
-            sharedUsage.reset()
-        }
-        sharedFiles.begin()
-        sharedUsage.begin()
-        async let files = attempt { try await client.sharedFiles(project: project) }
-        async let usage = attempt { try await client.sharedUsage(project: project) }
-        let fetchedFiles = await files
-        let fetchedUsage = await usage
-        guard isCurrent(project) else { return }
-        switch fetchedFiles {
-        case .success(let value): sharedFiles.succeed(value)
-        case .failure(let error): sharedFiles.fail(error.localizedDescription)
-        }
-        switch fetchedUsage {
-        case .success(let value): sharedUsage.succeed(value)
-        case .failure(let error): sharedUsage.fail(error.localizedDescription)
-        }
+        sharedInFlight.insert(project)
+        defer { sharedInFlight.remove(project) }
+        repeat {
+            sharedRerun.remove(project)
+            sharedProjects[project, default: SharedProjectState()].files.begin()
+            sharedProjects[project, default: SharedProjectState()].usage.begin()
+            async let files = attempt { try await client.sharedFiles(project: project) }
+            async let usage = attempt { try await client.sharedUsage(project: project) }
+            let fetchedFiles = await files
+            let fetchedUsage = await usage
+            guard remoteProjects.contains(where: { $0.reference == project }) else {
+                sharedProjects[project] = nil
+                return
+            }
+            var state = sharedProjects[project] ?? SharedProjectState()
+            switch fetchedFiles {
+            case .success(let listing):
+                state.files.succeed(listing.files)
+                state.skipped = listing.skipped
+            case .failure(let error):
+                state.files.fail(error.localizedDescription)
+            }
+            switch fetchedUsage {
+            case .success(let value): state.usage.succeed(value)
+            case .failure(let error): state.usage.fail(error.localizedDescription)
+            }
+            sharedProjects[project] = state
+        } while sharedRerun.contains(project)
     }
 
     func killJob(_ job: RemoteJob) async {
@@ -166,24 +215,22 @@ extension ProjStore {
     }
 
     @discardableResult
-    func putShared(_ files: [URL], name: String?, keep: SharedKeep) async -> Bool {
-        let project = activeRemoteProject?.reference
+    func putShared(_ files: [URL], name: String?, keep: SharedKeep, project: String) async -> Bool {
         var stored = 0
         for file in files {
             let single = files.count == 1 ? name : nil
-            let done = await run("sharedPut") { try await $0.putShared(file: file, name: single, keep: keep, project: project) }
+            let done = await run(Self.sharedPutAction(project)) { try await $0.putShared(file: file, name: single, keep: keep, project: project) }
             guard done else { break }
             stored += 1
         }
         if stored > 0 {
             announce(stored == 1 ? "Shared \(files[0].lastPathComponent)." : "Shared \(stored) files.", tone: .success)
-            await refreshShared()
+            await refreshShared(project: project)
         }
         return stored == files.count
     }
 
-    func downloadShared(_ file: SharedFile, to destination: SharedDestination) async {
-        let project = activeRemoteProject?.reference
+    func downloadShared(_ file: SharedFile, to destination: SharedDestination, project: String) async {
         guard let client else { return }
         let action = "shared-\(file.id)"
         busyActions.insert(action)
@@ -197,13 +244,12 @@ extension ProjStore {
         }
     }
 
-    func removeShared(_ file: SharedFile) async {
-        let project = activeRemoteProject?.reference
+    func removeShared(_ file: SharedFile, project: String) async {
         let done = await run("shared-\(file.id)") { try await $0.removeShared(id: file.id, project: project) }
         guard done else { return }
         sharedDownloads[file.id] = nil
         announce("Removed \(file.name ?? "the file").", tone: .success)
-        await refreshShared()
+        await refreshShared(project: project)
     }
 
     func refreshPolicy() async {

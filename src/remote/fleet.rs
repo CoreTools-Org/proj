@@ -4,7 +4,7 @@
 use super::ops::{self, Ctx};
 use crate::crypto::{approvals::Approvals, trust::PeerKey};
 use crate::output::remote::{JobRow, NodeRow};
-use crate::peer::live::NodeHandle;
+use crate::peer::{LiveNode, live::NodeHandle};
 use crate::proto::peer::Access;
 use crate::tui::UiBus;
 use crossbeam_channel::{Receiver, Sender, after, bounded, select};
@@ -175,12 +175,14 @@ pub fn here(ctx: &Ctx<'_>) -> (Vec<MachineRow>, Vec<JobRow>) {
     (machines(ctx), ops::local_rows(ctx))
 }
 
-// the jobs this machine started elsewhere, and the machines it could not ask
+// the jobs this machine started elsewhere, and the machines it could not ask; a machine that is not online is not
+// a note, the machines list shows it offline
 pub fn there(ctx: &Ctx<'_>, cancel: &dyn Fn() -> bool) -> (Vec<JobRow>, Vec<String>) {
     let (rows, skipped) = ops::elsewhere(ctx, cancel);
     let notes = skipped
         .into_iter()
-        .map(|(machine, why)| format!("{machine}: {why}"))
+        .filter(|s| s.code != "offline")
+        .map(|s| format!("{}: {}", s.machine, s.message))
         .collect();
     (rows, notes)
 }
@@ -218,10 +220,8 @@ impl Watch {
         keys.sort_by_key(|k| k.0);
         self.machines.retain(|k, _| keys.contains(k));
         let nodes = ctx.node.presence();
+        let mut due = Vec::new();
         for key in keys {
-            if cancel() {
-                break;
-            }
             let w = self.machines.entry(key).or_insert_with(|| Watched {
                 rows: Vec::new(),
                 note: None,
@@ -235,22 +235,34 @@ impl Watch {
             if w.due > now {
                 continue;
             }
-            match ops::started_there(ctx, n) {
-                None => {
-                    (w.rows, w.note) = (Vec::new(), None);
-                    w.due = now + POLL_EVERY;
+            if ops::askable(ctx, n) {
+                due.push((key, n));
+            } else {
+                (w.rows, w.note) = (Vec::new(), None);
+                w.due = now + POLL_EVERY;
+            }
+        }
+        let asked: Vec<&LiveNode> = due.iter().map(|(_, n)| *n).collect();
+        let answers = ops::started_there(ctx, &asked, cancel);
+        for ((key, n), answer) in due.iter().zip(answers) {
+            if cancel() {
+                break;
+            }
+            let Some(w) = self.machines.get_mut(key) else {
+                continue;
+            };
+            match answer {
+                Ok(rows) if rows.is_empty() => {
+                    ctx.services.forget_started_on(key);
+                    self.machines.remove(key);
                 }
-                Some(Ok(rows)) if rows.is_empty() => {
-                    ctx.services.forget_started_on(&key);
-                    self.machines.remove(&key);
-                }
-                Some(Ok(rows)) => {
+                Ok(rows) => {
                     (w.rows, w.note, w.failures) = (rows, None, 0);
                     w.due = now + POLL_EVERY;
                 }
-                Some(Err(why)) => {
+                Err(why) => {
                     w.failures = w.failures.saturating_add(1);
-                    w.note = Some(format!("{}: {why}", n.machine));
+                    w.note = Some(format!("{}: {}", n.machine, why.message));
                     w.due = now + backoff(w.failures);
                 }
             }
@@ -518,9 +530,9 @@ mod tests {
     }
 
     #[test]
-    fn an_approved_machine_without_a_session_or_a_job_of_this_one_is_never_dialled() {
-        use crate::crypto::approvals::{Approval, Via};
-        let t = two("fleet-live-only");
+    fn a_machine_that_has_not_approved_this_one_is_named_unpaired_and_no_code_compare_starts() {
+        use crate::crypto::approvals::{Approval, Standing, Via};
+        let t = two("fleet-unpaired");
         t.a.approvals
             .approve(Approval {
                 key: t.gb.key(),
@@ -531,26 +543,23 @@ mod tests {
                 via: Via::Local,
             })
             .unwrap();
-        let (rows, notes) = there(&ctx(&t.a), &|| false);
+        let (rows, skipped) = ops::elsewhere(&ctx(&t.a), &|| false);
         assert!(rows.is_empty(), "{rows:?}");
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped[0].code, "unpaired");
+        let (_, notes) = there(&ctx(&t.a), &|| false);
+        assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            notes.len() == 1 && notes[0].contains("not asked"),
-            "{notes:?}"
+            !matches!(t.b.approvals.standing(&t.ga.key()), Standing::Approved(_)),
+            "b never agreed to a code compare"
         );
-        assert_eq!(t.a.node.sessions(), (0, 0), "a dialled b");
-        assert_eq!(t.b.node.sessions(), (0, 0), "b was dialled");
         assert!(t.a.node.live_client(&t.gb.key()).is_none());
 
         let client = t.a.node.connect(&t.gb.key()).unwrap();
         let sp = client.spawn(sleeper()).unwrap();
-        let live =
-            t.a.node
-                .live_client(&t.gb.key())
-                .expect("the session is held");
-        assert_eq!(live.jobs(true).unwrap().len(), 1);
         let (rows, notes) = there(&ctx(&t.a), &|| false);
         assert!(notes.is_empty(), "{notes:?}");
-        assert_eq!(rows.len(), 1, "the open session is reused");
+        assert_eq!(rows.len(), 1, "paired on both sides, b answers");
         t.b.svc.local_kill(sp.job).unwrap();
     }
 

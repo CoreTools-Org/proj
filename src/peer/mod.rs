@@ -35,7 +35,7 @@ use client::{Caller, Dial};
 use crossbeam_channel::{Receiver, Sender, bounded, never, select, unbounded};
 use session::{Conn, Opening, PeerGate, Session, Side};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fmt, io,
     sync::{
         Arc, Mutex, MutexGuard,
@@ -60,6 +60,14 @@ const PEER_MAX: usize = 8;
 const PAIR_MAX: usize = 2;
 const ACTIVE_MAX: usize = 64;
 const SUB_QUEUE: usize = 256;
+// code compares with one machine open at once, each way, and the ones this machine starts in an hour
+const INCOMING_OPEN_PER_PEER: usize = 1;
+const OUTGOING_OPEN_MAX: usize = 1;
+const OUTGOING_PER_HOUR: usize = 6;
+const HOUR: Duration = Duration::from_secs(3600);
+// a machine that asked a dial which may not compare codes for a compare is not dialed by one again for this long
+const UNPAIRED_FOR: Duration = Duration::from_secs(30);
+const SLOT_POLL: Duration = Duration::from_millis(20);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -84,20 +92,23 @@ pub enum PeerError {
     Unknown,
     Timeout,
     Protocol(String),
+    // a dial that may not start a code compare met a machine that needs one
+    Unpaired(String),
 }
 
 impl PeerError {
-    // the `code` of the cli's json errors
+    // why a machine could not be reached, for callers that skip it: unpaired, offline, timeout, denied or error
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Offline(_) | Self::Timeout => "offline",
-            Self::Denied(_) | Self::KeyMismatch => "denied",
-            Self::Viewer => "viewer",
-            Self::Refused(PeerErr::Unsupported) => "unsupported",
-            Self::Refused(PeerErr::Busy | PeerErr::Limit) => "limit",
-            Self::Refused(_) | Self::Protocol(_) => "protocol",
-            Self::NotFound | Self::Unknown => "not_found",
-            Self::Failed => "io",
+            Self::Unpaired(_) => "unpaired",
+            Self::Offline(_) => "offline",
+            Self::Timeout => "timeout",
+            Self::Denied(_) | Self::KeyMismatch | Self::Viewer => "denied",
+            Self::Refused(_)
+            | Self::NotFound
+            | Self::Failed
+            | Self::Unknown
+            | Self::Protocol(_) => "error",
         }
     }
 }
@@ -121,6 +132,7 @@ impl fmt::Display for PeerError {
             Self::Unknown => f.write_str("that key is not a machine of this project"),
             Self::Timeout => f.write_str("the target did not answer in time"),
             Self::Protocol(why) => write!(f, "peer protocol error: {why}"),
+            Self::Unpaired(why) => f.write_str(why),
         }
     }
 }
@@ -335,6 +347,20 @@ pub enum SignalCfg {
     With(Arc<dyn Signaller>),
 }
 
+// the host of a relay project as this guest pinned it, by a code compare or `proj trust pin-host`
+#[derive(Clone, Debug)]
+pub struct RelayHost {
+    pub keys: PublicKeys,
+    // what the host may do here on a session this machine has no approval for
+    pub ceiling: Ceiling,
+}
+
+impl RelayHost {
+    pub fn is(&self, key: &PeerKey) -> bool {
+        self.keys.id() == *key
+    }
+}
+
 pub struct NodeCfg {
     pub project_id: String,
     pub transport: Transport,
@@ -347,6 +373,8 @@ pub struct NodeCfg {
     pub services: Arc<dyn Handler>,
     pub verifier: Arc<dyn Verifier>,
     pub timeouts: Timeouts,
+    // a relay guest's pinned host: a resumed session proving exactly these keys needs no code compare
+    pub relay_host: Option<RelayHost>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -550,6 +578,46 @@ fn try_slot(slot: &OutSlot) -> Option<std::sync::MutexGuard<'_, Option<Arc<Calle
     }
 }
 
+// code compares in progress, one per machine and direction, and when this machine started its own
+#[derive(Default)]
+struct Compares {
+    open: HashMap<(PeerKey, bool), usize>,
+    outgoing: VecDeque<Instant>,
+}
+
+// held while a code compare runs
+struct Comparing<'a> {
+    set: &'a Mutex<Compares>,
+    key: (PeerKey, bool),
+}
+
+impl Drop for Comparing<'_> {
+    fn drop(&mut self) {
+        let mut c = lock(self.set);
+        if let Some(n) = c.open.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                c.open.remove(&self.key);
+            }
+        }
+    }
+}
+
+// a machine that asked a non-interactive dial for a code compare, with this machine's standing for it then
+struct Unpaired {
+    at: Instant,
+    mark: (u8, u64),
+    why: String,
+}
+
+fn standing_mark(s: &Standing) -> (u8, u64) {
+    match s {
+        Standing::Denied(d) => (0, d.unix),
+        Standing::Approved(a) => (1 + u8::from(a.ceiling == Ceiling::Editor), a.added_unix),
+        Standing::Unknown => (3, 0),
+    }
+}
+
 struct NodeInner {
     transport: Transport,
     name: Name,
@@ -558,6 +626,9 @@ struct NodeInner {
     services: Arc<dyn Handler>,
     verifier: Arc<dyn Verifier>,
     t: Timeouts,
+    relay_host: Option<RelayHost>,
+    compares: Mutex<Compares>,
+    unpaired: Mutex<HashMap<PeerKey, Unpaired>>,
     sig: Arc<dyn Signaller>,
     roster: Mutex<Roster>,
     presence: Mutex<Presence>,
@@ -607,6 +678,9 @@ impl Node {
             services: cfg.services,
             verifier: cfg.verifier,
             t: cfg.timeouts,
+            relay_host: cfg.relay_host.filter(|_| cfg.transport == Transport::Relay),
+            compares: Mutex::new(Compares::default()),
+            unpaired: Mutex::new(HashMap::new()),
             sig,
             roster: Mutex::new(Roster {
                 keys: HashMap::new(),
@@ -653,6 +727,14 @@ impl Node {
     pub fn connect(&self, to: &PeerKey) -> Result<PeerClient, PeerError> {
         self.inner.session(to)?;
         Ok(PeerClient::new(self.inner.clone(), *to, self.inner.t.call))
+    }
+
+    // as `connect`, for polls: it never asks this machine's user or the target's to compare codes, and a machine that
+    // needs a compare is `PeerError::Unpaired`; it is not dialed again for a while
+    pub fn connect_known(&self, to: &PeerKey) -> Result<PeerClient, PeerError> {
+        let known: Arc<dyn Dial> = Arc::new(Known(self.inner.clone()));
+        known.session(to)?;
+        Ok(PeerClient::new(known, *to, self.inner.t.call))
     }
 
     // a client for `to` only while the session this machine opened to it lives; it never dials, so asking it
@@ -784,8 +866,30 @@ impl Dial for HeldOnly {
 
 impl Dial for NodeInner {
     fn session(&self, to: &PeerKey) -> Result<Arc<Caller>, PeerError> {
+        self.session_as(to, true)
+    }
+}
+
+// the dialing of a client made by `connect_known`, which never starts a code compare
+struct Known(Arc<NodeInner>);
+
+impl Dial for Known {
+    fn session(&self, to: &PeerKey) -> Result<Arc<Caller>, PeerError> {
+        self.0.session_as(to, false)
+    }
+}
+
+impl NodeInner {
+    fn session_as(&self, to: &PeerKey, interactive: bool) -> Result<Arc<Caller>, PeerError> {
+        if !interactive {
+            self.known(to)?;
+        }
         let slot = lock(&self.outgoing).entry(*to).or_default().clone();
-        let mut g = lock(&slot);
+        let mut g = if interactive {
+            lock(&slot)
+        } else {
+            self.slot_when_known(&slot, to)?
+        };
         if let Some(c) = g.as_ref()
             && c.is_live()
         {
@@ -794,13 +898,150 @@ impl Dial for NodeInner {
         if let Some(old) = g.take() {
             old.join();
         }
-        let c = self.dial(to)?;
+        let c = self.dial(to, interactive)?;
         *g = Some(c.clone());
         Ok(c)
     }
-}
 
-impl NodeInner {
+    // a dial in progress may be waiting on a code compare; one that may not compare codes does not wait behind it
+    fn slot_when_known<'a>(
+        &self,
+        slot: &'a OutSlot,
+        to: &PeerKey,
+    ) -> Result<MutexGuard<'a, Option<Arc<Caller>>>, PeerError> {
+        let until = Instant::now() + self.t.open + self.t.handshake * 2;
+        loop {
+            if let Some(g) = try_slot(slot) {
+                return Ok(g);
+            }
+            self.known(to)?;
+            if Instant::now() >= until {
+                return Err(PeerError::Offline(
+                    "another session to that machine is still being set up".into(),
+                ));
+            }
+            thread::sleep(SLOT_POLL);
+        }
+    }
+
+    // the name a refusal uses for a machine: the one this machine stored, else the roster's, else its fingerprint
+    fn shown_name(&self, key: &PeerKey) -> String {
+        match (self.approvals.standing(key), self.listed(key)) {
+            (Standing::Approved(a), _) => a.name.as_str().to_owned(),
+            (_, Some(e)) => e.name.as_str().to_owned(),
+            (_, None) => key.fpr_hex(),
+        }
+    }
+
+    // the keys a dial pins: an approved machine's, or this relay guest's pinned host; None dials for a code compare
+    fn pin_for(&self, to: &PeerKey) -> Result<Option<PublicKeys>, PeerError> {
+        match self.approvals.standing(to) {
+            Standing::Denied(_) => Err(PeerError::Denied("that machine is denied here".into())),
+            Standing::Approved(a) => Ok(Some(a.public)),
+            Standing::Unknown => Ok(self
+                .relay_host
+                .as_ref()
+                .filter(|h| h.is(to))
+                .map(|h| h.keys.clone())),
+        }
+    }
+
+    // refuses at once what would need a code compare: a machine never approved here, one that asked for a compare
+    // a moment ago while this machine's standing for it stayed the same, and one a compare with is open now
+    fn known(&self, to: &PeerKey) -> Result<(), PeerError> {
+        if self.pin_for(to)?.is_none() {
+            return Err(PeerError::Unpaired(format!(
+                "this machine has not approved {} yet; connect to it once to compare codes",
+                self.shown_name(to)
+            )));
+        }
+        if lock(&self.compares).open.contains_key(&(*to, false)) {
+            return Err(PeerError::Unpaired(format!(
+                "{} has not approved this machine yet; a code compare with it is waiting for an answer here",
+                self.shown_name(to)
+            )));
+        }
+        let mark = standing_mark(&self.approvals.standing(to));
+        let mut cache = lock(&self.unpaired);
+        let fresh = cache
+            .get(to)
+            .filter(|u| u.mark == mark && u.at.elapsed() < UNPAIRED_FOR)
+            .map(|u| u.why.clone());
+        match fresh {
+            Some(why) => Err(PeerError::Unpaired(why)),
+            None => {
+                cache.remove(to);
+                Ok(())
+            }
+        }
+    }
+
+    fn remember_unpaired(&self, key: PeerKey, why: &str) {
+        let mark = standing_mark(&self.approvals.standing(&key));
+        lock(&self.unpaired).insert(
+            key,
+            Unpaired {
+                at: Instant::now(),
+                mark,
+                why: why.to_owned(),
+            },
+        );
+    }
+
+    // one compare per machine and direction; the ones this machine starts are also held to an hourly budget
+    fn start_compare(&self, key: PeerKey, incoming: bool) -> Result<Comparing<'_>, PeerError> {
+        let mut c = lock(&self.compares);
+        let open = c.open.get(&(key, incoming)).copied().unwrap_or(0);
+        let max = if incoming {
+            INCOMING_OPEN_PER_PEER
+        } else {
+            OUTGOING_OPEN_MAX
+        };
+        if open >= max {
+            return Err(PeerError::Denied(format!(
+                "a code compare with {} is already waiting for an answer",
+                self.shown_name(&key)
+            )));
+        }
+        if !incoming {
+            let now = Instant::now();
+            while c
+                .outgoing
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= HOUR)
+            {
+                c.outgoing.pop_front();
+            }
+            if c.outgoing.len() >= OUTGOING_PER_HOUR {
+                return Err(PeerError::Denied(format!(
+                    "this machine started {OUTGOING_PER_HOUR} code compares in the last hour; wait before starting another"
+                )));
+            }
+            c.outgoing.push_back(now);
+        }
+        *c.open.entry((key, incoming)).or_default() += 1;
+        Ok(Comparing {
+            set: &self.compares,
+            key: (key, incoming),
+        })
+    }
+
+    // the relay host's ceiling on a session that resumed with its pinned keys and asked for no compare
+    fn host_ceiling(&self, conn: &Conn) -> Option<Ceiling> {
+        let h = self.relay_host.as_ref()?;
+        let plain_resume = conn.mode() == HsMode::Resume && !conn.hello().verify;
+        (plain_resume && h.is(&conn.peer()) && *conn.peer_keys() == h.keys).then_some(h.ceiling)
+    }
+
+    // approved here, or this relay guest's pinned host when it is not denied
+    fn admitted(&self, key: &PeerKey) -> bool {
+        match self.approvals.standing(key) {
+            Standing::Approved(_) => true,
+            Standing::Denied(_) => false,
+            Standing::Unknown => self.relay_host.as_ref().is_some_and(|h| h.is(key)),
+        }
+    }
+
     fn held_session(&self, to: &PeerKey) -> Option<Arc<Caller>> {
         let slot = lock(&self.outgoing).get(to)?.clone();
         let g = try_slot(&slot)?;
@@ -907,6 +1148,7 @@ impl NodeInner {
                 }
                 if on {
                     lock(&self.beacon).reset();
+                    lock(&self.unpaired).clear();
                 }
                 self.emit(NodeEvent::Online(on));
             }
@@ -1027,7 +1269,7 @@ impl NodeInner {
         let owners: HashSet<PeerKey> = self.services.job_callers().into_iter().collect();
         swept.retain(|k| owners.contains(k));
         for k in owners {
-            if matches!(self.approvals.standing(&k), Standing::Approved(_)) {
+            if self.admitted(&k) {
                 swept.remove(&k);
             } else if swept.insert(k) {
                 self.revoke(&k);
@@ -1241,6 +1483,7 @@ impl NodeInner {
         let conn = sess.conn.clone();
         self.register(&offer.id, offer.peer, true, conn.clone());
         drop(slot);
+        lock(&self.unpaired).remove(&offer.peer);
         // a revocation between the decision and the registration would have missed this session
         if self.listed(&offer.peer).is_none()
             || matches!(self.approvals.standing(&offer.peer), Standing::Denied(_))
@@ -1288,19 +1531,13 @@ impl NodeInner {
         };
         let approved = matches!(standing, Standing::Approved(_));
         let resumed = sess.conn.mode() == HsMode::Resume;
-        if !resumed || sess.conn.hello().verify || !approved {
+        let host = self.host_ceiling(&sess.conn);
+        if host.is_none() && (!resumed || sess.conn.hello().verify || !approved) {
+            let _comparing = self.start_compare(offer.peer, true).map_err(&refuse)?;
             if !sess.conn.send(Msg::Pair(PairStep::Verify)) {
                 return Err(PeerError::Offline("the session closed".into()));
             }
-            let (name, name_local) = local_name(&standing, &entry.name);
-            let ask = PeerVerify {
-                who: sess.conn.peer_keys().clone(),
-                name,
-                name_local,
-                sas: sess.conn.sas(),
-                incoming: true,
-                timeout: self.t.verify,
-            };
+            let ask = self.verify_ask(&sess.conn, offer, &entry.name, true);
             let granted =
                 session::confirm(&sess, &self.verifier, ask, Side::Target).map_err(&refuse)?;
             self.pin(
@@ -1310,7 +1547,7 @@ impl NodeInner {
             )
             .map_err(&refuse)?;
         }
-        let Some(ceiling) = self.approvals.ceiling(&offer.peer) else {
+        let Some(ceiling) = self.approvals.ceiling(&offer.peer).or(host) else {
             return Err(refuse(PeerError::Denied("not approved here".into())));
         };
         let (name, _) = local_name(&self.approvals.standing(&offer.peer), &entry.name);
@@ -1330,7 +1567,50 @@ impl NodeInner {
         Ok((sess, caller))
     }
 
-    fn dial(&self, to: &PeerKey) -> Result<Arc<Caller>, PeerError> {
+    // the question a code compare puts to this machine's user, with what the roster and presence say of the machine
+    fn verify_ask(
+        &self,
+        conn: &Conn,
+        offer: &SessionOffer,
+        roster: &Name,
+        incoming: bool,
+    ) -> PeerVerify {
+        let standing = self.approvals.standing(&offer.peer);
+        let (name, name_local) = local_name(&standing, roster);
+        let entry = self.listed(&offer.peer);
+        let view = lock(&self.presence)
+            .nodes
+            .values()
+            .find(|(v, _)| PeerKey(v.key) == offer.peer)
+            .map(|(v, _)| v.clone());
+        PeerVerify {
+            who: conn.peer_keys().clone(),
+            name,
+            name_local,
+            sas: conn.sas(),
+            incoming,
+            timeout: self.t.verify,
+            machine: offer.machine.clone(),
+            os: view
+                .as_ref()
+                .map(|v| v.os.as_str().to_owned())
+                .unwrap_or_default(),
+            arch: view
+                .as_ref()
+                .map(|v| v.arch.as_str().to_owned())
+                .unwrap_or_default(),
+            ephemeral: entry.as_ref().is_some_and(|e| e.ephemeral)
+                || view.as_ref().is_some_and(|v| v.ephemeral),
+            sandbox: entry.as_ref().is_some_and(|e| e.scoped),
+            via: match standing {
+                Standing::Approved(a) if !incoming => Some(a.via),
+                _ => None,
+            },
+            cancel: never(),
+        }
+    }
+
+    fn dial(&self, to: &PeerKey, interactive: bool) -> Result<Arc<Caller>, PeerError> {
         if self.stopping() {
             return Err(PeerError::Offline("the peer node stopped".into()));
         }
@@ -1339,13 +1619,7 @@ impl NodeInner {
                 "a machine does not open a peer session with itself".into(),
             ));
         }
-        let pin = match self.approvals.standing(to) {
-            Standing::Denied(_) => {
-                return Err(PeerError::Denied("that machine is denied here".into()));
-            }
-            Standing::Approved(a) => Some(a.public),
-            Standing::Unknown => None,
-        };
+        let pin = self.pin_for(to)?;
         let slot = self
             .reserve(*to, false)
             .ok_or(PeerError::Refused(PeerErr::Busy))?;
@@ -1356,10 +1630,11 @@ impl NodeInner {
                 "the signaller set up a session with another machine".into(),
             ));
         }
-        match self.dial_offer(&offer, pin.as_ref()) {
+        match self.dial_offer(&offer, pin.as_ref(), interactive) {
             Ok(c) => {
                 self.register(&offer.id, *to, false, c.conn().clone());
                 drop(slot);
+                lock(&self.unpaired).remove(to);
                 Ok(c)
             }
             Err(e) => {
@@ -1369,11 +1644,13 @@ impl NodeInner {
         }
     }
 
-    // the caller's side: ik against the approved key, or xx and the code compare; a target key is pinned only after it
+    // the caller's side: ik against the approved key, or xx and the code compare; a target key is pinned only after it.
+    // a target that wants a compare from a dial that may not start one is told no and remembered for a while
     fn dial_offer(
         &self,
         offer: &SessionOffer,
         pin: Option<&PublicKeys>,
+        interactive: bool,
     ) -> Result<Arc<Caller>, PeerError> {
         let stream = self
             .sig
@@ -1400,16 +1677,21 @@ impl NodeInner {
                 h
             }
             Opening::Verify => {
-                let (name, name_local) =
-                    local_name(&self.approvals.standing(&offer.peer), &offer.name);
-                let ask = PeerVerify {
-                    who: sess.conn.peer_keys().clone(),
-                    name,
-                    name_local,
-                    sas: sess.conn.sas(),
-                    incoming: false,
-                    timeout: self.t.verify,
+                let decline = |e: PeerError| {
+                    let _ = sess.conn.send(Msg::Pair(PairStep::Rejected));
+                    sess.conn.close(CloseReason::Local);
+                    e
                 };
+                if !interactive {
+                    let why = format!(
+                        "{} has not approved this machine yet",
+                        self.shown_name(&offer.peer)
+                    );
+                    self.remember_unpaired(offer.peer, &why);
+                    return Err(decline(PeerError::Unpaired(why)));
+                }
+                let _comparing = self.start_compare(offer.peer, false).map_err(decline)?;
+                let ask = self.verify_ask(&sess.conn, offer, &offer.name, false);
                 let done = session::confirm(&sess, &self.verifier, ask, Side::Caller).and_then(
                     |granted| {
                         if pin.is_none() {
@@ -1807,7 +2089,35 @@ mod tests {
 
     const PROJECT: &str = "p1";
 
+    // how a test node differs from the plain one: its pinned relay host, a verifier other than `Ask`, its timeouts
+    struct Opts {
+        relay_host: Option<RelayHost>,
+        verifier: Option<Arc<dyn Verifier>>,
+        t: Timeouts,
+    }
+
+    impl Default for Opts {
+        fn default() -> Self {
+            Opts {
+                relay_host: None,
+                verifier: None,
+                t: quick(),
+            }
+        }
+    }
+
     fn peer(hub: &Arc<Hub>, id: Arc<Identity>, n: &str, yes: bool, output: usize) -> Peer {
+        peer_with(hub, id, n, yes, output, Opts::default())
+    }
+
+    fn peer_with(
+        hub: &Arc<Hub>,
+        id: Arc<Identity>,
+        n: &str,
+        yes: bool,
+        output: usize,
+        o: Opts,
+    ) -> Peer {
         let dir = TmpDir::new();
         let approvals = Approvals::load(&dir.0)
             .unwrap()
@@ -1817,6 +2127,10 @@ mod tests {
             yes,
             asked: Mutex::new(Vec::new()),
         });
+        let verifier: Arc<dyn Verifier> = match o.verifier {
+            Some(v) => v,
+            None => ask.clone(),
+        };
         let node = Node::start(NodeCfg {
             project_id: PROJECT.into(),
             transport: Transport::Relay,
@@ -1828,8 +2142,9 @@ mod tests {
             identity: id.clone(),
             approvals: approvals.clone(),
             services: Arc::new(fake.clone()),
-            verifier: ask.clone(),
-            timeouts: quick(),
+            verifier,
+            timeouts: o.t,
+            relay_host: o.relay_host,
         })
         .unwrap();
         Peer {
@@ -2060,7 +2375,7 @@ mod tests {
         assert_eq!(c.wait(JOB, Duration::from_secs(1)).unwrap(), Some(exit()));
         let e = c.jobs(true).unwrap_err();
         assert!(matches!(e, PeerError::Refused(PeerErr::Unsupported)));
-        assert_eq!(e.code(), "unsupported");
+        assert_eq!(e.code(), "error");
         assert_eq!(
             lock(&a.ask.asked).len(),
             0,
@@ -2378,5 +2693,295 @@ mod tests {
         drop(stalled);
         t.join().unwrap();
         assert!(ran.is_ok(), "the tick waited for a dial in progress");
+    }
+
+    // a relay host that approved its sandbox box when `approved`, and the box, which pinned `pinned` (else the host's
+    // keys) as its host and approved nobody
+    fn host_and_box(
+        pinned: Option<&PublicKeys>,
+        ceiling: Ceiling,
+        approved: bool,
+    ) -> (Arc<Hub>, Peer, Peer) {
+        let hub = Arc::new(Hub::default());
+        let (ih, ib) = (
+            Arc::new(Identity::generate().unwrap()),
+            Arc::new(Identity::generate().unwrap()),
+        );
+        *lock(&hub.roster) = vec![
+            entry(&ih, "mac", Access::Owner),
+            entry(&ib, "box", Access::Editor),
+        ];
+        let host = peer(&hub, ih.clone(), "mac", true, 0);
+        let relay_host = Some(RelayHost {
+            keys: pinned.cloned().unwrap_or_else(|| ih.public.clone()),
+            ceiling,
+        });
+        let boxed = peer_with(
+            &hub,
+            ib,
+            "box",
+            true,
+            0,
+            Opts {
+                relay_host,
+                ..Opts::default()
+            },
+        );
+        if approved {
+            host.approvals
+                .approve(approval_of(&boxed.id.public, Ceiling::Editor, Via::Local))
+                .unwrap();
+        }
+        (hub, host, boxed)
+    }
+
+    #[test]
+    fn a_box_lets_its_pinned_relay_host_resume_without_a_code_compare() {
+        let (_hub, host, boxed) = host_and_box(None, Ceiling::Viewer, true);
+        let c = host.node.connect(&boxed.key()).unwrap();
+        c.inventory().unwrap();
+        assert!(lock(&host.ask.asked).is_empty(), "the host was asked");
+        assert!(lock(&boxed.ask.asked).is_empty(), "the box was asked");
+        let held = host.caller(&boxed.key()).unwrap();
+        assert_eq!(held.conn().mode(), HsMode::Resume);
+        let info = lock(&boxed.fake.callers).last().cloned().unwrap();
+        assert_eq!(info.key, host.key());
+        assert_eq!(info.ceiling, Ceiling::Viewer, "the pinned host's ceiling");
+        assert_eq!(info.access, Access::Viewer);
+        assert!(
+            matches!(boxed.approvals.standing(&host.key()), Standing::Unknown),
+            "nothing is written to the box's approvals"
+        );
+        lock(&boxed.fake.owners).push(host.key());
+        boxed.node.inner.poll_denies();
+        assert!(
+            lock(&boxed.fake.revoked).is_empty(),
+            "the pinned host keeps its jobs"
+        );
+        // the box dials its host by the pin too, and a poll may
+        let back = boxed.node.connect_known(&host.key()).unwrap();
+        back.inventory().unwrap();
+        assert!(lock(&host.ask.asked).is_empty() && lock(&boxed.ask.asked).is_empty());
+        boxed.approvals.deny(&host.key(), name("mac"), 1).unwrap();
+        boxed.node.inner.poll_denies();
+        assert!(
+            lock(&boxed.fake.revoked).contains(&host.key()),
+            "a denied host is not trusted by its pin"
+        );
+    }
+
+    #[test]
+    fn a_box_whose_pin_is_another_key_still_compares_codes_with_the_host() {
+        let other = Identity::generate().unwrap();
+        let (_hub, host, boxed) = host_and_box(Some(&other.public), Ceiling::Editor, true);
+        host.node
+            .connect(&boxed.key())
+            .unwrap()
+            .inventory()
+            .unwrap();
+        assert_eq!(lock(&boxed.ask.asked).len(), 1, "the box compared the code");
+        assert!(matches!(
+            boxed.approvals.standing(&host.key()),
+            Standing::Approved(a) if a.via == Via::Sas
+        ));
+    }
+
+    #[test]
+    fn a_pinned_host_on_a_first_contact_or_a_resume_that_asks_for_the_code_is_not_let_in() {
+        // the host never approved the box, so it dials for a first contact
+        let (_hub, host, boxed) = host_and_box(None, Ceiling::Editor, false);
+        host.node
+            .connect(&boxed.key())
+            .unwrap()
+            .inventory()
+            .unwrap();
+        assert_eq!(lock(&boxed.ask.asked).len(), 1, "a first contact compares");
+
+        let (hub, host, boxed) = host_and_box(None, Ceiling::Editor, true);
+        let sig = MemSig {
+            hub: hub.clone(),
+            me: host.key(),
+        };
+        let offer = sig.open(&boxed.key(), WAIT).unwrap();
+        let stream = sig.stream(&offer, PathRole::Guest).unwrap();
+        let hello = HsHello {
+            proto: crate::proto::PROTO,
+            role: Role::Peer,
+            name: name("mac"),
+            verify: true,
+        };
+        let mut io = &stream;
+        let (est, _) =
+            crate::crypto::noise::initiate(&mut io, &host.id, Some(&boxed.id.public), &hello)
+                .unwrap();
+        assert_eq!(est.mode, HsMode::Resume);
+        eventually("the box to ask for the code", || {
+            !lock(&boxed.ask.asked).is_empty()
+        });
+        assert!(lock(&boxed.fake.callers).is_empty());
+        drop(stream);
+    }
+
+    #[test]
+    fn a_dial_that_may_not_compare_codes_is_unpaired_asks_nobody_and_does_not_redial_soon() {
+        let (hub, a, b) = two(true, true, 0);
+        a.approvals
+            .approve(approval_of(&b.id.public, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        let e = a.node.connect_known(&b.key()).err().unwrap();
+        assert!(matches!(e, PeerError::Unpaired(_)), "{e:?}");
+        assert_eq!(e.code(), "unpaired");
+        assert!(
+            e.to_string().ends_with("has not approved this machine yet"),
+            "{e}"
+        );
+        thread::sleep(session::PROMPT_GRACE + Duration::from_secs(1));
+        assert!(lock(&a.ask.asked).is_empty(), "the caller was asked");
+        assert!(lock(&b.ask.asked).is_empty(), "the target was asked");
+        let opens = hub.opens.load(Ordering::SeqCst);
+        let again = a.node.connect_known(&b.key()).err().unwrap();
+        assert!(matches!(again, PeerError::Unpaired(_)));
+        assert_eq!(hub.opens.load(Ordering::SeqCst), opens, "it dialed again");
+        // a machine never approved here is not dialed at all
+        let never = b.node.connect_known(&a.key()).err().unwrap();
+        assert!(matches!(never, PeerError::Unpaired(_)));
+        assert_eq!(hub.opens.load(Ordering::SeqCst), opens);
+        // once the other side approves, a fresh signalling connection lets the next poll through
+        b.approvals
+            .approve(approval_of(&a.id.public, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        a.node.inner.on_event(SigEvent::Online(true));
+        a.node.connect_known(&b.key()).unwrap().inventory().unwrap();
+        assert!(lock(&a.ask.asked).is_empty() && lock(&b.ask.asked).is_empty());
+    }
+
+    // declines every code compare once the test lets it
+    struct Later(Receiver<()>);
+
+    impl Verifier for Later {
+        fn verify(&self, _: PeerVerify) -> Option<Ceiling> {
+            let _ = self.0.recv_timeout(WAIT);
+            None
+        }
+    }
+
+    #[test]
+    fn a_compare_the_other_machine_refused_takes_the_local_prompt_down_at_once() {
+        let hub = Arc::new(Hub::default());
+        let (ia, ib) = (
+            Arc::new(Identity::generate().unwrap()),
+            Arc::new(Identity::generate().unwrap()),
+        );
+        *lock(&hub.roster) = vec![
+            entry(&ia, "laptop", Access::Editor),
+            entry(&ib, "box", Access::Owner),
+        ];
+        let (bus, _wake) = crate::tui::UiBus::new(Role::Peer);
+        let prompts = prompt::Prompts::new(bus.clone());
+        let long = Timeouts {
+            verify: Duration::from_secs(60),
+            ..quick()
+        };
+        let a = peer_with(
+            &hub,
+            ia,
+            "laptop",
+            true,
+            0,
+            Opts {
+                verifier: Some(prompts.clone()),
+                t: long,
+                ..Opts::default()
+            },
+        );
+        let (release, gate) = bounded(1);
+        let b = peer_with(
+            &hub,
+            ib,
+            "box",
+            false,
+            0,
+            Opts {
+                verifier: Some(Arc::new(Later(gate))),
+                ..Opts::default()
+            },
+        );
+        let node = a.node.inner.clone();
+        let to = b.key();
+        let dialing = thread::spawn(move || node.session(&to).map(|_| ()));
+        eventually("the code compare card", || !bus.read().peer_asks.is_empty());
+        let card = bus.read().peer_asks[0].clone();
+        assert!(!card.incoming);
+        assert_eq!(card.machine, "m-box");
+        release.send(()).unwrap();
+        let at = Instant::now();
+        eventually("the card to go", || bus.read().peer_asks.is_empty());
+        assert!(
+            at.elapsed() < Duration::from_secs(8),
+            "the card stayed up for its whole timeout"
+        );
+        let r = dialing.join().unwrap();
+        assert!(matches!(r, Err(PeerError::Denied(_))), "{r:?}");
+        prompts.close();
+    }
+
+    #[test]
+    fn one_code_compare_per_machine_each_way_and_a_budget_for_the_ones_this_machine_starts() {
+        let (hub, a, b) = two(true, true, 0);
+        let inner = &a.node.inner;
+        let k = b.key();
+        let out = inner.start_compare(k, false).unwrap();
+        assert!(
+            matches!(inner.start_compare(k, false), Err(PeerError::Denied(_))),
+            "a second card for the same machine"
+        );
+        let incoming = inner.start_compare(k, true).unwrap();
+        assert!(inner.start_compare(k, true).is_err());
+        // a poll does not wait behind the open compare and does not dial
+        a.approvals
+            .approve(approval_of(&b.id.public, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        let opens = hub.opens.load(Ordering::SeqCst);
+        assert!(matches!(
+            a.node.connect_known(&k),
+            Err(PeerError::Unpaired(_))
+        ));
+        assert_eq!(hub.opens.load(Ordering::SeqCst), opens);
+        drop(out);
+        drop(incoming);
+        assert!(lock(&inner.compares).open.is_empty());
+        for n in 1..OUTGOING_PER_HOUR {
+            drop(inner.start_compare(PeerKey([n as u8; 32]), false).unwrap());
+        }
+        let e = inner.start_compare(PeerKey([99; 32]), false).err().unwrap();
+        assert!(e.to_string().contains("in the last hour"), "{e}");
+        drop(inner.start_compare(PeerKey([99; 32]), true).unwrap());
+    }
+
+    #[test]
+    fn peer_errors_classify_for_callers_that_skip_a_machine() {
+        assert_eq!(PeerError::Unpaired("x".into()).code(), "unpaired");
+        assert_eq!(PeerError::Offline("x".into()).code(), "offline");
+        assert_eq!(PeerError::Timeout.code(), "timeout");
+        for e in [
+            PeerError::Denied("x".into()),
+            PeerError::KeyMismatch,
+            PeerError::Viewer,
+        ] {
+            assert_eq!(e.code(), "denied", "{e:?}");
+        }
+        for e in [
+            PeerError::Refused(PeerErr::Busy),
+            PeerError::NotFound,
+            PeerError::Failed,
+            PeerError::Unknown,
+            PeerError::Protocol("x".into()),
+        ] {
+            assert_eq!(e.code(), "error", "{e:?}");
+        }
+        assert_eq!(
+            PeerError::Unpaired("box has not approved this machine yet".into()).to_string(),
+            "box has not approved this machine yet"
+        );
     }
 }

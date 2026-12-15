@@ -1657,7 +1657,7 @@ pub(crate) mod tests {
 
     // a guest's node with real services under an allow-all policy
     pub(crate) struct Peer {
-        pub(crate) node: Node,
+        pub(crate) node: Arc<Node>,
         pub(crate) svc: Arc<Services>,
         pub(crate) approvals: Arc<Approvals>,
         _dir: Dir,
@@ -1676,18 +1676,21 @@ pub(crate) mod tests {
                 approvals.clone(),
                 Arc::new(NoRoster),
             );
-            let node = Node::start(NodeCfg {
-                project_id: "lan-test".into(),
-                transport: Transport::Lan,
-                signal: SignalCfg::With(Arc::new(g.lan.clone())),
-                name: name(tag),
-                identity: g.id.clone(),
-                approvals: approvals.clone(),
-                services: svc.clone(),
-                verifier: Arc::new(Yes),
-                timeouts: quick(),
-            })
-            .unwrap();
+            let node = Arc::new(
+                Node::start(NodeCfg {
+                    project_id: "lan-test".into(),
+                    transport: Transport::Lan,
+                    signal: SignalCfg::With(Arc::new(g.lan.clone())),
+                    name: name(tag),
+                    identity: g.id.clone(),
+                    approvals: approvals.clone(),
+                    services: svc.clone(),
+                    verifier: Arc::new(Yes),
+                    timeouts: quick(),
+                    relay_host: None,
+                })
+                .unwrap(),
+            );
             Peer {
                 node,
                 svc,

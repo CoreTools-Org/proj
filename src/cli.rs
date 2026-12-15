@@ -26,7 +26,7 @@ use crate::output::{
     status as status_out,
 };
 use crate::peer::{
-    Transport,
+    RelayHost, Transport,
     live::{NodeSpec, lan_project_in},
 };
 use crate::proto::{
@@ -1584,7 +1584,41 @@ pub(crate) fn node_spec(
         keeper: transport == Transport::Cloud && account.is_some(),
         account,
         host_addr: None,
+        relay_host: None,
     }
+}
+
+// the relay host as this guest pinned it, when the key the server reports is the pinned one; the host acts here as
+// editor only when this machine's exec policy already lets that key run anything, as a sandbox's names its creator
+pub(crate) fn pinned_relay_host(
+    dirs: &Dirs,
+    dialer: &CloudDialer,
+    host_machine: Option<&str>,
+    key: &PublicKeys,
+) -> Option<RelayHost> {
+    let slot = dialer.checked_slot(host_machine).ok()?;
+    if !matches!(slot, cloud::dialer::PinSlot::Host { .. }) {
+        return None;
+    }
+    if !matches!(
+        Pins::new(&dirs.state).check_at(&slot, key),
+        Ok(cloud::dialer::PinCheck::Match)
+    ) {
+        return None;
+    }
+    let allow_all = crate::exec::policy::PolicyStore::new(&dirs.config)
+        .load()
+        .ok()
+        .and_then(|l| l.policy.caller(&key.id()).and_then(|c| c.mode))
+        == Some(crate::exec::policy::Mode::AllowAll);
+    Some(RelayHost {
+        keys: key.clone(),
+        ceiling: if allow_all {
+            Ceiling::Editor
+        } else {
+            Ceiling::Viewer
+        },
+    })
 }
 
 // where a guest's node reads approvals: a cloud project by its server and id, a relay project by its server, the
@@ -2622,6 +2656,7 @@ struct Hosting {
     transport: Transport,
     account: Option<Account>,
     host_addr: Option<SocketAddr>,
+    relay_host: Option<RelayHost>,
     // a cloud project is linked to the directory it mounts on: project name and cloud url
     link: Option<(String, String)>,
     // tells one project of a base from another
@@ -2648,6 +2683,7 @@ impl Hosting {
             transport: Transport::Lan,
             account: None,
             host_addr: Some(p.addr),
+            relay_host: None,
             link: None,
             tag: Hosting::lan_tag(p),
         }
@@ -2734,6 +2770,7 @@ fn run_join(
         h.account,
     );
     spec.host_addr = h.host_addr;
+    spec.relay_host = h.relay_host;
     let cfg = GuestCfg {
         mount,
         dialer: h.dialer,
@@ -3734,6 +3771,9 @@ fn prepare_join_cloud(
     let info = dialer.connect_info().map_err(net_coded)?;
     let host_key = PublicKeys::from_export(&info.host_key)
         .ok_or_else(|| coded(EXIT_FAIL, UNUSABLE_HOST_KEY))?;
+    let relay_host = (transport == Transport::Relay)
+        .then(|| pinned_relay_host(&dirs, &dialer, info.host_machine.as_deref(), &host_key))
+        .flatten();
     let read_only = info.read_only || info.role == "viewer";
     let (bus, wake) = UiBus::new(Role::Guest);
     bus.update(|s| {
@@ -3773,6 +3813,7 @@ fn prepare_join_cloud(
             transport,
             account: Some(node_acct),
             host_addr: None,
+            relay_host,
             link: Some((pname.clone(), acct_url)),
             tag: project_id,
         };

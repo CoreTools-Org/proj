@@ -2,7 +2,7 @@
 // session's engine is torn down. short-lived cli commands find it through the handles registered here
 
 use super::{
-    LiveNode, Node, NodeCfg, NodeEvent, SignalCfg, Timeouts,
+    LiveNode, Node, NodeCfg, NodeEvent, RelayHost, SignalCfg, Timeouts,
     offers::claim_store,
     prompt::Prompts,
     services::{Services, ServicesCfg},
@@ -19,7 +19,7 @@ use crate::crypto::{
 use crate::exec::{
     audit::Audit,
     job::{JobId, JobState, JobView},
-    policy::{ApprovalsView, RosterMember, RosterView},
+    policy::{Admission, ApprovalsView, RosterMember, RosterView},
 };
 use crate::proto::{Name, hs::Ceiling, peer::Access};
 use crate::remote::fleet::{self, Fleet, Poller};
@@ -85,6 +85,23 @@ pub struct NodeSpec {
     pub keeper: bool,
     // a lan guest reaches its host's own node at the host's listener here
     pub host_addr: Option<std::net::SocketAddr>,
+    // a relay guest's host as it pinned it; see `NodeCfg::relay_host`
+    pub relay_host: Option<RelayHost>,
+}
+
+// the services admit a relay guest's pinned host as its node does, up to the same ceiling
+struct HostTrust {
+    approvals: Arc<Approvals>,
+    host: RelayHost,
+}
+
+impl ApprovalsView for HostTrust {
+    fn admission(&self, key: &PeerKey) -> Admission {
+        match self.approvals.admission(key) {
+            Admission::Unknown if self.host.is(key) => Admission::Approved(self.host.ceiling),
+            a => a,
+        }
+    }
 }
 
 // the node's roster as the exec policy reads it
@@ -236,7 +253,16 @@ impl NodeRun {
             };
             let _ = deny_in.deny(k, name, now_unix());
         });
-        let approvals_view: Arc<dyn ApprovalsView + Send + Sync> = approvals.clone();
+        let relay_host = spec
+            .relay_host
+            .filter(|_| spec.transport == Transport::Relay);
+        let approvals_view: Arc<dyn ApprovalsView + Send + Sync> = match &relay_host {
+            Some(h) => Arc::new(HostTrust {
+                approvals: approvals.clone(),
+                host: h.clone(),
+            }),
+            None => approvals.clone(),
+        };
         let services = Services::new(ServicesCfg {
             state: spec.state.clone(),
             config: spec.config.clone(),
@@ -263,6 +289,7 @@ impl NodeRun {
             services: services.clone(),
             verifier: prompts.clone(),
             timeouts: Timeouts::default(),
+            relay_host,
         });
         let node = match node {
             Ok(n) => Arc::new(n),
@@ -882,6 +909,7 @@ pub(crate) mod tests {
             account: None,
             keeper: transport == Transport::Cloud,
             host_addr: None,
+            relay_host: None,
         }
     }
 
@@ -1176,6 +1204,29 @@ pub(crate) mod tests {
             .unwrap();
         assert!(crate::remote::ops::approved(&ctx, &far));
         run.stop();
+    }
+
+    #[test]
+    fn the_services_admit_the_pinned_relay_host_by_its_key_until_it_is_denied() {
+        let d = dir("host-trust");
+        let approvals = Arc::new(Approvals::load(&d.0).unwrap());
+        let (host, other) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let trust = HostTrust {
+            approvals: approvals.clone(),
+            host: RelayHost {
+                keys: host.public.clone(),
+                ceiling: Ceiling::Viewer,
+            },
+        };
+        assert_eq!(
+            trust.admission(&host.id()),
+            Admission::Approved(Ceiling::Viewer)
+        );
+        assert_eq!(trust.admission(&other.id()), Admission::Unknown);
+        approvals
+            .deny(&host.id(), Name::new("host").unwrap(), 1)
+            .unwrap();
+        assert_eq!(trust.admission(&host.id()), Admission::Denied);
     }
 
     struct NullTx;

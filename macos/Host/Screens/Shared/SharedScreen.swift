@@ -2,121 +2,219 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SharedScreen: View {
+    // the poll starts over when the CLI appears or the set of projects it can ask about changes
+    private struct PollKey: Equatable {
+        let binary: URL?
+        let references: [String]
+    }
+
     @Environment(ProjStore.self) private var store
     @State private var staged: StagedFiles?
-    @State private var targeted = false
-    @State private var skipped = 0
+    @State private var skippedFolders = 0
 
     var body: some View {
         ScreenScaffold("Shared", subtitle: subtitle) {
-            RemoteProjectPicker()
-            Button {
-                choose()
-            } label: {
-                Label("Add File", systemImage: "plus")
-            }
-            .buttonStyle(.proj(.primary))
-            .disabled(store.activeRemoteProject == nil)
             RefreshRemoteButton { await store.refreshShared() }
         } content: {
             content
-                .dropDestination(for: URL.self) { urls, _ in
-                    stage(urls)
-                } isTargeted: { targeted = $0 }
         }
-        .task(id: store.activeRemoteProject?.reference) {
+        .task(id: PollKey(binary: store.binary, references: store.sharedTargets.map(\.reference))) {
             while !Task.isCancelled {
                 await store.refreshShared()
-                try? await Task.sleep(for: store.remoteInterval)
+                try? await Task.sleep(for: store.sharedInterval)
             }
         }
         .sheet(item: $staged) { staged in
-            SharedPutSheet(files: staged.urls)
+            SharedPutSheet(files: staged.urls, project: staged.project)
         }
     }
 
     private var subtitle: String {
-        guard let files = store.sharedFiles.value else { return "Files shared between the machines of a project" }
-        return files.count == 1 ? "1 file" : "\(files.count) files"
+        let counts = store.sharedProjects.values.compactMap { $0.files.value?.count }
+        guard !counts.isEmpty else { return "Files shared between the machines of a project" }
+        let total = counts.reduce(0, +)
+        let files = total == 1 ? "1 file" : "\(total) files"
+        return counts.count == 1 ? files : "\(files) in \(counts.count) projects"
     }
 
     @ViewBuilder
     private var content: some View {
-        VStack(alignment: .leading, spacing: Metrics.Screen.sectionSpacing) {
-            if store.activeRemoteProject == nil {
-                RemoteIssueView(issue: .noProject, subject: "shared files") {}
-            } else if let files = store.sharedFiles.value {
-                if skipped > 0 {
+        let projects = store.remoteProjects
+        if projects.isEmpty {
+            RemoteIssueView(issue: .noProject, subject: "shared files") {}
+        } else if projects.allSatisfy(\.needsSession) {
+            RemoteIssueView(issue: .noSession, subject: "shared files") {}
+        } else {
+            VStack(alignment: .leading, spacing: Metrics.Screen.sectionSpacing) {
+                if skippedFolders > 0 {
                     InlineBanner(
                         tone: .info,
                         symbol: "folder",
-                        title: skipped == 1 ? "A folder was skipped" : "\(skipped) folders were skipped",
+                        title: skippedFolders == 1 ? "A folder was skipped" : "\(skippedFolders) folders were skipped",
                         message: "Only files can be shared."
                     ) {
-                        Button("Dismiss") { skipped = 0 }
+                        Button("Dismiss") { skippedFolders = 0 }
                             .buttonStyle(.proj())
                     }
                 }
-                if let error = store.sharedFiles.error {
-                    InlineBanner(tone: .warning, symbol: "exclamationmark.triangle.fill", title: "Could not refresh the files", message: error)
-                }
-                SharedUsageSection()
-                DropZone(targeted: targeted, choose: choose)
-                if files.contains(where: \.isLocked) {
-                    InlineBanner(
-                        tone: .warning,
-                        symbol: "key",
-                        title: "Some files are locked",
-                        message: "This Mac does not have the shared key yet, so it cannot read their names. Another machine of the project repairs this by itself, and Proj shows an approval prompt here when it needs your answer."
-                    )
-                }
-                if files.isEmpty {
-                    EmptyState(
-                        glyph: .symbol("tray"),
-                        title: "Nothing shared yet",
-                        message: "Drop a file here to share it with the other machines of this project."
-                    )
-                    .frame(minHeight: Metrics.Window.minHeight / 3)
-                } else {
-                    VStack(alignment: .leading, spacing: Metrics.Spacing.s) {
-                        SectionHeader("Files")
-                        SettingsGroup {
-                            ForEach(files) { file in
-                                SharedFileRow(file: file)
-                            }
-                        }
+                ForEach(projects) { project in
+                    if project.id != projects.first?.id {
+                        Rectangle()
+                            .fill(Theme.subtleDivider.color)
+                            .frame(height: Metrics.Card.borderWidth)
                     }
+                    SharedProjectSection(
+                        project: project,
+                        state: store.sharedProjects[project.reference],
+                        choose: { choose(into: project) },
+                        stage: { stage($0, into: project) }
+                    )
                 }
-            } else if let error = store.sharedFiles.error {
-                RemoteIssueView(issue: RemoteIssue(message: error), subject: "shared files") {
-                    Task { await store.refreshShared() }
-                }
-            } else {
-                SkeletonList()
             }
         }
     }
 
-    private func choose() {
-        let urls = FilePicker.choose(message: "Choose the files to share with the project", prompt: "Share")
-        if !urls.isEmpty { staged = StagedFiles(urls: urls) }
+    private func choose(into project: RemoteProject) {
+        let urls = FilePicker.choose(message: "Choose the files to share with \(project.title)", prompt: "Share")
+        if !urls.isEmpty { staged = StagedFiles(project: project.reference, urls: urls) }
     }
 
-    private func stage(_ urls: [URL]) -> Bool {
+    private func stage(_ urls: [URL], into project: RemoteProject) -> Bool {
         let files = urls.filter { url in
             var directory: ObjCBool = false
             return FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) && !directory.boolValue
         }
-        skipped = urls.count - files.count
-        guard !files.isEmpty, store.activeRemoteProject != nil else { return false }
-        staged = StagedFiles(urls: files)
+        skippedFolders = urls.count - files.count
+        guard !files.isEmpty, !project.needsSession else { return false }
+        staged = StagedFiles(project: project.reference, urls: files)
         return true
     }
 }
 
 private struct StagedFiles: Identifiable {
     let id = UUID()
+    let project: String
     let urls: [URL]
+}
+
+private struct SharedProjectSection: View {
+    let project: RemoteProject
+    let state: SharedProjectState?
+    let choose: () -> Void
+    let stage: ([URL]) -> Bool
+
+    @Environment(ProjStore.self) private var store
+    @State private var targeted = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Metrics.Screen.sectionSpacing) {
+            header
+            content
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            stage(urls)
+        } isTargeted: { targeted = $0 }
+        .accessibilityElement(children: .contain)
+    }
+
+    private var header: some View {
+        HStack(spacing: Metrics.Spacing.s) {
+            Text(project.title)
+                .font(.ui(Metrics.Size.body, .semibold))
+                .foregroundStyle(Theme.text.color)
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            StatusPill(text: project.detail, tone: project.hasSession ? .success : .neutral)
+            Spacer(minLength: Metrics.Spacing.m)
+            if !waitingForSession {
+                Button {
+                    choose()
+                } label: {
+                    Label("Add File", systemImage: "plus")
+                }
+                .buttonStyle(.proj())
+            }
+        }
+    }
+
+    // nil while the project has files to show or has not answered yet
+    private var issue: RemoteIssue? {
+        guard state?.files.value == nil, let error = state?.files.error else { return nil }
+        return RemoteIssue(message: error)
+    }
+
+    private var waitingForSession: Bool {
+        project.needsSession || issue == .noSession || issue == .noProject
+    }
+
+    private var refresh: () -> Void {
+        { Task { await store.refreshShared(project: project.reference) } }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if waitingForSession {
+            InlineBanner(
+                tone: .info,
+                symbol: "point.3.connected.trianglepath.dotted",
+                title: "Needs a running session on this Mac",
+                message: "The files of this project stay on the machine that hosts it. Host the folder or join the project here, and they appear."
+            ) {
+                Button("Join") { store.sheet = .join }
+                    .buttonStyle(.proj())
+            }
+        } else if let state, let files = state.files.value {
+            loaded(files, state: state)
+        } else if let issue {
+            RemoteIssueView(issue: issue, subject: "shared files", retry: refresh)
+        } else {
+            SkeletonList()
+        }
+    }
+
+    @ViewBuilder
+    private func loaded(_ files: [SharedFile], state: SharedProjectState) -> some View {
+        if !state.skipped.isEmpty {
+            InlineBanner(
+                tone: .info,
+                symbol: "info.circle",
+                title: state.skipped.count == 1 ? "1 machine could not be asked" : "\(state.skipped.count) machines could not be asked",
+                message: state.skipped.map(\.line).joined(separator: "\n")
+            )
+        }
+        if let error = state.files.error {
+            InlineBanner(tone: .warning, symbol: "exclamationmark.triangle.fill", title: "Could not refresh the files", message: error)
+        }
+        if let usage = state.usage.value {
+            SharedUsageSection(usage: usage)
+        }
+        DropZone(targeted: targeted, choose: choose)
+        if files.contains(where: \.isLocked) {
+            InlineBanner(
+                tone: .warning,
+                symbol: "key",
+                title: "Some files are locked",
+                message: "This Mac does not have the shared key yet, so it cannot read their names. Another machine of the project repairs this by itself, and Proj shows an approval prompt here when it needs your answer."
+            )
+        }
+        if files.isEmpty {
+            EmptyState(
+                glyph: .symbol("tray"),
+                title: "Nothing shared yet",
+                message: "Drop a file here to share it with the other machines of this project."
+            )
+            .frame(minHeight: Metrics.Window.minHeight / 3)
+        } else {
+            VStack(alignment: .leading, spacing: Metrics.Spacing.s) {
+                SectionHeader("Files")
+                SettingsGroup {
+                    ForEach(files) { file in
+                        SharedFileRow(file: file, project: project.reference)
+                    }
+                }
+            }
+        }
+    }
 }
 
 private struct DropZone: View {
@@ -151,45 +249,43 @@ private struct DropZone: View {
 }
 
 private struct SharedUsageSection: View {
-    @Environment(ProjStore.self) private var store
+    let usage: SharedUsage
 
     var body: some View {
-        if let usage = store.sharedUsage.value {
-            VStack(alignment: .leading, spacing: Metrics.Spacing.s) {
-                SectionHeader("Usage")
-                HStack(spacing: Metrics.Spacing.m) {
-                    MetricTile(title: "Files", value: Format.count(usage.objects))
-                    MetricTile(title: "Size", value: Format.bytes(usage.bytes))
-                    MetricTile(title: "Temporary", value: Format.count(usage.tempObjects))
-                }
-                Panel {
-                    VStack(alignment: .leading, spacing: Metrics.Spacing.s) {
-                        Text(usage.isCloud ? "Stored end-to-end encrypted on the proj server." : "Stored on the machine that shared each file, and available while its session runs.")
+        VStack(alignment: .leading, spacing: Metrics.Spacing.s) {
+            SectionHeader("Usage")
+            HStack(spacing: Metrics.Spacing.m) {
+                MetricTile(title: "Files", value: Format.count(usage.objects))
+                MetricTile(title: "Size", value: Format.bytes(usage.bytes))
+                MetricTile(title: "Temporary", value: Format.count(usage.tempObjects))
+            }
+            Panel {
+                VStack(alignment: .leading, spacing: Metrics.Spacing.s) {
+                    Text(usage.isCloud ? "Stored end-to-end encrypted on the proj server." : "Stored on the machine that shared each file, and available while its session runs.")
+                        .font(.ui(Metrics.Size.caption))
+                        .foregroundStyle(Theme.secondaryText.color)
+                    if let retention = usage.retention {
+                        Text("Retention: \(retention)")
                             .font(.ui(Metrics.Size.caption))
                             .foregroundStyle(Theme.secondaryText.color)
-                        if let retention = usage.retention {
-                            Text("Retention: \(retention)")
-                                .font(.ui(Metrics.Size.caption))
-                                .foregroundStyle(Theme.secondaryText.color)
-                        }
-                        if let used = usage.accountUsed, let quota = usage.accountQuota, quota > 0 {
-                            LabeledGauge(
-                                title: "Plan allowance",
-                                detail: "\(Format.bytes(used)) of \(Format.bytes(quota))",
-                                value: Format.fraction(done: used, total: quota),
-                                tone: used * 10 >= quota * 9 ? .warning : .accent
-                            )
-                        }
-                        if usage.writable == false {
-                            Label("Read only: the owner's plan does not allow new shared files.", systemImage: "lock")
-                                .font(.ui(Metrics.Size.caption))
-                                .foregroundStyle(Theme.warning.color)
-                        }
-                        if let limit = usage.objectMax {
-                            Text("Largest file: \(Format.bytes(limit))")
-                                .font(.ui(Metrics.Size.caption))
-                                .foregroundStyle(Theme.secondaryText.color)
-                        }
+                    }
+                    if let used = usage.accountUsed, let quota = usage.accountQuota, quota > 0 {
+                        LabeledGauge(
+                            title: "Plan allowance",
+                            detail: "\(Format.bytes(used)) of \(Format.bytes(quota))",
+                            value: Format.fraction(done: used, total: quota),
+                            tone: used * 10 >= quota * 9 ? .warning : .accent
+                        )
+                    }
+                    if usage.writable == false {
+                        Label("Read only: the owner's plan does not allow new shared files.", systemImage: "lock")
+                            .font(.ui(Metrics.Size.caption))
+                            .foregroundStyle(Theme.warning.color)
+                    }
+                    if let limit = usage.objectMax {
+                        Text("Largest file: \(Format.bytes(limit))")
+                            .font(.ui(Metrics.Size.caption))
+                            .foregroundStyle(Theme.secondaryText.color)
                     }
                 }
             }
@@ -199,6 +295,7 @@ private struct SharedUsageSection: View {
 
 private struct SharedFileRow: View {
     let file: SharedFile
+    let project: String
 
     @Environment(ProjStore.self) private var store
     @State private var confirmingDelete = false
@@ -251,7 +348,7 @@ private struct SharedFileRow: View {
         .padding(.vertical, Metrics.Spacing.m)
         .confirmationDialog("Remove \(file.name ?? "this file")?", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("Remove File", role: .destructive) {
-                Task { await store.removeShared(file) }
+                Task { await store.removeShared(file, project: project) }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -262,8 +359,8 @@ private struct SharedFileRow: View {
 
     private var download: some View {
         Menu {
-            Button("Save to Downloads") { Task { await store.downloadShared(file, to: .downloads) } }
-            Button("Save to a Temporary Folder") { Task { await store.downloadShared(file, to: .temporary) } }
+            Button("Save to Downloads") { Task { await store.downloadShared(file, to: .downloads, project: project) } }
+            Button("Save to a Temporary Folder") { Task { await store.downloadShared(file, to: .temporary, project: project) } }
         } label: {
             Label("Download", systemImage: "arrow.down.circle")
         }

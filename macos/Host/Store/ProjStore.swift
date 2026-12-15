@@ -94,8 +94,7 @@ final class ProjStore {
     var remoteProject: String?
     var liveNodes = Remote<LiveView>()
     var remoteJobs = Remote<[RemoteJob]>()
-    var sharedFiles = Remote<[SharedFile]>()
-    var sharedUsage = Remote<SharedUsage>()
+    var sharedProjects: [String: SharedProjectState] = [:]
     var sharedDownloads: [String: String] = [:]
     var execPolicy = Remote<ExecPolicy>()
     var execAudit = Remote<[AuditEntry]>()
@@ -139,6 +138,8 @@ final class ProjStore {
     @ObservationIgnored var activationObserver: NSObjectProtocol?
     @ObservationIgnored var doctorRerunQueued = false
     @ObservationIgnored var remoteScopes: [String: String] = [:]
+    @ObservationIgnored var sharedInFlight: Set<String> = []
+    @ObservationIgnored var sharedRerun: Set<String> = []
 
     init() {}
 

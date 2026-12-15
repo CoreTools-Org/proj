@@ -23,8 +23,8 @@ use crate::exec::{
 use crate::output::{
     Out,
     remote::{
-        self as view, EXIT_PROJ, Event, InvView, JobRow, LiveView, Sanitizer, SharedRow, UsageView,
-        error_exit, exit_code, out_bytes,
+        self as view, EXIT_PROJ, Event, FileList, InvView, JobList, LiveView, Sanitizer, SharedRow,
+        UsageView, error_exit, exit_code, out_bytes,
     },
 };
 use crate::project_ctx::{self, ProjectCtx};
@@ -116,8 +116,14 @@ fn decode<T: for<'de> Deserialize<'de>>(v: Value) -> Result<T, Coded> {
     })
 }
 
+// a machine that is not online is no warning: a script reads it from the skipped list of --json
 fn warn_skipped(out: &Out, data: &Value) {
-    for s in data["skipped"].as_array().into_iter().flatten() {
+    for s in data["skipped"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["code"] != "offline")
+    {
         out.warn(&format!(
             "machine {} was not asked: {}",
             crate::tui::view::clean(s["machine"].as_str().unwrap_or("?"), 40),
@@ -465,8 +471,8 @@ pub fn jobs(
         }
         let data = result(out, open(&ctx, &req)?)?;
         warn_skipped(out, &data);
-        let rows: Vec<JobRow> = decode(data["jobs"].clone())?;
-        out.block(&view::jobs(out, &rows));
+        let list: JobList = decode(data)?;
+        out.block(&view::jobs(out, &list));
         return Ok(EXIT_OK);
     };
     match cmd {
@@ -813,8 +819,8 @@ fn show_shared(out: &Out, cmd: &SharedCmd, data: Value) -> Result<u8, Coded> {
         }
         SharedCmd::Ls => {
             warn_skipped(out, &data);
-            let rows: Vec<SharedRow> = decode(data["files"].clone())?;
-            print_rows(out, &rows);
+            let list: FileList = decode(data)?;
+            out.block(&view::shared_list(out, &list));
         }
         SharedCmd::Get { .. } | SharedCmd::Tmp { .. } => {
             let p = data["path"].as_str().unwrap_or_default();

@@ -15,7 +15,9 @@ use crate::proto::{
     peer::{Caps, PEER_PROTO, PeerMsg, PeerOp},
 };
 use crate::sys::ipc::PairStream;
-use crossbeam_channel::{Receiver, Select, Sender, after, bounded, never, select};
+use crossbeam_channel::{
+    Receiver, RecvTimeoutError, Select, Sender, after, bounded, never, select,
+};
 use std::{
     io::{self, Read, Write},
     net::Shutdown,
@@ -36,6 +38,8 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const WORKERS: usize = 4;
 // a worker past the first that waited this long for a request leaves
 const WORKER_IDLE: Duration = Duration::from_secs(30);
+// how long a target waits for a caller to decline a code compare before it asks its own user
+pub(crate) const PROMPT_GRACE: Duration = Duration::from_secs(2);
 pub const MSG_ENDED: &str = "the other machine ended the handshake: it refused this machine, or it runs an older proj (then run `proj update` there)";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -826,7 +830,45 @@ pub(crate) fn confirm(
     ask: PeerVerify,
     side: Side,
 ) -> Result<Ceiling, PeerError> {
+    let started = Instant::now();
     let wait = ask.timeout;
+    let deadline = after(wait);
+    let (mine, theirs) = match side {
+        Side::Caller => (PairStep::GuestConfirmed, PairStep::HostAccepted),
+        Side::Target => (PairStep::HostAccepted, PairStep::GuestConfirmed),
+    };
+    let mut them_ok = false;
+    // a caller that cannot compare codes declines at once, so the target asks its user only after that moment
+    if side == Side::Target {
+        match sess.inbox.recv_timeout(PROMPT_GRACE.min(wait)) {
+            Ok(Inbound::Msg(Msg::Pair(s))) if s == theirs => them_ok = true,
+            Ok(Inbound::Msg(Msg::Pair(PairStep::Rejected))) => {
+                return Err(PeerError::Denied(
+                    "the other machine did not take up the code compare".into(),
+                ));
+            }
+            Ok(Inbound::Closed(r)) => return Err(closed_err(&r)),
+            Ok(_) => {
+                return Err(violation(
+                    &sess.conn,
+                    PeerError::Protocol("an unexpected message during the code compare".into()),
+                ));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(PeerError::Offline(
+                    "the session closed during the code compare".into(),
+                ));
+            }
+        }
+    }
+    // dropped on every return, which takes the local prompt down if it is still up
+    let (_withdraw, cancel) = bounded::<()>(0);
+    let ask = PeerVerify {
+        timeout: wait.saturating_sub(started.elapsed()),
+        cancel,
+        ..ask
+    };
     let (vtx, vrx) = bounded(1);
     let v = verifier.clone();
     thread::Builder::new()
@@ -835,16 +877,11 @@ pub(crate) fn confirm(
             let _ = vtx.send(v.verify(ask));
         })
         .map_err(|e| PeerError::Offline(e.to_string()))?;
-    let (mine, theirs) = match side {
-        Side::Caller => (PairStep::GuestConfirmed, PairStep::HostAccepted),
-        Side::Target => (PairStep::HostAccepted, PairStep::GuestConfirmed),
-    };
     let refuse = |e: PeerError| {
         let _ = sess.conn.send(Msg::Pair(PairStep::Rejected));
         e
     };
-    let deadline = after(wait);
-    let (mut granted, mut them_ok) = (None, false);
+    let mut granted = None;
     let gone = never();
     while granted.is_none() || !them_ok {
         let verdict = if granted.is_some() { &gone } else { &vrx };

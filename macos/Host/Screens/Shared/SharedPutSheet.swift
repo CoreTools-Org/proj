@@ -11,6 +11,7 @@ struct SharedPutSheet: View {
     private static let shownFiles = 5
 
     let files: [URL]
+    let project: String
 
     @Environment(ProjStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -71,7 +72,7 @@ struct SharedPutSheet: View {
         }
     }
 
-    private var busy: Bool { store.isBusy("sharedPut") }
+    private var busy: Bool { store.isSharing(into: project) }
 
     private var trimmedDuration: String { duration.trimmingCharacters(in: .whitespaces) }
 
@@ -83,7 +84,7 @@ struct SharedPutSheet: View {
         case .temporary: "Kept as the project's retention says for temporary files."
         case .duration: "Removed after this long."
         }
-        guard let usage = store.sharedUsage.value, !usage.isCloud else { return retention }
+        guard let usage = store.sharedProjects[project]?.usage.value, !usage.isCloud else { return retention }
         return "\(retention) The file stays on this Mac and goes when its session ends."
     }
 
@@ -100,7 +101,7 @@ struct SharedPutSheet: View {
         }
         let shared = name.trimmingCharacters(in: .whitespaces)
         Task {
-            if await store.putShared(files, name: shared.isEmpty ? nil : shared, keep: keepChoice) { dismiss() }
+            if await store.putShared(files, name: shared.isEmpty ? nil : shared, keep: keepChoice, project: project) { dismiss() }
         }
     }
 }

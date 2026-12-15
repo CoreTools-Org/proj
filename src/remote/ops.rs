@@ -1,6 +1,8 @@
 // the json ops of a session's control socket: each runs inside the session process, on its peer node
 use super::{
-    OpErr, cloud as cl, io_err, job_hex,
+    OpErr,
+    ask::{self, Board, Skip},
+    cloud as cl, io_err, job_hex,
     place::{Want, place},
 };
 use crate::cloud::shared::{Keeper, Shared};
@@ -11,11 +13,11 @@ use crate::crypto::{
 use crate::ctl::{Io, JsonOps, recv_or_gone};
 use crate::exec::{self as ex, job as xjob};
 use crate::output::remote::{
-    CapsView, Event, ExecView, InvView, JobRow, LiveProject, LiveView, NodeRow, SharedRow,
-    UsageView, exit_event, stream_word,
+    CapsView, Event, ExecView, FileList, InvView, JobList, JobRow, LiveProject, LiveView, NodeRow,
+    SharedRow, Skipped, UsageView, exit_event, stream_word,
 };
 use crate::peer::{
-    JobOut, LiveNode, Node, PeerClient, Transport, live,
+    JobOut, LiveNode, Node, PeerClient, PeerError, Transport, live,
     offers::{PullDest, PullSource, downloads_dir},
     services::{self, Services},
 };
@@ -47,9 +49,10 @@ const KILL_GRACE: Duration = Duration::from_secs(3);
 const LOCAL_POLL: Duration = Duration::from_millis(250);
 const EXIT_SETTLE: Duration = Duration::from_secs(5);
 
-// what an op reaches: the session's node, its services and, on a cloud project, its shared key keeper
+// what an op reaches: the session's node, its services and, on a cloud project, its shared key keeper. the node is
+// shared so that an ask of another machine can outlive the listing that started it
 pub struct Ctx<'a> {
-    pub node: &'a Node,
+    pub node: &'a Arc<Node>,
     pub services: &'a Arc<Services>,
     pub keeper: Option<&'a Arc<Mutex<Keeper>>>,
     pub approvals: Arc<Approvals>,
@@ -335,11 +338,13 @@ pub fn pick_node<'a>(nodes: &'a [LiveNode], spec: &str) -> Result<Option<&'a Liv
         .collect())
 }
 
+// the client of a machine a command names: reaching it may start a code compare
 fn connect(ctx: &Ctx<'_>, n: &LiveNode) -> Result<PeerClient, OpErr> {
     Ok(ctx.node.connect(&PeerKey(n.view.key))?)
 }
 
-// machines this one approved already: reaching them never starts a code compare
+// machines this one approved already; a listing asks only these, and through `connect_known`, which never starts
+// a code compare
 pub(crate) fn approved(ctx: &Ctx<'_>, n: &LiveNode) -> bool {
     matches!(
         ctx.approvals.standing(&PeerKey(n.view.key)),
@@ -767,112 +772,139 @@ fn remote_row(n: &LiveNode, v: &wire::JobView) -> JobRow {
     }
 }
 
-#[derive(Serialize)]
-struct Skipped {
-    machine: String,
-    message: String,
+fn skip_row(machine: &str, name: &str, code: &str, message: String) -> Skipped {
+    Skipped {
+        machine: machine.to_owned(),
+        name: name.to_owned(),
+        code: code.to_owned(),
+        message,
+    }
 }
 
-// the other machines online that a listing asks; one not approved yet is named instead, since asking would
-// start a code compare nobody requested
+fn skipped_by(n: &LiveNode, why: Skip) -> Skipped {
+    skip_row(&n.machine, n.view.name.as_str(), why.code, why.message)
+}
+
+// a machine a listing can ask: online, not this one, and approved here
+pub fn askable(ctx: &Ctx<'_>, n: &LiveNode) -> bool {
+    !n.this && !n.view.stale && approved(ctx, n)
+}
+
+// the other machines online that a listing asks; the others are named with why they are not: one not approved yet
+// (asking would start a code compare nobody requested), one not heard from lately, one of the roster not online
 fn reachable<'a>(
     ctx: &Ctx<'_>,
     nodes: &'a [LiveNode],
     skipped: &mut Vec<Skipped>,
 ) -> Vec<&'a LiveNode> {
     let mut out = Vec::new();
-    for n in nodes.iter().filter(|n| !n.this && !n.view.stale) {
-        if approved(ctx, n) {
-            out.push(n);
-        } else {
-            skipped.push(Skipped {
-                machine: n.machine.clone(),
-                message: format!(
-                    "{} is not paired with this machine yet; naming it in a command (such as `proj machines show {}`) starts the code compare",
-                    n.view.name.as_str(),
+    for n in nodes.iter().filter(|n| !n.this) {
+        let name = n.view.name.as_str();
+        if n.view.stale {
+            skipped.push(skip_row(
+                &n.machine,
+                name,
+                "offline",
+                format!("{name} has not been heard from lately"),
+            ));
+        } else if !approved(ctx, n) {
+            skipped.push(skip_row(
+                &n.machine,
+                name,
+                "unpaired",
+                format!(
+                    "{name} is not paired with this machine yet; naming it in a command (such as `proj machines show {}`) starts the code compare",
                     n.machine
                 ),
-            });
+            ));
+        } else {
+            out.push(n);
+        }
+    }
+    let me = ctx.node.id();
+    for e in ctx.node.roster() {
+        if e.key != me && !nodes.iter().any(|n| n.view.key == e.key.0) {
+            let name = e.name.as_str();
+            let why = format!("{name} is not online");
+            skipped.push(skip_row(&e.machine, name, "offline", why));
         }
     }
     out
 }
 
-#[derive(Serialize)]
-struct JobList {
-    jobs: Vec<JobRow>,
-    skipped: Vec<Skipped>,
+// what one machine told a listing of its jobs, with the client that asked
+type Listing = (PeerClient, Vec<wire::JobView>);
+
+static JOB_ASKS: Board<Listing> = Board::new();
+static SHARED_ASKS: Board<Vec<Offer>> = Board::new();
+
+// asks the machines `query` together, each through `connect_known`, within the time budget; one answer per machine,
+// in order
+fn ask_all<T: Clone + Send + 'static>(
+    ctx: &Ctx<'_>,
+    board: &'static Board<T>,
+    nodes: &[&LiveNode],
+    cancel: &dyn Fn() -> bool,
+    query: fn(&PeerClient) -> Result<T, PeerError>,
+) -> Vec<Result<T, Skip>> {
+    let asks = nodes
+        .iter()
+        .map(|n| {
+            let key = PeerKey(n.view.key);
+            let node = ctx.node.clone();
+            (key, ask::work(move || query(&node.connect_known(&key)?)))
+        })
+        .collect();
+    ask::gather(board, ctx.node.id(), asks, ask::BUDGET, cancel)
 }
 
-// the jobs this machine started on the other approved machines online, and why a machine was not asked; `cancel`
-// is looked at before each machine, so a stop never waits on the dials of the ones after the one in hand. a machine
-// this node started no job on is asked only over a session already open, since a dial could start a code compare
-pub fn elsewhere(ctx: &Ctx<'_>, cancel: &dyn Fn() -> bool) -> (Vec<JobRow>, Vec<(String, String)>) {
+fn ask_jobs(
+    ctx: &Ctx<'_>,
+    nodes: &[&LiveNode],
+    cancel: &dyn Fn() -> bool,
+) -> Vec<Result<Listing, Skip>> {
+    ask_all(ctx, &JOB_ASKS, nodes, cancel, |c| {
+        Ok((c.clone(), c.jobs(true)?))
+    })
+}
+
+// the jobs this machine started on the other approved machines online, and why a machine was not asked. the machines
+// are asked together and `cancel` ends the wait for the ones that have not answered
+pub fn elsewhere(ctx: &Ctx<'_>, cancel: &dyn Fn() -> bool) -> (Vec<JobRow>, Vec<Skipped>) {
     let nodes = ctx.node.presence();
-    let started = ctx.services.started_on();
     let mut skipped = Vec::new();
+    let asked = reachable(ctx, &nodes, &mut skipped);
     let mut rows = Vec::new();
-    for n in reachable(ctx, &nodes, &mut skipped) {
-        if cancel() {
-            break;
-        }
-        let key = PeerKey(n.view.key);
-        let client = if started.contains(&key) {
-            connect(ctx, n)
-        } else {
-            match ctx.node.live_client(&key) {
-                Some(c) => Ok(c),
-                None => {
-                    skipped.push(Skipped {
-                        machine: n.machine.clone(),
-                        message: format!(
-                            "not asked: this machine started no job on {} and holds no session with it; `proj jobs --on {}` asks it",
-                            n.view.name.as_str(),
-                            n.machine
-                        ),
-                    });
-                    continue;
-                }
-            }
-        };
-        match client.and_then(|c| Ok(c.jobs(true)?)) {
-            Ok(js) => rows.extend(js.iter().map(|v| remote_row(n, v))),
-            Err(e) => skipped.push(Skipped {
-                machine: n.machine.clone(),
-                message: e.message,
-            }),
+    for (n, answer) in asked.iter().zip(ask_jobs(ctx, &asked, cancel)) {
+        match answer {
+            Ok((_, js)) => rows.extend(js.iter().map(|v| remote_row(n, v))),
+            Err(why) => skipped.push(skipped_by(n, why)),
         }
     }
-    (
-        rows,
-        skipped
-            .into_iter()
-            .map(|s| (s.machine, s.message))
-            .collect(),
-    )
+    (rows, skipped)
 }
 
-// the jobs this machine started on one machine online, asked only when this machine approved it, so asking
-// never starts a code compare here; None for a machine not online, stale or not approved
-pub fn started_there(ctx: &Ctx<'_>, n: &LiveNode) -> Option<Result<Vec<JobRow>, String>> {
-    if n.this || n.view.stale || !approved(ctx, n) {
-        return None;
-    }
-    Some(
-        connect(ctx, n)
-            .and_then(|c| Ok(c.jobs(true)?))
-            .map(|js| js.iter().map(|v| remote_row(n, v)).collect())
-            .map_err(|e| e.message),
-    )
+// the jobs this machine started on machines it can ask (`askable`), one answer for each, in order; asking never
+// starts a code compare
+pub fn started_there(
+    ctx: &Ctx<'_>,
+    nodes: &[&LiveNode],
+    cancel: &dyn Fn() -> bool,
+) -> Vec<Result<Vec<JobRow>, Skipped>> {
+    nodes
+        .iter()
+        .zip(ask_jobs(ctx, nodes, cancel))
+        .map(|(n, answer)| match answer {
+            Ok((_, js)) => Ok(js.iter().map(|v| remote_row(n, v)).collect()),
+            Err(why) => Err(skipped_by(n, why)),
+        })
+        .collect()
 }
 
 // jobs on this machine; with `on` the ones this machine started there; with `all` both, from every approved machine
-fn jobs_list(ctx: &Ctx<'_>, req: &Value) -> Result<impl Serialize, OpErr> {
+fn jobs_list(ctx: &Ctx<'_>, req: &Value) -> Result<JobList, OpErr> {
     let nodes = ctx.node.presence();
-    let mut out = JobList {
-        jobs: Vec::new(),
-        skipped: Vec::new(),
-    };
+    let mut out = JobList::default();
     if let Some(on) = s(req, "on") {
         let n = find_node(ctx, &nodes, on)?;
         if n.this {
@@ -887,10 +919,7 @@ fn jobs_list(ctx: &Ctx<'_>, req: &Value) -> Result<impl Serialize, OpErr> {
     if b(req, "all") {
         let (rows, skipped) = elsewhere(ctx, &|| false);
         out.jobs.extend(rows);
-        out.skipped = skipped
-            .into_iter()
-            .map(|(machine, message)| Skipped { machine, message })
-            .collect();
+        out.skipped = skipped;
     }
     Ok(out)
 }
@@ -922,32 +951,32 @@ fn resolve_job(ctx: &Ctx<'_>, spec: &str) -> Result<(At, JobRow, JobId), OpErr> 
             hits.push((At::Local, r));
         }
     };
-    let remote = |hits: &mut Vec<(At, JobRow)>, n: &LiveNode| -> Result<(), OpErr> {
-        let c = connect(ctx, n)?;
-        for v in c.jobs(true)? {
-            let r = remote_row(n, &v);
-            if r.job.starts_with(&prefix) {
-                hits.push((At::Remote(c.clone()), r));
+    let remote =
+        |hits: &mut Vec<(At, JobRow)>, n: &LiveNode, c: &PeerClient, jobs: &[wire::JobView]| {
+            for v in jobs {
+                let r = remote_row(n, v);
+                if r.job.starts_with(&prefix) {
+                    hits.push((At::Remote(c.clone()), r));
+                }
             }
-        }
-        Ok(())
-    };
+        };
     match mspec {
         Some(m) => {
             let n = find_node(ctx, &nodes, m)?;
             if n.this {
                 local(&mut hits);
             } else {
-                remote(&mut hits, &n)?;
+                let c = connect(ctx, &n)?;
+                remote(&mut hits, &n, &c, &c.jobs(true)?);
             }
         }
         None => {
             local(&mut hits);
-            for n in nodes
-                .iter()
-                .filter(|n| !n.this && !n.view.stale && approved(ctx, n))
-            {
-                let _ = remote(&mut hits, n);
+            let asked: Vec<&LiveNode> = nodes.iter().filter(|n| askable(ctx, n)).collect();
+            for (n, answer) in asked.iter().zip(ask_jobs(ctx, &asked, &|| false)) {
+                if let Ok((c, jobs)) = answer {
+                    remote(&mut hits, n, &c, &jobs);
+                }
             }
         }
     }
@@ -1343,16 +1372,15 @@ fn relay_list(ctx: &Ctx<'_>) -> (Vec<Listed>, Vec<Skipped>) {
         .collect();
     let mut skipped = Vec::new();
     let nodes = ctx.node.presence();
-    for n in reachable(ctx, &nodes, &mut skipped) {
-        match connect(ctx, n).and_then(|c| Ok(c.shared_list()?)) {
+    let asked = reachable(ctx, &nodes, &mut skipped);
+    let answers = ask_all(ctx, &SHARED_ASKS, &asked, &|| false, |c| c.shared_list());
+    for (n, answer) in asked.iter().zip(answers) {
+        match answer {
             Ok(list) => all.extend(list.into_iter().map(|offer| Listed {
                 offer,
-                node: Some(n.clone()),
+                node: Some((*n).clone()),
             })),
-            Err(e) => skipped.push(Skipped {
-                machine: n.machine.clone(),
-                message: e.message,
-            }),
+            Err(why) => skipped.push(skipped_by(n, why)),
         }
     }
     (all, skipped)
@@ -1447,12 +1475,6 @@ fn shared_put(ctx: &Ctx<'_>, req: &Value) -> Result<SharedRow, OpErr> {
         .publish(&path, name, scope, keep.map(Duration::from_secs))
         .map_err(offer_err)?;
     Ok(offer_row(&Listed { offer, node: None }))
-}
-
-#[derive(Serialize)]
-struct FileList {
-    files: Vec<SharedRow>,
-    skipped: Vec<Skipped>,
 }
 
 fn shared_ls(ctx: &Ctx<'_>) -> FileList {
@@ -1669,6 +1691,212 @@ mod tests {
         }
     }
 
+    // three lan guests that see each other: `a` lists, `b` and `c` are the machines it asks
+    struct Trio {
+        a: Peer,
+        b: Peer,
+        c: Peer,
+        gb: Guest,
+        gc: Guest,
+        ga: Guest,
+        _host: Lan,
+    }
+
+    fn trio(tag: &str) -> Trio {
+        let host = Lan::new();
+        let (ga, gb, gc) = (
+            Guest::join(&host, "a"),
+            Guest::join(&host, "b"),
+            Guest::join(&host, "c"),
+        );
+        let (a, b, c) = (
+            Peer::start(&ga, &format!("{tag}a")),
+            Peer::start(&gb, &format!("{tag}b")),
+            Peer::start(&gc, &format!("{tag}c")),
+        );
+        eventually("a knows b and c and sees them online", || {
+            let seen = a.node.presence();
+            let roster = a.node.roster();
+            [&gb, &gc].iter().all(|g| {
+                roster.iter().any(|e| e.key == g.key())
+                    && seen.iter().any(|n| n.view.key == g.key().0)
+            })
+        });
+        Trio {
+            a,
+            b,
+            c,
+            gb,
+            gc,
+            ga,
+            _host: host,
+        }
+    }
+
+    impl Trio {
+        fn machine_of(&self, g: &Guest) -> String {
+            self.a
+                .node
+                .presence()
+                .into_iter()
+                .find(|n| n.view.key == g.key().0)
+                .unwrap()
+                .machine
+        }
+    }
+
+    fn shared_files(c: &Ctx<'_>) -> view::FileList {
+        serde_json::from_value(data(&run(c, json!({"op": "shared.ls"}), Vec::new()))).unwrap()
+    }
+
+    fn publish(p: &Peer, name: &str) -> (view::SharedRow, PathBuf) {
+        let src = std::env::temp_dir().join(format!("proj-poll-{}-{name}", std::process::id()));
+        fs::write(&src, name.as_bytes()).unwrap();
+        let put = data(&run(
+            &ctx(p),
+            json!({"op": "shared.put", "path": src, "name": name, "scope": "temp"}),
+            Vec::new(),
+        ));
+        (serde_json::from_value(put).unwrap(), src)
+    }
+
+    #[test]
+    fn a_poll_names_a_machine_that_would_need_a_code_compare_and_lists_the_others() {
+        use crate::crypto::approvals::{Approval, Standing, Via};
+        let t = trio("poll-unpaired");
+        let (mb, mc) = (t.machine_of(&t.gb), t.machine_of(&t.gc));
+        let (row, src) = publish(&t.b, "fast.txt");
+        let c = ctx(&t.a);
+        data(&run(
+            &c,
+            json!({"op": "machines.show", "on": mb}),
+            Vec::new(),
+        ));
+        t.a.approvals
+            .approve(Approval {
+                key: t.gc.key(),
+                public: t.gc.id.public.clone(),
+                ceiling: crate::proto::hs::Ceiling::Editor,
+                name: Name::new("fc").unwrap(),
+                added_unix: crate::crypto::trust::now_unix(),
+                via: Via::Local,
+            })
+            .unwrap();
+
+        let list = shared_files(&c);
+        assert_eq!(
+            list.files.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            [row.id.as_str()],
+            "the files of the machine that answers are listed"
+        );
+        assert_eq!(list.skipped.len(), 1, "{:?}", list.skipped);
+        let s = &list.skipped[0];
+        assert_eq!(
+            (s.machine.as_str(), s.code.as_str()),
+            (mc.as_str(), "unpaired")
+        );
+        assert!(!s.name.is_empty() && !s.message.is_empty(), "{s:?}");
+        assert!(
+            !matches!(t.c.approvals.standing(&t.ga.key()), Standing::Approved(_)),
+            "c never agreed to a code compare"
+        );
+        assert!(
+            t.a.node.live_client(&t.gc.key()).is_none(),
+            "no session to c was started"
+        );
+        let _ = fs::remove_file(&src);
+    }
+
+    #[test]
+    fn a_machine_that_never_answers_is_skipped_as_timeout_and_the_next_poll_joins_its_ask() {
+        let t = trio("poll-timeout");
+        let (mb, mc) = (t.machine_of(&t.gb), t.machine_of(&t.gc));
+        let (fast, fast_src) = publish(&t.b, "fast.txt");
+        let (_slow, slow_src) = publish(&t.c, "slow.txt");
+        let c = ctx(&t.a);
+        for m in [&mb, &mc] {
+            data(&run(
+                &c,
+                json!({"op": "machines.show", "on": m}),
+                Vec::new(),
+            ));
+        }
+        let (release, gate) = bounded::<()>(1);
+        let held = ask::gather(
+            &SHARED_ASKS,
+            t.a.node.id(),
+            vec![(
+                t.gc.key(),
+                ask::work(move || {
+                    let _ = gate.recv();
+                    Ok(Vec::new())
+                }),
+            )],
+            Duration::from_millis(50),
+            &|| false,
+        );
+        assert_eq!(held[0].as_ref().unwrap_err().code, "timeout");
+
+        let begun = Instant::now();
+        let list = shared_files(&c);
+        assert!(
+            begun.elapsed() < Duration::from_secs(20),
+            "the poll stays inside its budget: {:?}",
+            begun.elapsed()
+        );
+        assert_eq!(list.files.len(), 1, "{list:?}");
+        assert_eq!(list.files[0].id, fast.id);
+        assert_eq!(list.skipped.len(), 1, "{:?}", list.skipped);
+        assert_eq!(
+            (
+                list.skipped[0].machine.as_str(),
+                list.skipped[0].code.as_str()
+            ),
+            (mc.as_str(), "timeout")
+        );
+
+        let second = thread::scope(|s| {
+            let poll = s.spawn(|| shared_files(&c));
+            thread::sleep(Duration::from_millis(300));
+            release.send(()).unwrap();
+            poll.join().unwrap()
+        });
+        assert!(second.skipped.is_empty(), "{:?}", second.skipped);
+        assert_eq!(
+            second.files.len(),
+            1,
+            "c is not asked a second time while the first ask is in flight: {second:?}"
+        );
+        let _ = fs::remove_file(&fast_src);
+        let _ = fs::remove_file(&slow_src);
+    }
+
+    #[test]
+    fn jobs_all_names_a_machine_it_did_not_ask_with_a_code() {
+        use crate::crypto::approvals::Standing;
+        let p = pair("jobs-skip");
+        let mb = p.b_machine();
+        let list: view::JobList = serde_json::from_value(data(&run(
+            &ctx(&p.a),
+            json!({"op": "jobs.list", "all": true}),
+            Vec::new(),
+        )))
+        .unwrap();
+        assert!(list.jobs.is_empty(), "{:?}", list.jobs);
+        assert_eq!(list.skipped.len(), 1, "{:?}", list.skipped);
+        assert_eq!(
+            (
+                list.skipped[0].machine.as_str(),
+                list.skipped[0].code.as_str()
+            ),
+            (mb.as_str(), "unpaired")
+        );
+        assert!(
+            !matches!(p.a.approvals.standing(&p.gb.key()), Standing::Approved(_)),
+            "listing jobs paired nothing"
+        );
+    }
+
     #[test]
     fn exec_runs_echo_on_the_other_node_and_the_job_can_be_read_back() {
         let p = pair("ex");
@@ -1876,7 +2104,18 @@ mod tests {
             json!([]),
             "a machine not paired yet is not asked"
         );
+        assert_eq!(ls["skipped"].as_array().unwrap().len(), 1);
         assert_eq!(ls["skipped"][0]["machine"], json!(mb));
+        let named =
+            p.a.node
+                .presence()
+                .into_iter()
+                .find(|n| n.machine == mb)
+                .unwrap()
+                .view
+                .name;
+        assert_eq!(ls["skipped"][0]["name"], json!(named.as_str()));
+        assert_eq!(ls["skipped"][0]["code"], json!("unpaired"));
         assert!(
             ls["skipped"][0]["message"]
                 .as_str()
@@ -1899,10 +2138,14 @@ mod tests {
         );
         let text = view::shared(&Out::plain(false), &rows);
         assert!(text.lines().nth(1).unwrap().contains("notes.txt"), "{text}");
-        let json_text = view::shared(&Out::plain(true), &rows);
+        let list: view::FileList = serde_json::from_value(ls).unwrap();
+        let json_text = view::shared_list(&Out::plain(true), &list);
         assert_eq!(
-            serde_json::from_str::<Vec<view::SharedRow>>(&json_text).unwrap(),
-            rows
+            serde_json::from_str::<view::FileList>(&json_text).unwrap(),
+            view::FileList {
+                files: rows,
+                skipped: Vec::new(),
+            }
         );
 
         let got = data(&run(
@@ -2284,18 +2527,21 @@ mod tests {
             approvals.clone(),
             Arc::new(crate::exec::policy::NoRoster),
         );
-        let node = Node::start(crate::peer::NodeCfg {
-            project_id: "lan-test".into(),
-            transport: Transport::Lan,
-            signal: crate::peer::SignalCfg::With(Arc::new(Mute)),
-            name: Name::new("box").unwrap(),
-            identity: id,
-            approvals: approvals.clone(),
-            services: svc.clone(),
-            verifier: Arc::new(Nobody),
-            timeouts: crate::peer::Timeouts::default(),
-        })
-        .unwrap();
+        let node = Arc::new(
+            Node::start(crate::peer::NodeCfg {
+                project_id: "lan-test".into(),
+                transport: Transport::Lan,
+                signal: crate::peer::SignalCfg::With(Arc::new(Mute)),
+                name: Name::new("box").unwrap(),
+                identity: id,
+                approvals: approvals.clone(),
+                services: svc.clone(),
+                verifier: Arc::new(Nobody),
+                timeouts: crate::peer::Timeouts::default(),
+                relay_host: None,
+            })
+            .unwrap(),
+        );
         let c = Ctx {
             node: &node,
             services: &svc,

@@ -1,5 +1,8 @@
 use crate::{
-    crypto::trust::{PeerKey, PublicKeys},
+    crypto::{
+        approvals::Via,
+        trust::{PeerKey, PublicKeys},
+    },
     exec::policy,
     proto::{
         Name, ReqId,
@@ -7,6 +10,7 @@ use crate::{
         peer::{Access, PeerMsg},
     },
 };
+use crossbeam_channel::Receiver;
 use std::time::Duration;
 
 pub use policy::Transport;
@@ -53,11 +57,21 @@ pub struct PeerVerify {
     // true when the other machine opened the session
     pub incoming: bool,
     pub timeout: Duration,
+    // context the server or the other machine asserts; only the code and fingerprint are verified
+    pub machine: String,
+    pub os: String,
+    pub arch: String,
+    pub ephemeral: bool,
+    pub sandbox: bool,
+    // how this machine approved the other one before, when it did and opened the session itself
+    pub via: Option<Via>,
+    // ready (a message or its sender gone) once the session no longer waits for this answer
+    pub cancel: Receiver<()>,
 }
 
 // first contact between two machines that have not approved each other: both users compare the code
 pub trait Verifier: Send + Sync {
-    // blocks until the local user accepted or declined, or the timeout lapsed; an accept names the ceiling
+    // blocks until the local user accepted or declined, the timeout lapsed or `cancel` fired; an accept names the ceiling
     // the other machine gets here, which the roster role caps
     fn verify(&self, ask: PeerVerify) -> Option<Ceiling>;
 }

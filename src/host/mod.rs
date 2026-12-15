@@ -5886,6 +5886,7 @@ mod node_tests {
             account: None,
             keeper: false,
             host_addr: None,
+            relay_host: None,
         };
         let mut cfg = HostCfg::new(root.clone(), config, state);
         cfg.listen = "127.0.0.1:0".parse().unwrap();

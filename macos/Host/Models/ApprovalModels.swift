@@ -124,6 +124,16 @@ struct PeerAsk: FieldDecodable, Equatable, Identifiable, Sendable {
     var role: String
     var incoming: Bool
     var expiresMs: UInt64
+    var machine: String
+    var os: String
+    var arch: String
+    var ephemeral: Bool
+    var sandbox: Bool
+    var project: String
+    // the name came from the server's roster, not from a name this Mac stored
+    var unverified: Bool
+    // how this Mac approved the machine earlier: "local", "vouch" or "sas"; empty when it never did
+    var via: String
 
     init(fields: Fields) {
         id = fields.int("peer")
@@ -133,10 +143,93 @@ struct PeerAsk: FieldDecodable, Equatable, Identifiable, Sendable {
         role = fields.text("role")
         incoming = fields["dir"] != "out"
         expiresMs = fields.number("expires_ms")
+        machine = fields.text("machine")
+        os = fields.text("os")
+        arch = fields.text("arch")
+        ephemeral = Self.flag(fields, "ephemeral")
+        sandbox = Self.flag(fields, "sandbox")
+        project = fields.text("project")
+        unverified = Self.flag(fields, "unverified")
+        via = fields.text("via")
+    }
+
+    // a stream line writes flags as 1 or 0, the JSON report as true or false
+    private static func flag(_ fields: Fields, _ key: String) -> Bool {
+        fields[key] == "1" || fields.flag(key)
     }
 
     var displayName: String { name.isEmpty ? "A machine" : CommandText.visible(name) }
     var deadline: Date? { expiresMs > 0 ? Date(timeIntervalSince1970: TimeInterval(expiresMs) / 1_000) : nil }
+
+    var machineID: String { CommandText.visible(machine) }
+    var projectName: String { CommandText.visible(project) }
+
+    var platform: String {
+        [Self.osName(os), Self.archName(arch)].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    // what the machine is, in the words of the card: nil when the report says nothing about it
+    var kind: String? {
+        if sandbox { return "Sandbox box" }
+        if ephemeral { return "Temporary machine" }
+        return machine.isEmpty && platform.isEmpty ? nil : "Machine"
+    }
+
+    // the name with its platform and kind in brackets, as the sentence of the card puts it
+    var described: String {
+        var traits = [platform].filter { !$0.isEmpty }
+        if sandbox {
+            traits.append("sandbox")
+        } else if ephemeral {
+            traits.append("temporary")
+        }
+        return traits.isEmpty ? displayName : "\(displayName) (\(traits.joined(separator: ", ")))"
+    }
+
+    var summary: String {
+        if incoming {
+            let place = project.isEmpty ? "this Mac" : "\(projectName) on this Mac"
+            return "\(described) wants to connect to \(place)"
+        }
+        let purpose = project.isEmpty ? "" : " for \(projectName)"
+        return "This Mac is connecting to \(described)\(purpose)"
+    }
+
+    // only an outgoing ask can follow an earlier approval
+    var approvedEarlier: String? {
+        guard !incoming, !via.isEmpty else { return nil }
+        switch via {
+        case "local": return "You approved this machine earlier (from this Mac)."
+        case "vouch": return "You approved this machine earlier (another machine vouched for it)."
+        case "sas": return "You approved this machine earlier (by comparing a code)."
+        default: return "You approved this machine earlier."
+        }
+    }
+
+    private static func osName(_ os: String) -> String {
+        switch os.lowercased() {
+        case "": ""
+        case "linux": "Linux"
+        case "macos", "darwin": "macOS"
+        case "windows": "Windows"
+        case "freebsd": "FreeBSD"
+        case "openbsd": "OpenBSD"
+        case "netbsd": "NetBSD"
+        case "android": "Android"
+        case "ios": "iOS"
+        default: CommandText.visible(os)
+        }
+    }
+
+    private static func archName(_ arch: String) -> String {
+        switch arch.lowercased() {
+        case "": ""
+        case "x86_64", "amd64": "x86_64"
+        case "aarch64", "arm64": "arm64"
+        case "x86", "i386", "i686": "x86"
+        default: CommandText.visible(arch)
+        }
+    }
 }
 
 // what this machine's node does for others right now: the `remote` record
