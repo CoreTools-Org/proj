@@ -177,6 +177,10 @@ struct ProjClient: Sendable {
         try await perform(["sandbox", "key", "rm"], timeout: Timeout.quick)
     }
 
+    func sandboxOptions() async throws -> SandboxOptions {
+        try await json(SandboxOptions.self, ["sandbox", "options", "--json"], timeout: Timeout.network)
+    }
+
     func sandboxUp(_ request: SandboxRequest) async throws {
         try await perform(request.arguments, timeout: Timeout.provision)
     }

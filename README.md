@@ -166,7 +166,7 @@ interface animates only while something is changing and stops all timers when th
 **Scripting.** Without a terminal, or with `--no-tui`, `host` and `join` print one record per line and take commands
 on stdin (`accept`, `confirm yes`, `join N`, `status`, `quit`), which is what scripts and agents use. `--json` makes
 `whoami`, `machines` (also `machines live` and `show`), `projects`, `cache token`, `config list`, `links`, `doctor`,
-`status`, `sandbox ls`, `exec`, `jobs`, `shared` and `bench` print JSON and nothing else. `proj skills install` teaches
+`status`, `sandbox ls`, `sandbox options`, `exec`, `jobs`, `shared` and `bench` print JSON and nothing else. `proj skills install` teaches
 Claude Code and Codex how to drive all of it. Exit codes are listed in
 [docs/configuration.md](docs/configuration.md#exit-codes).
 
@@ -221,6 +221,8 @@ overrides it) and it is never sent to proj Cloud.
 ```sh
 proj sandbox key set                    # paste the instabox API key (ibk_...)
 proj sandbox up orbit                   # new box, proj installed, project mounted at ~/orbit
+proj sandbox options                    # the sizes, templates and snapshots your instabox plan can start from
+proj sandbox up orbit --snapshot my-dev --template universal   # (pick one) start from a snapshot or another template
 proj sandbox ls                         # boxes proj made, with their project and state
 proj sandbox down box-name              # disconnect, then delete, pause or keep the box (asks)
 ```
@@ -237,7 +239,10 @@ It runs the install script of the server you use and is approved as an editor, s
 you trust. The box starts with an exec policy that runs commands from machines approved there as editors without a prompt (see
 [remote machines](#remote-machines-and-shared-files)). Join the project once from this machine first so it has verified the host. An ephemeral machine is deleted from your account two minutes
 after it disconnects. `--mount PATH` picks another mount point, `--cd` makes shells in the box start in the project, and
-`--name` reuses a box proj made before. When a relay host quits, proj asks what to do with the sandboxes joined to it.
+`--name` reuses a box proj made before. `--template TEMPLATE[@VERSION]` starts from another built-in instabox template and
+`--snapshot SNAPSHOT` (an id or a name) from one of your own snapshots instead of the default `agent-browser`;
+`proj sandbox options` lists what your plan offers, and a size, template or snapshot it does not allow is refused before
+anything is created. A snapshot taken at a fixed size starts at that size. When a relay host quits, proj asks what to do with the sandboxes joined to it.
 
 `proj machines` lists and revokes the machines on your account (`proj machines live` shows the ones online in a
 project), and `proj logout` revokes this one. For local

@@ -101,7 +101,9 @@ extension ProjStore {
         case .jobs, .shared:
             break
         case .sandboxes:
+            async let fetchedProjects: Void = refreshProjects()
             if sandboxKey.isStale(after: Metrics.Polling.staleAfter) { await refreshSandboxes() }
+            await fetchedProjects
         case .health:
             if doctor.isStale(after: Metrics.Polling.staleAfter) { await refreshDoctor() }
             await refreshModule()

@@ -49,9 +49,29 @@ extension ProjStore {
         }
     }
 
+    // a failed load drops the old options, so the sheet never offers choices the plan may no longer allow
+    func refreshSandboxOptions() async {
+        guard let client else { return }
+        sandboxOptions.begin()
+        switch await attempt({ try await client.sandboxOptions() }) {
+        case .success(let options):
+            sandboxOptions.succeed(options)
+        case .failure(let error):
+            sandboxOptions.reset()
+            sandboxOptions.fail(error.localizedDescription)
+        }
+    }
+
+    // the sheet opens at once on what is cached; the projects and options always reload behind it
     func presentNewSandbox(project: String = "") {
         sandboxPreset = SandboxRequest(project: project)
         sheet = .sandbox
+        Task {
+            async let fetchedProjects: Void = refreshProjects()
+            async let fetchedOptions: Void = refreshSandboxOptions()
+            await fetchedProjects
+            await fetchedOptions
+        }
     }
 
     @discardableResult

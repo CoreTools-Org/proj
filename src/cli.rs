@@ -98,7 +98,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Print the result as JSON and nothing else (whoami, machines, projects, cache token, config list, links, sandbox ls, doctor, status, bench, exec, jobs, shared; streams are one JSON object per line)"
+        help = "Print the result as JSON and nothing else (whoami, machines, projects, cache token, config list, links, sandbox ls, sandbox options, doctor, status, bench, exec, jobs, shared; streams are one JSON object per line)"
     )]
     pub json: bool,
     // no subcommand opens the console on a terminal; without one it is a usage error
@@ -598,10 +598,24 @@ pub enum SandboxCmd {
         mount: Option<String>,
         #[arg(long, help = "Start new shells in the box in the mount point")]
         cd: bool,
-        #[arg(long, value_name = "N", requires = "mem_mib", value_parser = clap::value_parser!(u32).range(1..), help = "Virtual CPUs (with --mem-mib; the plan's default size otherwise)")]
+        #[arg(long, value_name = "N", requires = "mem_mib", value_parser = clap::value_parser!(u32).range(1..), help = "Virtual CPUs (with --mem-mib; the plan's default size otherwise; `proj sandbox options` lists the sizes your plan allows)")]
         vcpus: Option<u32>,
         #[arg(long, value_name = "MIB", requires = "vcpus", value_parser = clap::value_parser!(u32).range(1..), help = "Memory in MiB (with --vcpus)")]
         mem_mib: Option<u32>,
+        #[arg(
+            long,
+            value_name = "TEMPLATE[@VERSION]",
+            conflicts_with = "snapshot",
+            help = "Start a new box from a built-in template, its latest version unless one is given [default: agent-browser; `proj sandbox options` lists what your plan offers]"
+        )]
+        template: Option<String>,
+        #[arg(
+            long,
+            value_name = "SNAPSHOT",
+            conflicts_with = "template",
+            help = "Start a new box from one of your snapshots, by id or name (it must be ready) [`proj sandbox options` lists them]"
+        )]
+        snapshot: Option<String>,
         #[arg(
             long,
             value_name = "SECONDS",
@@ -617,6 +631,10 @@ pub enum SandboxCmd {
     },
     #[command(about = "List the boxes proj made")]
     Ls,
+    #[command(
+        about = "Show the sizes, templates and ready snapshots a new box may start from on your instabox plan"
+    )]
+    Options,
     #[command(
         about = "Stop proj in a box, then delete, pause or keep the box (asked when on a terminal and no flag is given)"
     )]
@@ -1364,7 +1382,7 @@ fn supports_json(cmd: &Cmd) -> bool {
             }
             | Cmd::Links
             | Cmd::Sandbox {
-                cmd: SandboxCmd::Ls
+                cmd: SandboxCmd::Ls | SandboxCmd::Options
             }
             | Cmd::Doctor { .. }
             | Cmd::Status
@@ -3792,6 +3810,8 @@ fn cmd_sandbox(out: &Out, cmd: SandboxCmd, headless: bool) -> Result<u8, Coded> 
             cd,
             vcpus,
             mem_mib,
+            template,
+            snapshot,
             auto_suspend,
             max_run,
         } => sandbox::up(
@@ -3804,12 +3824,15 @@ fn cmd_sandbox(out: &Out, cmd: SandboxCmd, headless: bool) -> Result<u8, Coded> 
                 cd,
                 vcpus,
                 mem_mib,
+                template,
+                snapshot,
                 auto_suspend,
                 max_run,
             },
             interactive,
         ),
         SandboxCmd::Ls => sandbox::list(out, &dirs),
+        SandboxCmd::Options => sandbox::options(out, &dirs),
         SandboxCmd::Down {
             name,
             delete,
@@ -5238,12 +5261,90 @@ mod tests {
         assert!(
             Cli::try_parse_from(["proj", "sandbox", "up", "--mount", "~/code", "--cd"]).is_ok()
         );
+        match parse(&[
+            "sandbox",
+            "up",
+            "--template",
+            "android@v2",
+            "--vcpus",
+            "8",
+            "--mem-mib",
+            "16384",
+        ]) {
+            Cmd::Sandbox {
+                cmd:
+                    SandboxCmd::Up {
+                        template,
+                        snapshot,
+                        vcpus,
+                        mem_mib,
+                        ..
+                    },
+            } => assert_eq!(
+                (template.as_deref(), snapshot, vcpus, mem_mib),
+                (Some("android@v2"), None, Some(8), Some(16384))
+            ),
+            other => panic!("{other:?}"),
+        }
+        match parse(&["sandbox", "up", "web", "--snapshot", "my-snap"]) {
+            Cmd::Sandbox {
+                cmd:
+                    SandboxCmd::Up {
+                        project,
+                        template,
+                        snapshot,
+                        ..
+                    },
+            } => assert_eq!(
+                (project.as_deref(), template, snapshot.as_deref()),
+                (Some("web"), None, Some("my-snap"))
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            parse(&["sandbox", "up"]),
+            Cmd::Sandbox {
+                cmd: SandboxCmd::Up {
+                    template: None,
+                    snapshot: None,
+                    ..
+                }
+            }
+        ));
+        let both = Cli::try_parse_from([
+            "proj",
+            "sandbox",
+            "up",
+            "--template",
+            "android",
+            "--snapshot",
+            "my-snap",
+        ]);
+        assert_eq!(
+            both.unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+        assert!(Cli::try_parse_from(["proj", "sandbox", "up", "--template"]).is_err());
+        assert!(Cli::try_parse_from(["proj", "sandbox", "up", "--snapshot"]).is_err());
+        assert!(
+            Cli::try_parse_from(["proj", "sandbox", "up", "--snapshot", "s", "--vcpus", "2"])
+                .is_err(),
+            "a size still needs its memory"
+        );
         assert!(matches!(
             parse(&["sandbox", "ls"]),
             Cmd::Sandbox {
                 cmd: SandboxCmd::Ls
             }
         ));
+        assert!(matches!(
+            parse(&["sandbox", "options"]),
+            Cmd::Sandbox {
+                cmd: SandboxCmd::Options
+            }
+        ));
+        assert!(Cli::try_parse_from(["proj", "sandbox", "options", "extra"]).is_err());
+        assert!(Cli::try_parse_from(["proj", "sandbox", "options", "--template", "x"]).is_err());
         match parse(&["sandbox", "down", "b", "--pause", "-y"]) {
             Cmd::Sandbox {
                 cmd:
@@ -5284,8 +5385,31 @@ mod tests {
             assert_eq!(got, want, "{arg}");
         }
         assert!(supports_json(&parse(&["sandbox", "ls"])));
+        assert!(supports_json(&parse(&["sandbox", "options"])));
         assert!(!supports_json(&parse(&["sandbox", "up"])));
+        assert!(!supports_json(&parse(&["sandbox", "key", "status"])));
         assert!(Cli::try_parse_from(["proj", "sandbox", "exec", "b", "--", "ls"]).is_err());
+    }
+
+    #[test]
+    fn sandbox_up_help_points_at_the_options_command() {
+        let c = Cli::command();
+        let up = c
+            .find_subcommand("sandbox")
+            .and_then(|s| s.find_subcommand("up"))
+            .expect("sandbox up");
+        let help = |id: &str| {
+            up.get_arguments()
+                .find(|a| a.get_id() == id)
+                .and_then(|a| a.get_help())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| panic!("no help for --{id}"))
+        };
+        for id in ["vcpus", "template", "snapshot"] {
+            assert!(help(id).contains("proj sandbox options"), "{id}");
+        }
+        assert!(help("template").contains("latest version"));
+        assert!(help("snapshot").contains("id or name"));
     }
 
     #[test]

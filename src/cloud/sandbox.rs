@@ -6,7 +6,7 @@ use super::{
     dialer::{CloudDialer, PinSlot, Pins, account_tag, check_id},
     instabox::{
         self, ApiKey, CreateMachine, ExecOut, ExecReq, InstaError, Instabox, KeySource, Machine,
-        TEMPLATE,
+        Me, Pick,
     },
     require_account, secret,
     uplink::{self, RunningHost},
@@ -688,6 +688,19 @@ pub fn key_status(out: &Out, dirs: &Dirs) -> Result<u8, Fail> {
     Ok(EXIT_OK)
 }
 
+// what a new box may start from and at which sizes on this key's plan
+pub fn options(out: &Out, dirs: &Dirs) -> Result<u8, Fail> {
+    let ib = connect(dirs)?;
+    let (me, templates, snapshots) = out.working("reading what the plan allows", || {
+        Ok::<_, InstaError>((ib.me()?, ib.templates()?, ib.snapshots()?))
+    })?;
+    out.block(&view::options(
+        out,
+        &instabox::options(&me, &templates, &snapshots),
+    ));
+    Ok(EXIT_OK)
+}
+
 fn resolve_project(
     dirs: &Dirs,
     acct: &Account,
@@ -740,8 +753,50 @@ pub struct UpArgs {
     pub cd: bool,
     pub vcpus: Option<u32>,
     pub mem_mib: Option<u32>,
+    // a built-in template, `TEMPLATE` or `TEMPLATE@VERSION`
+    pub template: Option<String>,
+    // a personal snapshot, by id or name
+    pub snapshot: Option<String>,
     pub auto_suspend: Option<u64>,
     pub max_run: Option<u64>,
+}
+
+// what a new box is made from and the size it is sent with, both checked against the plan
+struct Launch {
+    pick: Pick,
+    size: Option<(u32, u32)>,
+}
+
+// the box a run sets up: one that exists, or one to create
+enum Target {
+    Reuse(Machine),
+    Create(Launch),
+}
+
+fn plan_start(out: &Out, ib: &Instabox, me: &Me, a: &UpArgs) -> Result<Launch, Fail> {
+    let pick = if let Some(t) = &a.template {
+        let all = out.working("reading the templates", || ib.templates())?;
+        instabox::resolve_template(t, me.tier(), &all).map_err(Fail::Usage)?
+    } else if let Some(s) = &a.snapshot {
+        let all = out.working("reading the snapshots", || ib.snapshots())?;
+        instabox::resolve_snapshot(s, &all).map_err(Fail::Usage)?
+    } else {
+        Pick::builtin()
+    };
+    let size = instabox::resolve_size(a.vcpus, a.mem_mib, &me.sizes(), pick.fixed_size)
+        .map_err(Fail::Usage)?;
+    Ok(Launch { pick, size })
+}
+
+// a box that exists keeps what it was made from
+fn refuse_start_flags(m: &Machine, a: &UpArgs) -> Result<(), Fail> {
+    if a.template.is_none() && a.snapshot.is_none() {
+        return Ok(());
+    }
+    Err(Fail::Usage(format!(
+        "a box named '{0}' already exists, so --template and --snapshot cannot change what it is made from; pick another --name or remove it with `proj sandbox rm {0}`",
+        m.name
+    )))
 }
 
 // a box with this name already exists: it must be ours and for the same project
@@ -802,6 +857,25 @@ fn quota_failure(ib: &Instabox, e: InstaError) -> Fail {
     ))
 }
 
+fn create_request(
+    name: &str,
+    metadata: BTreeMap<String, String>,
+    a: &UpArgs,
+    l: &Launch,
+) -> CreateMachine {
+    CreateMachine {
+        name: name.to_owned(),
+        template_id: l.pick.template_id.clone(),
+        snapshot_id: l.pick.snapshot_id.clone(),
+        org_id: l.pick.org_id.clone(),
+        metadata,
+        vcpus: l.size.map(|(vcpus, _)| vcpus),
+        mem_mib: l.size.map(|(_, mem_mib)| mem_mib),
+        auto_suspend_after_seconds: a.auto_suspend,
+        max_run_minutes: a.max_run,
+    }
+}
+
 fn create_box(
     out: &Out,
     ib: &Instabox,
@@ -809,16 +883,9 @@ fn create_box(
     acct: &Account,
     project: &ProjectSummary,
     a: &UpArgs,
+    l: &Launch,
 ) -> Result<Machine, Fail> {
-    let req = CreateMachine {
-        name: name.to_owned(),
-        template_id: TEMPLATE.to_owned(),
-        metadata: box_metadata(project, &acct.url),
-        vcpus: a.vcpus,
-        mem_mib: a.mem_mib,
-        auto_suspend_after_seconds: a.auto_suspend,
-        max_run_minutes: a.max_run,
-    };
+    let req = create_request(name, box_metadata(project, &acct.url), a, l);
     let op = out
         .working("creating the box", || ib.create_machine(&req))
         .map_err(|e| quota_failure(ib, e))?;
@@ -1182,7 +1249,7 @@ fn upgrade_lan_host(
 
 pub fn up(out: &Out, dirs: &Dirs, a: UpArgs, interactive: bool) -> Result<u8, Fail> {
     let ib = connect(dirs)?;
-    out.working("checking the instabox key", || ib.me())?;
+    let me = out.working("checking the instabox key", || ib.me())?;
     let acct = require_account(dirs)?;
     let project = match resolve_project(dirs, &acct, a.project.as_deref()) {
         Ok(p) => p,
@@ -1206,21 +1273,26 @@ pub fn up(out: &Out, dirs: &Dirs, a: UpArgs, interactive: bool) -> Result<u8, Fa
         Err(e) if e.is_not_found() => None,
         Err(e) => return Err(e.into()),
     };
-    if let Some(m) = &existing {
-        check_reusable(m, &project)?;
-    }
+    let target = match existing {
+        Some(m) => {
+            check_reusable(&m, &project)?;
+            refuse_start_flags(&m, &a)?;
+            Target::Reuse(m)
+        }
+        None => Target::Create(plan_start(out, &ib, &me, &a)?),
+    };
     let plan = relay_plan(dirs, &acct, &project)?;
     let enrollment = out
         .working("creating an enrollment key", || {
             acct.api().create_enrollment(&name, &project.id, BOX_ROLE)
         })
         .map_err(enroll_fail)?;
-    if let Some(m) = &existing {
+    if let Target::Reuse(m) = &target {
         retag(&ib, m, &acct.url, &project)?;
     }
-    let machine = match existing {
-        Some(m) => revive(out, &ib, m)?,
-        None => create_box(out, &ib, &name, &acct, &project, &a)?,
+    let machine = match target {
+        Target::Reuse(m) => revive(out, &ib, m)?,
+        Target::Create(l) => create_box(out, &ib, &name, &acct, &project, &a, &l)?,
     };
     let ctx = Ctx {
         dirs,
@@ -2108,5 +2180,99 @@ mod tests {
                 .all(|c| c.is_ascii_alphanumeric() || "/-.".contains(c))
         );
         assert_ne!(a, scratch_script_path());
+    }
+
+    fn up_args() -> UpArgs {
+        UpArgs {
+            project: None,
+            name: None,
+            mount: None,
+            cd: false,
+            vcpus: None,
+            mem_mib: None,
+            template: None,
+            snapshot: None,
+            auto_suspend: None,
+            max_run: None,
+        }
+    }
+
+    #[test]
+    fn a_plain_up_creates_from_the_builtin_template_at_the_plan_size() {
+        let l = Launch {
+            pick: Pick::builtin(),
+            size: None,
+        };
+        let req = create_request("proj-web", BTreeMap::new(), &up_args(), &l);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({"name": "proj-web", "templateId": "agent-browser", "metadata": {}})
+        );
+    }
+
+    #[test]
+    fn a_snapshot_create_sends_its_id_org_and_size_and_no_template() {
+        let l = Launch {
+            pick: Pick {
+                template_id: None,
+                snapshot_id: Some("sn_1".into()),
+                org_id: Some("org_1".into()),
+                fixed_size: None,
+            },
+            size: Some((8, 16384)),
+        };
+        let a = UpArgs {
+            auto_suspend: Some(900),
+            max_run: Some(60),
+            ..up_args()
+        };
+        let req = create_request("b", BTreeMap::new(), &a, &l);
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({
+                "name": "b",
+                "snapshotId": "sn_1",
+                "orgId": "org_1",
+                "metadata": {},
+                "vcpus": 8,
+                "memMiB": 16384,
+                "autoSuspendAfterSeconds": 900,
+                "maxRunMinutes": 60
+            })
+        );
+    }
+
+    #[test]
+    fn a_template_or_snapshot_cannot_be_applied_to_a_box_that_exists() {
+        let m = machine("proj-web", &[("proj", "1")]);
+        assert!(refuse_start_flags(&m, &up_args()).is_ok());
+        let sized = UpArgs {
+            vcpus: Some(2),
+            mem_mib: Some(2048),
+            ..up_args()
+        };
+        assert!(
+            refuse_start_flags(&m, &sized).is_ok(),
+            "a size is ignored for a reused box as before"
+        );
+        for a in [
+            UpArgs {
+                template: Some("android".into()),
+                ..up_args()
+            },
+            UpArgs {
+                snapshot: Some("tuned".into()),
+                ..up_args()
+            },
+        ] {
+            let e = refuse_start_flags(&m, &a).unwrap_err();
+            assert_eq!(e.code(), EXIT_USAGE);
+            let msg = e.into_msg();
+            assert!(
+                msg.contains("'proj-web' already exists")
+                    && msg.contains("proj sandbox rm proj-web"),
+                "{msg}"
+            );
+        }
     }
 }

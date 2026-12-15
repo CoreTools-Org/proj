@@ -2,6 +2,7 @@
 use super::layout::{Col, INDENT, card, kv, spaces, table};
 use super::style::{Line, seg};
 use super::{Mark, Out, pretty};
+use crate::cloud::instabox::{Options, Size};
 use crate::tui::view::clean;
 use serde_json::json;
 
@@ -59,6 +60,183 @@ pub fn key_status(out: &Out, s: &KeyStatus) -> String {
         kv("Source", 7, vec![seg(clean(&s.source, 160), t.dim)], t),
     ];
     out.lines(&card("instabox", t.bold, &body, out.width, t, &out.glyphs))
+}
+
+struct Section {
+    title: &'static str,
+    cols: &'static [&'static str],
+    rows: Vec<Vec<String>>,
+}
+
+fn options_sections(o: &Options) -> Vec<Section> {
+    let size = |vcpus, mem_mib| {
+        Size {
+            vcpus,
+            mem_mib,
+            disk_gib: 0,
+        }
+        .describe()
+    };
+    let note = |parts: &[(bool, &str)]| {
+        parts
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, text)| *text)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let sizes = o
+        .sizes
+        .iter()
+        .enumerate()
+        .map(|(n, s)| {
+            vec![
+                s.vcpus.to_string(),
+                format!("{} MiB", s.mem_mib),
+                if s.disk_gib > 0 {
+                    format!("{} GiB", s.disk_gib)
+                } else {
+                    "-".to_owned()
+                },
+                note(&[(n == 0, "default")]),
+            ]
+        })
+        .collect();
+    let templates = o
+        .templates
+        .iter()
+        .map(|t| {
+            vec![
+                clean(&t.id, 48),
+                clean(&t.version, 32),
+                size(t.vcpus, t.mem_mib),
+                note(&[(t.is_default, "default"), (t.fixed_size, "fixed size")]),
+                clean(&t.description, 120),
+            ]
+        })
+        .collect();
+    let snapshots = o
+        .snapshots
+        .iter()
+        .map(|s| {
+            vec![
+                clean(if s.name.is_empty() { &s.id } else { &s.name }, 48),
+                clean(&s.id, 48),
+                clean(&s.template, 48),
+                size(s.vcpus, s.mem_mib),
+                note(&[(s.fixed_size, "fixed size")]),
+            ]
+        })
+        .collect();
+    vec![
+        Section {
+            title: "Sizes",
+            cols: &["VCPUS", "MEMORY", "DISK", "NOTE"],
+            rows: sizes,
+        },
+        Section {
+            title: "Templates",
+            cols: &["TEMPLATE", "VERSION", "SIZE", "NOTE", "DESCRIPTION"],
+            rows: templates,
+        },
+        Section {
+            title: "Snapshots",
+            cols: &["SNAPSHOT", "ID", "TEMPLATE", "SIZE", "NOTE"],
+            rows: snapshots,
+        },
+    ]
+}
+
+fn plain_table(cols: &[&str], rows: &[Vec<String>]) -> String {
+    let head: Vec<String> = cols.iter().map(|c| (*c).to_owned()).collect();
+    let widths: Vec<usize> = (0..cols.len())
+        .map(|i| {
+            std::iter::once(&head)
+                .chain(rows)
+                .map(|r| r[i].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut s = String::new();
+    for row in std::iter::once(&head).chain(rows) {
+        let cells: Vec<String> = row
+            .iter()
+            .zip(&widths)
+            .map(|(c, &w)| format!("{c:<w$}"))
+            .collect();
+        s.push_str("  ");
+        s.push_str(cells.join("  ").trim_end());
+        s.push('\n');
+    }
+    s
+}
+
+// what a new box may start from: the sizes of the plan, the templates and the ready snapshots
+pub fn options(out: &Out, o: &Options) -> String {
+    if out.json() {
+        let v = serde_json::to_value(o).unwrap_or(serde_json::Value::Null);
+        return format!("{}\n", pretty(&v));
+    }
+    let plan = if o.plan.is_empty() {
+        "unknown".to_owned()
+    } else {
+        clean(&o.plan, 32)
+    };
+    let sections = options_sections(o);
+    if !out.styled() {
+        let mut s = format!("plan: {plan}\n");
+        for sec in &sections {
+            s.push_str(&format!("\n{}:\n", sec.title.to_lowercase()));
+            if sec.rows.is_empty() {
+                s.push_str("  none\n");
+            } else {
+                s.push_str(&plain_table(sec.cols, &sec.rows));
+            }
+        }
+        return s;
+    }
+    let t = &out.theme;
+    let mut lines = vec![
+        Line::new()
+            .plain(spaces(INDENT))
+            .s("Plan", t.dim)
+            .plain("  ")
+            .s(plan, t.bold),
+    ];
+    for sec in &sections {
+        lines.push(Line::new());
+        lines.push(Line::new().plain(spaces(INDENT)).s(sec.title, t.bold));
+        if sec.rows.is_empty() {
+            lines.push(Line::new().plain(spaces(INDENT * 2)).s("none", t.dim));
+            continue;
+        }
+        let last = sec.cols.len() - 1;
+        let cols: Vec<Col> = sec
+            .cols
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                if i == last {
+                    Col::new(c).shrink(8)
+                } else {
+                    Col::new(c)
+                }
+            })
+            .collect();
+        let cells: Vec<Vec<_>> = sec
+            .rows
+            .iter()
+            .map(|r| {
+                r.iter()
+                    .enumerate()
+                    .map(|(i, c)| seg(c.clone(), if i == 0 { t.bold } else { t.text }))
+                    .collect()
+            })
+            .collect();
+        lines.extend(table(&cols, &cells, out.width, INDENT * 2, t, &out.glyphs));
+    }
+    out.lines(&lines)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,6 +498,125 @@ mod tests {
             styled.contains("key is valid") && styled.contains("zed"),
             "{styled}"
         );
+    }
+
+    fn sample_options() -> Options {
+        use crate::cloud::instabox::{SnapshotOption, TemplateOption};
+        Options {
+            plan: "builder".into(),
+            sizes: vec![
+                Size {
+                    vcpus: 4,
+                    mem_mib: 8192,
+                    disk_gib: 20,
+                },
+                Size {
+                    vcpus: 8,
+                    mem_mib: 16384,
+                    disk_gib: 0,
+                },
+            ],
+            templates: vec![
+                TemplateOption {
+                    id: "agent-browser".into(),
+                    version: "2026-03-01".into(),
+                    description: "a browser box".into(),
+                    is_default: true,
+                    vcpus: 4,
+                    mem_mib: 8192,
+                    fixed_size: false,
+                },
+                TemplateOption {
+                    id: "android".into(),
+                    version: "v2".into(),
+                    description: String::new(),
+                    is_default: false,
+                    vcpus: 8,
+                    mem_mib: 16384,
+                    fixed_size: true,
+                },
+            ],
+            snapshots: vec![SnapshotOption {
+                id: "sn_1".into(),
+                name: "my-snap".into(),
+                template: "agent-browser".into(),
+                vcpus: 4,
+                mem_mib: 8192,
+                fixed_size: true,
+                created_at: "2026-03-02T00:00:00Z".into(),
+            }],
+        }
+    }
+
+    #[test]
+    fn the_json_options_are_exactly_the_contract_and_nothing_else() {
+        let s = options(&Out::plain(true), &sample_options());
+        assert!(s.ends_with("}\n"), "{s}");
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "plan": "builder",
+                "sizes": [
+                    {"vcpus": 4, "mem_mib": 8192, "disk_gib": 20},
+                    {"vcpus": 8, "mem_mib": 16384, "disk_gib": 0}
+                ],
+                "templates": [
+                    {"id": "agent-browser", "version": "2026-03-01", "description": "a browser box",
+                     "default": true, "vcpus": 4, "mem_mib": 8192, "fixed_size": false},
+                    {"id": "android", "version": "v2", "description": "",
+                     "default": false, "vcpus": 8, "mem_mib": 16384, "fixed_size": true}
+                ],
+                "snapshots": [
+                    {"id": "sn_1", "name": "my-snap", "template": "agent-browser", "vcpus": 4,
+                     "mem_mib": 8192, "fixed_size": true, "created_at": "2026-03-02T00:00:00Z"}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn the_text_options_mark_the_default_size_and_the_fixed_sizes() {
+        let s = options(&Out::plain(false), &sample_options());
+        assert!(s.starts_with("plan: builder\n"), "{s}");
+        for want in ["sizes:", "templates:", "snapshots:"] {
+            assert!(s.contains(want), "{s}");
+        }
+        let line = |needle: &str| s.lines().find(|l| l.contains(needle)).unwrap_or_default();
+        assert!(line("8192 MiB").contains("20 GiB") && line("8192 MiB").contains("default"));
+        assert!(line("16384 MiB").contains('-') && !line("16384 MiB").contains("20 GiB"));
+        assert!(line("agent-browser  2026").contains("default"), "{s}");
+        assert!(line("android").contains("fixed size"), "{s}");
+        assert!(line("my-snap").contains("sn_1") && line("my-snap").contains("fixed size"));
+        assert!(s.lines().all(|l| l == l.trim_end()));
+
+        let empty = Options {
+            plan: String::new(),
+            sizes: Vec::new(),
+            templates: Vec::new(),
+            snapshots: Vec::new(),
+        };
+        let none = options(&Out::plain(false), &empty);
+        assert!(none.starts_with("plan: unknown\n"), "{none}");
+        assert_eq!(none.matches("  none\n").count(), 3, "{none}");
+    }
+
+    #[test]
+    fn the_styled_options_show_each_section() {
+        let o = Out::fixed(100, Depth::True, Tone::Dark, true, Motion::Off);
+        let s = strip_ansi(&options(&o, &sample_options()));
+        for want in [
+            "Plan",
+            "builder",
+            "Sizes",
+            "Templates",
+            "Snapshots",
+            "agent-browser",
+            "my-snap",
+            "fixed size",
+        ] {
+            assert!(s.contains(want), "missing {want}\n{s}");
+        }
     }
 
     #[test]

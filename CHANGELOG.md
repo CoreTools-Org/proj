@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.2
+
+### Added
+
+* `proj sandbox options [--json]` lists what the instabox plan behind the stored key can start a box from: the allowed
+  sizes, the built-in templates proj can run and the account's ready snapshots, each with the size it starts at and
+  whether that size is fixed.
+* `proj sandbox up --template TEMPLATE[@VERSION]` and `--snapshot SNAPSHOT` (an id or a name) start a box from another
+  built-in template or from a personal snapshot instead of always `agent-browser`. The template, snapshot and size are
+  checked against the plan before anything is created, and a snapshot's size lock and workspace are honoured.
+* Proj.app: the New Sandbox sheet has a Start from picker (templates and your snapshots) and a Size picker limited to
+  the sizes the plan allows, in place of free vCPU and memory steppers.
+
+### Fixes
+
+* Proj.app: the New Sandbox project list is refreshed whenever the sheet opens and when the Sandboxes screen appears, so
+  a relay project hosted after the app started is listed.
+* An instabox `template_not_allowed` error no longer names `agent-browser` whatever the box was started from, and
+  `template_job_only` is explained.
+
 ## 0.4.1
 
 ### Breaking changes

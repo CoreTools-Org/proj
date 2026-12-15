@@ -101,6 +101,7 @@ final class ProjStore {
     var execAudit = Remote<[AuditEntry]>()
     var sandboxes = Remote<[SandboxBox]>()
     var sandboxKey = Remote<SandboxKeyState>()
+    var sandboxOptions = Remote<SandboxOptions>()
     var sandboxPreset = SandboxRequest()
     var links = Remote<[DirectoryLink]>()
     var doctor = Remote<[DoctorCheck]>()

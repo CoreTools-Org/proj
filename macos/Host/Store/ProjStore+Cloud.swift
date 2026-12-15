@@ -22,6 +22,16 @@ extension ProjStore {
         }
     }
 
+    // projects alone, for screens that need a fresh list without the machines round trip
+    func refreshProjects() async {
+        guard let client, isSignedIn else { return }
+        projects.begin()
+        switch await attempt({ try await client.projects() }) {
+        case .success(let value): projects.succeed(value)
+        case .failure(let error): projects.fail(error.localizedDescription)
+        }
+    }
+
     func refreshLinks() async {
         guard let client else { return }
         links.begin()
