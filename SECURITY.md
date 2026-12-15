@@ -87,7 +87,9 @@ proj assumes an attacker on the LAN or VPN can read, inject and replay traffic a
   key, approved machine or not; the server's name for the machine is marked unverified until this machine has stored
   one. A machine
   takes part in at most 8 such sessions in both directions together and 2 with any one other machine, and a LAN guest
-  may ask its host to open at most 20 a minute.
+  may ask its host to open at most 20 a minute. Peer sessions have a version of their own, currently 2, which is
+  checked in the first message after the handshake; two machines on different peer versions refuse each other and
+  both need `proj update`.
 * **Remote exec.** A machine runs another's command only under its own `exec-policy.toml` (off by default), for a key
   it approved itself as an editor; a viewer never executes. The server cannot start a job. argv[0] is resolved with the
   node's own `PATH` (absolute entries only), a program path with a `..` component is refused, and what runs is the
@@ -123,6 +125,9 @@ proj assumes an attacker on the LAN or VPN can read, inject and replay traffic a
   object. On Linux every job also gets `SIGKILL` when the node dies uncleanly (`PR_SET_PDEATHSIG`,
   from one long-lived spawning thread); its own children do not inherit that. On macOS a node that dies uncleanly
   leaves its jobs running with no wall-clock limit. On Windows a job object holds the whole tree and dies with the node.
+  Every running job is recorded in the private state directory, and the next node to start ends what is left of a job
+  whose node died, only where the pid and start time still match, and logs it as `node-crash`; until then the job
+  (on macOS) or its descendants (on Linux) run on unlimited.
   CPU and memory limits are per process, not per job, and there is no process-count limit.
 * **Shared storage.** A file of a cloud project is sealed on the sending machine before it leaves: its content is
   encrypted in 1 MiB chunks with XChaCha20-Poly1305 under a random per-file key, each chunk bound to the object, its
@@ -133,7 +138,10 @@ proj assumes an attacker on the LAN or VPN can read, inject and replay traffic a
   first time; the server cannot plant a project key of its own, though a machine approved for the project can (which
   it could also do as an editor making a new epoch). Each machine records the highest epoch it held per project and
   refuses to seal or to start an epoch when the server names an older one, so the server cannot roll a project back
-  to a key a removed machine kept. A machine handed the key stores its own wrap of it, so the key survives the
+  to a key a removed machine kept. After a restore that lost the newest epochs the owner runs
+  `proj shared reset-epoch PROJECT` on each machine, which confirms with a person, only lowers that project's mark to
+  the server's epoch and logs a line in `audit/shared.jsonl`; nothing runs it automatically and agents must never run
+  it. A machine handed the key stores its own wrap of it, so the key survives the
   machine that handed it over. When a member or machine loses access the server drops that key's wraps and a machine
   that holds the key makes a new epoch for the machines it approved; a machine denied locally starts one too where
   the server allows it. File contents are not encrypted again, so a removed machine that already holds the old key or
@@ -142,6 +150,27 @@ proj assumes an attacker on the LAN or VPN can read, inject and replay traffic a
   machine that shared them and are served over a peer session. A pull goes to a temporary file beside its destination,
   is checked against the file's BLAKE3 hash and is renamed into place without writing through a link. Shared storage
   needs the owner's `cache` plan as an entitlement only; it never uses the build cache.
+* **Release signing.** Each release publishes `SHA256SUMS`, which lists the SHA-256 of every release archive
+  (`proj-<target>.tar.gz` or `.zip`, and `Proj-macos.zip`), and `SHA256SUMS.sig`. The signature file holds an Ed25519
+  signature and an ML-DSA-65 signature, both over the release tag, a newline and the manifest, so a manifest signed
+  for one release does not verify for another. `proj update` installs a release only when both signatures verify
+  against a key in `release-keys.txt`, which is compiled into the binary, and only then compares the archive with its
+  one line in the manifest. A forged release therefore needs both keys. `release-keys.txt` holds one signer per line,
+  newest first, and any listed signer is accepted, so a key can be rotated; a binary knows only the keys it was built
+  with. The private keys are the `PROJ_RELEASE_SIGNING_KEY` secret of the `macos-signing` environment. The `sign` job
+  of `release.yml` builds `tools/release-sign` before the secret is passed to the job, signs the manifest in one step,
+  and checks the result against the keys in the repository before the release is published. Updating `Proj.app` also
+  verifies its Developer ID signature, team and bundle identifier.
+
+Known limits of release verification:
+
+* `install.sh` and `install.ps1` check only the `.sha256` file published beside each archive, and on macOS the Developer
+  ID signature of `Proj.app`. They cannot verify ML-DSA-65, so that check shows the download is intact, not who
+  published it: whoever can replace a release's assets can replace an archive and its `.sha256` together.
+  `proj update` has no such gap. To check a release by hand, build `tools/release-sign` from a checkout you trust, run
+  `release-sign verify TAG SHA256SUMS SHA256SUMS.sig`, then `sha256sum -c SHA256SUMS`.
+* A release published before signing started has no `SHA256SUMS.sig`, and `proj update --version` refuses it. Use the
+  install script for it.
 
 Known limits of remote exec:
 

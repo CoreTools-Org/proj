@@ -3,6 +3,7 @@
 
 use super::{
     LiveNode, Node, NodeCfg, NodeEvent, SignalCfg, Timeouts,
+    offers::claim_store,
     prompt::Prompts,
     services::{Services, ServicesCfg},
     types::Transport,
@@ -13,10 +14,11 @@ use crate::cloud::{
 };
 use crate::crypto::{
     approvals::{Approvals, Standing, storable_name},
-    trust::{Identity, PeerKey, now_unix},
+    trust::{Identity, PeerKey, hex, now_unix},
 };
 use crate::exec::{
     audit::Audit,
+    job::{JobId, JobState, JobView},
     policy::{ApprovalsView, RosterMember, RosterView},
 };
 use crate::proto::{Name, hs::Ceiling, peer::Access};
@@ -38,7 +40,10 @@ use std::{
 // the keeper runs this often on its own, and this long after the machines online last changed
 const KEEP_EVERY: Duration = Duration::from_secs(5 * 60);
 const KEEP_SETTLE: Duration = Duration::from_secs(2);
-const COUNT_EVERY: Duration = Duration::from_secs(1);
+// the machines are published again at the beacon cadence, so one going stale by age shows
+const COUNT_EVERY: Duration = Duration::from_secs(15);
+// the counts and this machine's job table are looked at this often; the rows are rebuilt only when they changed
+const JOBS_EVERY: Duration = Duration::from_secs(1);
 const PAUSE_STEP: Duration = Duration::from_millis(100);
 const WAITING_NOTE: &str =
     "shared storage: waiting for a machine that holds the project key to share it with this one";
@@ -48,9 +53,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-// a lan project has no server id: its machines name it by their host
-pub fn lan_project(host: &PeerKey) -> String {
+fn lan_project(host: &PeerKey) -> String {
     format!("lan-{}", host.fpr_hex())
+}
+
+// a lan project has no server id: this machine names it by the host and a scope that tells the host's
+// projects apart here, the folder on the host or the mount on a guest
+pub fn lan_project_in(host: &PeerKey, scope: &str) -> String {
+    let tail = hex(&blake3::hash(scope.as_bytes()).as_bytes()[..4]);
+    format!("{}-{tail}", lan_project(host))
 }
 
 // what a session knows about its node before the node starts
@@ -212,6 +223,7 @@ impl NodeRun {
         let prompts = Prompts::new(spec.bus.clone());
         let approvals = spec.approvals.clone();
         let audit = Arc::new(Audit::open(&spec.state.join("audit"))?);
+        claim_store(&spec.state, &spec.project_id, spec.transport)?;
         let roster = Arc::new(NodeRoster::default());
         let deny_in = approvals.clone();
         let on_deny = Arc::new(move |k: &PeerKey| {
@@ -315,6 +327,7 @@ impl NodeRun {
             keep_at: handle.keeper.as_ref().map(|_| Instant::now()),
             online: BTreeSet::new(),
             needs: HashMap::new(),
+            jobs_seen: Vec::new(),
         };
         let worker = match thread::Builder::new()
             .name("proj-peer-live".into())
@@ -414,11 +427,27 @@ struct Worker {
     online: BTreeSet<[u8; 32]>,
     // machines that need a code compare before they get the shared key, retried when they come online
     needs: HashMap<PeerKey, Name>,
+    // this machine's jobs as last counted
+    jobs_seen: Vec<JobMark>,
+}
+
+// what a job row shows that can change while the job lives
+type JobMark = (JobId, JobState, u64);
+
+fn job_marks(jobs: &[JobView]) -> Vec<JobMark> {
+    jobs.iter().map(|j| (j.job, j.state, j.out_end)).collect()
+}
+
+// the keeper's next run: its usual interval, or sooner when a rotation it owes asks to be retried
+fn next_keep(now: Instant, retry: Option<Duration>) -> Instant {
+    now + retry.map_or(KEEP_EVERY, |r| r.min(KEEP_EVERY))
 }
 
 impl Worker {
     fn run(&mut self) {
-        let counts = tick(COUNT_EVERY);
+        let full = tick(COUNT_EVERY);
+        let jobs = tick(JOBS_EVERY);
+        self.count();
         self.publish();
         loop {
             let keep = match self.keep_at {
@@ -432,9 +461,14 @@ impl Worker {
                     Ok(ev) => self.on_event(ev),
                     Err(_) => self.events = never(),
                 },
-                recv(counts) -> _ => {
+                recv(full) -> _ => {
                     self.count();
                     self.publish();
+                }
+                recv(jobs) -> _ => {
+                    if self.count() {
+                        self.publish();
+                    }
                 }
                 recv(keep) -> _ => self.keep(),
             }
@@ -449,7 +483,10 @@ impl Worker {
 
     fn on_event(&mut self, ev: NodeEvent) {
         match ev {
-            NodeEvent::Roster => self.soon(KEEP_SETTLE),
+            NodeEvent::Roster => {
+                self.publish();
+                self.soon(KEEP_SETTLE);
+            }
             NodeEvent::Presence => {
                 self.publish();
                 let nodes = self.handle.node.presence();
@@ -496,14 +533,13 @@ impl Worker {
         });
     }
 
-    fn count(&mut self) {
-        let jobs = self
-            .handle
-            .services
-            .local_jobs()
-            .iter()
-            .filter(|j| !j.state.finished())
-            .count();
+    // true when this machine's job table changed since it was last counted
+    fn count(&mut self) -> bool {
+        let views = self.handle.services.local_jobs();
+        let marks = job_marks(&views);
+        let changed = marks != self.jobs_seen;
+        self.jobs_seen = marks;
+        let jobs = views.iter().filter(|j| !j.state.finished()).count();
         let (incoming, outgoing) = self.handle.node.sessions();
         let c = RemoteCounts {
             jobs: u32::try_from(jobs).unwrap_or(u32::MAX),
@@ -514,6 +550,7 @@ impl Worker {
             self.counts = c;
             self.bus.update(|s| s.remote = c);
         }
+        changed
     }
 
     // a machine waiting for the key that came online gets its code compare now, then the keeper runs again
@@ -541,16 +578,21 @@ impl Worker {
             self.keep_at = None;
             return;
         };
-        self.keep_at = Some(Instant::now() + KEEP_EVERY);
         let mut again = self.retry_needs();
+        let mut retry = None;
         for _ in 0..2 {
-            let r = lock(&keeper).tick();
+            let (r, owed) = {
+                let mut k = lock(&keeper);
+                (k.tick(), k.retry_in())
+            };
+            retry = owed;
             self.report(r);
             if !again {
                 break;
             }
             again = false;
         }
+        self.keep_at = Some(next_keep(Instant::now(), retry));
     }
 
     fn note(&self, text: String) {
@@ -598,6 +640,62 @@ impl Worker {
 
 #[cfg(all(test, unix))]
 pub(crate) mod tests {
+    #[test]
+    fn the_keeper_runs_again_at_the_retry_a_rotation_asks_for_and_otherwise_at_its_interval() {
+        let now = Instant::now();
+        assert_eq!(next_keep(now, None), now + KEEP_EVERY);
+        let soon = Duration::from_secs(7);
+        assert_eq!(next_keep(now, Some(soon)), now + soon);
+        assert_eq!(next_keep(now, Some(KEEP_EVERY * 3)), now + KEEP_EVERY);
+    }
+
+    #[test]
+    fn the_job_rows_are_rebuilt_only_when_a_job_starts_changes_state_or_writes() {
+        use crate::exec::job::{Caller, ExitInfo, ExitReason};
+        let view = |job, state, out_end| JobView {
+            job,
+            caller: Caller {
+                key: [1; 32],
+                name: "me".into(),
+            },
+            label: None,
+            cmd: "make".into(),
+            cwd: ".".into(),
+            pid: Some(4),
+            pty: false,
+            state,
+            started_ms: 1,
+            out_end,
+        };
+        let running = JobState::Running;
+        let a = job_marks(&[view(1, running, 10)]);
+        assert_eq!(a, job_marks(&[view(1, running, 10)]));
+        assert_ne!(a, job_marks(&[view(1, running, 11)]), "output grew");
+        assert_ne!(a, job_marks(&[view(1, running, 10), view(2, running, 0)]));
+        assert_ne!(a, job_marks(&[]));
+        let x = ExitInfo {
+            code: Some(0),
+            signal: None,
+            reason: ExitReason::Normal,
+            started_ms: 1,
+            ended_ms: 2,
+            out_bytes: 10,
+        };
+        let ended = job_marks(&[view(1, JobState::Exited(x), 10)]);
+        assert_ne!(a, ended, "the job ended");
+    }
+
+    #[test]
+    fn lan_projects_of_one_host_get_their_own_ids_and_stores() {
+        let host = PeerKey([4; 32]);
+        let a = lan_project_in(&host, "/work/a");
+        assert_eq!(a, lan_project_in(&host, "/work/a"));
+        assert_ne!(a, lan_project_in(&host, "/work/b"));
+        assert_ne!(a, lan_project_in(&PeerKey([5; 32]), "/work/a"));
+        assert!(a.starts_with(&format!("{}-", lan_project(&host))));
+        assert!(a.len() <= 64, "the id would be hashed into its store name");
+    }
+
     use super::*;
     use crate::cloud::api::{
         KeysPost, KeysSaved, NewSharedObject, PartAck, SharedBody, SharedCreated, SharedError,

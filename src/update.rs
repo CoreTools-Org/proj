@@ -1,7 +1,8 @@
-// trust model of the install script: https releases only, archive checked against its .sha256 and listing before install
+// https releases only, the manifest signature checked against the keys built in, the archive against the manifest and its listing before install
 
 use crate::cli::{Coded, EXIT_ENV, EXIT_FAIL, EXIT_OK, EXIT_UPDATE_AVAILABLE, EXIT_USAGE};
 use crate::crypto::trust::hex;
+use crate::release_sig;
 use crate::sys;
 use sha2::{Digest, Sha256};
 use std::{
@@ -51,7 +52,8 @@ const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const OUT_CAP: u64 = 1 << 20;
 const ERR_CAP: u64 = 4096;
-const CHECKSUM_CAP: u64 = 4096;
+const MANIFEST_CAP: u64 = 64 * 1024;
+const SIGNATURE_CAP: u64 = 16 * 1024;
 
 pub struct Opts {
     pub check: bool,
@@ -1076,10 +1078,36 @@ fn running() -> Result<(PathBuf, Install), Coded> {
     Ok((exe, inst))
 }
 
-// downloads the asset and its .sha256 and returns the verified file's path
-fn download_verified(base: &str, asset: &str, scratch: &Path) -> Result<PathBuf, Coded> {
+// the digest the signed manifest lists for one asset: exactly one line may name it
+fn manifest_digest(manifest: &str, asset: &str) -> Result<String, String> {
+    let mut lines = manifest.lines().filter(|l| {
+        l.split_whitespace()
+            .nth(1)
+            .is_some_and(|n| n.strip_prefix('*').unwrap_or(n) == asset)
+    });
+    let line = lines
+        .next()
+        .ok_or_else(|| format!("the release manifest does not list {asset}"))?;
+    if lines.next().is_some() {
+        return Err(format!("the release manifest lists {asset} twice"));
+    }
+    parse_checksum(line, asset)
+}
+
+fn read_capped(path: &Path, cap: u64) -> Result<String, Coded> {
+    let mut text = String::new();
+    File::open(path)
+        .and_then(|f| f.take(cap).read_to_string(&mut text))
+        .map_err(|_| fail(EXIT_FAIL, "malformed release manifest"))?;
+    Ok(text)
+}
+
+// downloads the asset and the signed manifest, checks the signature against the keys built into this binary
+// and returns the verified file's path
+fn download_verified(base: &str, tag: &str, asset: &str, scratch: &Path) -> Result<PathBuf, Coded> {
     let asset_path = scratch.join(asset);
-    let sum_path = scratch.join(format!("{asset}.sha256"));
+    let manifest_path = scratch.join(release_sig::MANIFEST);
+    let signature_path = scratch.join(release_sig::SIGNATURE);
 
     fetch(&format!("{base}/{asset}"), &asset_path, ARCHIVE_TIMEOUT).map_err(|e| {
         fail(
@@ -1087,13 +1115,21 @@ fn download_verified(base: &str, asset: &str, scratch: &Path) -> Result<PathBuf,
             format!("{}; no release asset named {asset}?", e.msg),
         )
     })?;
-    fetch(&format!("{base}/{asset}.sha256"), &sum_path, SMALL_TIMEOUT)?;
+    fetch(
+        &format!("{base}/{}", release_sig::MANIFEST),
+        &manifest_path,
+        SMALL_TIMEOUT,
+    )?;
+    fetch(
+        &format!("{base}/{}", release_sig::SIGNATURE),
+        &signature_path,
+        SMALL_TIMEOUT,
+    )?;
 
-    let mut text = String::new();
-    File::open(&sum_path)
-        .and_then(|f| f.take(CHECKSUM_CAP).read_to_string(&mut text))
-        .map_err(|_| fail(EXIT_FAIL, "malformed checksum file"))?;
-    let expected = parse_checksum(&text, asset).map_err(|m| fail(EXIT_FAIL, m))?;
+    let manifest = read_capped(&manifest_path, MANIFEST_CAP)?;
+    let signature = read_capped(&signature_path, SIGNATURE_CAP)?;
+    release_sig::verify(tag, manifest.as_bytes(), &signature).map_err(|m| fail(EXIT_FAIL, m))?;
+    let expected = manifest_digest(&manifest, asset).map_err(|m| fail(EXIT_FAIL, m))?;
     let actual = sha256_file(&asset_path)
         .map_err(|e| fail(EXIT_FAIL, format!("cannot hash the download: {e}")))?;
     if expected != actual {
@@ -1122,7 +1158,7 @@ fn install_app(release: &Release, base: &str, inst: &Install) -> Result<(), Code
         )
     })?;
     eprintln!("proj: downloading {APP_ZIP} ({})", release.tag);
-    let zip = download_verified(base, APP_ZIP, &scratch.0)?;
+    let zip = download_verified(base, &release.tag, APP_ZIP, &scratch.0)?;
     let unpacked = scratch.0.join("x");
     private_dir(&unpacked)?;
     ditto(
@@ -1172,7 +1208,7 @@ fn install(
         )
     })?;
     eprintln!("proj: downloading {archive} ({})", release.tag);
-    let archive_path = download_verified(&base, &archive, &scratch.0)?;
+    let archive_path = download_verified(&base, &release.tag, &archive, &scratch.0)?;
 
     let (list, extract) = if cfg!(windows) {
         ("-tf", "-xf")
@@ -1521,6 +1557,26 @@ mod tests {
         }
         let err = parse_checksum(&format!("{HASH}  ../{ARCHIVE}\n"), ARCHIVE).unwrap_err();
         assert!(err.contains("path"), "{err}");
+    }
+
+    #[test]
+    fn finds_one_asset_in_the_manifest() {
+        let other = "0".repeat(64);
+        let manifest =
+            format!("{other}  proj-a.tar.gz\n{HASH}  {ARCHIVE}\n{other} *Proj-macos.zip\n");
+        assert_eq!(manifest_digest(&manifest, ARCHIVE).as_deref(), Ok(HASH));
+        assert_eq!(
+            manifest_digest(&manifest, APP_ZIP).as_deref(),
+            Ok(other.as_str())
+        );
+        assert!(manifest_digest(&manifest, "proj-b.tar.gz").is_err());
+        let twice = format!("{manifest}{HASH}  {ARCHIVE}\n");
+        assert!(
+            manifest_digest(&twice, ARCHIVE)
+                .unwrap_err()
+                .contains("twice")
+        );
+        assert!(manifest_digest(&format!("{HASH}  ../{ARCHIVE}\n"), ARCHIVE).is_err());
     }
 
     #[test]

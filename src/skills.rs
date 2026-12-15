@@ -1,6 +1,9 @@
 // the AI agent skill that ships inside the binary, and installing it for Claude Code and Codex
 
-use crate::crypto::trust::hex;
+use crate::{
+    config::{read_private, write_private},
+    crypto::trust::hex,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,6 +16,10 @@ const SKILL: &str = include_str!("../skills/proj/SKILL.md");
 const PROTOCOL: &str = include_str!("../skills/proj/references/line-protocol.md");
 const REMOTE: &str = include_str!("../skills/proj/references/remote.md");
 const MANIFEST: &str = ".proj-install.json";
+const NOTICE_FILE: &str = "skills-notice";
+const NOTICE_MAX: u64 = 64;
+pub const REFRESH_HINT: &str =
+    "the installed agent skill is from an older proj; run `proj skills install` to refresh it";
 
 // relative path inside the skill directory, and its embedded content
 pub const FILES: [(&str, &str); 3] = [
@@ -316,6 +323,21 @@ pub fn status(home: &Path) -> Vec<Status> {
         .collect()
 }
 
+pub fn any_outdated(home: &Path) -> bool {
+    status(home).iter().any(|s| s.state == State::Outdated)
+}
+
+// the refresh hint, once per release: a release that ships a changed skill leaves the installed copy behind,
+// and the first run of the new binary is the first that can tell
+pub fn refresh_notice(home: &Path, state: &Path, version: &str) -> Option<&'static str> {
+    let shown = read_private(&state.join(NOTICE_FILE), NOTICE_MAX).ok();
+    if shown.as_deref() == Some(version.as_bytes()) || !any_outdated(home) {
+        return None;
+    }
+    let _ = write_private(state, NOTICE_FILE, version.as_bytes());
+    Some(REFRESH_HINT)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +508,30 @@ mod tests {
         assert_eq!(select(&h, false, false, false, true), vec![Tool::Agents]);
         fs::create_dir_all(h.join(".claude")).unwrap();
         assert_eq!(select(&h, false, false, false, true), Tool::ALL.to_vec());
+        fs::remove_dir_all(&h).unwrap();
+    }
+
+    #[test]
+    fn an_outdated_skill_is_announced_once_per_release() {
+        let h = home("notice");
+        let state = h.join("state");
+        crate::config::ensure_private_dir(&state).unwrap();
+        let dir = target(&h, Tool::Claude);
+        assert_eq!(refresh_notice(&h, &state, "0.4.0"), None);
+        install_into(&dir, false).unwrap();
+        assert_eq!(refresh_notice(&h, &state, "0.4.0"), None);
+        let old = "an older release of the skill";
+        fs::write(dir.join("SKILL.md"), old).unwrap();
+        let mut m = read_manifest(&dir);
+        m.files.insert("SKILL.md".into(), hash(old.as_bytes()));
+        fs::write(dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(any_outdated(&h));
+        assert_eq!(refresh_notice(&h, &state, "0.4.0"), Some(REFRESH_HINT));
+        assert_eq!(refresh_notice(&h, &state, "0.4.0"), None);
+        assert_eq!(refresh_notice(&h, &state, "0.5.0"), Some(REFRESH_HINT));
+        install_into(&dir, false).unwrap();
+        assert!(!any_outdated(&h));
+        assert_eq!(refresh_notice(&h, &state, "0.6.0"), None);
         fs::remove_dir_all(&h).unwrap();
     }
 }

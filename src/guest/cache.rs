@@ -18,7 +18,7 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,11 @@ const PAR_BUF: usize = 4 << 20;
 const PAR_HASH_MIN: u64 = 1 << 20;
 const AHEAD: u64 = 4;
 const RANGE_WRITE_BATCH: usize = 8 * CHUNK_MAX;
+const BATCH_CAP: usize = RANGE_WRITE_BATCH + CHUNK_MAX;
+// spare batch buffers kept for the next stream, a couple of MiB at most
+const BUF_SPARE: usize = 4;
+// what a full disk is relieved by at least, so the next writes do not hit it again at once
+const RELIEVE_MIN: u64 = 64 << 20;
 const HINTS_MAX: usize = 1 << 16;
 const EVICT_SCAN: usize = 1 << 14;
 const UNIT: u64 = RANGE_UNIT as u64;
@@ -53,6 +58,7 @@ const PART_WINDOW: usize = 4;
 
 pub type Done = Box<dyn FnOnce(Result<Reply, RpcError>) + Send>;
 type LandJob = Box<dyn FnOnce() + Send>;
+type FullFn = Box<dyn Fn(&Path) + Send + Sync>;
 
 // the request surface the guest data path needs; Rpc is the real one, tests use fakes
 pub trait Remote: Send + Sync {
@@ -301,38 +307,82 @@ pub(crate) fn read_len(fd: BorrowedFd<'_>, len: u64, cap: u64) -> Result<Vec<u8>
 }
 
 pub(crate) fn hash_fd(fd: BorrowedFd<'_>, len: u64) -> Result<Hash32, i32> {
+    let mut run = HashRun::default();
     // big blobs are hashed on all cores; below the cutoff threading costs more than it saves
-    hash_fd_while(fd, len, len >= PAR_HASH_MIN, &|| true)?.ok_or(libc::EIO)
+    hash_on(
+        fd,
+        len,
+        len >= PAR_HASH_MIN,
+        &mut run,
+        &mut Vec::new(),
+        &|| true,
+    )?;
+    Ok(run.finish())
 }
 
-// None once go returns false between reads
-fn hash_fd_while(
+// a hash taken so far and how far into the file it got; another thread may carry it on
+#[derive(Default)]
+struct HashRun {
+    h: Box<blake3::Hasher>,
+    off: u64,
+}
+
+impl HashRun {
+    fn finish(&self) -> Hash32 {
+        *self.h.finalize().as_bytes()
+    }
+}
+
+// hashes on from where run stopped, reading through buf, which is grown once and kept by the caller;
+// false once go returns false between reads
+fn hash_on(
     fd: BorrowedFd<'_>,
     len: u64,
     par: bool,
+    run: &mut HashRun,
+    buf: &mut Vec<u8>,
     go: &dyn Fn() -> bool,
-) -> Result<Option<Hash32>, i32> {
-    let mut h = blake3::Hasher::new();
+) -> Result<bool, i32> {
     let cap = if par { PAR_BUF } else { IO_BUF };
-    let mut buf = vec![0u8; usize::try_from(len).unwrap_or(cap).clamp(1, cap)];
-    let mut off = 0u64;
-    while off < len {
+    let cap = usize::try_from(len - run.off.min(len))
+        .unwrap_or(cap)
+        .clamp(1, cap);
+    if buf.len() < cap {
+        buf.resize(cap, 0);
+    }
+    while run.off < len {
         if !go() {
-            return Ok(None);
+            return Ok(false);
         }
-        let want = (buf.len() as u64).min(len - off) as usize;
+        let want = (cap as u64).min(len - run.off) as usize;
         let b = buf.get_mut(..want).ok_or(libc::EIO)?;
-        if pread_full(fd, b, off).map_err(|e| io_errno(&e))? != want {
+        if pread_full(fd, b, run.off).map_err(|e| io_errno(&e))? != want {
             return Err(libc::EIO);
         }
         if par {
-            h.update_rayon(b);
+            run.h.update_rayon(b);
         } else {
-            h.update(b);
+            run.h.update(b);
         }
-        off += want as u64;
+        run.off += want as u64;
     }
-    Ok(Some(*h.finalize().as_bytes()))
+    Ok(true)
+}
+
+// one startup blob being hashed: a foreground get waits for the result, or takes the hash over from the
+// background verifier, so no blob is read twice and nothing is served before it hashes right
+#[derive(Default)]
+struct Check {
+    st: Mutex<CheckSt>,
+    cv: Condvar,
+    // a foreground get is waiting: the verifier hands its run over at its next read
+    want: AtomicBool,
+}
+
+#[derive(Default)]
+struct CheckSt {
+    handed: Option<HashRun>,
+    done: Option<bool>,
 }
 
 fn copy_range(
@@ -548,13 +598,51 @@ struct Slot {
 struct Progress {
     got: AtomicU64,
     hash: Mutex<Option<Hash32>>,
-    // a write failed: got stops short, so the fill can never land
-    failed: AtomicBool,
+    // the errno of a failed write, 0 while none failed: got stops short, so the fill can never land
+    failed: AtomicI32,
 }
 
 impl Progress {
     fn got(&self) -> u64 {
         self.got.load(Ordering::Acquire)
+    }
+
+    fn failed(&self) -> Option<i32> {
+        Some(self.failed.load(Ordering::Acquire)).filter(|&e| e != 0)
+    }
+
+    fn fail(&self, e: i32) {
+        let _ = self
+            .failed
+            .compare_exchange(0, e.max(1), Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+fn is_full(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::StorageFull || io_errno(e) == libc::ENOSPC
+}
+
+// spare batch buffers the landing thread hands back, so a stream does not allocate one per batch
+#[derive(Default)]
+struct BufPool(Mutex<Vec<Vec<u8>>>);
+
+impl BufPool {
+    fn take(&self) -> io::Result<Vec<u8>> {
+        if let Some(b) = lock(&self.0).pop() {
+            return Ok(b);
+        }
+        let mut v = Vec::new();
+        v.try_reserve_exact(BATCH_CAP)
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        Ok(v)
+    }
+
+    fn give(&self, mut b: Vec<u8>) {
+        b.clear();
+        let mut g = lock(&self.0);
+        if g.len() < BUF_SPARE && b.capacity() >= BATCH_CAP {
+            g.push(b);
+        }
     }
 }
 
@@ -611,6 +699,7 @@ struct Inner {
     fills: FxHashMap<Hash32, Arc<Fill>>,
     hints: FxHashMap<Hash32, (RelPath, u64)>,
     recent: FxHashMap<RelPath, Hash32>,
+    checks: FxHashMap<Hash32, Arc<Check>>,
     bytes: u64,
     tick: u64,
     dirty: bool,
@@ -719,6 +808,10 @@ struct Shared {
     // the memory tier in front of blobs/, set once when the session enables it
     ram: OnceLock<Arc<RamCache>>,
     lander: Lander,
+    bufs: Arc<BufPool>,
+    // told once per spell of a cache volume that stays full after the cache gave up its own cold blobs
+    on_full: OnceLock<FullFn>,
+    full_said: AtomicBool,
 }
 
 // writes, hashes and publishes streamed fills in arrival order, so the network reader only hands bytes over
@@ -768,8 +861,9 @@ impl Lander {
     }
 }
 
-// the part of a stream sink that runs on the landing thread, one chunk after another
+// the part of a stream sink that runs on the landing thread, one batch after another
 struct FillWriter {
+    s: Weak<Shared>,
     fill: Arc<Fill>,
     p: Arc<Progress>,
     marks: bool,
@@ -778,17 +872,12 @@ struct FillWriter {
 
 impl FillWriter {
     fn write(&mut self, at: u64, data: &[u8], last: bool) {
-        if self.p.failed.load(Ordering::Acquire) {
+        if self.p.failed().is_some() {
             return;
         }
         let end = at + data.len() as u64;
-        let wrote = self
-            .fill
-            .fd()
-            .map_err(io::Error::from_raw_os_error)
-            .and_then(|fd| pwrite_all(fd, data, at));
-        if wrote.is_err() {
-            self.p.failed.store(true, Ordering::Release);
+        if let Err(e) = write_room(&self.s, &self.fill, data, at) {
+            self.p.fail(io_errno(&e));
             return;
         }
         if let Some(h) = self.hasher.as_mut() {
@@ -810,82 +899,192 @@ impl FillWriter {
     }
 }
 
+// writes into a fill's file; a full disk gets the cache's own cold blobs evicted and the write is tried once more
+fn write_room(s: &Weak<Shared>, fill: &Fill, data: &[u8], at: u64) -> io::Result<()> {
+    let fd = fill.fd().map_err(io::Error::from_raw_os_error)?;
+    let mut w = || pwrite_all(fd, data, at);
+    match s.upgrade() {
+        Some(s) => s.with_room(data.len() as u64, &mut w),
+        None => w(),
+    }
+}
+
+// what a stream sink needs to hand its batches to the landing thread
+struct Landing {
+    land: crossbeam_channel::Sender<LandJob>,
+    bufs: Arc<BufPool>,
+}
+
+impl Landing {
+    fn of(s: &Shared) -> Self {
+        Self {
+            land: s.lander.tx.clone(),
+            bufs: s.bufs.clone(),
+        }
+    }
+
+    // appends to the batch, taking a pooled buffer for a new one
+    fn add(&self, pending: &mut Vec<u8>, data: &[u8]) -> io::Result<()> {
+        if pending.capacity() == 0 {
+            *pending = self.bufs.take()?;
+        }
+        if pending.len() + data.len() > pending.capacity() {
+            pending
+                .try_reserve(data.len())
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        }
+        pending.extend_from_slice(data);
+        Ok(())
+    }
+
+    // the batch goes to the landing thread, which returns its buffer to the pool once written
+    fn send(
+        &self,
+        pending: &mut Vec<u8>,
+        write: impl FnOnce(&[u8]) + Send + 'static,
+    ) -> io::Result<()> {
+        let batch = std::mem::take(pending);
+        let bufs = self.bufs.clone();
+        self.land
+            .send(Box::new(move || {
+                write(&batch);
+                bufs.give(batch);
+            }))
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+}
+
 struct FillSink {
     size: u64,
     got: u64,
+    // offset of the first pending byte
+    sent: u64,
+    pending: Vec<u8>,
+    fill: Arc<Fill>,
+    marks: bool,
     p: Arc<Progress>,
     w: Arc<Mutex<FillWriter>>,
-    land: crossbeam_channel::Sender<LandJob>,
+    to: Landing,
 }
 
 impl FillSink {
-    fn new(s: &Shared, fill: Arc<Fill>, p: Arc<Progress>, marks: bool) -> Self {
+    fn new(s: &Arc<Shared>, fill: Arc<Fill>, p: Arc<Progress>, marks: bool) -> Self {
         Self {
             size: fill.size,
             got: 0,
+            sent: 0,
+            pending: Vec::new(),
+            fill: fill.clone(),
+            marks,
             p: p.clone(),
             w: Arc::new(Mutex::new(FillWriter {
+                s: Arc::downgrade(s),
                 fill,
                 p,
                 marks,
                 hasher: Some(Box::new(blake3::Hasher::new())),
             })),
-            land: s.lander.tx.clone(),
+            to: Landing::of(s),
         }
     }
 }
 
-impl ChunkSink for FillSink {
-    // bounds are checked here; the bytes are copied to the landing thread, which writes and hashes them in order
-    fn chunk(&mut self, _off: u64, data: &[u8], last: bool) -> io::Result<()> {
-        if self.p.failed.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::Other.into());
-        }
+impl FillSink {
+    // the bytes to hand over now and their offset, None while the batch fills; a chunk that goes out alone
+    // takes a buffer of its own size, so a waiting reader's chunks hold no more memory than their bytes
+    fn batch(&mut self, data: &[u8], last: bool) -> io::Result<Option<(u64, Vec<u8>)>> {
         let end = self
             .got
             .checked_add(data.len() as u64)
             .filter(|&e| e <= self.size)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
-        let at = std::mem::replace(&mut self.got, end);
-        let (w, data) = (self.w.clone(), data.to_vec());
-        self.land
-            .send(Box::new(move || lock(&w).write(at, &data, last)))
-            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+        self.got = end;
+        let waited = self.marks && lock(&self.fill.st).waiting > 0;
+        let now = last || waited;
+        if now && self.pending.is_empty() {
+            let mut b = Vec::new();
+            b.try_reserve_exact(data.len())
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            b.extend_from_slice(data);
+            return Ok(Some((std::mem::replace(&mut self.sent, end), b)));
+        }
+        self.to.add(&mut self.pending, data)?;
+        if !(now || self.pending.len() >= RANGE_WRITE_BATCH) {
+            return Ok(None);
+        }
+        let b = std::mem::take(&mut self.pending);
+        Ok(Some((std::mem::replace(&mut self.sent, end), b)))
     }
 }
 
-// range offsets on the wire may be relative or absolute
+impl ChunkSink for FillSink {
+    // bounds are checked here; batches go to the landing thread, which writes and hashes them in order.
+    // a reader waiting on the fill gets each chunk at once rather than a whole batch later
+    fn chunk(&mut self, _off: u64, data: &[u8], last: bool) -> io::Result<()> {
+        if self.p.failed().is_some() {
+            return Err(io::ErrorKind::Other.into());
+        }
+        let Some((at, mut b)) = self.batch(data, last)? else {
+            return Ok(());
+        };
+        let w = self.w.clone();
+        self.to.send(&mut b, move |b| lock(&w).write(at, b, last))
+    }
+}
+
+// range offsets on the wire may be relative or absolute; a unit's bytes are written on the landing thread
 struct RangeSink {
+    s: Weak<Shared>,
     fill: Arc<Fill>,
-    landed: Arc<AtomicU64>,
+    // got is the unit's bytes on disk, failed the errno of a write that did not make it
+    p: Arc<Progress>,
     base: u64,
     limit: u64,
     written: u64,
     pending: Vec<u8>,
+    to: Landing,
+}
+
+impl RangeSink {
+    fn new(s: &Arc<Shared>, fill: Arc<Fill>, p: Arc<Progress>, base: u64, limit: u64) -> Self {
+        Self {
+            s: Arc::downgrade(s),
+            fill,
+            p,
+            base,
+            limit,
+            written: 0,
+            pending: Vec::new(),
+            to: Landing::of(s),
+        }
+    }
 }
 
 impl ChunkSink for RangeSink {
     fn chunk(&mut self, _off: u64, data: &[u8], last: bool) -> io::Result<()> {
+        if self.p.failed().is_some() {
+            return Err(io::ErrorKind::Other.into());
+        }
         let size = self.pending.len() + data.len();
         let end = self.written + size as u64;
         if end > self.limit {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        if size > self.pending.capacity() {
-            let capacity = (RANGE_WRITE_BATCH + CHUNK_MAX - 1).min(self.limit as usize);
-            self.pending
-                .try_reserve_exact(capacity.max(size) - self.pending.len())
-                .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        self.to.add(&mut self.pending, data)?;
+        if !(last || size >= RANGE_WRITE_BATCH) {
+            return Ok(());
         }
-        self.pending.extend_from_slice(data);
-        if last || size >= RANGE_WRITE_BATCH {
-            let fd = self.fill.fd().map_err(io::Error::from_raw_os_error)?;
-            pwrite_all(fd, &self.pending, self.base + self.written)?;
-            self.written = end;
-            self.pending.clear();
-            self.landed.store(end, Ordering::Release);
-        }
-        Ok(())
+        let at = self.base + std::mem::replace(&mut self.written, end);
+        let (s, fill, p) = (self.s.clone(), self.fill.clone(), self.p.clone());
+        self.to.send(&mut self.pending, move |b| {
+            if p.failed().is_some() {
+                return;
+            }
+            match write_room(&s, &fill, b, at) {
+                Ok(()) => p.got.store(end, Ordering::Release),
+                Err(e) => p.fail(io_errno(&e)),
+            }
+        })
     }
 }
 
@@ -1045,12 +1244,9 @@ impl Shared {
                 }
             },
         };
-        if !checked {
-            if hash_fd(fd.as_fd(), size).ok() != Some(*h) {
-                self.drop_unchecked(h, true);
-                return None;
-            }
-            self.mark_checked(h);
+        if !checked && !self.check_now(h, fd.as_fd(), size) {
+            self.unpin(h);
+            return None;
         }
         Some(BlobRef {
             s: self.clone(),
@@ -1085,26 +1281,99 @@ impl Shared {
         }
     }
 
-    // the same check get() makes, ahead of time on a background thread; a blob that changed meanwhile is left to get()
-    fn verify_idle(&self, h: &Hash32, stop: &AtomicBool) {
-        let (size, fd) = {
-            let g = lock(&self.inner);
+    // hashes an unchecked blob for a reader, or waits for the one hashing it; false once it is dropped as torn
+    fn check_now(&self, h: &Hash32, fd: BorrowedFd<'_>, size: u64) -> bool {
+        let (c, lead) = {
+            let mut g = lock(&self.inner);
+            match g.slots.get(h) {
+                None => return false,
+                Some(s) if s.checked => return true,
+                Some(_) => {}
+            }
+            match g.checks.get(h) {
+                Some(c) => (c.clone(), false),
+                None => {
+                    let c = Arc::new(Check::default());
+                    g.checks.insert(*h, c.clone());
+                    (c, true)
+                }
+            }
+        };
+        let mut run = if lead {
+            HashRun::default()
+        } else {
+            c.want.store(true, Ordering::Release);
+            let mut st = lock(&c.st);
+            loop {
+                if let Some(ok) = st.done {
+                    return ok;
+                }
+                if let Some(r) = st.handed.take() {
+                    break r;
+                }
+                st = c.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let par = size >= PAR_HASH_MIN;
+        let whole = hash_on(fd, size, par, &mut run, &mut Vec::new(), &|| true);
+        let ok = whole == Ok(true) && run.finish() == *h;
+        self.checked_as(h, &c, ok);
+        ok
+    }
+
+    // the verdict on a check: the slot is marked or dropped before the check ends, then its waiters wake
+    fn checked_as(&self, h: &Hash32, c: &Arc<Check>, ok: bool) {
+        if ok {
+            self.mark_checked(h);
+        } else {
+            self.drop_unchecked(h, false);
+        }
+        {
+            let mut g = lock(&self.inner);
+            if g.checks.get(h).is_some_and(|x| Arc::ptr_eq(x, c)) {
+                g.checks.remove(h);
+            }
+        }
+        lock(&c.st).done = Some(ok);
+        c.cv.notify_all();
+    }
+
+    // the same check get() makes, ahead of time on a background thread; a blob already being hashed is skipped,
+    // and a reader that wants one this thread is hashing takes the hash over
+    fn verify_idle(&self, h: &Hash32, stop: &AtomicBool, buf: &mut Vec<u8>) {
+        let (size, fd, c) = {
+            let mut g = lock(&self.inner);
             let Some(s) = g.slots.get(h).filter(|s| !s.checked) else {
                 return;
             };
-            (s.size, s.fd.upgrade())
+            let found = (s.size, s.fd.upgrade());
+            if g.checks.contains_key(h) {
+                return;
+            }
+            let c = Arc::new(Check::default());
+            g.checks.insert(*h, c.clone());
+            (found.0, found.1, c)
         };
+        let mut run = HashRun::default();
         let fd = match fd {
             Some(f) => f,
             None => match self.open_blob(h) {
                 Ok(f) => Arc::new(f),
-                Err(_) => return,
+                Err(_) => {
+                    lock(&c.st).handed = Some(run);
+                    c.cv.notify_all();
+                    return;
+                }
             },
         };
-        match hash_fd_while(fd.as_fd(), size, false, &|| !stop.load(Ordering::Relaxed)) {
-            Ok(None) => {}
-            Ok(Some(got)) if got == *h => self.mark_checked(h),
-            _ => self.drop_unchecked(h, false),
+        let go = || !stop.load(Ordering::Relaxed) && !c.want.load(Ordering::Acquire);
+        match hash_on(fd.as_fd(), size, false, &mut run, buf, &go) {
+            Ok(true) => self.checked_as(h, &c, run.finish() == *h),
+            Ok(false) => {
+                lock(&c.st).handed = Some(run);
+                c.cv.notify_all();
+            }
+            Err(_) => self.checked_as(h, &c, false),
         }
     }
 
@@ -1131,7 +1400,9 @@ impl Shared {
             return Ok(());
         }
         let mut t = self.new_tmp()?;
-        pwrite_all(t.fd.as_fd(), data, 0).map_err(|e| io_errno(&e))?;
+        let fd = t.fd.clone();
+        self.with_room(data.len() as u64, &mut || pwrite_all(fd.as_fd(), data, 0))
+            .map_err(|e| io_errno(&e))?;
         t.ver = Some(Version {
             hash: *h,
             size: data.len() as u64,
@@ -1614,7 +1885,7 @@ impl Shared {
             }
             Err(e) => return Err(os(e)),
         };
-        if let Err(e) = pwrite_all(fd.as_fd(), data, 0) {
+        if let Err(e) = self.with_room(data.len() as u64, &mut || pwrite_all(fd.as_fd(), data, 0)) {
             drop(fd);
             let _ = crate::sys::fs::unlinkat(dir, hex_str(&name), AtFlags::empty());
             return Err(io_errno(&e));
@@ -1764,11 +2035,15 @@ impl Shared {
         let Reply::Blob { body, .. } = reply else {
             return Err(libc::EIO);
         };
+        if let Some(e) = p.failed() {
+            return Err(e);
+        }
         let fd = fill.fd()?;
         let got = match body {
             Body::Empty if fill.size == 0 => empty_hash(),
             Body::Inline(b) if b.0.len() as u64 == fill.size => {
-                pwrite_all(fd, &b.0, 0).map_err(|e| io_errno(&e))?;
+                self.with_room(fill.size, &mut || pwrite_all(fd, &b.0, 0))
+                    .map_err(|e| io_errno(&e))?;
                 *blake3::hash(&b.0).as_bytes()
             }
             Body::Stream { len } if len == fill.size && p.got() == len => {
@@ -1953,32 +2228,30 @@ impl Shared {
             range: Some((uoff, ulen as u32)),
         };
         let stream = || {
-            let landed = Arc::new(AtomicU64::new(0));
-            let sink = Box::new(RangeSink {
-                fill: fill.clone(),
-                landed: landed.clone(),
-                base: uoff,
-                limit: ulen,
-                written: 0,
-                pending: Vec::new(),
-            });
-            (landed, sink)
+            let p = Arc::new(Progress::default());
+            let sink = Box::new(RangeSink::new(self, fill.clone(), p.clone(), uoff, ulen));
+            (p, sink)
         };
         let issued = (|| -> Result<Option<Result<(), i32>>, i32> {
             let (gen_seen, remote) = self.remote.get(deadline)?;
             fill.link.store(gen_seen, Ordering::Release);
-            let (landed, sink) = stream();
+            let (p, sink) = stream();
             let (s, f) = (self.clone(), fill.clone());
+            // queued behind the unit's own writes, so its bytes are on disk before it counts as had
             let done: Done = Box::new(move |r: Result<Reply, RpcError>| {
-                let r = s.unit_result(&f, uoff, ulen, &landed, r);
-                s.unit_landed(&f, u, r);
+                let ls = s.clone();
+                s.lander.run(Box::new(move || {
+                    let r = ls.unit_result(&f, uoff, ulen, &p, r);
+                    ls.unit_landed(&f, u, r);
+                }));
             });
             match remote.submit_stream(op(), sink, done) {
                 Ok(_) => Ok(None),
                 Err(RpcError::Busy) => {
-                    let (landed, sink) = stream();
+                    let (p, sink) = stream();
                     let r = remote.call_stream(op(), sink, deadline.max(fill_deadline(ulen)));
-                    Ok(Some(self.unit_result(fill, uoff, ulen, &landed, r)))
+                    self.lander.flush();
+                    Ok(Some(self.unit_result(fill, uoff, ulen, &p, r)))
                 }
                 Err(e) => Err(fill_errno(&e)),
             }
@@ -1995,20 +2268,29 @@ impl Shared {
         fill: &Fill,
         uoff: u64,
         ulen: u64,
-        landed: &AtomicU64,
+        p: &Progress,
         r: Result<Reply, RpcError>,
     ) -> Result<(), i32> {
-        match r.map_err(|e| fill_errno(&e))? {
+        let reply = r.map_err(|e| fill_errno(&e))?;
+        if let Some(e) = p.failed() {
+            return Err(e);
+        }
+        match reply {
             Reply::Blob {
                 body: Body::Stream { len },
                 ..
-            } if len == ulen && landed.load(Ordering::Acquire) == ulen => Ok(()),
+            } if len == ulen && p.got() == ulen => Ok(()),
             Reply::Blob {
                 body: Body::Inline(b),
                 ..
-            } if b.0.len() as u64 == ulen => fill
-                .fd()
-                .and_then(|fd| pwrite_all(fd, &b.0, uoff).map_err(|e| io_errno(&e))),
+            } if b.0.len() as u64 == ulen => {
+                let mut w = || {
+                    fill.fd()
+                        .map_err(io::Error::from_raw_os_error)
+                        .and_then(|fd| pwrite_all(fd, &b.0, uoff))
+                };
+                self.with_room(ulen, &mut w).map_err(|e| io_errno(&e))
+            }
             _ => Err(libc::EIO),
         }
     }
@@ -2037,18 +2319,49 @@ impl Shared {
         }
     }
 
-    // victims move aside by rename under the lock and are unlinked after it, so a re-fetch of the hash cannot lose its new file
     fn evict(&self) -> u64 {
+        self.evict_to(|bytes| (bytes > self.cap).then(|| self.cap - self.cap / 20))
+    }
+
+    // a disk filled by others: the cache's own coldest blobs go, whatever its cap, never one in use
+    fn relieve(&self, need: u64) -> u64 {
+        self.evict_to(|bytes| Some(bytes.saturating_sub(need.max(RELIEVE_MIN))))
+    }
+
+    // a write that hit a full disk runs again once after the relief; one still refused is reported once per spell
+    fn with_room(&self, need: u64, w: &mut dyn FnMut() -> io::Result<()>) -> io::Result<()> {
+        let mut r = w();
+        if r.as_ref().is_err_and(is_full) {
+            self.relieve(need);
+            r = w();
+        }
+        match &r {
+            Err(e) if is_full(e) => {
+                if !self.full_said.swap(true, Ordering::AcqRel)
+                    && let Some(f) = self.on_full.get()
+                {
+                    f(&self.dir);
+                }
+            }
+            Ok(()) if self.full_said.load(Ordering::Relaxed) => {
+                self.full_said.store(false, Ordering::Release);
+            }
+            _ => {}
+        }
+        r
+    }
+
+    // victims move aside by rename under the lock and are unlinked after it, so a re-fetch of the hash cannot lose its new file
+    fn evict_to(&self, goal: impl FnOnce(u64) -> Option<u64>) -> u64 {
         let mut doomed: Vec<String> = Vec::new();
         let mut dropped: Vec<Arc<Fill>> = Vec::new();
         let mut gone: Vec<Hash32> = Vec::new();
         let freed = {
             let mut guard = lock(&self.inner);
             let g = &mut *guard;
-            if g.bytes <= self.cap {
+            let Some(target) = goal(g.bytes) else {
                 return 0;
-            }
-            let target = self.cap - self.cap / 20;
+            };
             let now = Instant::now();
             let mut victims = Vec::new();
             let mut left = g.bytes;
@@ -2366,12 +2679,14 @@ impl Verifier {
             .name("proj-verify".into())
             .spawn(move || {
                 super::prefetch::lower_priority();
+                super::prefetch::idle_io();
+                let mut buf = Vec::new();
                 for h in todo {
                     if st.load(Ordering::Relaxed) {
                         return;
                     }
                     let Some(s) = weak.upgrade() else { return };
-                    s.verify_idle(&h, &st);
+                    s.verify_idle(&h, &st, &mut buf);
                 }
             })
             .ok()?;
@@ -2473,6 +2788,9 @@ impl BlobCache {
             pid: std::process::id(),
             ram: OnceLock::new(),
             lander: Lander::start()?,
+            bufs: Arc::default(),
+            on_full: OnceLock::new(),
+            full_said: AtomicBool::new(false),
         };
         let s = Arc::new(s);
         let _verifier = Verifier::start(&s);
@@ -2482,6 +2800,11 @@ impl BlobCache {
     // turns the memory tier on with this cap; a second call returns the tier already running
     pub fn enable_ram(&self, cap: u64) -> Arc<RamCache> {
         self.s.ram.get_or_init(|| RamCache::new(cap)).clone()
+    }
+
+    // called with the cache directory when its volume stays full after the cache freed what it could; set once
+    pub fn on_full(&self, f: FullFn) {
+        let _ = self.s.on_full.set(f);
     }
 
     pub fn ram_stats(&self) -> Option<RamStats> {
@@ -3387,6 +3710,7 @@ mod tests {
         c.s.request_unit(&fill, base / UNIT, dl());
         let (mut sink, done) = lock(&fake.parked).pop().unwrap();
         sink.chunk(0, &data[..CHUNK_MAX], false).unwrap();
+        c.s.lander.flush();
         let fd = fill.fd().unwrap();
         let mut first = [0; 1];
         assert_eq!(pread_full(fd, &mut first, base).unwrap(), 1);
@@ -3399,11 +3723,13 @@ mod tests {
         {
             sink.chunk((i * CHUNK_MAX) as u64, chunk, false).unwrap();
         }
+        c.s.lander.flush();
         assert_eq!(pread_full(fd, &mut first, base).unwrap(), 1);
         assert_eq!(first, [data[0]]);
         assert_eq!(lock(&fill.st).ranges.as_ref().unwrap().have_n, 0);
         sink.chunk(RANGE_WRITE_BATCH as u64, &data[RANGE_WRITE_BATCH..], true)
             .unwrap();
+        c.s.lander.flush();
         assert_eq!(lock(&fill.st).ranges.as_ref().unwrap().have_n, 0);
         drop(sink);
         done(Ok(Reply::Blob {
@@ -4210,5 +4536,416 @@ mod tests {
             assert_eq!(b.read_all(1 << 20).unwrap(), data);
         });
         assert_eq!(next.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // a range fill of one unit past RANGE_FILE_MIN, its first unit asked for and parked at the fake host
+    fn parked_unit(
+        c: &BlobCache,
+        fake: &Fake,
+        ulen: usize,
+    ) -> (Arc<Fill>, Vec<u8>, Box<dyn ChunkSink>, Done) {
+        let path = RelPath::new("unit.bin").unwrap();
+        let h = hash_of(&(ulen as u64).to_le_bytes());
+        let base = RANGE_FILE_MIN;
+        c.note(&h, &path, base + ulen as u64);
+        let Join::Lead(fill) = c.s.join(&h).unwrap() else {
+            panic!("expected a new range fill");
+        };
+        let u = base / UNIT;
+        set_bit(&mut lock(&fill.st).ranges.as_mut().unwrap().req, u, true);
+        c.s.request_unit(&fill, u, dl());
+        let (sink, done) = lock(&fake.parked).pop().unwrap();
+        let data = (0..ulen).map(|i| (i % 249 + 1) as u8).collect();
+        (fill, data, sink, done)
+    }
+
+    fn unit_state(fill: &Fill) -> (u64, Option<i32>, bool) {
+        let st = lock(&fill.st);
+        let rg = st.ranges.as_ref().unwrap();
+        let u = RANGE_FILE_MIN / UNIT;
+        (rg.have_n, rg.err, bit(&rg.req, u))
+    }
+
+    // the landing thread held back: whatever it is handed waits until the returned sender is used
+    fn hold_lander(c: &BlobCache) -> crossbeam_channel::Sender<()> {
+        let (hold, held) = crossbeam_channel::bounded::<()>(0);
+        c.s.lander.run(Box::new(move || {
+            let _ = held.recv();
+        }));
+        hold
+    }
+
+    #[test]
+    fn range_unit_writes_leave_the_reader_and_the_unit_counts_only_once_its_bytes_are_on_disk() {
+        let d = tmpdir("range-land");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        let (fill, data, mut sink, done) = parked_unit(&c, &fake, RANGE_UNIT as usize);
+        let hold = hold_lander(&c);
+        // a slow landing thread does not hold the reader: every chunk and the reply are handed over at once
+        let t0 = Instant::now();
+        let mut at = 0;
+        for part in data.chunks(CHUNK_MAX) {
+            at += part.len();
+            sink.chunk(0, part, at == data.len()).unwrap();
+        }
+        drop(sink);
+        done(Ok(Reply::Blob {
+            meta: file_meta(RANGE_FILE_MIN + data.len() as u64),
+            body: Body::Stream {
+                len: data.len() as u64,
+            },
+        }));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let fd = fill.fd().unwrap();
+        let mut first = [0; 1];
+        assert_eq!(pread_full(fd, &mut first, RANGE_FILE_MIN).unwrap(), 1);
+        assert_eq!(first, [0], "written on the reader thread");
+        assert_eq!(unit_state(&fill), (0, None, true));
+        hold.send(()).unwrap();
+        c.s.lander.flush();
+        assert_eq!(unit_state(&fill), (1, None, false));
+        let mut got = vec![0; data.len()];
+        assert_eq!(
+            pread_full(fd, &mut got, RANGE_FILE_MIN).unwrap(),
+            data.len()
+        );
+        assert_eq!(got, data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unit_whose_write_fails_fails_with_the_write_error_and_stops_taking_chunks() {
+        let d = tmpdir("range-fail");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        let (fill, data, _, _) = parked_unit(&c, &fake, 2 * RANGE_WRITE_BATCH);
+        // the same fill with a file that refuses writes
+        let ro = crate::sys::fs::openat(
+            &*c.s.tmp,
+            lock(&fill.tmp).as_ref().unwrap().name.as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let mut st = FillState::default();
+        st.ranges = lock(&fill.st).ranges.take();
+        let bad = Arc::new(Fill {
+            h: fill.h,
+            path: fill.path.clone(),
+            size: fill.size,
+            fd: Some(Arc::new(ro)),
+            tmp: Mutex::new(None),
+            st: Mutex::new(st),
+            cv: Condvar::new(),
+            batch: false,
+            ranged: true,
+            link: AtomicU64::new(0),
+        });
+        c.s.request_unit(&bad, RANGE_FILE_MIN / UNIT, dl());
+        let (mut sink, done) = lock(&fake.parked).pop().unwrap();
+        for part in data[..RANGE_WRITE_BATCH].chunks(CHUNK_MAX) {
+            sink.chunk(0, part, false).unwrap();
+        }
+        c.s.lander.flush();
+        assert!(sink.chunk(0, &data[..CHUNK_MAX], false).is_err());
+        drop(sink);
+        done(Ok(Reply::Blob {
+            meta: file_meta(bad.size),
+            body: Body::Stream {
+                len: data.len() as u64,
+            },
+        }));
+        c.s.lander.flush();
+        let (have, err, asked) = unit_state(&bad);
+        assert_eq!((have, asked), (0, false));
+        assert_eq!(err, Some(libc::EBADF));
+    }
+
+    #[test]
+    fn a_unit_cancelled_mid_stream_never_counts_and_can_be_asked_again() {
+        let d = tmpdir("range-cancel");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        let ulen = 2 * RANGE_WRITE_BATCH + 9;
+        let (fill, data, mut sink, done) = parked_unit(&c, &fake, ulen);
+        for part in data[..RANGE_WRITE_BATCH + CHUNK_MAX].chunks(CHUNK_MAX) {
+            sink.chunk(0, part, false).unwrap();
+        }
+        // what the rpc layer does on a cancel: the waiter fails and the sink is dropped
+        drop(sink);
+        done(Err(RpcError::Timeout));
+        c.s.lander.flush();
+        let (have, err, asked) = unit_state(&fill);
+        assert_eq!((have, asked), (0, false));
+        assert_eq!(err, Some(libc::EIO));
+        let u = RANGE_FILE_MIN / UNIT;
+        set_bit(&mut lock(&fill.st).ranges.as_mut().unwrap().req, u, true);
+        c.s.request_unit(&fill, u, dl());
+        let (mut sink, done) = lock(&fake.parked).pop().unwrap();
+        let mut at = 0;
+        for part in data.chunks(CHUNK_MAX) {
+            at += part.len();
+            sink.chunk(0, part, at == data.len()).unwrap();
+        }
+        drop(sink);
+        done(Ok(Reply::Blob {
+            meta: file_meta(fill.size),
+            body: Body::Stream { len: ulen as u64 },
+        }));
+        c.s.lander.flush();
+        assert_eq!(unit_state(&fill).0, 1);
+        let mut got = vec![0; ulen];
+        pread_full(fill.fd().unwrap(), &mut got, RANGE_FILE_MIN).unwrap();
+        assert_eq!(got, data);
+    }
+
+    #[test]
+    fn batched_stream_chunks_land_whole_and_reuse_pooled_buffers() {
+        let d = tmpdir("fill-batch");
+        let fake = Arc::new(Fake::default());
+        let c = Arc::new(open(&d, 1 << 30, &fake));
+        let data: Vec<u8> = (0..3 * RANGE_WRITE_BATCH + 5)
+            .map(|i| (i % 241) as u8)
+            .collect();
+        let (h, size) = (hash_of(&data), data.len() as u64);
+        let path = RelPath::new("b.bin").unwrap();
+        c.note(&h, &path, size);
+        let Join::Lead(fill) = c.s.join(&h).unwrap() else {
+            panic!("expected a new fill");
+        };
+        c.s.start(&fill, dl());
+        let (mut sink, done) = lock(&fake.parked).pop().unwrap();
+        for (i, part) in data.chunks(CHUNK_MAX).enumerate() {
+            let last = (i + 1) * CHUNK_MAX >= data.len();
+            sink.chunk((i * CHUNK_MAX) as u64, part, last).unwrap();
+        }
+        drop(sink);
+        done(Ok(Reply::Blob {
+            meta: file_meta(size),
+            body: Body::Stream { len: size },
+        }));
+        c.s.lander.flush();
+        assert!(c.contains(&h));
+        assert_eq!(std::fs::read(blob_path(&d.0, &h)).unwrap(), data);
+        let spare = lock(&c.s.bufs.0).len();
+        assert!((1..=BUF_SPARE).contains(&spare), "{spare} spare buffers");
+    }
+
+    #[test]
+    fn a_full_disk_evicts_cold_unpinned_blobs_and_retries_the_write_once() {
+        let d = tmpdir("full");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        let hs: Vec<Hash32> = (0..4u8)
+            .map(|i| put_blob(&c, &format!("f{i}"), &vec![i; 1000]))
+            .collect();
+        assert!(c.pin(&hs[0]));
+        let told = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let t = told.clone();
+        c.on_full(Box::new(move |p| lock(&t).push(p.to_path_buf())));
+        let tries = AtomicUsize::new(0);
+        let full = || io::Error::from_raw_os_error(libc::ENOSPC);
+        let r = c.s.with_room(10, &mut || {
+            if tries.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(full())
+            } else {
+                Ok(())
+            }
+        });
+        assert!(r.is_ok());
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+        assert!(
+            c.contains(&hs[0]) && blob_path(&d.0, &hs[0]).exists(),
+            "a pinned blob went"
+        );
+        assert!(
+            hs[1..]
+                .iter()
+                .all(|h| !c.contains(h) && !blob_path(&d.0, h).exists())
+        );
+        assert!(lock(&told).is_empty());
+        // still full after the relief: the error stands and the volume is named once per spell
+        for _ in 0..2 {
+            let e = c.s.with_room(10, &mut || Err(full())).unwrap_err();
+            assert_eq!(io_errno(&e), libc::ENOSPC);
+        }
+        assert_eq!(*lock(&told), vec![d.0.clone()]);
+        assert!(c.contains(&hs[0]));
+        c.s.with_room(10, &mut || Ok(())).unwrap();
+        c.s.with_room(10, &mut || Err(full())).unwrap_err();
+        assert_eq!(lock(&told).len(), 2);
+    }
+
+    #[test]
+    fn a_stream_write_on_a_full_disk_fails_the_fill_with_enospc() {
+        let p = Progress::default();
+        p.fail(libc::ENOSPC);
+        p.fail(libc::EIO);
+        assert_eq!(p.failed(), Some(libc::ENOSPC));
+        let d = tmpdir("full-land");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        let path = RelPath::new("x").unwrap();
+        let fill = Fill {
+            h: hash_of(b"x"),
+            path,
+            size: 1,
+            fd: Some(Arc::new(c.s.staging().unwrap())),
+            tmp: Mutex::new(None),
+            st: Mutex::new(FillState::default()),
+            cv: Condvar::new(),
+            batch: false,
+            ranged: false,
+            link: AtomicU64::new(0),
+        };
+        let reply = Reply::Blob {
+            meta: file_meta(1),
+            body: Body::Stream { len: 1 },
+        };
+        assert_eq!(c.s.land(&fill, &p, reply, None), Err(libc::ENOSPC));
+    }
+
+    // a startup blob whose slot is marked unchecked again, as the verifier finds it
+    fn unchecked(c: &BlobCache, data: &[u8]) -> Hash32 {
+        let h = put_blob(c, "u.bin", data);
+        lock(&c.s.inner).slots.get_mut(&h).unwrap().checked = false;
+        h
+    }
+
+    fn begin_check(c: &BlobCache, h: &Hash32) -> Arc<Check> {
+        let k = Arc::new(Check::default());
+        lock(&c.s.inner).checks.insert(*h, k.clone());
+        k
+    }
+
+    #[test]
+    fn a_reader_takes_the_hash_over_from_the_verifier_and_no_byte_is_served_before() {
+        let d = tmpdir("check-take");
+        let fake = Arc::new(Fake::default());
+        let c = Arc::new(open(&d, 1 << 30, &fake));
+        let data: Vec<u8> = (0..3 * IO_BUF + 11).map(|i| (i % 253) as u8).collect();
+        let h = unchecked(&c, &data);
+        let k = begin_check(&c, &h);
+        let reader = {
+            let c = c.clone();
+            std::thread::spawn(move || c.get(&h).map(|b| b.read_all(1 << 30).unwrap()))
+        };
+        wait_for(|| k.want.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!reader.is_finished(), "served before the hash was done");
+        // the verifier yields with what it hashed so far
+        let mut run = HashRun::default();
+        run.h.update(&data[..IO_BUF]);
+        run.off = IO_BUF as u64;
+        lock(&k.st).handed = Some(run);
+        k.cv.notify_all();
+        assert_eq!(reader.join().unwrap().unwrap(), data);
+        let g = lock(&c.s.inner);
+        assert!(g.slots[&h].checked && g.checks.is_empty());
+        assert!(g.pins.is_empty());
+    }
+
+    #[test]
+    fn a_reader_waits_for_the_verdict_and_a_torn_blob_is_never_served() {
+        let d = tmpdir("check-wait");
+        let fake = Arc::new(Fake::default());
+        let c = Arc::new(open(&d, 1 << 30, &fake));
+        let data = vec![9u8; 5000];
+        let h = unchecked(&c, &data);
+        let k = begin_check(&c, &h);
+        let reader = {
+            let c = c.clone();
+            std::thread::spawn(move || c.get(&h).is_some())
+        };
+        wait_for(|| k.want.load(Ordering::Acquire));
+        c.s.checked_as(&h, &k, false);
+        assert!(!reader.join().unwrap());
+        assert!(!c.contains(&h) && !blob_path(&d.0, &h).exists());
+        assert!(lock(&c.s.inner).pins.is_empty());
+
+        // a handed-over run still ends in the full check: other bytes on disk are refused
+        let h = unchecked(&c, &data);
+        std::fs::write(blob_path(&d.0, &h), vec![8u8; 5000]).unwrap();
+        let k = begin_check(&c, &h);
+        let mut run = HashRun::default();
+        run.h.update(&data[..100]);
+        run.off = 100;
+        lock(&k.st).handed = Some(run);
+        assert!(c.get(&h).is_none());
+        assert!(!blob_path(&d.0, &h).exists());
+    }
+
+    #[test]
+    fn the_verifier_skips_a_blob_being_checked_and_a_stopped_one_hands_its_run_on() {
+        let d = tmpdir("check-skip");
+        let fake = Arc::new(Fake::default());
+        let c = open(&d, 1 << 30, &fake);
+        let data = vec![4u8; 70_000];
+        let h = unchecked(&c, &data);
+        let k = begin_check(&c, &h);
+        let mut buf = Vec::new();
+        c.s.verify_idle(&h, &AtomicBool::new(false), &mut buf);
+        assert!(!lock(&c.s.inner).slots[&h].checked);
+        assert!(Arc::ptr_eq(&lock(&c.s.inner).checks[&h], &k));
+        assert!(lock(&k.st).handed.is_none() && buf.is_empty());
+        lock(&c.s.inner).checks.clear();
+
+        c.s.verify_idle(&h, &AtomicBool::new(true), &mut buf);
+        let k = lock(&c.s.inner).checks[&h].clone();
+        assert_eq!(lock(&k.st).handed.as_ref().map(|r| r.off), Some(0));
+        assert!(c.get(&h).is_some());
+        assert!(lock(&c.s.inner).checks.is_empty());
+
+        // one buffer serves every blob the verifier hashes
+        let h2 = put_blob(&c, "v.bin", &vec![5u8; 2 * IO_BUF]);
+        lock(&c.s.inner).slots.get_mut(&h2).unwrap().checked = false;
+        c.s.verify_idle(&h2, &AtomicBool::new(false), &mut buf);
+        let cap = buf.capacity();
+        let h3 = put_blob(&c, "w.bin", &vec![6u8; 3 * IO_BUF]);
+        lock(&c.s.inner).slots.get_mut(&h3).unwrap().checked = false;
+        c.s.verify_idle(&h3, &AtomicBool::new(false), &mut buf);
+        assert_eq!(buf.capacity(), cap);
+        let g = lock(&c.s.inner);
+        assert!(g.slots[&h2].checked && g.slots[&h3].checked);
+    }
+
+    #[test]
+    fn a_waiting_readers_chunks_queue_no_more_memory_than_their_bytes() {
+        let d = tmpdir("fill-wait-mem");
+        let fake = Arc::new(Fake::default());
+        let c = Arc::new(open(&d, 1 << 30, &fake));
+        let n = LAND_QUEUE;
+        let data: Vec<u8> = (0..n * CHUNK_MAX).map(|i| (i % 239) as u8).collect();
+        let (h, size) = (hash_of(&data), data.len() as u64);
+        c.note(&h, &RelPath::new("w.bin").unwrap(), size);
+        let Join::Lead(fill) = c.s.join(&h).unwrap() else {
+            panic!("expected a new fill");
+        };
+        let mut sink = FillSink::new(&c.s, fill.clone(), Arc::new(Progress::default()), true);
+        lock(&fill.st).waiting = 1;
+        let mut queued = 0;
+        for (i, part) in data.chunks(CHUNK_MAX).enumerate() {
+            let (at, b) = sink.batch(part, i + 1 == n).unwrap().expect("sent at once");
+            assert_eq!((at, b.as_slice()), ((i * CHUNK_MAX) as u64, part));
+            queued += b.capacity();
+        }
+        assert_eq!(
+            queued,
+            data.len(),
+            "queued capacity beyond the bytes in flight"
+        );
+        // with nobody waiting the chunks gather into one pooled batch again
+        lock(&fill.st).waiting = 0;
+        let mut sink = FillSink::new(&c.s, fill.clone(), Arc::new(Progress::default()), true);
+        let chunks: Vec<_> = data.chunks(CHUNK_MAX).take(9).collect();
+        let sent: Vec<_> = chunks
+            .iter()
+            .filter_map(|p| sink.batch(p, false).unwrap())
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, 0);
+        assert_eq!(sent[0].1.len(), 8 * CHUNK_MAX);
+        assert_eq!(sent[0].1.capacity(), BATCH_CAP);
     }
 }

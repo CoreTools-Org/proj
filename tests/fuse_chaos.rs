@@ -982,8 +982,13 @@ mod chaos {
             worst.lock().unwrap()
         );
         // the guest serves .git/index with its own stat data, so compare entries, not bytes
+        // the guest never serves the host's hooks
         let skip = |r: &str| {
-            r.split('/').any(|c| c == "target") || r == ".git/index.lock" || r == ".git/index"
+            r.split('/').any(|c| c == "target")
+                || r == ".git/index.lock"
+                || r == ".git/index"
+                || r == ".git/hooks"
+                || r.starts_with(".git/hooks/")
         };
         must_converge("after branch switches", &w.proj, &g.mnt, &skip);
         let staged = |dir: &Path| {

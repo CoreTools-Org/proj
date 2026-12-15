@@ -1,6 +1,7 @@
 # Contributing
 
-proj serves a project from a macOS or Linux host to a Linux guest over FUSE. Two rules come before everything else:
+proj serves a project from a macOS, Linux or Windows host to a Linux or Windows guest (and experimentally a macOS
+guest) over FUSE or WinFsp. Two rules come before everything else:
 a guest must never reach outside the project root, and the guest mount should feel like a local disk.
 
 ## Build and test
@@ -22,7 +23,7 @@ RUSTFLAGS=-Dwarnings cargo clippy --all-targets
 cargo test
 ```
 
-CI runs these on Linux x86_64, Linux arm64 and macOS, checks the `x86_64-apple-darwin` target, builds the static
+CI runs these on Linux x86_64, Linux arm64, macOS and Windows, checks the `x86_64-apple-darwin` target, builds the static
 musl release binaries, and runs the FUSE integration tests against them as both a normal user and root.
 
 ## FUSE integration tests
@@ -86,5 +87,15 @@ CI fuzzes every target weekly.
 3. Tag that commit `vX.Y.Z`, matching the package version, and push the tag.
 
 The release workflow refuses a tag that does not match the package version or whose commit has no successful CI
-run on `main`. It builds macOS and static Linux binaries for arm64 and x86_64, and publishes them with a `.sha256` file
-per archive, which `install.sh` verifies, and a combined `SHA256SUMS`.
+run on `main`. It builds macOS, Windows and static Linux binaries for arm64 and x86_64 and the signed `Proj.app`
+(`Proj-macos.zip`), and publishes them with a `.sha256` file per archive, which `install.sh` and `install.ps1`
+verify. Its `sign` job then writes `SHA256SUMS` for every archive and signs it into `SHA256SUMS.sig` (Ed25519 and
+ML-DSA-65 over the tag and the manifest) with `tools/release-sign` and the `PROJ_RELEASE_SIGNING_KEY` secret of the
+`macos-signing` environment, and checks the signature against `release-keys.txt` before the release is published.
+`proj update` verifies that signature.
+
+`release-keys.txt` lists the trusted signers, one `ed25519:<base64> mldsa65:<base64>` line each, newest first, and is
+compiled into the binary. A binary accepts only the keys it was built with, so a rotation takes two releases. Run
+`release-sign keygen` (it prints the secret on stdout and the public line on stderr) and add the public line to
+`release-keys.txt`; the first release with that line is still signed with the old secret. Then store the new secret
+as `PROJ_RELEASE_SIGNING_KEY` for the releases after it, and drop the old line once no binary that needs it is in use.

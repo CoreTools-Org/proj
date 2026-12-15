@@ -1,7 +1,7 @@
 // shared files this node offers to its project's machines on relay and lan projects, and pulling them from others
 use super::{
     tmp::{NodeDir, private_dirs, sweep},
-    types::Tx,
+    types::{Transport, Tx},
 };
 use crate::{
     config::{read_private, write_private},
@@ -27,7 +27,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 pub const SHARED_DIR: &str = "shared";
@@ -42,9 +42,23 @@ pub const PULLS_PER_CALLER: usize = 2 * (PULL_AHEAD + 1);
 const BUSY_WAIT: Duration = Duration::from_secs(3);
 const BUSY_PAUSE: Duration = Duration::from_millis(20);
 pub const PART_PREFIX: &str = ".proj~pull-";
+// a copy being published, renamed to its id once its meta is written
+const PUB_PREFIX: &str = ".proj~pub-";
+// what a node's temp tree keeps: pulls older than a day go, and the oldest past the cap
+const TEMP_AGE: Duration = Duration::from_secs(24 * 3600);
+const TEMP_CAP: u64 = 8 << 30;
+// a pull written to this recently may still be running and is never taken for the cap
+const TEMP_BUSY: Duration = Duration::from_secs(10 * 60);
 const PART_SUFFIX: &str = ".part";
 const COPY_BUF: usize = 256 << 10;
 const UNIQUE_TRIES: u32 = 1000;
+// what a project's store belongs to and when a node last used it
+const KIND_FILE: &str = "kind";
+const KIND_MAX: u64 = 256;
+// a relay project ends with its session and gets a new id next time, so its idle store goes soon; a lan
+// project is only known by its host and name, so its store stays for as long as a return is plausible
+const RELAY_IDLE: Duration = Duration::from_secs(2 * 24 * 3600);
+const LAN_IDLE: Duration = Duration::from_secs(30 * 24 * 3600);
 
 #[derive(Debug)]
 pub enum Error {
@@ -137,6 +151,111 @@ fn project_component(project: &str) -> String {
     } else {
         hex(&blake3::hash(project.as_bytes()).as_bytes()[..16])
     }
+}
+
+fn transport_tag(t: Transport) -> &'static str {
+    match t {
+        Transport::Lan => "lan",
+        Transport::Relay => "relay",
+        Transport::Cloud => "cloud",
+    }
+}
+
+fn idle_limit(t: Transport) -> Option<Duration> {
+    match t {
+        Transport::Lan => Some(LAN_IDLE),
+        Transport::Relay => Some(RELAY_IDLE),
+        Transport::Cloud => None,
+    }
+}
+
+fn stamp_store(dir: &Path, t: Transport, at: u64) -> io::Result<()> {
+    write_private(
+        dir,
+        KIND_FILE,
+        format!("{} {at}\n", transport_tag(t)).as_bytes(),
+    )
+}
+
+// the transport a store was claimed under and when it was last used; a store never claimed is not one of ours
+fn store_state(dir: &Path) -> Option<(Transport, u64)> {
+    let raw = read_private(&dir.join(KIND_FILE), KIND_MAX).ok()?;
+    let text = String::from_utf8(raw).ok()?;
+    let mut it = text.split_whitespace();
+    let t = match it.next()? {
+        "lan" => Transport::Lan,
+        "relay" => Transport::Relay,
+        "cloud" => Transport::Cloud,
+        _ => return None,
+    };
+    Some((t, it.next()?.parse().ok()?))
+}
+
+// a node of some process is running in the store while its temp tree has an owner that is not gone
+fn in_use(dir: &Path) -> bool {
+    let temp = dir.join(TEMP_DIR);
+    sweep(&temp);
+    match fs::read_dir(&temp) {
+        Ok(mut rd) => rd.next().is_some(),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+// whether the temp tree holds a node besides `own`; dead nodes were swept before, so any other is running
+fn other_nodes(temp_root: &Path, own: &str) -> bool {
+    match fs::read_dir(temp_root) {
+        Ok(rd) => rd.flatten().any(|e| e.file_name() != own),
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+// removes the stores under `root` of lan and relay projects that no node has used for their idle limit and
+// none holds now, and the unmarked `lan-` stores a node never claimed; cloud stores and anything else stay
+fn sweep_stores(root: &Path, keep: &Path, now: u64) -> usize {
+    let Ok(rd) = fs::read_dir(root) else { return 0 };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let path = e.path();
+        if path == keep || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let unmarked_lan = e.file_name().to_string_lossy().starts_with("lan-");
+        let due = |dir: &Path| match store_state(dir) {
+            Some((t, last)) => {
+                idle_limit(t).is_some_and(|l| now.saturating_sub(last) >= l.as_secs())
+            }
+            None => unmarked_lan && !dir.join(KIND_FILE).exists(),
+        };
+        if !due(&path) || in_use(&path) {
+            continue;
+        }
+        // read again right before the removal: a node may have claimed the store since
+        if !due(&path) || private::check_dir(&path).is_err() {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+// a node's first step in a project: marks the project's store with its transport and the time, then
+// removes the idle stores of other lan and relay projects
+pub fn claim_store(state: &Path, project: &str, transport: Transport) -> io::Result<()> {
+    let root = private_dirs(state, &[SHARED_DIR])?;
+    let dir = private_dirs(&root, &[&project_component(project)])?;
+    stamp_store(&dir, transport, now_unix())?;
+    sweep_stores(&root, &dir, now_unix());
+    Ok(())
+}
+
+// keeps a store's use time current when its node ends
+fn touch_store(dir: &Path) {
+    let Some((t, _)) = store_state(dir) else {
+        return;
+    };
+    let _ = stamp_store(dir, t, now_unix());
 }
 
 #[derive(Serialize, Deserialize)]
@@ -254,12 +373,14 @@ pub struct Offers {
 }
 
 impl Offers {
-    // temp trees of dead nodes go first; project-scope offers that still match their copies come back
+    // temp trees of dead nodes go first; project-scope offers that still match their copies come back, and
+    // leftovers are only cleared when no other node is running in the store
     pub fn open(state: &Path, project: &str, publisher: KeyIdB) -> io::Result<Self> {
         let dir = private_dirs(state, &[SHARED_DIR, &project_component(project)])?;
         let temp_root = private_dirs(&dir, &[TEMP_DIR])?;
         sweep(&temp_root);
         let temp = NodeDir::create(&temp_root)?;
+        let alone = !other_nodes(&temp_root, temp.id());
         let o = Self {
             dir,
             temp,
@@ -268,7 +389,7 @@ impl Offers {
             pulls: Arc::new(Mutex::new(HashMap::new())),
             closed: AtomicBool::new(false),
         };
-        o.load();
+        o.load(alone);
         Ok(o)
     }
 
@@ -313,8 +434,10 @@ impl Offers {
         })
     }
 
-    // anything that does not load cleanly is a leftover of a crash or an edit, and goes
-    fn load(&self) {
+    // anything that does not load cleanly is a leftover of a crash or an edit, and goes. a publish writes its
+    // meta before its copy takes the final name, so a copy without a meta is always stray; a staged copy or a
+    // meta without its copy may be another node's publish in flight, and goes only when no other node runs
+    fn load(&self, alone: bool) {
         let Ok(rd) = fs::read_dir(&self.dir) else {
             return;
         };
@@ -324,6 +447,12 @@ impl Offers {
             let Some(name) = e.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
+            if name.starts_with(PUB_PREFIX) {
+                if alone {
+                    stray.push(self.dir.join(&name));
+                }
+                continue;
+            }
             let stem = name.strip_suffix(META_EXT).unwrap_or(&name);
             match ObjId::from_hex(stem) {
                 Some(id) if name.ends_with(META_EXT) => found.push(id),
@@ -342,6 +471,10 @@ impl Offers {
                     held.insert(id, h);
                 }
                 Stored::Foreign => {}
+                Stored::Bad if !alone && fs::symlink_metadata(&data).is_err() => {
+                    kept.push(meta_path(&data));
+                    continue;
+                }
                 Stored::Bad => continue,
             }
             kept.push(meta_path(&data));
@@ -387,15 +520,18 @@ impl Offers {
         };
         let id = ObjId::random().map_err(|_| io::Error::other("system random source failed"))?;
         let data = dir.join(id.to_hex());
+        let staged_name = format!("{PUB_PREFIX}{}", id.to_hex());
+        let staged = dir.join(&staged_name);
         let flags = sys::fs::OFlags::RDONLY | sys::fs::OFlags::DIRECTORY | sys::fs::OFlags::CLOEXEC;
         let src_dir =
             sys::fs::open(parent, flags, sys::fs::Mode::empty()).map_err(io::Error::from)?;
         let dst_dir =
             sys::fs::open(&dir, flags, sys::fs::Mode::empty()).map_err(io::Error::from)?;
-        sys::clone_at(src_dir.as_fd(), leaf, dst_dir.as_fd(), &id.to_hex())?;
-        match self.record(id, &data, name, scope, keep) {
+        sys::clone_at(src_dir.as_fd(), leaf, dst_dir.as_fd(), &staged_name)?;
+        match self.record(id, &staged, &data, name, scope, keep) {
             Ok(o) => Ok(o),
             Err(e) => {
+                let _ = fs::remove_file(&staged);
                 let _ = fs::remove_file(&data);
                 let _ = fs::remove_file(meta_path(&data));
                 Err(e)
@@ -403,16 +539,17 @@ impl Offers {
         }
     }
 
-    // the copy is what peers get, so its own bytes are hashed and its version kept
+    // the copy is what peers get, so its own bytes are hashed and its version kept; it takes its final name last
     fn record(
         &self,
         id: ObjId,
+        staged: &Path,
         data: &Path,
         name: Name,
         scope: Scope,
         keep: Option<Duration>,
     ) -> Result<Offer, Error> {
-        let mut f = open_nofollow(data)?;
+        let mut f = open_nofollow(staged)?;
         let k = sys::stat_key(f.as_fd())?;
         if k.size > OBJ_MAX {
             return Err(Error::TooLarge(k.size));
@@ -424,6 +561,8 @@ impl Offers {
                 "the shared copy changed while it was hashed",
             )));
         }
+        // windows renames no file that is still open
+        drop(f);
         let created = now_unix();
         let offer = Offer {
             id,
@@ -444,6 +583,7 @@ impl Offers {
             let dir = data.parent().unwrap_or(&self.dir);
             write_private(dir, &format!("{}{META_EXT}", id.to_hex()), &text)?;
         }
+        fs::rename(staged, data)?;
         let held = Held {
             offer: offer.clone(),
             path: data.to_path_buf(),
@@ -533,6 +673,7 @@ impl Offers {
     pub fn shutdown(&self) -> io::Result<Summary> {
         self.closed.store(true, Ordering::Release);
         lock(&self.held).retain(|_, h| h.offer.scope == Scope::Project);
+        touch_store(&self.dir);
         self.temp.wipe()
     }
 }
@@ -628,7 +769,10 @@ fn exists_nofollow(p: &Path) -> bool {
 fn refuse_existing(p: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
-        format!("{} already exists; pass --force to replace it", p.display()),
+        format!(
+            "{} already exists; pass --to PATH --force to replace it",
+            p.display()
+        ),
     )
 }
 
@@ -754,13 +898,35 @@ fn mismatch() -> io::Error {
     )
 }
 
-// fetches into `.proj~pull-<id>.part` beside the destination, verifies the hash, then renames without following a link
+// fetches into `.proj~pull-<id>.part` beside the destination, verifies the hash, then renames without following a link;
+// a ranged pull that fails keeps its part so the next pull to the same place resumes from it
 pub fn pull_into(
     dir: &Path,
     name: &str,
     existing: Existing,
     offer: &Offer,
     src: &dyn PullSource,
+) -> io::Result<PathBuf> {
+    pull_to(dir, name, existing, offer, src, true)
+}
+
+// the same pull into a fresh temp directory that no later pull comes back to: a failed one leaves nothing behind
+pub fn pull_fresh(
+    dir: &Path,
+    name: &str,
+    offer: &Offer,
+    src: &dyn PullSource,
+) -> io::Result<PathBuf> {
+    pull_to(dir, name, Existing::Refuse, offer, src, false)
+}
+
+fn pull_to(
+    dir: &Path,
+    name: &str,
+    existing: Existing,
+    offer: &Offer,
+    src: &dyn PullSource,
+    resume: bool,
 ) -> io::Result<PathBuf> {
     offer
         .validate()
@@ -780,7 +946,7 @@ pub fn pull_into(
     }
     let part = dir.join(part_name(&offer.id));
     let ranged = offer.size >= RANGE_FILE_MIN;
-    let (mut f, have) = open_part(&part, ranged, offer.size)?;
+    let (mut f, have) = open_part(&part, ranged && resume, offer.size)?;
     let mut h = blake3::Hasher::new();
     let got = (|| -> io::Result<()> {
         if have > 0 {
@@ -805,7 +971,7 @@ pub fn pull_into(
     drop(f);
     if let Err(e) = got {
         // a ranged pull keeps what arrived intact so the next attempt resumes from it
-        if !ranged || e.kind() == io::ErrorKind::InvalidData {
+        if !(ranged && resume) || e.kind() == io::ErrorKind::InvalidData {
             let _ = fs::remove_file(&part);
         }
         return Err(e);
@@ -817,6 +983,59 @@ pub fn pull_into(
     finish(dir, &part, name, existing).inspect_err(|_| {
         let _ = fs::remove_file(&part);
     })
+}
+
+// size and newest change of a tree, read without following links
+fn tree_use(p: &Path, depth: u32) -> (u64, SystemTime) {
+    let Ok(m) = fs::symlink_metadata(p) else {
+        return (0, SystemTime::UNIX_EPOCH);
+    };
+    let at = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    if !m.is_dir() {
+        return (m.len(), at);
+    }
+    let Ok(rd) = fs::read_dir(p) else {
+        return (0, at);
+    };
+    rd.flatten()
+        .filter(|_| depth > 0)
+        .map(|e| tree_use(&e.path(), depth - 1))
+        .fold((0, at), |(n, t), (en, et)| {
+            (n.saturating_add(en), t.max(et))
+        })
+}
+
+// the node's temp tree kept in bounds while the node runs: pull directories untouched for a day go, then the
+// least recently written ones while the tree is over its cap, never one written in the last minutes
+pub fn sweep_temp(node_dir: &Path, now: SystemTime) -> usize {
+    sweep_temp_with(node_dir, now, TEMP_AGE, TEMP_CAP)
+}
+
+fn sweep_temp_with(node_dir: &Path, now: SystemTime, age: Duration, cap: u64) -> usize {
+    let Ok(rd) = fs::read_dir(node_dir) else {
+        return 0;
+    };
+    let mut dirs: Vec<(SystemTime, u64, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| {
+            let (n, at) = tree_use(&e.path(), 8);
+            (at, n, e.path())
+        })
+        .collect();
+    dirs.sort_by_key(|d| d.0);
+    let idle = |at: SystemTime| now.duration_since(at).unwrap_or_default();
+    let mut total: u64 = dirs.iter().map(|d| d.1).sum();
+    let mut gone = 0;
+    for (at, n, p) in dirs {
+        let old = idle(at) >= age;
+        let over = total > cap && idle(at) >= TEMP_BUSY;
+        if (old || over) && fs::remove_dir_all(&p).is_ok() {
+            total = total.saturating_sub(n);
+            gone += 1;
+        }
+    }
+    gone
 }
 
 fn finish(dir: &Path, part: &Path, name: &str, existing: Existing) -> io::Result<PathBuf> {
@@ -1477,6 +1696,158 @@ pub(crate) mod tests {
         pull_into(&d, "again.bin", Existing::Refuse, &offer, &src).unwrap();
         assert_eq!(fs::read(&victim).unwrap(), b"must survive");
         o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_node_beside_a_live_one_leaves_unfinished_publishes_alone_and_reaps_stray_copies() {
+        let st = state("offers-beside");
+        let first = Offers::open(&st, "p", ME).unwrap();
+        // the other node's publishes in flight: a copy still staged, and a meta whose copy is not renamed yet
+        let staged = first
+            .dir()
+            .join(format!("{PUB_PREFIX}{}", ObjId([5; 16]).to_hex()));
+        fs::write(&staged, b"being hashed").unwrap();
+        let meta = meta_path(&first.dir().join(ObjId([6; 16]).to_hex()));
+        fs::write(&meta, b"{}").unwrap();
+        // a copy with no meta is never a publish in flight
+        let stray = first.dir().join(ObjId([7; 16]).to_hex());
+        fs::write(&stray, b"left by a crash").unwrap();
+        let second = Offers::open(&st, "p", ME).unwrap();
+        assert!(staged.exists(), "a live node's staged publish was deleted");
+        assert!(meta.exists(), "a live node's publish was deleted");
+        assert!(!stray.exists(), "a copy without a meta stayed");
+        first.shutdown().unwrap();
+        second.shutdown().unwrap();
+        let alone = Offers::open(&st, "p", ME).unwrap();
+        assert!(
+            !staged.exists() && !meta.exists(),
+            "leftovers with no node running stayed"
+        );
+        alone.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_publish_names_its_copy_only_after_its_meta_and_leaves_nothing_staged() {
+        let st = state("offers-staged");
+        let o = Offers::open(&st, "p", ME).unwrap();
+        let src = st.join("f");
+        fs::write(&src, b"published").unwrap();
+        let offer = o.publish(&src, name("f"), Scope::Project, None).unwrap();
+        let names: Vec<String> = fs::read_dir(o.dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with(PUB_PREFIX)),
+            "{names:?}"
+        );
+        assert!(o.dir().join(offer.id.to_hex()).exists());
+        assert!(meta_path(&o.dir().join(offer.id.to_hex())).exists());
+        // a node started beside this one keeps the finished publish
+        let other = Offers::open(&st, "p", ME).unwrap();
+        assert_eq!(other.list(), vec![offer]);
+        o.shutdown().unwrap();
+        other.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_failed_pull_into_a_fresh_temp_directory_leaves_no_part_behind() {
+        let size = RANGE_FILE_MIN as usize + 3 * RANGE_UNIT as usize / 2;
+        let (st, o, offer, _) = pull_fixture("pull-fresh", size);
+        let d = dest(&st);
+        let mut src = Direct::new(&o);
+        src.fail_after = Some(3);
+        let e = pull_fresh(&d, "data.bin", &offer, &src).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(fs::read_dir(&d).unwrap().count(), 0);
+        o.shutdown().unwrap();
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn the_temp_tree_sweep_drops_day_old_pulls_then_the_oldest_past_the_cap() {
+        let st = state("temp-sweep");
+        let node = st.join("node");
+        fs::create_dir(&node).unwrap();
+        fs::write(node.join("owner"), b"pid 1").unwrap();
+        let pull = |n: &str, bytes: usize| {
+            let d = node.join(n);
+            fs::create_dir(&d).unwrap();
+            fs::write(d.join("f.bin"), vec![1u8; bytes]).unwrap();
+            d
+        };
+        let (a, b, c) = (pull("a", 100), pull("b", 300), pull("c", 300));
+        let now = SystemTime::now();
+        let hour = Duration::from_secs(3600);
+        // nothing is old and the tree is under its cap
+        assert_eq!(sweep_temp_with(&node, now, hour, 1000), 0);
+        // seen from two hours later, every pull is old
+        assert_eq!(sweep_temp_with(&node, now + 2 * hour, hour, 1000), 3);
+        assert!(!a.exists() && !b.exists() && !c.exists());
+        assert!(node.join("owner").exists());
+        let (a, b, c) = (pull("a", 300), pull("b", 300), pull("c", 300));
+        // over the cap, but everything was written just now: a pull may still be running
+        assert_eq!(sweep_temp_with(&node, now, hour * 24, 500), 0);
+        // later, still under the age limit: the least recently written go until the tree fits
+        let later = now + TEMP_BUSY + Duration::from_secs(1);
+        let gone = sweep_temp_with(&node, later, hour * 24, 500);
+        assert_eq!(gone, 2);
+        let left = [&a, &b, &c].iter().filter(|p| p.exists()).count();
+        assert_eq!(left, 1);
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    fn aged_store(st: &Path, project: &str, t: Transport, days: u64) -> PathBuf {
+        let dir = private_dirs(st, &[SHARED_DIR, project]).unwrap();
+        stamp_store(&dir, t, now_unix() - days * 24 * 3600).unwrap();
+        fs::write(dir.join("keep.txt"), b"data").unwrap();
+        dir
+    }
+
+    #[test]
+    fn idle_lan_and_relay_stores_are_swept_and_everything_else_stays() {
+        let st = state("offers-sweep");
+        let old_relay = aged_store(&st, "relay-old", Transport::Relay, 3);
+        let new_relay = aged_store(&st, "relay-new", Transport::Relay, 0);
+        let new_lan = aged_store(&st, "lan-new", Transport::Lan, 10);
+        let old_lan = aged_store(&st, "lan-old", Transport::Lan, 31);
+        let cloud = aged_store(&st, "cloud-old", Transport::Cloud, 400);
+        let unmarked = private_dirs(&st, &[SHARED_DIR, "unmarked"]).unwrap();
+        let held = Offers::open(&st, "relay-held", ME).unwrap();
+        stamp_store(held.dir(), Transport::Relay, now_unix() - 5 * 24 * 3600).unwrap();
+        claim_store(&st, "mine", Transport::Relay).unwrap();
+        for gone in [&old_relay, &old_lan] {
+            assert!(!gone.exists(), "{} was not swept", gone.display());
+        }
+        for kept in [&new_relay, &new_lan, &cloud, &unmarked, held.dir()] {
+            assert!(kept.exists(), "{} was swept", kept.display());
+        }
+        let mine = st.join(SHARED_DIR).join("mine");
+        assert_eq!(store_state(&mine).map(|(t, _)| t), Some(Transport::Relay));
+        // ending a node counts as use, so its store is not idle yet
+        held.shutdown().unwrap();
+        claim_store(&st, "mine", Transport::Relay).unwrap();
+        assert!(held.dir().exists());
+        stamp_store(held.dir(), Transport::Relay, now_unix() - 5 * 24 * 3600).unwrap();
+        claim_store(&st, "mine", Transport::Relay).unwrap();
+        assert!(!held.dir().exists(), "an idle store with no node stayed");
+        assert!(cloud.exists() && unmarked.exists());
+        fs::remove_dir_all(&st).unwrap();
+    }
+
+    #[test]
+    fn a_lan_store_that_no_node_claimed_goes_and_other_unmarked_ones_stay() {
+        let st = state("offers-unclaimed");
+        let root = private_dirs(&st, &[SHARED_DIR]).unwrap();
+        let old_lan = private_dirs(&root, &["lan-0123456789abcdef"]).unwrap();
+        let other = private_dirs(&root, &["0123456789abcdef"]).unwrap();
+        claim_store(&st, "mine", Transport::Lan).unwrap();
+        assert!(!old_lan.exists(), "an unclaimed lan store stayed");
+        assert!(other.exists());
         fs::remove_dir_all(&st).unwrap();
     }
 }

@@ -575,8 +575,12 @@ fn host_cloud(dirs: &Dirs, root: &Path, name: &str) -> Result<Started, String> {
     let (done, handle) = spawn_work(move || {
         let out = crate::host::run(cfg, b.clone(), cmd_rx);
         r.stop();
-        // a relay project exists only while its host does
-        drop(end);
+        // a relay project exists only while its host does; one that went to another host is not deleted
+        if r.deposed() {
+            end.release();
+        } else {
+            drop(end);
+        }
         if !cloud::sandbox::boxes_for_project(&end_dirs, &end_project, &end_key).is_empty() {
             b.update(|s| {
                 s.hint("sandbox boxes still use this project; list them with `proj sandbox ls`")

@@ -101,6 +101,16 @@ pub fn keymap() -> &'static [(&'static str, &'static str, &'static str)] {
         ),
         (
             "Sync",
+            "d",
+            "deny the relay machine that is asking to join, for good (host)",
+        ),
+        (
+            "Sync",
+            "o",
+            "take the relay front online or offline while this host serves on the network (host)",
+        ),
+        (
+            "Sync",
             "x",
             "revoke the guest of the selected event or peer filter (host)",
         ),

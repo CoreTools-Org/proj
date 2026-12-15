@@ -654,6 +654,47 @@ impl EpochMarks {
             }
             None => all.push((t, mark)),
         }
+        self.store(&all)?;
+        Ok(mark)
+    }
+
+    // the one way a mark goes down: `from` is what the caller saw and must still be held, `to` is below it, and
+    // none drops the mark because the server holds no epoch at all; only that project's line changes
+    pub fn lower(
+        &self,
+        scope: &str,
+        from: u32,
+        to: Option<u32>,
+        now: u64,
+    ) -> io::Result<Option<Mark>> {
+        if !token_ok(scope) {
+            return Err(invalid("bad shared key scope"));
+        }
+        if to.is_some_and(|e| e >= from) {
+            return Err(invalid("a shared key mark only goes down"));
+        }
+        ensure_private_dir(&self.dir)?;
+        let _held = Held::take(&self.dir)?;
+        let mut all = self.read()?;
+        let at = all
+            .iter()
+            .position(|(p, _)| p == scope)
+            .ok_or_else(|| invalid("this machine holds no shared key mark for the project"))?;
+        if all[at].1.epoch != from {
+            return Err(invalid("the shared key mark changed since it was read"));
+        }
+        let mark = to.map(|epoch| Mark { epoch, since: now });
+        match mark {
+            Some(m) => all[at].1 = m,
+            None => {
+                all.remove(at);
+            }
+        }
+        self.store(&all)?;
+        Ok(mark)
+    }
+
+    fn store(&self, all: &[(String, Mark)]) -> io::Result<()> {
         let text: String = all
             .iter()
             .map(|(p, m)| format!("{EPOCHS_VERSION} {p} {} {}\n", m.epoch, m.since))
@@ -662,8 +703,7 @@ impl EpochMarks {
             &self.dir,
             EPOCHS_FILE,
             readable(text, EPOCHS_FILE)?.as_bytes(),
-        )?;
-        Ok(mark)
+        )
     }
 }
 
@@ -1482,5 +1522,77 @@ mod tests {
         assert!(parse_marks("v1 prj_a 3 1\nv1 prj_a 4 1\n").is_err());
         assert!(parse_marks("v1 a b 3\n").is_err());
         assert!(parse_marks("v2 a 3 1\n").is_err());
+    }
+
+    #[test]
+    fn epoch_marks_lower_only_the_named_project_and_only_downwards() {
+        let d = tmp("marks-lower");
+        let m = EpochMarks::new(&d.0);
+        let (pa, pb) = (project_token(S, "prj_a"), project_token(S, "prj_b"));
+        m.raise(&pa, 5, 10).unwrap();
+        m.raise(&pb, 4, 11).unwrap();
+        let file = || fs::read_to_string(d.0.join(EPOCHS_FILE)).unwrap();
+        let before = file();
+
+        for (from, to) in [(5, Some(5)), (5, Some(6)), (5, Some(9))] {
+            let e = m.lower(&pa, from, to, 99).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{from} {to:?}");
+        }
+        assert_eq!(
+            m.lower(&pa, 4, Some(2), 99).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+            "a mark that is not the one read"
+        );
+        assert_eq!(
+            m.lower(&project_token(S, "prj_none"), 5, Some(2), 99)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(m.lower("not a token", 5, Some(2), 99).is_err());
+        assert_eq!(file(), before, "a refusal leaves the file as it was");
+
+        assert_eq!(
+            m.lower(&pa, 5, Some(2), 99).unwrap(),
+            Some(Mark {
+                epoch: 2,
+                since: 99
+            })
+        );
+        assert_eq!(
+            m.get(&pa).unwrap(),
+            Some(Mark {
+                epoch: 2,
+                since: 99
+            })
+        );
+        assert_eq!(
+            m.get(&pb).unwrap(),
+            Some(Mark {
+                epoch: 4,
+                since: 11
+            })
+        );
+        assert_eq!(file(), format!("v1 {pa} 2 99\nv1 {pb} 4 11\n"));
+        #[cfg(unix)]
+        assert!(crate::sys::private::is_private(&d.0.join(EPOCHS_FILE)));
+        let leftovers: Vec<_> = fs::read_dir(&d.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        assert_eq!(m.lower(&pb, 4, None, 100).unwrap(), None);
+        assert_eq!(m.get(&pb).unwrap(), None);
+        assert_eq!(file(), format!("v1 {pa} 2 99\n"));
+        assert_eq!(
+            m.raise(&pa, 1, 200).unwrap(),
+            Mark {
+                epoch: 2,
+                since: 99
+            },
+            "raising still never lowers"
+        );
     }
 }

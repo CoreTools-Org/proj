@@ -1826,7 +1826,7 @@ impl View for BuildsView {
 // what the cache line says when nothing has run yet: off by default, else what is wired
 fn cache_idle_text(off: bool, tools: &[&str]) -> String {
     if off {
-        "off (opt-in): proj config set build_cache.enabled true".to_owned()
+        "off (opt-in): only the user turns it on, in their own terminal".to_owned()
     } else if tools.is_empty() {
         "no cache tools detected".to_owned()
     } else {

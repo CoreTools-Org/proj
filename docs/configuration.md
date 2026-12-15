@@ -4,19 +4,23 @@ Behaviour is set by command-line flags, an optional [central config file](#centr
 
 ## Install
 
-`install.sh` in the repository downloads the latest release for the current machine, checks it against its `.sha256` file and installs the `proj` binary.
+`install.sh` in the repository downloads the latest release for the current machine, checks it against its `.sha256` file and installs the `proj` binary. `install.ps1` does the same on Windows 10 and 11: it installs `proj.exe`, adds the install directory to your user `PATH` and says so when WinFsp is missing.
 
-On macOS 27 and later it installs the native app instead: it downloads `Proj-macos.zip`, checks its `.sha256`, requires a valid Developer ID signature from team `H2X57PJPJ6` and a bundled `Contents/Helpers/proj` of the same version, and replaces `~/Applications/Proj.app`. It registers the app and its File System Extension, and links `proj` in the install directory to the bundled binary. Enable "proj" under System Settings > General > Login Items & Extensions > File System Extensions once. `PROJ_NO_APP=1` installs the bare binary there instead.
+The install scripts check only the `.sha256` file that sits beside the archive in the release. They cannot verify the ML-DSA-65 half of the release signature, so that check shows the download is intact, not who published it. `proj update` verifies the signed release manifest instead, see [`proj update`](#proj-update---check---version-version---json) and [SECURITY.md](../SECURITY.md).
+
+On macOS 27 and later `install.sh` installs the native app instead: it downloads `Proj-macos.zip`, checks its `.sha256`, requires a valid Developer ID signature from team `H2X57PJPJ6` and a bundled `Contents/Helpers/proj` of the same version, and replaces `~/Applications/Proj.app`. It registers the app and its File System Extension, and links `proj` in the install directory to the bundled binary. Enable "proj" under System Settings > General > Login Items & Extensions > File System Extensions once. `PROJ_NO_APP=1` installs the bare binary there instead.
 
 | Platform | Release target |
 |---|---|
-| macOS, Apple silicon or Intel | `aarch64-apple-darwin`, `x86_64-apple-darwin` |
-| Linux, arm64 or x86_64 | `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` (static) |
+| macOS, Apple silicon or Intel | `aarch64-apple-darwin`, `x86_64-apple-darwin` (`.tar.gz`); on macOS 27 and later the universal `Proj-macos.zip` |
+| Linux, arm64 or x86_64 | `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-musl` (static, `.tar.gz`) |
+| Windows 10 and 11, arm64 or x86_64 | `aarch64-pc-windows-msvc`, `x86_64-pc-windows-msvc` (`.zip`) |
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PROJ_INSTALL_DIR` | `~/.local/bin` | Where the binary goes |
+| `PROJ_INSTALL_DIR` | `~/.local/bin` | Where the binary goes (`install.sh` and `install.ps1`) |
 | `PROJ_VERSION` | `latest` | A release tag to install instead, with or without the leading `v` |
+| `PROJ_NO_APP` | unset | `1` installs only the bare binary on macOS 27 and later (`install.sh`) |
 
 On Linux the script also checks for `fusermount3` and prints the package to install. Building from source needs Rust 1.89 or later: `cargo install --path .` in a checkout.
 
@@ -42,11 +46,11 @@ Commands that run and exit (`login`, `whoami`, `machines`, `projects`, `cloud`, 
 
 While a command waits (signing in, creating or deleting a project, scanning and uploading a tree, looking up a release, running the checks of `doctor`), a spinner or a progress bar redraws one line of stderr in place, and only when stderr is a terminal. `cloud push` shows a bar with entries, bytes, rate and time left. Ctrl-C wipes the line, restores the cursor and exits with the usual code (130 for SIGINT). `ui.motion = "reduced"` slows the spinner; `ui.motion = "off"` prints one static `working...` style line instead of animating.
 
-`login` shows the device code in a card that keeps the URL and the code whole, and `cache token create` shows the token once in a highlighted box; neither is ever cut to fit the terminal. `update` without `--check` hands over to the installer, which prints its own progress lines.
+`login` shows the device code in a card that keeps the URL and the code whole, and `cache token create` shows the token once in a highlighted box; neither is ever cut to fit the terminal. `update` without `--check` prints a `proj: downloading ...` line on stderr and, when it is done, `proj updated: FROM -> TO` on stdout (on stderr with `--json`).
 
 ### `proj host [PATH]`
 
-Serves the project at `PATH` (default: the current directory) to guests. Runs on macOS or Linux.
+Serves the project at `PATH` (default: the current directory) to guests. Runs on macOS, Linux or Windows.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -55,6 +59,7 @@ Serves the project at `PATH` (default: the current directory) to guests. Runs on
 | `--no-mdns` | off | Do not advertise over mDNS; guests must use `join --connect` |
 | `--all-interfaces` | off | Advertise on VPN and point-to-point interfaces too |
 | `--cloud [NAME]` | off | Host as a proj Cloud relay project instead of on the LAN; see [cloud commands](#cloud-commands). Cannot be combined with the four flags above |
+| `--upgrade [NAME]`, `--offline [NAME]` | off | Act on a LAN host that is already running instead of starting one: take it online as a relay project, or take only that front down again. Cannot be combined with each other or with the flags above; see [cloud commands](#cloud-commands) |
 
 The host checks that the listen address is free before it scans the project. The project name shown to guests is the root directory's name.
 
@@ -120,6 +125,10 @@ Lifts the deny on relay guests that were revoked or forgotten. `SELECTOR` is a n
 
 Pins the key of a relay host machine for an account on this machine, so `proj join --cloud` of any project that machine hosts needs no code to compare. `ACCOUNT` is the user id of the proj account, `MACHINE` the host's machine id and `KEY` its `proj-pub3:` line; the pin goes under the server this machine is configured for. `proj sandbox up` runs it in a box before the box signs in. A pin that already holds another key is kept and the command exits with 4.
 
+### `proj trust reset-cloud PROJECT`
+
+Forgets what this machine pinned for a cloud or relay project, so the next `proj join --cloud` pins the key the server reports. For a cloud project that is the project's server key; for a relay project it is the key pinned for its host machine, which holds for every project that machine hosts, and the record of which host machine the project was verified with, which the guest otherwise checks on every connect. A relay guest then compares the code with the host again. `PROJECT` is an id, a name or `owner/name`; an id this machine has pinned is taken as given, anything else is looked up through the account. Run it only when the host was set up again on purpose. Exits with 6 when nothing was pinned.
+
 ### `proj key show [--export]`
 
 Prints this machine's 16-hex-digit fingerprint, creating the identity if it does not exist yet. The fingerprint is the first 8 bytes of the key id, a BLAKE3 hash over both public keys (X25519 and ML-KEM-768).
@@ -134,7 +143,7 @@ Checks the environment and prints a fix for each problem. See [doctor checks](#d
 |---|---|
 | `--mount PATH` | Also check this mount point; a path that is a running base is reported with its attached projects |
 | `--allow-other` | Check the requirements of `join --allow-other` |
-| `--json` | Print an array of `{"check", "level", "detail", "fix"}` objects |
+| `--json` | Print an array of `{"check", "level", "detail", "fix", "run"}` objects; `run` is the fix as an argv array when it is one exact command, else `null` |
 
 Exits with 3 if any check fails.
 
@@ -144,13 +153,15 @@ Shows every proj session running on this machine under the same user and `PROJ_H
 
 ### `proj update [--check] [--version VERSION] [--json]`
 
-When the running binary resolves (through symlinks) to `<name>.app/Contents/Helpers/proj`, `update` replaces the whole app from `Proj-macos.zip` with the same checks as `install.sh` (checksum, `codesign --verify --deep --strict`, team `H2X57PJPJ6`, helper version), swaps the `.app` directory in place and registers it again. A bare binary on macOS 27 or later keeps updating the bare binary, and `--check` mentions the app. The rest of this section describes the bare binary.
+When the running binary resolves (through symlinks) to `<name>.app/Contents/Helpers/proj`, `update` replaces the whole app from `Proj-macos.zip`: the same signed-manifest check as below, then `codesign --verify --deep --strict` against team `H2X57PJPJ6`, the bundle identifier and the helper's version. It swaps the `.app` directory in place and registers it again. A bare binary on macOS 27 or later keeps updating the bare binary, and `--check` mentions the app. The rest of this section describes the bare binary.
 
 `--json` prints one object on stdout. With `--check`: `{"current", "latest", "available", "target", "path"}`, still exiting with 10 when an update is available. Without it, the result: `{"updated", "from", "to", "target", "path"}`. `target` is `app` or `cli` and `path` is the `.app` directory or the binary. Progress lines go to stderr.
 
-Installs the latest release over the running binary, with the trust model of `install.sh`: HTTPS from `github.com/CoreTools-Org/proj` releases only, the archive checked against its published `.sha256` file before anything is unpacked, and exactly `LICENSE`, `README.md` and `proj` in the archive. It uses the system `curl` and `tar`, picks the same release target as the install script, and refuses to run when neither is on `PATH`.
+Installs the latest release over the running binary. It fetches over HTTPS from `github.com/CoreTools-Org/proj` releases only, using the system `curl` and `tar`, and picks the same release target as the install script. It refuses to run when `curl` or `tar` is missing.
 
-The latest release is the tag that `https://github.com/CoreTools-Org/proj/releases/latest` redirects to, and the archive is then fetched from that tag. The new binary is written beside the running one, run once with `--version` to confirm it reports the expected version, and renamed into place, so a failed update never leaves a partial binary. Running `host` and `join` sessions are not touched; restart them to use the new version.
+The archive is checked against the signed release manifest, not against the `.sha256` file that `install.sh` reads. `update` downloads the archive, `SHA256SUMS` and `SHA256SUMS.sig` of the release tag, and requires that the Ed25519 signature and the ML-DSA-65 signature in `SHA256SUMS.sig` both verify, for that tag, against a key in `release-keys.txt`, which is compiled into the running binary (one signer per line, newest first; any listed signer is accepted). The manifest must list the archive exactly once and its SHA-256 must match. Only then is the archive unpacked, and it must hold exactly `LICENSE`, `README.md` and `proj` (`proj.exe` on Windows). A release without a valid signed manifest is refused with exit code 1 and nothing is installed; that includes releases published before signing started, which `--version` can name. A binary carries only the keys it was built with, so a release signed with a newer key is accepted only by a binary that already lists it. The signing steps are described in [SECURITY.md](../SECURITY.md).
+
+The latest release is the tag that `https://github.com/CoreTools-Org/proj/releases/latest` redirects to, and everything is then fetched from that tag; `--check` reads only the tag and downloads no manifest. The new binary is written beside the running one, run once with `--version` to confirm it reports the expected version, and renamed into place, so a failed update never leaves a partial binary. Running `host` and `join` sessions are not touched; restart them to use the new version. A release can ship a changed agent skill: when an installed skill is behind, `update` and the first command of the new release say once to run `proj skills install` (`proj doctor` keeps showing it), and nothing refreshes the skill on its own.
 
 | Flag | Meaning |
 |---|---|
@@ -212,25 +223,25 @@ These talk to proj cloud and need `proj login`. `proj login` picks the server fr
 | `proj whoami` | Account, plan and usage |
 | `proj machines [revoke ID]` | Lists the account's machines (current one starred) or revokes one by id, id prefix or name. The machines online in one project are `proj machines live` and `show`, see [remote machines](#remote-machines-jobs-and-shared-files) |
 | `proj projects` | Lists owned and shared projects |
-| `proj cloud create NAME [--relay]` | Creates a cloud project, or a relay project hosted from one of your machines. A relay project is a session: the server deletes it two minutes after its host disconnects, or when it was never hosted |
+| `proj cloud create NAME [--relay]` | Creates a cloud project, or a relay project hosted from one of your machines. A relay project is a session: the server deletes it 15 minutes after its host disconnects, or when it was never hosted. A host that was online and finds the project gone after being offline for 15 minutes or more registers it again under the same name, so its approvals carry over, and says so; after a shorter absence the project was deleted and the host ends. Going online again takes over a same-name relay project that an earlier session of this machine left with no host online, never one another machine hosts. The server refuses to move a project to another machine while its host is connected |
 | `proj cloud delete NAME [-y]` | Deletes a project after you type its name |
 | `proj cloud push NAME [PATH]` | Creates (or reuses) a cloud project and uploads a tree, honouring `.gitignore` exactly like a host. It is an ordinary guest session over the cloud transport, so the server's compare-and-set, ignore and git rules apply, it needs no mount and no FUSE, and existing files with other content are reported, never overwritten. `.git` is attempted; if the project refuses it the rest is skipped and counted |
-| `proj host --cloud [NAME] [PATH]` | Hosts PATH (default `.`) as the relay project NAME (default: the directory name), creating it if missing. Put PATH after NAME, or before `--cloud`. A guest attaches only when the server lists it as a member and this machine approved its key, at the lower of its member role and the ceiling approved here; viewers are read-only; a plan going read-only re-attaches guests read-only. A machine connecting for the first time is shown with its name, fingerprint, role and code: `a` approves at that role, `v` as a viewer, `r` rejects; one approval is open at a time. A role above the approved ceiling asks, without a code, whether to raise it. Without the control channel to the server for 60 s, every guest session is cut until a fresh member list arrives. mDNS and `--listen` do not apply. When the session ends the relay project is deleted, with its members and invites, and its directory link is removed; on a terminal, proj then asks what to do with the sandboxes joined to it |
-| `proj host --upgrade [NAME]`, `proj host --offline [NAME]` | Asks a running LAN host over its control socket to also serve as the relay project named like its folder (`--upgrade`, which needs `proj login` and says so when you are signed out), or to end only that relay front and delete its project (`--offline`). NAME is the host's project or its root path; without it the host whose root holds the current directory is used, else the only one running. LAN guests stay connected through both, nothing re-pairs, and a guest of both fronts is revoked and forgotten from both stores. The same actions are the `o` key of the host console, the stdin commands `online` and `offline`, the control socket's `go_online` and `go_offline` (answers `online project=ID host=LABEL` and `offline`) and the Go online button in Proj.app. Quitting the host ends the relay project as for `host --cloud` |
+| `proj host --cloud [NAME] [PATH]` | Hosts PATH (default `.`) as the relay project NAME (default: the directory name), creating it if missing and hosting a relay project of that name that has no host online; one with a host online is refused. Put PATH after NAME, or before `--cloud`. A guest attaches only when the server lists it as a member and this machine approved its key, at the lower of its member role and the ceiling approved here; viewers are read-only; a plan going read-only re-attaches guests read-only. A machine connecting for the first time is shown with its name, fingerprint, role and code: `a` approves at that role, `v` as a viewer, `r` rejects; one approval is open at a time. A role above the approved ceiling asks, without a code, whether to raise it. Without the control channel to the server for 60 s, every guest session is cut until a fresh member list arrives. mDNS and `--listen` do not apply. When the session ends the relay project is deleted, with its members and invites, and its directory link is removed; on a terminal, proj then asks what to do with the sandboxes joined to it |
+| `proj host --upgrade [NAME]`, `proj host --offline [NAME]` | Asks a running LAN host over its control socket to also serve as the relay project named like its folder (`--upgrade`, which needs `proj login` and says so when you are signed out), or to end only that relay front and delete its project (`--offline`). NAME is the host's project or its root path; without it the host whose root holds the current directory is used, else the only one running. `--upgrade` always creates a new relay project and fails when a project of that name exists already, whatever its state: the server removes a relay project 15 minutes after its host disconnects, and nothing is taken over. LAN guests stay connected through both, nothing re-pairs, and a guest of both fronts is revoked and forgotten from both stores. The same actions are the `o` key of the host console, the stdin commands `online` and `offline`, the control socket's `go_online` and `go_offline` (answers `online project=ID host=LABEL` and `offline`) and the Go online button in Proj.app. Quitting the host ends the relay project as for `host --cloud` |
 | `proj join --cloud PROJECT [MOUNTPOINT]` | Mounts a cloud or relay project by id, name or `owner/name`. Viewers get a read-only mount. The first join of a relay host from this account shows a code to compare with the host's screen (`y` or `confirm yes`); the host machine is pinned only after both sides confirmed it, and stays pinned for every project it hosts. Relay projects upgrade to a direct peer-to-peer path when the network allows and fall back to the relay without dropping the session |
 | `proj sandbox key set\|rm\|status` | Stores the instabox API key in a private `instabox.key` in the config directory (read from a hidden prompt or stdin), removes it, or validates it and shows the account and sizes. `INSTABOX_API_KEY` overrides the file; the key never goes to proj Cloud |
-| `proj sandbox up [PROJECT] [--name N] [--mount PATH] [--cd] [--vcpus N --mem-mib M] [--auto-suspend S] [--max-run M]` | Creates an instabox box (or re-enrolls a box proj made, with `--name`), installs proj at this version, signs it in with a single-use enrollment key and runs `proj join --cloud PROJECT` as the `proj-join` systemd service with the mount at `~/<project>` by default. PROJECT defaults to the project linked to the current directory. For a relay project the box first pins the host (`proj trust pin-host`) with the key this machine verified, prints its own key, and is approved at the editor ceiling before the service starts: over the host's control socket when this machine is the host, or by a vouch from this machine's own session when it is a guest (see `relay.vouch`). This machine must have joined the project once to verify the host. The enrollment key limits the box's sign-in to that one project at editor role or lower, and `proj exec policy init --sandbox` runs in the box so that machines approved there as editors can run commands without a prompt |
+| `proj sandbox up [PROJECT] [--name N] [--mount PATH] [--cd] [--vcpus N --mem-mib M] [--auto-suspend S] [--max-run M]` | Creates an instabox box (or re-enrolls a box proj made, with `--name`), installs proj at this version, signs it in with a single-use enrollment key and runs `proj join --cloud PROJECT` as the `proj-join` systemd service with the mount at `~/<project>` by default. PROJECT defaults to the project linked to the current directory. When no cloud project matches but a running `proj host` serves that project over the LAN only, a box could not join it, so `up` offers to run `proj host --upgrade` for it: on a terminal only `y` or `yes` does it; any other answer leaves the host on the LAN and exits with 2, and without a terminal it exits with 2 and names the command to run first. For a relay project the box first pins the host (`proj trust pin-host`) with the key this machine verified, prints its own key, and is approved at the editor ceiling before the service starts: over the host's control socket when this machine is the host, or by a vouch from this machine's own session when it is a guest (see `relay.vouch`). This machine must have joined the project once to verify the host. The enrollment key limits the box's sign-in to that one project at editor role or lower, and `proj exec policy init --sandbox` runs in the box so that machines approved there as editors can run commands without a prompt |
 | `proj sandbox ls [--json]` | Lists the boxes proj made, with state and project; exits 6 when there are none |
 | `proj sandbox down NAME [--delete\|--pause\|--keep] [-y]` | Stops `proj-join` in the box, so its ephemeral machine disconnects, then deletes, pauses or keeps the box; asks on a terminal, keeps it otherwise |
 | `proj sandbox rm NAME [-y]` | Deletes a box after confirmation |
-| `proj share PROJECT [EMAIL] [--role viewer\|editor]` | Lists members, or invites `EMAIL` (default viewer). Membership is by invitation only: it starts when the invitee signs in with that address, verifies it and accepts the invite in the console, the web dashboard or Proj.app, and the invitation expires after 7 days. An address that already is a member changes role at once. The answer is the same for every address, so it cannot be used to find out who has an account |
+| `proj share PROJECT [EMAIL] [--role viewer\|editor]` | Lists members, or invites `EMAIL` (default viewer). Membership is by invitation only: it starts when the invitee signs in with that address, verifies it and accepts the invite in the console, the web dashboard or Proj.app, and the invitation expires after 7 days. An address that already is a member changes role at once, and the answer says so instead of waiting for an accept. The answer is the same for every address, so it cannot be used to find out who has an account |
 | `proj unshare PROJECT EMAIL` | Removes access |
 | `proj cache token [create NAME \| revoke ID]` | Lists, creates (shown once) or revokes build cache tokens |
 | `proj dash` | Opens the [console](#terminal-interface) on the dashboard (Home), which lists projects, machines, invites and live sessions (carrier, round trip, git claim holder). With `--no-tui` (or without a terminal) it prints one JSON document |
 
 ### Build cache
 
-The build cache is opt-in and off by default. Turn it on for every project with `proj config set build_cache.enabled true`, or for one project with `enabled = true` under `[cache]` in its `.proj`; a `.proj` that sets `tools` or `namespace` but not `enabled` stays off. While it is off, `proj run CMD...` and `proj shell` run plainly with no notice, no cache token is created and nothing goes over the network, `proj env` prints nothing on stdout and one line on stderr saying how to enable it, and the Builds view shows its cache line as off.
+The build cache is opt-in and off by default. Turn it on for every project with `proj config set build_cache.enabled true`, or for one project with `enabled = true` under `[cache]` in its `.proj`; a `.proj` that sets `tools` or `namespace` but not `enabled` stays off. While it is off, `proj run CMD...` and `proj shell` run plainly with no notice, no cache token is created and nothing goes over the network, `proj env` prints nothing on stdout and one line on stderr saying the cache is off and that only the user turns it on, in their own terminal, and the Builds view shows its cache line as off.
 
 Once enabled, `proj run CMD...`, `proj shell` and `proj env [--shell bash|zsh|fish]` wire the cache of plan `cache` into build tools through environment variables only; nothing tracked is edited. Only tools whose markers exist in the current directory are enabled:
 
@@ -290,7 +301,7 @@ Installed build tools (cargo, rustc, rustfmt, rustdoc, npm, pnpm, yarn, bun, go,
 
 ## Remote machines, jobs and shared files
 
-Every machine that runs `proj host` or `proj join` for a project runs a node beside the sync. The node answers the project's other machines over end-to-end sessions (hybrid Noise, the same keys as the sync): it reports what it has free, runs their commands under its own [exec policy](#exec-policy-file) and serves shared files. A node needs no cloud account for a LAN project: the host signals between its guests and forwards their ciphertext until a direct path takes over. Relay and cloud projects signal through the proj server, which also forwards ciphertext and never sees a command.
+Every machine that runs `proj host` or `proj join` for a project runs a node beside the sync. The node answers the project's other machines over end-to-end sessions (hybrid Noise, the same keys as the sync): it reports what it has free, runs their commands under its own [exec policy](#exec-policy-file) and serves shared files. A node needs no cloud account for a LAN project: the host signals between its guests and forwards their ciphertext until a direct path takes over. Relay and cloud projects signal through the proj server, which also forwards ciphertext and never sees a command. These sessions carry a peer protocol version of their own, currently 2, next to the sync protocol (3): two machines on different versions of either refuse each other, and `proj update` on both fixes it. A peer mismatch says `the other machine speaks peer protocol N, this one 2; update proj on both`.
 
 These commands find the project from `--project NAME`, else from the running session whose project folder or mount holds the current directory (the deepest wins), else, for the shared files of a cloud project only, from the directory's cloud link. They need that session on this machine and exit 5 without it, except `proj exec` and `proj jobs wait`, which exit 255. No project found exits 6 (`proj exec`: 255). `--json` works on all of them.
 
@@ -308,7 +319,7 @@ Runs a command on another machine of the project and, unless `-d` is given, foll
 |---|---|---|
 | `--on M\|auto` | required | The target machine, or `auto` to let proj place the job |
 | `--os OS`, `--arch ARCH`, `--include-self` | any, any, off | With `auto` only: machines running `linux`, `macos` or `windows`, of `x86_64` or `aarch64`; this machine may take the job too |
-| `-d`, `--detach` | off | Start the job and print `MACHINE:JOB` (a `job` event with `--json`) instead of attaching |
+| `-d`, `--detach` | off | Start the job and print `MACHINE:JOB` (a `job` event with `--json`) instead of attaching. Cannot be combined with `-i` |
 | `-i`, `--interactive` | off | Send this command's stdin to the job |
 | `--pty` | off | Run on a pseudo-terminal; not on Windows targets |
 | `--cwd REL` | this directory's place in the project | Working directory relative to the project folder on the target |
@@ -319,9 +330,9 @@ Runs a command on another machine of the project and, unless `-d` is given, foll
 | `--raw` | off | Print the output as it is; on a terminal escape sequences are stripped otherwise |
 | `--project PROJECT` | from the current directory | Project name or id |
 
-Everything after `--` is the argv, one element per word, and no shell runs it. `--on auto` takes a machine with a fresh beacon whose exec mode is not `off`, with a free job slot and a matching `--os` and `--arch`, preferring the most free CPU, then the most available memory; this machine only with `--include-self`. Durations take `s`, `m`, `h` or `d`; sizes take `K`, `M` or `G`.
+Everything after `--` is the argv, one element per word, and no shell runs it. `--on auto` takes a machine this machine has approved, with a fresh beacon whose exec mode is not `off`, with a free job slot and a matching `--os` and `--arch`, preferring the most free CPU, then the most available memory; this machine only with `--include-self`, and it needs no approval. A machine that is online but not approved by this one is never picked and never starts a code compare. A viewer of the project is refused unless it gives `--include-self`, and then only this machine is considered. When no machine qualifies, the error names the nearest unmet requirement: no other machine online, none approved, none with a fresh beacon, exec off, job slots full, or no match for `--os` and `--arch`. `--os` and `--arch` also take `darwin`, `win`, `amd64`, `x64` and `arm64` for the same systems. Durations take `s`, `m`, `h` or `d`; sizes take `K`, `M` or `G`. The target's output on its stderr goes to this command's stderr.
 
-The exit code is the command's own, 128 plus the signal when a signal ended it, 127 when the program never started, and 255 when proj itself failed (or the command exited 255; the last `--json` line says which). With `--json` the command prints one object per line, `t` first:
+The exit code is the command's own, 128 plus the signal when a signal ended it, 127 when the program never started, and 255 when proj itself failed, or when the job ended with no code and no signal, as with `node-quit`, or the command exited 255; the last `--json` line says which. With `--json` the command prints one object per line, `t` first:
 
 | `t` | Fields |
 |---|---|
@@ -329,7 +340,7 @@ The exit code is the command's own, 128 plus the signal when a signal ended it, 
 | `out` | `stream` (`out`, `err` or `pty`), `off` (byte offset in the job's output), `text`, or `b64` when the bytes are not UTF-8 |
 | `dropped` | `bytes` of output lost because a reader fell behind |
 | `exit` | `code`, `signal`, `reason` (`normal`, `killed`, `wall`, `cpu`, `mem`, `node-quit`, `spawn-failed`, `caller-revoked`), `elapsed_ms` |
-| `error` | `code` (`denied`, `viewer`, `offline`, `not_found`, `usage`, `protocol`...), `message` |
+| `error` | `code` (`denied`, `viewer`, `plan`, `offline`, `approval`, `not_found`, `ambiguous`, `usage`, `unsupported`, `limit`, `protocol`, `io`), `message` |
 
 A job runs as the target's user with an empty environment plus the target's `env.pass` list and the names its policy lets callers set; `PROJ_EXEC_JOB` and `PROJ_EXEC_CALLER` are always set, and `PROJ_*`, `GIT_*`, `LD_*`, `DYLD_*`, `AWS_*`, `GITHUB_*` and names containing `TOKEN`, `SECRET` or `PASSWORD` are never taken from a caller. Giving `--on` this machine's own name runs the job here under the same policy, without a prompt.
 
@@ -371,16 +382,16 @@ Shared files belong to a project but are not part of the synced tree or the moun
 | Command | What it does |
 |---|---|
 | `proj shared put FILE [--name N] [--tmp \| --keep DUR]` | Shares a file, at most 4 GiB. `--tmp` marks it temporary; `--keep 7d` gives it an expiry |
-| `proj shared get NAME\|ID [--to PATH [--force] \| --tmp \| --downloads]` | Pulls a file and prints the path it wrote. The default is the current directory; `--to` is a directory or a file and replaces an existing file only with `--force`; `--downloads` uses the downloads folder and numbers a taken name; `--tmp` writes under a private path that the running session deletes when it ends |
+| `proj shared get NAME\|ID [--to PATH [--force] \| --tmp \| --downloads]` | Pulls a file and prints the path it wrote. The default is the current directory; `--to` is a directory or a file and replaces an existing file only with `--force`, which needs `--to` and cannot be used with `--tmp` or `--downloads`; `--downloads` uses the downloads folder and numbers a taken name; `--tmp` writes under a private path that the running session deletes when it ends |
 | `proj shared ls` | Lists the files; `--json` prints an array of `id`, `name` (null when this machine cannot open it), `size`, `blake3`, `scope` (`temp` or `project`), `publisher`, `created`, `expires` and `online` |
-| `proj shared rm NAME\|ID` | Removes a file |
+| `proj shared rm NAME\|ID` | Removes a file. On a relay or LAN project only the machine that shares a file can remove it: from another machine proj stops before sending, exits with 4 and says to run it on the machine that shares it |
 | `proj shared tmp [--name HINT]` | Prints a fresh temporary path that the running session deletes when it ends |
-| `proj shared usage` | Objects and bytes shared; on cloud projects also the retention, and to the owner the plan allowance used |
+| `proj shared usage` | Objects and bytes shared, how many are temporary, and where they are stored (`store`: `cloud` or `node`); on cloud projects also the retention and whether new files are allowed, and to the owner the plan allowance used. `--json` prints `store`, `objects`, `bytes`, `temp_objects`, `retention`, `object_max`, `objects_max`, `writable`, `account_used` and `account_quota` |
 | `proj shared clean` | Removes the temporary files this machine shared |
 
 A path from `--to` or `--downloads` is never cleaned up by proj. `--tmp` and `shared tmp` need the running session on this machine, because that session deletes the path.
 
-- **Relay and LAN projects.** A file stays on the machine that shared it, under `state/shared/<project>/`, and is served while that machine's session runs. Temporary files live under `state/shared/<project>/temp/` and go when the session ends, and a file with `--keep` expires on time. Relay and LAN names must be file names that every OS accepts. A pull goes to a `.proj~pull-...part` file beside the destination and is renamed into place only when its BLAKE3 hash matches the file's; a file of 64 MiB or more resumes an interrupted pull from that part.
+- **Relay and LAN projects.** A file stays on the machine that shared it, under `state/shared/<project>/`, and is served while that machine's session runs. It is kept across sessions for as long as the project exists: a relay project is deleted when its host's session ends and is recreated under a new id, so its files go with it, and a LAN project is told apart by its host and its folder or name. Temporary files (`--tmp`) live under `state/shared/<project>/temp/` and go when the session ends, and a file with `--keep` expires on time. A node that starts removes the stores of other relay projects that no node has used for two days and of LAN projects unused for 30 days, never one that a running node holds and never a cloud project's. Relay and LAN names must be file names that every OS accepts. A pull goes to a `.proj~pull-...part` file beside the destination and is renamed into place only when its BLAKE3 hash matches the file's; a file of 64 MiB or more resumes an interrupted pull from that part.
 - **Cloud projects.** Each file is sealed on the sending machine (see [shared files](how-it-works.md#shared-files)) and uploaded in parts through the proj server, which stores ciphertext, encrypted names and lifecycle data. Writes need the project owner's active `cache` plan, reads last through its read-only grace period. A project holds at most 1000 files, and the shared bytes count against the owner's cache allowance in a counter of their own. The build cache is not used and stays opt-in. These commands work from a directory linked to the project (`proj link`) without a running session, except `tmp` and `get --tmp`; a machine that has no project key yet waits for a machine that has it to approve it, and `put` and `get` exit 5 until then, with no command to run.
 - **Retention.** The project owner sets one retention for the project on the project page of the web dashboard: `keep` (until deleted), `after-session:<n>h|d` (temporary files expire that long after the project's last session closed; other files are kept; the default is `after-session:24h`) or `age:<n>h|d` (every file expires that long after it was shared), up to 3650 days. `--keep DUR` moves one file's expiry within what that retention allows. `proj shared usage` shows the setting.
 
@@ -419,7 +430,7 @@ shell = ["make clean && make"]
 
 A request is decided in this order, and the first refusal ends it: the caller's key is denied; its key is not approved on this machine; on a relay or cloud project it is not on the roster; its effective role (the lower of the roster role and the ceiling approved here, on a LAN project the ceiling) is below editor; the roster flags it as ephemeral or scoped and no `[[caller]]` entry names it; this node runs as root and `allow_root` is false; the mode is `off`; the working directory is outside the project and `cwd_any` is false; the request exceeds the limits; then the deny rules, then the mode: `allow-all` runs it, `ask` prompts, and `allow-list` runs a listed command and prompts for any other. A prompt that nobody can answer (no console, no line client with its input open) is a refusal. Answering a prompt with `A` adds an exact command to the caller's list and, in `ask` mode, moves the caller to `allow-list`; `A` is off while the card does not show the whole command. A prompt left unanswered holds its caller off for a minute, and three rejected or unanswered prompts in ten minutes for an hour.
 
-On Windows the default `pass` list also has `SystemRoot`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`, `COMSPEC`, `ProgramData`, `APPDATA` and `LOCALAPPDATA`. A caller can never set a variable that carries a secret, locates proj or makes a program load code or config the node did not choose, whatever `caller` says: among them `PATH`, `HOME`, `ZDOTDIR`, `XDG_CONFIG_*`, `PAGER`, `EDITOR`, `VISUAL`, `ENV`, `BASH_ENV`, `PROMPT_COMMAND`, `PS4`, `BASH_FUNC_*`, `LD_*`, `DYLD_*`, `GIT_*`, `MAKEFLAGS`, `MFLAGS`, `GNUMAKEFLAGS`, `NPM_CONFIG_*`, `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTFLAGS`, `CARGO_BUILD_*`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_TARGET_*_RUNNER`, `CARGO_TARGET_*_LINKER`, `CARGO_HOME`, `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, `RUBYLIB`, `NODE_OPTIONS`, `NODE_PATH`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `GOFLAGS`, `GOROOT`, `GOPATH`, `GOPROXY`, `OPENSSL_CONF`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, the `*_PROXY` variables, and any name with `TOKEN`, `SECRET` or `PASSWORD` in it or ending in `_KEY`. Names are compared without case. A `caller` glob that could match one of the named ones, such as `*` or `H*`, makes the file an error.
+On Windows the default `pass` list also has `SystemRoot`, `PATHEXT`, `TEMP`, `TMP`, `USERPROFILE`, `COMSPEC`, `ProgramData`, `APPDATA` and `LOCALAPPDATA`. A caller can never set a variable that carries a secret, locates proj or makes a program load code or config the node did not choose, whatever `caller` says: among them `PATH`, `HOME`, `ZDOTDIR`, `XDG_CONFIG_*`, `PAGER`, `EDITOR`, `VISUAL`, `ENV`, `BASH_ENV`, `PROMPT_COMMAND`, `PS4`, `BASH_FUNC_*`, `LD_*`, `DYLD_*`, `GIT_*`, `MAKEFLAGS`, `MFLAGS`, `GNUMAKEFLAGS`, `NPM_CONFIG_*`, `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTFLAGS`, `CARGO_BUILD_*`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_TARGET_*_RUNNER`, `CARGO_TARGET_*_LINKER`, `CARGO_HOME`, `PYTHONPATH`, `PYTHONSTARTUP`, `PERL5OPT`, `PERL5LIB`, `RUBYOPT`, `RUBYLIB`, `NODE_OPTIONS`, `NODE_PATH`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `GOFLAGS`, `GOROOT`, `GOPATH`, `GOPROXY`, `OPENSSL_CONF`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and any name with `TOKEN`, `SECRET` or `PASSWORD` in it or ending in `_KEY`. Names are compared without case. A `caller` glob that could match one of the named ones, such as `*` or `H*`, makes the file an error.
 
 Every decision is appended to `state/audit/exec.jsonl`, one JSON object per line with the time, kind, side, machine name, command, decision and reason; environment values are never logged. The file rotates at 8 MiB and keeps ten files in all. Revoking or denying a key refuses its new requests and ends its running jobs.
 
@@ -488,14 +499,14 @@ An unknown key prints a warning once per run and is kept when proj rewrites the 
 | 0 | Success |
 | 1 | Failure not covered below (for example the listen port is in use) |
 | 2 | Usage: bad arguments, project root not a directory, `--connect` without `MOUNTPOINT`, several trusted hosts without `--host`, an invalid config file or value |
-| 3 | Environment: FUSE or mount point problems (on macOS, no usable file system module: neither proj's own nor a working macFUSE), `join` on a system other than Linux or macOS, an unreadable or insecure identity or trust file, a failed `doctor` check |
-| 4 | Trust or pairing refused (host key mismatch, pairing declined or timed out, guest revoked), or another permission error |
+| 3 | Environment: FUSE or mount point problems (on macOS, no usable file system module: neither proj's own nor a working macFUSE), `join` on a system other than Linux, macOS or Windows, an unreadable or insecure identity or trust file, a failed `doctor` check |
+| 4 | Trust or pairing refused (host key mismatch, pairing declined or timed out, guest revoked), or another permission error, such as a plan that is required, a `machines`, `shared` or `jobs` request that the target or the project's roles refuse (`denied`, `viewer`), `shared rm` of another machine's file, or `exec policy test` for a command the policy refuses |
 | 5 | `status` found no running session; or `machines live`, `machines show`, `jobs` or `shared` found no session for the project on this machine, or the target machine is offline, or this machine still waits for the project key of a cloud project |
 | 6 | `forget`, `trust list`, `trust allow`, `unlink` or `links` matched nothing; or `machines live`, `machines show`, `jobs` or `shared` found no project, machine, job or file to match |
 | 10 | `update --check` found a newer release |
 | 124 | `proj jobs wait --timeout` passed before the job ended |
 | 130 | Interrupted by SIGINT, or stopped by a second signal before a clean shutdown finished |
-| 255 | `proj exec` or `proj jobs wait` failed in proj itself, not in the command (see [remote machines](#remote-machines-jobs-and-shared-files)); `exec` and `jobs wait` otherwise exit with the remote command's code |
+| 255 | `proj exec` or `proj jobs wait` failed in proj itself, not in the command, or the job ended with no exit code and no signal (see [remote machines](#remote-machines-jobs-and-shared-files)); `exec` and `jobs wait` otherwise exit with the remote command's code, 128 plus the signal that ended it, or 127 when the program never started |
 
 ## Terminal interface
 
@@ -553,19 +564,20 @@ Without a terminal on stdin or stdout, or with `--no-tui`, `host` and `join` pri
 
 ### Records
 
-Each record is `kind key=value ...`. Values are percent-escaped: any byte that is not printable ASCII, and `%` and `=`, become `%XX`, so a record always splits on spaces.
+Each record is `kind key=value ...`. Values are percent-escaped: any byte that is not a visible ASCII character (a space included), and `%` and `=`, become `%XX`, so a record always splits on spaces.
 
 Records printed as the state changes:
 
 | Kind | Fields |
 |---|---|
-| `session` | `role`, `pid`, `project`; on a host `root`, `listen`, `host` (the label guests join by, while it serves through proj Cloud) and `online` (`true` or `false`: whether it serves through proj Cloud, alone or beside its LAN front); on a guest `host` (address), `mount` and `mounted` |
+| `session` | `role`, `pid`, `project`; on a host `root`, `listen`, `host` (the label guests join by, while it serves through proj Cloud) and `online` (`true` or `false`: whether it serves through proj Cloud, alone or beside its LAN front); on a guest `host` (address), `mount` and `mounted`, and `backend` and `inval` once its mount is up |
 | `mounted`, `unmounted` | `path` |
 | `peer` | `id`, `name`, `fpr`, `state`, and per state: `sas` (pairing), `done` and `total` (syncing), `since_ms` (disconnected). `peer id=N state=gone` when a peer leaves |
 | `pairing` | `peer`, `name`, `sas`, `expires_ms`, `reply` (`accept\|reject` on a LAN host, `accept [viewer\|editor]\|reject\|deny` on a relay host, `confirm yes\|no` on a guest). A relay host adds `fpr`, `ask` and `role`. `pairing state=closed` when the request ends. With `ask=peer` it is a code compare with another machine of the project: `peer` (an id from 2^40 up), `name`, `sas`, `expires_ms`, `fpr`, `role` (`viewer` when the other machine opened the session, else `editor`), `dir` (`in` or `out`) and `reply` (`accept N [viewer\|editor]\|reject N\|confirm yes\|no`); `pairing peer=N ask=peer state=closed` ends it |
 | `exec_request` | Another machine asks to run a command here and the policy leaves the decision to the user: `id`, `caller`, `fpr`, `role`, `argv` (a JSON array when `shell=0`, the shell string when `shell=1`), `shell`, `cwd`, `pty`, `stdin` (`1` when the caller can send the job input), `env` (names), `truncated` (`1` when the session cut the request on its way; it can be allowed but not remembered), `limits` (when set), `expires_ms` (Unix ms) and `reply` (`exec allow N [remember]\|exec deny N [forever]`). `exec_request id=N state=closed` ends it |
 | `remote` | `jobs` (jobs other machines run here), `incoming` and `outgoing` (end-to-end sessions opened to and by this machine); printed when a count changes |
 | `found` | A host seen during discovery: `index`, `label`, `addr`, `fpr`, `paired` |
+| `gitclaim` | Guests of a host with a git claim only: `state` (`free`, `held`, `busy` or `off`) and `holder` when busy |
 | `notice` | `ts` (Unix ms), `kind`, `path` (`holder` for a git claim notice) |
 | `stats` | `files`, `cached_bytes`, `cache_cap`, `fetches`, `commits`, `merged`, `refused`, `tx`, `rx`, `inject_backlog`, `skew_ms` |
 | `hint` | `text` |
@@ -597,7 +609,7 @@ One command per line, at most 4,096 bytes.
 
 ### Status report
 
-The `status` command and `proj status` print a full report: `session`, then one `peer` per peer (with `rtt_us`, and `tx`, `rx` and `pending` where known), `pairing`, one `host` per discovered host (same fields as `found`), `stats`, a `guest` record on guests (`hits`, `misses`, `inflight`, `prefetch_done`, `prefetch_total`, `passthrough`), one `exec_request` per open exec prompt, one `verify` record per open `ask=peer` prompt (the fields of the `pairing` record above), a `remote` record when any of its counts is not zero, the last 20 `notice` records and every `hint`.
+The `status` command and `proj status` print a full report: `session`, then one `peer` per peer (with `rtt_us`, and `tx`, `rx` and `pending` where known), `pairing`, one `host` per discovered host (same fields as `found`), `stats`, a `guest` record on guests (`hits`, `misses`, `inflight`, `prefetch_done`, `prefetch_total`, `passthrough`, `ram_cap`, `ram_bytes`, `ram_hits`, `ram_misses`, `ram_evictions`), a `gitclaim` record on a guest of a host with a git claim, one `exec_request` per open exec prompt, one `verify` record per open `ask=peer` prompt (the fields of the `pairing` record above), a `remote` record when any of its counts is not zero, the last 20 `notice` records and every `hint`.
 
 `proj status --json` turns each report into one object: `session`, `stats`, `guest`, `pairing` and `remote` become objects, and the repeated kinds become arrays named `peers`, `hosts`, `notices`, `hints`, `exec_requests` and `verifys`. Counters and `true`/`false` fields are JSON numbers and booleans.
 
@@ -623,7 +635,8 @@ Every directory proj creates has mode 0700, and private files have mode 0600. pr
 | `config/identity.v2`, `config/peers.v2` | both | Only after an upgrade from protocol 2: the old identity and trust file, set aside and no longer read |
 | `config/exec-policy.toml` | both | What other machines may run here, see [exec policy file](#exec-policy-file); mode 0600, absent until a policy is set |
 | `state/audit/exec.jsonl` | both | The exec audit log: the live file and nine older ones of up to 8 MiB each |
-| `state/shared/<project>/` | both | Files this machine shares on a relay or LAN project, with their `.offer` records; temporary ones are under `temp/` and go when the session ends |
+| `state/audit/jobs/` | both | One record per running job. The next node to start ends what is left of a job whose node died and logs it as `node-crash` |
+| `state/shared/<project>/` | both | Files this machine shares on a relay or LAN project, with their `.offer` records and a `kind` file naming the transport and when a node last used the store; temporary ones are under `temp/` and go when the session ends, and an idle store of a relay or LAN project is removed by the next node that starts |
 | `state/shared-tmp/<node>/` | both | Temporary pull paths of one running session (`proj shared get --tmp`, `shared tmp`); the session removes them when it ends and the next start removes those of a dead session |
 | `state/shared-spool/` | both | Encrypted copies of uploads read from a stream rather than a file, waiting to upload to a cloud project; each is dropped with its upload. `proj shared put` seals a file as its parts are sent and never copies it here |
 | `state/projects/<id>/index.rkyv` | host | Saved index for one project root and, on macOS, the FSEvents resume token. `<id>` is 12 hex digits derived from the canonical root path. Files whose hash the host has not computed yet are saved as pending and stay so until the hasher reaches them |
@@ -636,6 +649,7 @@ Every directory proj creates has mode 0700, and private files have mode 0600. pr
 | `~/.config/proj/config.toml` | both | The [central config file](#central-config-file), see there for the location rules |
 | `state/links.json` | both | Directory to cloud project links, see `proj link` |
 | `state/update-check` | both | Time and tag of the last `updates.check` lookup |
+| `state/skills-notice` | both | The release whose first run last told you that the installed agent skill was outdated |
 | `<skill dir>/.proj-install.json` | both | Hashes of the skill files proj installed, in `~/.claude/skills/proj` or `~/.agents/skills/proj` |
 | `state/run/host-<id>.sock`, `state/run/guest-<id>.sock` | both | Control sockets used by `status`, `forget`, `exec`, `jobs`, `shared`, `machines live` and `show` and, on a relay host, the `approve` request of `proj sandbox up`, mode 0600, one per running session. `<id>` derives from the project root or mount point. A request is one JSON object per line and the answer is event lines that end with `{"t":"end"}`; a quiet stream gets a keepalive every 10 seconds and is cut after 60 seconds without a line |
 
@@ -683,7 +697,7 @@ Staging copies of files being written are anonymous temporary files on the cache
 
 `config/identity` is 104 bytes: the magic `projid3\0`, the 32-byte X25519 secret key and the 64-byte seed of an ML-KEM-768 key. proj refuses a file of any other length. It is created on first use. The key id is a BLAKE3 hash over the two public keys, and `proj key show` prints its first 8 bytes as the fingerprint.
 
-When proj finds an identity from protocol 2 (a 32-byte file), it renames it to `identity.v2` and `peers` to `peers.v2`, creates a fresh identity and prints the notice "new post-quantum identity: run `proj login` again and re-pair LAN peers". Nothing is deleted, but the old files are never used again. The new identity has a new fingerprint, so `proj login` must be run again and LAN peers must be paired again (or added with `proj trust add`). If `identity.v2` or `peers.v2` already exists with different content, the migration stops with an error and leaves the old files where they are.
+When proj finds an identity from protocol 2 (a 32-byte file), it renames it to `identity.v2` and `peers` to `peers.v2`, creates a fresh identity and prints the notice "new post-quantum identity: run `proj login` again and re-pair LAN peers". Nothing is deleted, but the old files are never used again. The new identity has a new fingerprint, so `proj login` must be run again and LAN peers must be paired again (or added with `proj trust add`). If `identity.v2` or `peers.v2` already exists with different content, the migration stops with an error and leaves the old files where they are. The notice is shown once; later, `proj doctor` compares the key the server holds for this machine with the new identity and says "run `proj login` again" while they differ, and a connect that finds the host's key unusable or different tells you to run `proj login` again on the host.
 
 `config/peers` has one line per trusted peer:
 
@@ -705,6 +719,8 @@ v3 <base64 key id> <viewer|editor> <base64 public keys> <name> <unix time added>
 
 `config/shared-epochs` records, per cloud project, the highest shared key epoch this machine held and since when: `v1 #<digest of the server and project id> <epoch> <unix time>`. A machine refuses to seal a shared file or start an epoch while the server names an older epoch. The file is 0600 and replaced atomically under the same lock.
 
+If the server restores a database backup that lost its newest epochs, every machine that remembers a newer epoch refuses to seal or rotate. The project's owner recovers each such machine with `proj shared reset-epoch PROJECT [--yes]`, a human recovery step that nothing runs automatically and agents must never run. It asks the server for the project (only the owner's account passes) and for its latest epoch, shows this machine's mark, the server's epoch and that files sealed under the epochs in between can no longer be opened here if they were lost with the restore, and asks `[y/N]`; without a terminal it needs `--yes`. It then lowers only that project's mark to the server's epoch, never raises it, and refuses when the server's epoch is not below the mark or the server cannot be reached. Each reset appends one JSON line (`ts_ms`, `kind` `epoch-reset`, `server`, `project`, `name`, `from`, `to`) to `state/audit/shared.jsonl`, private like `exec.jsonl`. Every other machine of the project keeps its higher mark until the command is run on it too.
+
 ## Exec policy patterns
 
 `config/exec-policy.toml` decides what other machines of a project may run here. Allow and deny patterns are split with POSIX quotes and matched one token per argv element; `*` and `?` glob inside one element and a lone `**` takes any number of elements.
@@ -719,7 +735,7 @@ v3 <base64 key id> <viewer|editor> <base64 public keys> <name> <unix time added>
 
 ## Doctor checks
 
-Checks run in this order. Linux-only checks are skipped on macOS and macOS-only checks on Linux. The macFUSE checks have not been run against a real macFUSE install.
+Checks run in this order. A check for another platform is skipped. The macFUSE checks have not been run against a real macFUSE install.
 
 | Check | Platform | Passes when |
 |---|---|---|
@@ -733,20 +749,28 @@ Checks run in this order. Linux-only checks are skipped on macOS and macOS-only 
 | `libfuse3` | macOS | `/usr/local/lib/libfuse3.4.dylib` loads and provides what proj needs; on failure the message says what to install. Skipped when macFUSE is not installed |
 | `FSKit module` | macOS | `pluginkit -m -i io.macfuse.app.fsmodule.macfuse` lists the extension as enabled (warning otherwise: proj cannot mount through macFUSE without its FSKit module). Enable it in System Settings > General > Login Items & Extensions > File System Extensions. Skipped when macFUSE is not installed |
 | `macOS` | macOS | Darwin 24.4 (macOS 15.4) or later, which macFUSE's FSKit backend needs (warning below) |
-| `mount point` | Linux, macOS, Windows | The `--mount` path is missing, or an empty directory you own, and not a stale mount; or it is the base of a running `proj join` on Windows. On macOS a lone `.DS_Store` is accepted and removed by `join` |
 | `base mounts` | Windows | Lists the padded bases a running `proj join` of yours owns and the projects attached to each, marking the owner's own project and any not mounted yet; information when there are none. Ending the owner unmounts the base and every project in it |
+| `mount point` | Linux, macOS, Windows | The `--mount` path is missing, or an empty directory you own, and not a stale mount; or it is the base of a running `proj join` on Windows. On macOS a lone `.DS_Store` is accepted and removed by `join` |
 | `stale mounts` | Linux, macOS | No proj mount on this machine is dead: `ENOTCONN` on Linux, `ENOTCONN` or `ENXIO` on macOS, where mounts are found from the output of `mount` |
+| `winfsp` | Windows | The WinFsp library loads (fail otherwise: `proj join` cannot mount); the fix is `winget install WinFsp.WinFsp` |
+| `symlinks` | Windows | This account can create symlinks, which needs Developer Mode (warning otherwise: a guest's symlinks are refused on this host) |
+| `long paths` | Windows | `LongPathsEnabled` is 1 (information when off: git and build tools may fail on paths over 260 characters) |
+| `project volume` | macOS, Windows | The current directory is on a local volume, which proj host needs to see changes (warning on a network volume); information when the volume is case-insensitive, because guests then cannot create names that differ only by case |
 | `cache space` | all | At least 2 GiB free under the cache directory; also prints the default cache cap |
 | `reflink` | Linux | The cache filesystem supports reflinks (information only) |
 | `clonefile` | macOS | The cache volume is APFS, so staging copies are clones (information only) |
 | `max_user_watches` | Linux | `fs.inotify.max_user_watches` is at least 524,288, which matters for a Linux host |
 | `clock skew` | all | A running session measured less than 1 s between host and guest |
 | `git` | all | `git --version` runs; without git on a host, tracked files under ignored paths are not synced |
-| `trust files` | all | The config directory, `identity`, `peers` and the relay `approved` and `denied` files are private to you |
+| `github` | all | The `gh` CLI is installed and signed in to github.com (information when `GH_TOKEN` or `GITHUB_TOKEN` can stand in for it or `gh` is missing; warning when `gh` is signed out and there is no token). No token is read or shown |
+| `build cache` | all | Information: `off (opt-in)` until the cache is enabled by `.proj` or the config file, or `disabled by .proj or the config file`. Once enabled it lists the tools detected in the current directory (pass; information when there are none) and warns about those that are not installed |
+| `trust files` | all | The config directory, `identity`, `peers`, `approved`, `denied`, `approvals.lock` and `shared-epochs` are private to you |
+| `account key` | all | Only when signed in: compares the key the server holds for this machine as host of your relay projects with this machine's identity (warning with the fix "run `proj login` again" when they differ, for example after the identity migration; information `skipped` when the server cannot be reached, and information when the server holds no host key for this machine) |
 | `config file` | all | The central config file parses (fail when it does not, warning for unknown keys, information when it does not exist) |
 | `server` | all | Information: the cloud url in effect and whether it comes from env, config or the default (fail when the url is invalid) |
 | `macOS backend` | macOS | Information: `auto`, or the one backend (`native` or `fskit`) `mount.macos_backend` forces |
-| `agent skill` | all | Information: whether the proj skill is installed for Claude Code and Codex (warning when outdated, with the fix `proj skills install`) |
+| `agent skill` | all | Passes when the proj skill is installed and current for Claude Code or Codex; otherwise information with the fix `proj skills install`, also when an installed skill is outdated |
+| `frust` | all | Passes when `fcargo` and `fclippy` are on `PATH`, saying whether `prefer_frust` is on; information when frust is not installed |
 
 Each result is `pass`, `info`, `warn` or `fail`, followed by a suggested fix where there is one.
 

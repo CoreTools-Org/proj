@@ -5,7 +5,7 @@ use super::{
 use crate::cloud::driver::SIGNAL_MAX;
 use serde::{Deserialize, Serialize};
 
-pub const PEER_PROTO: u16 = 1;
+pub const PEER_PROTO: u16 = 2;
 pub const OUT_MAX: usize = 32 << 10;
 pub const INPUT_MAX: usize = 64 << 10;
 pub const SEG_MAX: usize = CHUNK_MAX;
@@ -516,6 +516,8 @@ pub enum PeerMsg {
         caps: Caps,
         os: Name,
         arch: Name,
+        // new each time the node process starts, so a caller can tell a restart from a dropped link
+        instance: [u8; 16],
     },
     Req {
         id: ReqId,
@@ -1068,6 +1070,7 @@ mod tests {
                 },
                 os: name("linux"),
                 arch: name("x86_64"),
+                instance: [5; 16],
             }),
             Msg::Peer(PeerMsg::Credit {
                 job: job(),

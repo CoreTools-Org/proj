@@ -359,6 +359,10 @@ impl UiBus {
     pub fn feed(&self) -> &feed::FeedSlot {
         &self.feed
     }
+    // changes with every update, so a poller can skip a snapshot clone when nothing happened
+    pub fn version(&self) -> u64 {
+        self.ver.load(Ordering::Acquire)
+    }
     // a notice goes to the snapshot as always and is mirrored into the activity feed
     pub fn notice(&self, ts_ms: u64, n: Notice) {
         let by = match self.role {
@@ -3719,6 +3723,16 @@ mod tests {
 
     fn mirrored(bus: &UiBus) -> Vec<Entry> {
         bus.feed().window(None, 10)
+    }
+
+    #[test]
+    fn the_version_moves_with_every_update_and_only_then() {
+        let (bus, _wake) = UiBus::new(Role::Guest);
+        let v0 = bus.version();
+        let _ = bus.read();
+        assert_eq!(bus.version(), v0);
+        bus.update(|s| s.stats.files = 3);
+        assert!(bus.version() > v0);
     }
 
     #[test]

@@ -757,6 +757,19 @@ impl Services {
         self.table.kill_caller(&key.0, &key.fpr_hex());
     }
 
+    // the keys, other than this machine's own, that own a job still running, with or without a session
+    pub fn job_callers(&self) -> Vec<PeerKey> {
+        let keys: HashSet<PeerKey> = self
+            .table
+            .jobs(Actor::Local, false)
+            .into_iter()
+            .filter(|j| !j.state.finished())
+            .map(|j| PeerKey(j.caller.key))
+            .filter(|k| *k != self.key)
+            .collect();
+        keys.into_iter().collect()
+    }
+
     fn load_of(&self, key: &PeerKey) -> Load {
         let c = self
             .table
@@ -1507,8 +1520,9 @@ impl Services {
                     Some(h) => offers::file_name(&h)?,
                     None => name,
                 };
+                offers::sweep_temp(self.tmp.node_dir(), std::time::SystemTime::now());
                 let dir = self.tmp.fresh_dir()?;
-                offers::pull_into(&dir, name.as_str(), Existing::Refuse, &offer, client)
+                offers::pull_fresh(&dir, name.as_str(), &offer, client)
             }
         }
     }
@@ -2108,6 +2122,39 @@ mod tests {
         );
         fx.svc.local_kill(jb).unwrap();
         assert_eq!(exit_of(&fx, jb).reason, job::ExitReason::Killed);
+    }
+
+    #[test]
+    fn job_callers_are_the_remote_owners_of_running_jobs_with_no_session_needed() {
+        let fx = fixture("svc-owners", Mode::AllowAll, Transport::Lan, &[]);
+        let tx = sink();
+        assert!(fx.svc.job_callers().is_empty());
+        let ja = spawned(call(
+            &fx,
+            &editor(A),
+            1,
+            PeerOp::Spawn(argv(&["sleep", "30"], 1)),
+            &tx,
+        ));
+        let (local, _) = fx
+            .svc
+            .spawn_local(&me(), argv(&["sleep", "30"], 2))
+            .unwrap();
+        assert_eq!(
+            fx.svc.job_callers(),
+            vec![A],
+            "this machine's own jobs are not a caller's"
+        );
+        fx.svc.detach_caller(&editor(A));
+        assert_eq!(
+            fx.svc.job_callers(),
+            vec![A],
+            "a detached caller still owns its job"
+        );
+        fx.svc.revoke_caller(&A);
+        assert_eq!(exit_of(&fx, ja).reason, job::ExitReason::CallerRevoked);
+        assert!(fx.svc.job_callers().is_empty(), "an ended job owns nothing");
+        fx.svc.local_kill(local).unwrap();
     }
 
     #[test]

@@ -691,6 +691,9 @@ pub fn shared(out: &Out, project: Option<&str>, cmd: &SharedCmd) -> Result<u8, C
     if ctx.session.is_none() {
         return shared_local(out, &dirs, &ctx, &cwd, cmd);
     }
+    if let SharedCmd::Rm { spec } = cmd {
+        refuse_foreign_rm(out, &dirs, &ctx, spec)?;
+    }
     let req = match cmd {
         SharedCmd::Put {
             file,
@@ -739,6 +742,67 @@ pub fn shared(out: &Out, project: Option<&str>, cmd: &SharedCmd) -> Result<u8, C
     };
     let data = result(out, open(&ctx, &req)?)?;
     show_shared(out, cmd, data)
+}
+
+// the row a name, id or prefix picks, the way the session picks it; none when it is not exactly one
+fn picked_row<'a>(rows: &'a [SharedRow], spec: &str) -> Option<&'a SharedRow> {
+    let spec = spec.trim();
+    if let Some(r) = rows.iter().find(|r| r.id == spec) {
+        return Some(r);
+    }
+    let named = |r: &&SharedRow| r.name.as_deref() == Some(spec);
+    if let Some(r) = rows.iter().find(named) {
+        return rows.iter().filter(named).count().eq(&1).then_some(r);
+    }
+    let hexy = spec.len() >= 4 && spec.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    let mut hits = rows.iter().filter(|r| {
+        !spec.is_empty()
+            && (r.name.as_deref().is_some_and(|n| n.starts_with(spec))
+                || (hexy && r.id.starts_with(spec)))
+    });
+    match (hits.next(), hits.next()) {
+        (Some(r), None) => Some(r),
+        _ => None,
+    }
+}
+
+// a file on another machine of a relay or lan project is that machine's to remove
+fn foreign_rm(
+    rows: &[SharedRow],
+    spec: &str,
+    own: &str,
+    machine: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let row = picked_row(rows, spec)?;
+    let by = row.publisher.as_deref().filter(|p| *p != own)?;
+    let who = machine(by).unwrap_or_else(|| format!("the machine with fingerprint {by}"));
+    Some(format!(
+        "only the machine that shares a file can remove it (run it on {who})"
+    ))
+}
+
+fn refuse_foreign_rm(out: &Out, dirs: &Dirs, ctx: &ProjectCtx, spec: &str) -> Result<(), Coded> {
+    let usage: UsageView = decode(result(out, open(ctx, &json!({"op": "shared.usage"}))?)?)?;
+    if usage.store != "node" {
+        return Ok(());
+    }
+    let data = result(out, open(ctx, &json!({"op": "shared.ls"}))?)?;
+    let rows: Vec<SharedRow> = decode(data["files"].clone())?;
+    let Ok(identity) = Identity::load(dirs.trust_dir()) else {
+        return Ok(());
+    };
+    let approvals = Approvals::load(dirs.trust_dir()).ok();
+    let machine = |fpr: &str| {
+        let found = approvals.as_ref()?.matching(fpr);
+        match found.as_slice() {
+            [a] => Some(a.name.as_str().to_owned()),
+            _ => None,
+        }
+    };
+    match foreign_rm(&rows, spec, &identity.id().fpr_hex(), machine) {
+        Some(msg) => Err(coded(EXIT_AUTH, msg)),
+        None => Ok(()),
+    }
 }
 
 fn show_shared(out: &Out, cmd: &SharedCmd, data: Value) -> Result<u8, Coded> {
@@ -1500,5 +1564,43 @@ mod tests {
             .any(|c| c["name"] == json!("denied-box"));
         assert!(!named, "a denied key is not named");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn row(id: &str, name: &str, publisher: &str) -> SharedRow {
+        SharedRow {
+            id: id.into(),
+            name: Some(name.into()),
+            size: 1,
+            blake3: None,
+            scope: "project".into(),
+            publisher: Some(publisher.into()),
+            created: None,
+            expires: None,
+            online: true,
+        }
+    }
+
+    #[test]
+    fn removing_another_machines_file_is_refused_before_it_is_sent() {
+        let rows = [
+            row("aaaa1111bbbb2222", "mine.txt", "me"),
+            row("cccc3333dddd4444", "theirs.txt", "they"),
+            row("eeee5555ffff6666", "theirs-too.txt", "they"),
+        ];
+        let name = |f: &str| (f == "they").then(|| "build-box".to_owned());
+        assert_eq!(foreign_rm(&rows, "mine.txt", "me", name), None);
+        assert_eq!(foreign_rm(&rows, "aaaa", "me", name), None);
+        assert_eq!(foreign_rm(&rows, "missing", "me", name), None);
+        let want = "only the machine that shares a file can remove it (run it on build-box)";
+        for spec in ["theirs.txt", "cccc3333dddd4444", "cccc", "theirs.t"] {
+            assert_eq!(foreign_rm(&rows, spec, "me", name).as_deref(), Some(want));
+        }
+        assert_eq!(
+            foreign_rm(&rows, "theirs.txt", "me", |_| None).as_deref(),
+            Some(
+                "only the machine that shares a file can remove it (run it on the machine with fingerprint they)"
+            )
+        );
+        assert_eq!(foreign_rm(&rows, "theirs", "me", name), None, "ambiguous");
     }
 }

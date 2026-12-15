@@ -2,11 +2,12 @@
 
 use crate::cloud::{
     Account,
+    api::ApiError,
     direct::{self, Params, Signals},
     driver::{self, PathHandle, WsError, WsPorts, ws_connect},
     path::{CarrierId, PathRole},
     rt,
-    session::url_host,
+    session::{self, RegisterError, url_host},
 };
 use crate::crypto::{
     approvals::{Approvals, Standing},
@@ -47,6 +48,8 @@ const CTL_MIN: Duration = Duration::from_secs(1);
 const CTL_MAX: Duration = Duration::from_secs(15);
 // this long without the control channel and every session is cut until a fresh roster arrives
 pub const CTL_GRACE: Duration = Duration::from_secs(60);
+const RENEW_TRIES: u32 = 5;
+const RENEW_PAUSE: Duration = Duration::from_secs(2);
 const GRACE_TICK: Duration = Duration::from_secs(1);
 // path sessions alive or being opened at once, in all and per guest key; the engine itself admits fewer
 const ACTIVE_MAX: usize = 64;
@@ -195,6 +198,8 @@ pub struct RelayAdmit {
     roster: Arc<Roster>,
     approvals: Arc<Approvals>,
     stale: AtomicBool,
+    // the front was stopped for good; a host that was handed it late must not attach it
+    halted: AtomicBool,
     vouch: Vouch,
 }
 
@@ -205,8 +210,17 @@ impl RelayAdmit {
             roster,
             approvals,
             stale: AtomicBool::new(false),
+            halted: AtomicBool::new(false),
             vouch,
         }
+    }
+
+    pub fn halt(&self) {
+        self.halted.store(true, Ordering::Release);
+    }
+
+    pub fn is_halted(&self) -> bool {
+        self.halted.load(Ordering::Acquire)
     }
 
     pub fn approvals(&self) -> &Arc<Approvals> {
@@ -465,7 +479,8 @@ pub struct RelayCfg {
 
 struct Shared {
     account: Account,
-    project_id: String,
+    // changes when the server removed the project and it was made again under the same name
+    project_id: Mutex<String>,
     hello: HsHello,
     identity: Arc<Identity>,
     roster: Arc<Roster>,
@@ -481,6 +496,8 @@ struct Shared {
     quit: Sender<UiCmd>,
     bus: Arc<UiBus>,
     fatal: Mutex<Option<String>>,
+    // the server gave the project to another host or revoked this machine, so it is not this host's to delete
+    deposed: AtomicBool,
     stop: watch::Sender<bool>,
     paths: Mutex<Option<HostPathHook>>,
 }
@@ -503,7 +520,7 @@ impl Shared {
         let admit = Arc::new(RelayAdmit::new(roster.clone(), cfg.approvals, cfg.vouch));
         let shared = Arc::new(Self {
             account: cfg.account,
-            project_id: cfg.project_id,
+            project_id: Mutex::new(cfg.project_id),
             hello: HsHello {
                 proto: PROTO,
                 role: Role::Host,
@@ -522,6 +539,7 @@ impl Shared {
             quit: cfg.quit,
             bus: cfg.bus,
             fatal: Mutex::new(None),
+            deposed: AtomicBool::new(false),
             stop,
             paths: Mutex::new(None),
         });
@@ -531,7 +549,7 @@ impl Shared {
     fn ws_path(&self, tail: &str) -> String {
         self.account
             .cfg()
-            .ws_url(&format!("/ws/projects/{}/{tail}", self.project_id))
+            .ws_url(&format!("/ws/projects/{}/{tail}", lock(&self.project_id)))
     }
 
     fn online(&self, on: bool, now: Instant) {
@@ -659,6 +677,9 @@ impl Shared {
                     "deleted" => Some("the project was deleted"),
                     _ => None,
                 };
+                if reason == "revoked" {
+                    self.deposed.store(true, Ordering::Release);
+                }
                 if let Some(w) = why {
                     self.fail(w.to_owned());
                 }
@@ -693,6 +714,7 @@ pub struct RelayHost(Arc<Shared>);
 
 impl RelayHost {
     pub fn stop(&self) {
+        self.0.admit.halt();
         self.0.stop.send_replace(true);
         self.0.shutdown_where(|_| true);
         self.0.clear_hints();
@@ -701,6 +723,11 @@ impl RelayHost {
     // why hosting ended on the server's side, if it did
     pub fn fatal(&self) -> Option<String> {
         lock(&self.0.fatal).clone()
+    }
+
+    // the server gave the project to another host or revoked this machine: the project is not this host's to delete
+    pub fn deposed(&self) -> bool {
+        self.0.deposed.load(Ordering::Acquire)
     }
 
     pub fn roster(&self) -> Arc<Roster> {
@@ -771,15 +798,17 @@ fn status_message(sh: &Shared, status: u16) -> String {
 }
 
 async fn control(sh: Arc<Shared>) {
-    let url = sh.ws_path("host");
     let mut stop = sh.stop.subscribe();
     let mut backoff = CTL_MIN;
+    let mut was_online = false;
     loop {
         if *stop.borrow() {
             return;
         }
+        let url = sh.ws_path("host");
         match ws_connect(&url, &sh.account.token).await {
             Ok(ports) => {
+                was_online = true;
                 backoff = CTL_MIN;
                 sh.online(true, Instant::now());
                 run_control(&sh, ports, &mut stop).await;
@@ -788,7 +817,21 @@ async fn control(sh: Arc<Shared>) {
                 }
                 sh.online(false, Instant::now());
             }
+            Err(WsError::Status(404)) if was_online => {
+                if !reapable(*lock(&sh.offline_since), Instant::now()) {
+                    sh.fail("the project was deleted".to_owned());
+                    return;
+                }
+                if !renew(&sh, &mut stop).await {
+                    return;
+                }
+                backoff = CTL_MIN;
+                continue;
+            }
             Err(WsError::Status(s @ 401..=404)) => {
+                if s == 403 {
+                    sh.deposed.store(true, Ordering::Release);
+                }
                 sh.fail(status_message(&sh, s));
                 return;
             }
@@ -800,6 +843,72 @@ async fn control(sh: Arc<Shared>) {
         }
         backoff = (backoff * 2).min(CTL_MAX);
     }
+}
+
+// a project is reaped only after its host was gone for the whole grace, so a shorter absence that ends in a 404
+// means the owner deleted it
+fn reapable(offline_since: Option<Instant>, now: Instant) -> bool {
+    offline_since.is_some_and(|t| {
+        now.saturating_duration_since(t) >= Duration::from_secs(session::REAP_SECS)
+    })
+}
+
+// the project is gone after a long absence: the server reaped it or the owner deleted it, which a 404 does not tell
+// apart. the same name is registered again, a few tries
+async fn renew(sh: &Arc<Shared>, stop: &mut watch::Receiver<bool>) -> bool {
+    let name = sh.hello.name.as_str().to_owned();
+    let mut last = String::new();
+    for attempt in 0..RENEW_TRIES {
+        let (acct, name, old) = (
+            sh.account.clone(),
+            name.clone(),
+            lock(&sh.project_id).clone(),
+        );
+        let made =
+            tokio::task::spawn_blocking(move || session::renew_relay_project(&acct, &name, &old))
+                .await;
+        match made {
+            Ok(Ok(p)) => {
+                *lock(&sh.project_id) = p.id;
+                let why = format!(
+                    "relay project '{}' was removed or reaped while this host was offline; it was made again under the same name",
+                    sh.hello.name.as_str()
+                );
+                sh.bus.update(|s| s.alert(why));
+                return true;
+            }
+            Ok(Err(e)) if !transient(&e) => {
+                sh.fail(format!(
+                    "the relay project could not be registered again: {e}"
+                ));
+                return false;
+            }
+            Ok(Err(e)) => last = e.to_string(),
+            Err(e) => last = e.to_string(),
+        }
+        tokio::select! {
+            () = sleep(RENEW_PAUSE * (attempt + 1)) => {}
+            _ = stop.changed() => {}
+        }
+        if *stop.borrow() {
+            return false;
+        }
+    }
+    sh.fail(format!(
+        "the server removed the relay project and registering it again failed: {last}"
+    ));
+    false
+}
+
+fn transient(e: &RegisterError) -> bool {
+    matches!(
+        e,
+        RegisterError::Api(ApiError::Transport(_))
+            | RegisterError::Api(ApiError::Status {
+                status: 500..=599,
+                ..
+            })
+    )
 }
 
 async fn grace_watch(sh: Arc<Shared>) {
@@ -1502,17 +1611,21 @@ pub(crate) mod tests {
     );
 
     fn shared() -> SharedParts {
+        shared_on(Account {
+            url: "http://127.0.0.1:1".into(),
+            machine_id: "m".into(),
+            token: "pjm_t".into(),
+            email: String::new(),
+            user_id: String::new(),
+        })
+    }
+
+    fn shared_on(account: Account) -> SharedParts {
         let (bus, _wake) = UiBus::new(Role::Host);
         let (quit, quit_rx) = bounded(4);
         let t = TmpDir::new();
         let cfg = RelayCfg {
-            account: Account {
-                url: "http://127.0.0.1:1".into(),
-                machine_id: "m".into(),
-                token: "pjm_t".into(),
-                email: String::new(),
-                user_id: String::new(),
-            },
+            account,
             project_id: "p1".into(),
             project: Name::new("proj").unwrap(),
             identity: Arc::new(Identity::generate().unwrap()),
@@ -1859,6 +1972,72 @@ pub(crate) mod tests {
             RelayHost(sh).fatal().as_deref(),
             Some("the project was deleted")
         );
+    }
+
+    #[test]
+    fn a_host_the_server_revoked_or_replaced_never_owns_the_project_again() {
+        let (sh, _inc, _rev, _quit, _t) = shared();
+        assert!(!sh.apply(Ctl::Bye("deleted".into())));
+        assert!(!RelayHost(sh.clone()).deposed());
+        assert!(!sh.apply(Ctl::Bye("revoked".into())));
+        assert!(RelayHost(sh).deposed());
+    }
+
+    #[test]
+    fn a_stopped_front_is_marked_so_a_late_host_refuses_it() {
+        let (sh, _inc, _rev, _quit, _t) = shared();
+        assert!(!sh.admit.is_halted());
+        RelayHost(sh.clone()).stop();
+        assert!(sh.admit.is_halted());
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn only_an_absence_of_the_whole_grace_can_have_been_a_reap() {
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(session::REAP_SECS);
+        assert!(!reapable(None, t0));
+        assert!(!reapable(Some(t0), t0 + Duration::from_secs(60)));
+        assert!(!reapable(Some(t0), t0 + grace - Duration::from_secs(1)));
+        assert!(reapable(Some(t0), t0 + grace));
+        assert!(reapable(Some(t0), t0 + grace * 2));
+    }
+
+    #[test]
+    fn a_project_the_server_removed_is_registered_again_and_hosting_goes_on_under_its_new_id() {
+        let made = r#"{"id":"rn2","name":"proj","mode":"relay","role":"owner"}"#.to_owned();
+        let (url, t) = session::tests::stub(vec![(200, "[]".into()), (201, made)]);
+        let (sh, _inc, _rev, quit, _d) = shared_on(session::tests::account(&url));
+        let (_stop_tx, mut stop) = watch::channel(false);
+        assert!(block_on(renew(&sh, &mut stop)));
+        assert_eq!(*lock(&sh.project_id), "rn2");
+        assert!(sh.ws_path("host").contains("/ws/projects/rn2/host"));
+        assert!(!sh.is_fatal() && quit.try_recv().is_err());
+        assert!(t.join().unwrap()[1].starts_with("POST /v1/projects"));
+    }
+
+    #[test]
+    fn a_name_taken_in_the_meantime_ends_hosting_with_the_reason() {
+        let taken = r#"[{"id":"rt9","name":"proj","mode":"relay","role":"owner"}]"#.to_owned();
+        let (url, t) = session::tests::stub(vec![(200, taken)]);
+        let (sh, _inc, _rev, quit, _d) = shared_on(session::tests::account(&url));
+        let (_stop_tx, mut stop) = watch::channel(false);
+        assert!(!block_on(renew(&sh, &mut stop)));
+        assert_eq!(*lock(&sh.project_id), "p1");
+        assert!(
+            RelayHost(sh)
+                .fatal()
+                .is_some_and(|m| m.contains("exists again")),
+        );
+        assert!(matches!(quit.try_recv(), Ok(UiCmd::Quit)));
+        assert_eq!(t.join().unwrap().len(), 1);
     }
 
     #[test]

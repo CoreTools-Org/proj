@@ -28,11 +28,12 @@ use crate::sys::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use rayon::prelude::*;
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     fs::{self, File},
-    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -51,6 +52,17 @@ const PART_SIZE: u64 = 8 << 20;
 const PART_MAX: u64 = 64 << 20;
 const PARTS_IN_FLIGHT: usize = 4;
 const TRIES: u32 = 6;
+// an upload that failed for a passing reason is resumed after a wait that starts at the first and doubles to the
+// longest; it is given up once the waits since its last progress add up to the budget
+const RESUME_FIRST: Duration = Duration::from_secs(1);
+const RESUME_LONGEST: Duration = Duration::from_secs(30);
+const RESUME_BUDGET: Duration = Duration::from_secs(15 * 60);
+// backoff steps announced on a terminal before the retrying goes on quietly
+const RESUME_ANNOUNCED: u32 = 6;
+// a failed rotation is tried again after a wait that starts at the first and doubles to the longest, which is the
+// server's own rotation limit
+const ROTATE_RETRY_FIRST: Duration = Duration::from_secs(5);
+const ROTATE_RETRY_LONGEST: Duration = Duration::from_secs(600);
 const RANGE_LEN: u64 = 16 << 20;
 // ranges of a download fetched while an earlier one is read
 const RANGES_AHEAD: usize = 2;
@@ -413,6 +425,14 @@ enum Trusted {
 }
 
 pub type Pause = Arc<dyn Fn(Duration) + Send + Sync>;
+pub type Notice = Arc<dyn Fn(&str) + Send + Sync>;
+
+// one line over whatever the command is drawing, and only where a person is watching
+fn stderr_notice(line: &str) {
+    if io::stderr().is_terminal() {
+        eprintln!("\r\x1b[2K{line}");
+    }
+}
 
 pub struct Shared {
     store: Arc<dyn SharedStore>,
@@ -426,6 +446,7 @@ pub struct Shared {
     spool: PathBuf,
     ring: Mutex<Ring>,
     pause: Pause,
+    notice: Notice,
     range_len: u64,
 }
 
@@ -469,6 +490,84 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
 
 fn expiry(at: Option<&str>) -> Option<u64> {
     at.and_then(crate::tui::views::common::parse_rfc3339)
+}
+
+// the owner's local recovery after the server lost its newest key epochs: the mark this machine holds and the
+// latest epoch the server names now
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpochReset {
+    pub mark: u32,
+    pub server: Option<u32>,
+}
+
+#[derive(Debug)]
+pub enum ResetError {
+    NotOwner,
+    NoMark,
+    NotBelow { mark: u32, server: Option<u32> },
+    Failed(Error),
+    // the mark was lowered but the audit line could not be written
+    Unlogged(io::Error),
+}
+
+impl fmt::Display for ResetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResetError::NotOwner => f.write_str("only the project's owner can reset the epoch mark"),
+            ResetError::NoMark => f.write_str(
+                "this machine holds no shared key mark for the project, so there is nothing to reset",
+            ),
+            ResetError::NotBelow { mark, server } => write!(
+                f,
+                "the server's latest epoch ({}) is not below this machine's mark ({mark}); nothing to reset",
+                server.map_or_else(|| "none".to_owned(), |e| e.to_string())
+            ),
+            ResetError::Failed(e) => e.fmt(f),
+            ResetError::Unlogged(e) => write!(
+                f,
+                "the mark was lowered, but the audit line in {RESET_AUDIT_FILE} could not be written: {e}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ResetError {}
+
+pub const RESET_AUDIT_FILE: &str = "shared.jsonl";
+
+#[derive(Serialize)]
+struct EpochResetLine<'a> {
+    ts_ms: u64,
+    kind: &'static str,
+    server: String,
+    project: &'a str,
+    name: &'a str,
+    from: u32,
+    to: Option<u32>,
+}
+
+// one private append-only json line under the audit directory the exec audit uses
+fn append_audit_line(dir: &Path, name: &str, entry: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(entry).map_err(io::Error::other)?;
+    line.push(b'\n');
+    crate::sys::private::ensure_dir(dir)?;
+    let path = dir.join(name);
+    match crate::sys::private::open(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match crate::sys::private::create(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                crate::sys::private::open(&path)?;
+            }
+            Err(e) => return Err(e),
+        },
+        Err(e) => return Err(e),
+    }
+    let mut o = fs::OpenOptions::new();
+    o.append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW);
+    o.open(&path)?.write_all(&line)
 }
 
 fn rolled_back(named: Option<u32>, mark: u32) -> String {
@@ -718,6 +817,8 @@ pub struct Prepared {
     part_size: Option<u64>,
     done: BTreeSet<u32>,
     created: bool,
+    // a create went out and its answer never came, so the object may exist already
+    create_sent: bool,
 }
 
 impl Prepared {
@@ -736,6 +837,35 @@ impl Prepared {
 
     pub fn offer(&self) -> Offer {
         offer_of(&self.obj, &self.meta, self.scope, None)
+    }
+
+    // grows with every step the server has taken: the object created, each part acknowledged
+    fn progress(&self) -> usize {
+        self.done.len() + usize::from(self.created)
+    }
+}
+
+// how long to wait before an upload that failed with `e` is resumed; None when resuming cannot help
+fn resume_hint(e: &Error) -> Option<Duration> {
+    match e {
+        Error::Api(SharedError::Status { status, .. }) if *status >= 500 => {
+            Some(Duration::from_secs(2))
+        }
+        Error::Api(a) => a.retry_after(),
+        _ => None,
+    }
+}
+
+// between three quarters of `d` and `d`, so uploads that failed together do not resume together
+fn jittered(d: Duration, r: u8) -> Duration {
+    d - (d / 4).mul_f64(f64::from(r) / 255.0)
+}
+
+fn random_byte() -> u8 {
+    let mut b = [0u8; 1];
+    match getrandom::fill(&mut b) {
+        Ok(()) => b[0],
+        Err(_) => 0,
     }
 }
 
@@ -758,12 +888,18 @@ impl Shared {
             spool,
             ring: Mutex::new(Ring::default()),
             pause: Arc::new(thread::sleep),
+            notice: Arc::new(stderr_notice),
             range_len: RANGE_LEN,
         }
     }
 
     pub fn with_pause(mut self, pause: Pause) -> Self {
         self.pause = pause;
+        self
+    }
+
+    pub fn with_notice(mut self, notice: Notice) -> Self {
+        self.notice = notice;
         self
     }
 
@@ -935,6 +1071,56 @@ impl Shared {
         }
         self.marks.raise(&self.scope, epoch, now_unix())?;
         Ok(())
+    }
+
+    // what lowering this machine's mark to the server's latest epoch would change, for an owner only; the role is
+    // the one the server gave for this account, never a local flag
+    pub fn epoch_reset_plan(&self, role: &str) -> Result<EpochReset, ResetError> {
+        if role != "owner" {
+            return Err(ResetError::NotOwner);
+        }
+        let server = self
+            .retrying(|| self.store.keys(&self.project))
+            .map_err(|e| ResetError::Failed(e.into()))?
+            .epoch;
+        let mark = self
+            .marks
+            .get(&self.scope)
+            .map_err(|e| ResetError::Failed(e.into()))?
+            .ok_or(ResetError::NoMark)?;
+        if server.is_some_and(|e| e >= mark.epoch) {
+            return Err(ResetError::NotBelow {
+                mark: mark.epoch,
+                server,
+            });
+        }
+        Ok(EpochReset {
+            mark: mark.epoch,
+            server,
+        })
+    }
+
+    // lowers this project's mark, and only it, to the epoch `plan` showed, then writes the audit line in `audit_dir`
+    pub fn reset_epoch(
+        &self,
+        plan: &EpochReset,
+        name: &str,
+        audit_dir: &Path,
+    ) -> Result<(), ResetError> {
+        let now = now_unix();
+        self.marks
+            .lower(&self.scope, plan.mark, plan.server, now)
+            .map_err(|e| ResetError::Failed(e.into()))?;
+        let line = EpochResetLine {
+            ts_ms: crate::exec::now_ms(),
+            kind: "epoch-reset",
+            server: self.store.server(),
+            project: &self.project,
+            name,
+            from: plan.mark,
+            to: plan.server,
+        };
+        append_audit_line(audit_dir, RESET_AUDIT_FILE, &line).map_err(ResetError::Unlogged)
     }
 
     // the latest epoch and its key, for sealing a new object; never one below an epoch this machine held
@@ -1111,6 +1297,7 @@ impl Shared {
             part_size: None,
             done: BTreeSet::new(),
             created: false,
+            create_sent: false,
         })
     }
 
@@ -1151,6 +1338,7 @@ impl Shared {
             part_size: None,
             done: BTreeSet::new(),
             created: false,
+            create_sent: false,
         })
     }
 
@@ -1181,7 +1369,7 @@ impl Shared {
 
     fn create(&self, p: &mut Prepared) -> Result<(), Error> {
         let mut rewrapped = false;
-        let mut sent = false;
+        let mut sent = p.create_sent;
         loop {
             let body = NewSharedObject {
                 id: p.id.clone(),
@@ -1197,6 +1385,7 @@ impl Shared {
                 sent |= r.as_ref().is_err_and(|e| e.retry_after().is_some());
                 r
             });
+            p.create_sent = sent;
             match r {
                 Ok(c) => {
                     if c.id != p.id || c.part_size == 0 || c.part_size > PART_MAX {
@@ -1407,7 +1596,54 @@ impl Shared {
         }
     }
 
-    // seals, uploads and completes what a reader gives; a failed upload is removed so it holds no quota
+    // uploads, and resumes from the parts the server has while the failure is one that passes: a lost connection,
+    // a busy or restarting server. the waits since the last progress are bounded by RESUME_BUDGET, and progress
+    // starts them over
+    fn upload_resuming(&self, p: &mut Prepared) -> Result<SharedObject, Error> {
+        let mut waited = Duration::ZERO;
+        let mut delay = RESUME_FIRST;
+        let mut stage = 0u32;
+        let mut seen = p.progress();
+        loop {
+            let e = match self.upload(p) {
+                Ok(o) => return Ok(o),
+                Err(e) => e,
+            };
+            let Some(hint) = resume_hint(&e) else {
+                return Err(e);
+            };
+            if p.progress() > seen {
+                seen = p.progress();
+                waited = Duration::ZERO;
+                delay = RESUME_FIRST;
+                stage = 0;
+            }
+            if waited >= RESUME_BUDGET {
+                return Err(match e {
+                    Error::Api(cause) => SharedError::GaveUp {
+                        waited_secs: waited.as_secs(),
+                        cause: Box::new(cause),
+                    }
+                    .into(),
+                    e => e,
+                });
+            }
+            let wait = jittered(delay, random_byte()).max(hint);
+            if stage < RESUME_ANNOUNCED {
+                (self.notice)(&format!(
+                    "upload interrupted: {e}; {} of its parts are stored, resuming in {}s",
+                    p.parts_done(),
+                    wait.as_secs()
+                ));
+            }
+            stage += 1;
+            (self.pause)(wait);
+            waited += wait;
+            delay = (delay * 2).min(RESUME_LONGEST);
+        }
+    }
+
+    // seals, uploads and completes what a reader gives; an upload that cannot go on is removed so it holds no quota
     pub fn put_reader(
         &self,
         src: impl Read,
@@ -1421,7 +1657,7 @@ impl Shared {
     }
 
     fn put_prepared(&self, mut p: Prepared, keep: Keep) -> Result<Offer, Error> {
-        let done = match self.upload(&mut p) {
+        let done = match self.upload_resuming(&mut p) {
             Ok(o) => o,
             Err(e) => {
                 if p.created {
@@ -1890,8 +2126,30 @@ pub struct Keeper {
     declined: HashSet<PeerKey>,
     // when this machine last stored its own wrap of an epoch it holds through another machine's
     self_wrapped: HashMap<u32, Instant>,
-    // the newest deny a rotation was already tried for
-    deny_seen: u64,
+    // denied keys the project key was rotated away from, kept while they stay denied
+    rotated: HashSet<PeerKey>,
+    // the denied keys when this keeper first looked; only for those does the time of the deny say whether it came
+    // after the epoch this machine holds, any other key was denied while this keeper ran
+    inherited: Option<HashSet<PeerKey>>,
+    // the refusal of a rotation after a deny is reported once until it succeeds or nothing is left to rotate for
+    refusal_told: bool,
+    // failed rotations in a row, and how soon the worker should run another tick to try again
+    rotate_failures: u32,
+    retry: Option<Duration>,
+}
+
+// how long before a failed rotation is tried again: the server's own wait when it named one, else a backoff that
+// never passes the server's rotation limit
+fn rotate_retry(failures: u32, e: &Error) -> Duration {
+    let hint = match e {
+        Error::Api(SharedError::EpochNotDue {
+            retry_after: Some(s),
+        }) => return Duration::from_secs(s.saturating_add(1)).min(ROTATE_RETRY_LONGEST),
+        Error::Api(a) => a.retry_after().unwrap_or_default(),
+        _ => Duration::ZERO,
+    };
+    let grown = ROTATE_RETRY_FIRST * (1u32 << failures.saturating_sub(1).min(7));
+    hint.max(grown).min(ROTATE_RETRY_LONGEST)
 }
 
 fn display_name(raw: &str, key: &PeerKey) -> Name {
@@ -1919,8 +2177,17 @@ impl Keeper {
             approver,
             declined: HashSet::new(),
             self_wrapped: HashMap::new(),
-            deny_seen: 0,
+            rotated: HashSet::new(),
+            inherited: None,
+            refusal_told: false,
+            rotate_failures: 0,
+            retry: None,
         }
+    }
+
+    // set while a rotation after a deny is still owed: the worker runs another tick after this long
+    pub fn retry_in(&self) -> Option<Duration> {
+        self.retry
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
@@ -1950,6 +2217,7 @@ impl Keeper {
     pub fn tick(&mut self) -> Result<Vec<KeeperEvent>, Error> {
         let mut ev = Vec::new();
         let mut may_rotate = true;
+        self.retry = None;
         for _ in 0..KEEPER_ROUNDS {
             let st = self.shared.refresh_keys()?;
             if let Some(m) = st.behind {
@@ -1965,11 +2233,17 @@ impl Keeper {
             if self.review(&st, &mut ev) {
                 continue;
             }
-            let denied = self.denied_holder(&st);
+            let denied = self.denied_holders(&st);
+            if denied.is_empty() {
+                self.refusal_told = false;
+                self.rotate_failures = 0;
+            }
             match st.epoch {
                 None => match self.bootstrap() {
                     Ok(epoch) => ev.push(KeeperEvent::Created { epoch }),
-                    Err(Error::Api(SharedError::EpochNotDue | SharedError::StaleEpoch(_))) => {}
+                    Err(Error::Api(
+                        SharedError::EpochNotDue { .. } | SharedError::StaleEpoch(_),
+                    )) => {}
                     Err(Error::Api(SharedError::Forbidden(_))) => {
                         ev.push(KeeperEvent::Waiting);
                         return Ok(ev);
@@ -1980,27 +2254,39 @@ impl Keeper {
                     ev.push(KeeperEvent::Waiting);
                     return Ok(ev);
                 }
-                Some(epoch) if (st.rotate || denied.is_some()) && may_rotate => {
+                Some(epoch) if (st.rotate || !denied.is_empty()) && may_rotate => {
                     let base = st.mark.map_or(epoch, |m| m.epoch.max(epoch));
-                    let tried = self.rotate(base);
-                    if let Some(at) = denied
-                        && !matches!(tried, Err(Error::Api(SharedError::Transport(_))))
-                    {
-                        self.deny_seen = self.deny_seen.max(at);
-                    }
-                    match tried {
+                    match self.rotate(base) {
                         Ok((epoch, rewrapped)) => {
-                            ev.push(KeeperEvent::Rotated { epoch, rewrapped })
+                            self.rotated.extend(denied);
+                            self.refusal_told = false;
+                            self.rotate_failures = 0;
+                            ev.push(KeeperEvent::Rotated { epoch, rewrapped });
                         }
-                        Err(Error::Api(SharedError::EpochNotDue)) if !st.rotate => note(
-                            &mut ev,
-                            KeeperEvent::Refused {
-                                reason: DENY_ROTATE_REFUSED.into(),
-                            },
-                        ),
-                        Err(Error::Api(SharedError::EpochNotDue | SharedError::StaleEpoch(_))) => {}
-                        Err(Error::Api(SharedError::Forbidden(_))) => may_rotate = false,
-                        Err(e) => return Err(e),
+                        Err(Error::Api(SharedError::StaleEpoch(_))) => {}
+                        Err(Error::Api(SharedError::Forbidden(_))) => {
+                            self.rotated.extend(denied);
+                            may_rotate = false;
+                        }
+                        Err(e @ Error::Api(SharedError::EpochNotDue { .. })) => {
+                            self.rotate_failures = self.rotate_failures.saturating_add(1);
+                            self.retry = Some(rotate_retry(self.rotate_failures, &e));
+                            if !st.rotate && !self.refusal_told {
+                                self.refusal_told = true;
+                                note(
+                                    &mut ev,
+                                    KeeperEvent::Refused {
+                                        reason: DENY_ROTATE_REFUSED.into(),
+                                    },
+                                );
+                            }
+                            may_rotate = false;
+                        }
+                        Err(e) => {
+                            self.rotate_failures = self.rotate_failures.saturating_add(1);
+                            self.retry = Some(rotate_retry(self.rotate_failures, &e));
+                            return Err(e);
+                        }
                     }
                 }
                 Some(epoch) => {
@@ -2042,24 +2328,30 @@ impl Keeper {
         approved
     }
 
-    // a key denied here after this machine took the current epoch may hold that epoch's key: the time of the newest
-    // such deny, unless the key is one the server lists as lacking it
-    fn denied_holder(&self, st: &KeyStatus) -> Option<u64> {
-        let since = st.mark?.since;
+    // keys denied here that may hold the current epoch's key and were not rotated away from yet: any key denied while
+    // this keeper ran, and one denied before it by the time of the deny, if that came after this machine took the
+    // epoch; never a key the server lists as lacking it
+    fn denied_holders(&mut self, st: &KeyStatus) -> Vec<PeerKey> {
+        let denied = self.shared.approvals.denied();
+        let now: HashSet<PeerKey> = denied.iter().map(|d| d.key).collect();
+        self.rotated.retain(|k| now.contains(k));
+        let inherited = self.inherited.get_or_insert_with(|| now.clone());
+        inherited.retain(|k| now.contains(k));
+        let Some(mark) = st.mark else {
+            return Vec::new();
+        };
         let me = self.shared.identity.id();
         let lacking: HashSet<PeerKey> = st
             .missing
             .iter()
             .filter_map(|m| PeerKey::from_b64(&m.key_id))
             .collect();
-        self.shared
-            .approvals
-            .denied()
+        denied
             .iter()
-            .filter(|d| d.unix >= since && d.unix > self.deny_seen)
-            .filter(|d| d.key != me && !lacking.contains(&d.key))
-            .map(|d| d.unix)
-            .max()
+            .filter(|d| d.key != me && !lacking.contains(&d.key) && !self.rotated.contains(&d.key))
+            .filter(|d| !inherited.contains(&d.key) || d.unix >= mark.since)
+            .map(|d| d.key)
+            .collect()
     }
 
     // stores this machine's own wrap of each epoch it holds only through another machine's, at most once per
@@ -2324,12 +2616,18 @@ mod tests {
         body_calls: u32,
         retention: String,
         lose_create: bool,
+        // creates refused as a dead network would, once a lost create has gone out
+        create_down: u32,
+        // new key epochs refused with this status, one per entry, before the server accepts one
+        keys_fail: Vec<u16>,
         forget_part: Option<u32>,
         // a server that starts a new epoch whenever an editor asks, as one must for a rotation after a local deny
         rotate_on_request: bool,
         // a server that keeps another live machine's wrap over a machine's own copy
         keep_foreign: bool,
         self_wrap_posts: u32,
+        // a server that cannot be reached when the keys are asked for
+        keys_down: bool,
     }
 
     impl World {
@@ -2434,6 +2732,10 @@ mod tests {
         fn create(&self, _: &str, b: &NewSharedObject) -> Result<SharedCreated, SharedError> {
             self.editor()?;
             let mut w = lock(&self.world);
+            if w.create_down > 0 && !w.lose_create {
+                w.create_down -= 1;
+                return Err(SharedError::Transport("the network is down".into()));
+            }
             match w.epochs.last().copied() {
                 None => return Err(err(409, "no_epoch", "no key yet")),
                 Some(_) if w.rotate => return Err(err(409, "rotate_required", "rotate first")),
@@ -2648,6 +2950,9 @@ mod tests {
 
         fn keys(&self, _: &str) -> Result<SharedKeys, SharedError> {
             let w = lock(&self.world);
+            if w.keys_down {
+                return Err(SharedError::Transport("connection refused".into()));
+            }
             let epoch = w.epochs.last().copied();
             let wraps = w
                 .wraps
@@ -2712,6 +3017,10 @@ mod tests {
                 w.self_wrap_posts += 1;
             }
             if b.new_epoch {
+                if latest.is_some() && !w.keys_fail.is_empty() {
+                    let status = w.keys_fail.remove(0);
+                    return Err(err(status, "unavailable", "deploying"));
+                }
                 if latest.is_some() && !w.rotate && !w.rotate_on_request {
                     return Err(err(409, "epoch_not_due", "not due"));
                 }
@@ -2840,6 +3149,16 @@ mod tests {
         id: &Arc<Identity>,
         role: &'static str,
     ) -> (Arc<Approvals>, Arc<Shared>) {
+        let (approvals, shared) = shared_over(world, dir, id, role);
+        (approvals, Arc::new(shared))
+    }
+
+    fn shared_over(
+        world: &Arc<Mutex<World>>,
+        dir: &Dir,
+        id: &Arc<Identity>,
+        role: &'static str,
+    ) -> (Arc<Approvals>, Shared) {
         let approvals = Approvals::load(&dir.0.join("trust"))
             .unwrap()
             .in_project(SERVER, PROJECT);
@@ -2857,7 +3176,7 @@ mod tests {
         )
         .with_pause(Arc::new(|_| {}));
         shared.range_len = 64 << 10;
-        (approvals, Arc::new(shared))
+        (approvals, shared)
     }
 
     fn approval_of(of: &Node) -> Approval {
@@ -4045,9 +4364,9 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_upload_is_removed_from_the_server() {
+    fn an_upload_that_cannot_go_on_is_removed_from_the_server() {
         let (w, a, _b) = pair(64 << 10);
-        lock(&w).fail_part.insert(1, 100);
+        lock(&w).fail_part.insert(1, 1_000_000);
         let e = a
             .shared
             .put_reader(
@@ -4058,9 +4377,553 @@ mod tests {
                 Keep::Retention,
             )
             .unwrap_err();
-        assert!(matches!(e, Error::Api(SharedError::Transport(_))), "{e}");
+        assert!(
+            matches!(&e, Error::Api(SharedError::GaveUp { cause, .. }) if matches!(**cause, SharedError::Transport(_))),
+            "{e}"
+        );
         assert!(lock(&w).objects.is_empty());
         assert!(names_in(&a.dir.0.join("spool")).is_empty());
+    }
+
+    // a node's shared storage that records what it waits for and what it tells the person at the terminal
+    struct Watched {
+        shared: Shared,
+        pauses: Arc<Mutex<Vec<Duration>>>,
+        notices: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn watched(w: &Arc<Mutex<World>>, n: &Node, role: &'static str) -> Watched {
+        let (pauses, notices) = (
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        );
+        let (p, t) = (pauses.clone(), notices.clone());
+        let (_, shared) = shared_over(w, &n.dir, &n.id, role);
+        Watched {
+            shared: shared
+                .with_pause(Arc::new(move |d| lock(&p).push(d)))
+                .with_notice(Arc::new(move |m| lock(&t).push(m.to_owned()))),
+            pauses,
+            notices,
+        }
+    }
+
+    fn put_with(s: &Shared, data: &[u8]) -> Result<Offer, Error> {
+        s.put_reader(
+            data,
+            Name::new("up").unwrap(),
+            0o644,
+            Scope::Temp,
+            Keep::Retention,
+        )
+    }
+
+    #[test]
+    fn an_upload_cut_off_for_a_while_resumes_where_it_stopped_and_completes() {
+        let (w, a, b) = pair(64 << 10);
+        let data = bytes(300 << 10, 3);
+        // two whole uploads of retries fail, the third gets through
+        lock(&w).fail_part.insert(3, 14);
+        let a2 = watched(&w, &a, "owner");
+        let offer = put_with(&a2.shared, &data).unwrap();
+        let notices = lock(&a2.notices).clone();
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices.iter().all(|n| n.contains("resuming in")),
+            "{notices:?}"
+        );
+        {
+            let g = lock(&w);
+            assert_eq!(g.objects.len(), 1, "the same object was kept and finished");
+            assert_eq!(g.objects.keys().next().unwrap(), &offer.id.to_hex());
+            for n in 1..=data.len().div_ceil(64 << 10) as u32 + 1 {
+                assert!(
+                    g.part_puts.iter().filter(|x| **x == n).count() <= 1,
+                    "part {n} sent twice"
+                );
+            }
+        }
+        let out = out_dir(&b);
+        let got = b
+            .shared
+            .get(&offer.id.to_hex(), &Dest::Into(out), false)
+            .unwrap();
+        assert_eq!(fs::read(got).unwrap(), data);
+    }
+
+    #[test]
+    fn an_upload_that_makes_no_progress_is_given_up_after_its_budget_and_says_so() {
+        let (w, a, _b) = pair(64 << 10);
+        lock(&w).fail_part.insert(1, 1_000_000);
+        let a2 = watched(&w, &a, "owner");
+        let e = put_with(&a2.shared, &bytes(30 << 10, 4)).unwrap_err();
+        let Error::Api(SharedError::GaveUp { waited_secs, cause }) = &e else {
+            panic!("{e}");
+        };
+        assert!(
+            (RESUME_BUDGET.as_secs()..RESUME_BUDGET.as_secs() + 60).contains(waited_secs),
+            "{waited_secs}"
+        );
+        assert!(matches!(**cause, SharedError::Transport(_)));
+        assert!(
+            e.to_string().contains("of retrying without progress"),
+            "{e}"
+        );
+        assert!(
+            lock(&w).objects.is_empty(),
+            "the given up upload holds no quota"
+        );
+        let notices = lock(&a2.notices).clone();
+        assert_eq!(notices.len() as u32, RESUME_ANNOUNCED, "{notices:?}");
+        let longest = lock(&a2.pauses).iter().max().copied().unwrap();
+        assert!(longest <= RESUME_LONGEST, "{longest:?}");
+    }
+
+    #[test]
+    fn progress_gives_an_upload_its_whole_budget_again() {
+        let (w, a, _b) = pair(64 << 10);
+        // parts 1 to 5, each failing for a while: every part that gets through is progress
+        for n in 1..=5 {
+            lock(&w).fail_part.insert(n, 200);
+        }
+        let a2 = watched(&w, &a, "owner");
+        let offer = put_with(&a2.shared, &bytes(300 << 10, 6)).unwrap();
+        assert_eq!(lock(&w).objects[&offer.id.to_hex()].state, "ready");
+    }
+
+    #[test]
+    fn an_upload_the_server_refuses_for_good_is_removed_without_waiting() {
+        let (w, a, _b) = pair(64 << 10);
+        let data = bytes(2 * CHUNK + 10, 17);
+        let f = file_with(&a, "size.bin", &data);
+        let a2 = watched(&w, &a, "owner");
+        let p = a2
+            .shared
+            .prepare_file(
+                f.try_clone().unwrap(),
+                Name::new("size").unwrap(),
+                0o644,
+                Scope::Temp,
+            )
+            .unwrap();
+        f.set_len(data.len() as u64 + 1).unwrap();
+        let e = a2.shared.put_prepared(p, Keep::Retention).unwrap_err();
+        assert!(matches!(e, Error::Integrity(_)), "{e}");
+        assert!(lock(&w).objects.is_empty());
+        assert!(lock(&a2.notices).is_empty() && lock(&a2.pauses).is_empty());
+    }
+
+    #[test]
+    fn a_create_lost_while_the_network_is_down_is_recognised_when_the_upload_resumes() {
+        let (w, a, _b) = pair(64 << 10);
+        {
+            let mut g = lock(&w);
+            g.lose_create = true;
+            g.create_down = TRIES - 1;
+        }
+        let a2 = watched(&w, &a, "owner");
+        let offer = put_with(&a2.shared, &bytes(20 << 10, 8)).unwrap();
+        let g = lock(&w);
+        assert_eq!(g.objects.len(), 1);
+        assert_eq!(g.objects[&offer.id.to_hex()].state, "ready");
+        assert_eq!(lock(&a2.notices).len(), 1);
+    }
+
+    #[test]
+    fn what_passes_is_resumed_and_what_does_not_is_not() {
+        let api = |e: SharedError| Error::Api(e);
+        assert_eq!(
+            resume_hint(&api(SharedError::PartBusy)),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            resume_hint(&api(SharedError::RateLimited {
+                retry_after: Some(9)
+            })),
+            Some(Duration::from_secs(9))
+        );
+        let status = |n: u16| SharedError::Status {
+            status: n,
+            code: "x".into(),
+            message: "m".into(),
+        };
+        assert!(resume_hint(&api(status(500))).is_some());
+        assert!(resume_hint(&api(status(418))).is_none());
+        for e in [
+            api(SharedError::Forbidden("x".into())),
+            api(SharedError::QuotaExceeded("x".into())),
+            api(SharedError::TooLarge("x".into())),
+            api(SharedError::NotFound("x".into())),
+            api(SharedError::PlanRequired {
+                pricing: "p".into(),
+                message: "m".into(),
+            }),
+            Error::Integrity("x".into()),
+        ] {
+            assert!(resume_hint(&e).is_none(), "{e}");
+        }
+        assert_eq!(jittered(Duration::from_secs(4), 0), Duration::from_secs(4));
+        assert_eq!(
+            jittered(Duration::from_secs(4), 255),
+            Duration::from_secs(3)
+        );
+    }
+
+    // an owner whose machine remembers `mark` while the restored server holds only epoch 1
+    fn restored(mark: u32) -> (Arc<Mutex<World>>, Node, Arc<Shared>) {
+        let w = world(1 << 20);
+        let a = node(&w, "a", "owner");
+        assert_eq!(
+            keeper(&a).tick().unwrap().last(),
+            Some(&KeeperEvent::Ready { epoch: 1 })
+        );
+        a.shared.marks.raise(&a.shared.scope, mark, 5).unwrap();
+        let fresh = open_shared(&w, &a.dir, &a.id, "owner").1;
+        (w, a, fresh)
+    }
+
+    fn mark_of(s: &Shared) -> Option<Mark> {
+        s.marks.get(&s.scope).unwrap()
+    }
+
+    fn audit_lines(dir: &Path) -> Vec<serde_json::Value> {
+        match fs::read_to_string(dir.join(RESET_AUDIT_FILE)) {
+            Ok(t) => t
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_owner_lowers_a_mark_the_restored_server_fell_behind_and_sealing_works_again() {
+        let (w, a, s) = restored(3);
+        assert!(
+            matches!(
+                s.put_reader(
+                    &b"x"[..],
+                    Name::new("f").unwrap(),
+                    0o644,
+                    Scope::Project,
+                    Keep::Retention
+                ),
+                Err(Error::Integrity(_))
+            ),
+            "a mark above the server's epoch stops sealing"
+        );
+        assert_eq!(s.refresh_keys().unwrap().behind, Some(3));
+
+        let plan = s.epoch_reset_plan("owner").unwrap();
+        assert_eq!(
+            plan,
+            EpochReset {
+                mark: 3,
+                server: Some(1)
+            }
+        );
+        let audit = a.dir.0.join("audit");
+        s.reset_epoch(&plan, "web", &audit).unwrap();
+        assert_eq!(mark_of(&s).map(|m| m.epoch), Some(1));
+
+        let again = open_shared(&w, &a.dir, &a.id, "owner").1;
+        assert_eq!(again.refresh_keys().unwrap().behind, None);
+        again
+            .put_reader(
+                &b"x"[..],
+                Name::new("f").unwrap(),
+                0o644,
+                Scope::Project,
+                Keep::Retention,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn the_reset_refuses_a_server_epoch_that_is_equal_or_higher_and_changes_nothing() {
+        let (w, a, s) = restored(3);
+        let audit = a.dir.0.join("audit");
+        for top in [3, 4] {
+            lock(&w).epochs.extend(2..=top);
+            let e = s.epoch_reset_plan("owner").unwrap_err();
+            assert!(
+                matches!(e, ResetError::NotBelow { mark: 3, server: Some(t) } if t == top),
+                "{top}: {e}"
+            );
+        }
+        assert_eq!(mark_of(&s).map(|m| m.epoch), Some(3));
+        assert!(audit_lines(&audit).is_empty());
+    }
+
+    #[test]
+    fn only_the_owner_may_reset_and_the_server_is_not_asked_first() {
+        let (w, a, s) = restored(3);
+        lock(&w).keys_down = true;
+        for role in ["editor", "viewer", "", "Owner"] {
+            let e = s.epoch_reset_plan(role).unwrap_err();
+            assert!(matches!(e, ResetError::NotOwner), "{role}: {e}");
+        }
+        assert_eq!(mark_of(&s).map(|m| m.epoch), Some(3));
+        assert!(audit_lines(&a.dir.0.join("audit")).is_empty());
+    }
+
+    #[test]
+    fn the_reset_refuses_without_a_mark_and_when_the_server_cannot_be_reached() {
+        let w = world(1 << 20);
+        let a = node(&w, "a", "owner");
+        let e = a.shared.epoch_reset_plan("owner").unwrap_err();
+        assert!(matches!(e, ResetError::NoMark), "{e}");
+
+        let (w, _a, s) = restored(3);
+        lock(&w).keys_down = true;
+        let e = s.epoch_reset_plan("owner").unwrap_err();
+        assert!(
+            matches!(e, ResetError::Failed(Error::Api(SharedError::Transport(_)))),
+            "{e}"
+        );
+        assert_eq!(mark_of(&s).map(|m| m.epoch), Some(3));
+    }
+
+    #[test]
+    fn a_server_with_no_epoch_at_all_drops_the_mark() {
+        let (w, a, s) = restored(2);
+        lock(&w).epochs.clear();
+        let plan = s.epoch_reset_plan("owner").unwrap();
+        assert_eq!(
+            plan,
+            EpochReset {
+                mark: 2,
+                server: None
+            }
+        );
+        s.reset_epoch(&plan, "web", &a.dir.0.join("audit")).unwrap();
+        assert_eq!(mark_of(&s), None);
+        let lines = audit_lines(&a.dir.0.join("audit"));
+        assert_eq!(lines[0]["from"], 2);
+        assert!(lines[0]["to"].is_null());
+    }
+
+    #[test]
+    fn the_reset_lowers_only_this_projects_mark() {
+        let (_w, a, s) = restored(4);
+        let other = project_token(SERVER, "prj_other");
+        s.marks.raise(&other, 9, 7).unwrap();
+        let plan = s.epoch_reset_plan("owner").unwrap();
+        s.reset_epoch(&plan, "web", &a.dir.0.join("audit")).unwrap();
+        assert_eq!(mark_of(&s).map(|m| m.epoch), Some(1));
+        assert_eq!(
+            s.marks.get(&other).unwrap(),
+            Some(Mark { epoch: 9, since: 7 })
+        );
+    }
+
+    #[test]
+    fn a_mark_that_moved_since_the_plan_is_not_lowered_and_nothing_is_logged() {
+        let (_w, a, s) = restored(3);
+        let plan = s.epoch_reset_plan("owner").unwrap();
+        s.marks.raise(&s.scope, 7, 9).unwrap();
+        let e = s
+            .reset_epoch(&plan, "web", &a.dir.0.join("audit"))
+            .unwrap_err();
+        assert!(matches!(e, ResetError::Failed(Error::Io(_))), "{e}");
+        assert_eq!(mark_of(&s).map(|m| m.epoch), Some(7));
+        assert!(audit_lines(&a.dir.0.join("audit")).is_empty());
+    }
+
+    #[test]
+    fn each_reset_appends_one_private_audit_line() {
+        let (w, a, s) = restored(4);
+        let audit = a.dir.0.join("audit");
+        let plan = s.epoch_reset_plan("owner").unwrap();
+        s.reset_epoch(&plan, "web", &audit).unwrap();
+        let first = audit_lines(&audit);
+        assert_eq!(first.len(), 1);
+        let l = &first[0];
+        assert_eq!(l["kind"], "epoch-reset");
+        assert_eq!(l["server"], SERVER);
+        assert_eq!(l["project"], PROJECT);
+        assert_eq!(l["name"], "web");
+        assert_eq!((l["from"].as_u64(), l["to"].as_u64()), (Some(4), Some(1)));
+        assert!(l["ts_ms"].as_u64().is_some_and(|t| t > 1_700_000_000_000));
+        #[cfg(unix)]
+        {
+            assert!(crate::sys::private::is_private(&audit));
+            assert!(crate::sys::private::is_private(
+                &audit.join(RESET_AUDIT_FILE)
+            ));
+        }
+
+        s.marks.raise(&s.scope, 6, 1).unwrap();
+        lock(&w).epochs.clear();
+        let plan = s.epoch_reset_plan("owner").unwrap();
+        s.reset_epoch(&plan, "web", &audit).unwrap();
+        let both = audit_lines(&audit);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0], first[0], "an earlier line is never rewritten");
+        assert_eq!(both[1]["from"], 6);
+    }
+
+    #[test]
+    fn a_failed_rotation_is_retried_at_the_servers_time_or_a_backoff_capped_at_the_rotation_limit()
+    {
+        let busy = Error::Api(SharedError::Unavailable("x".into()));
+        let secs = |f| rotate_retry(f, &busy).as_secs();
+        assert_eq!([secs(1), secs(2), secs(3), secs(4)], [5, 10, 20, 40]);
+        assert_eq!(secs(8), 600);
+        assert_eq!(secs(200), 600);
+        let due = |s| {
+            Error::Api(SharedError::EpochNotDue {
+                retry_after: Some(s),
+            })
+        };
+        assert_eq!(rotate_retry(1, &due(42)).as_secs(), 43);
+        assert_eq!(rotate_retry(1, &due(100_000)).as_secs(), 600);
+        let limited = Error::Api(SharedError::RateLimited {
+            retry_after: Some(60),
+        });
+        assert_eq!(rotate_retry(1, &limited).as_secs(), 60);
+        assert_eq!(
+            rotate_retry(
+                1,
+                &Error::Api(SharedError::EpochNotDue { retry_after: None })
+            )
+            .as_secs(),
+            5
+        );
+    }
+
+    // a deny after the project key was handed to a machine, then another soon after
+    #[test]
+    fn two_denials_inside_the_rotation_window_each_end_in_a_rotation() {
+        let w = world(1 << 20);
+        let a = node(&w, "a", "owner");
+        let b = node(&w, "b", "editor");
+        let c = node(&w, "c", "editor");
+        approve(&a, &b);
+        approve(&a, &c);
+        let mut k = keeper(&a);
+        let ev = k.tick().unwrap();
+        assert_eq!(ev.last(), Some(&KeeperEvent::Ready { epoch: 1 }), "{ev:?}");
+
+        lock(&w).rotate_on_request = true;
+        a.approvals
+            .deny(&b.id.id(), Name::new("b").unwrap(), now_unix())
+            .unwrap();
+        let ev = k.tick().unwrap();
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, KeeperEvent::Rotated { epoch: 2, .. })),
+            "{ev:?}"
+        );
+        assert!(lock(&w).wraps.contains_key(&(2, c.id.id().0)));
+
+        // the server will not start another epoch yet
+        lock(&w).rotate_on_request = false;
+        a.approvals
+            .deny(&c.id.id(), Name::new("c").unwrap(), now_unix())
+            .unwrap();
+        let ev = k.tick().unwrap();
+        assert!(
+            !ev.iter().any(|e| matches!(e, KeeperEvent::Rotated { .. })),
+            "{ev:?}"
+        );
+        assert!(ev.contains(&KeeperEvent::Refused {
+            reason: DENY_ROTATE_REFUSED.into()
+        }));
+        assert_eq!(lock(&w).epochs.last(), Some(&2));
+        assert!(
+            k.retry_in()
+                .is_some_and(|d| d > Duration::ZERO && d <= ROTATE_RETRY_LONGEST)
+        );
+        let ev = k.tick().unwrap();
+        assert!(
+            !ev.contains(&KeeperEvent::Refused {
+                reason: DENY_ROTATE_REFUSED.into()
+            }),
+            "told once"
+        );
+
+        lock(&w).rotate_on_request = true;
+        let ev = k.tick().unwrap();
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, KeeperEvent::Rotated { epoch: 3, .. })),
+            "{ev:?}"
+        );
+        assert!(
+            !lock(&w).wraps.contains_key(&(3, c.id.id().0)),
+            "c gets no new key"
+        );
+        assert_eq!(k.retry_in(), None);
+        let ev = k.tick().unwrap();
+        assert!(
+            !ev.iter().any(|e| matches!(e, KeeperEvent::Rotated { .. })),
+            "each deny rotates once: {ev:?}"
+        );
+        assert_eq!(lock(&w).epochs.last(), Some(&3));
+    }
+
+    #[test]
+    fn a_rotation_after_a_deny_survives_a_busy_or_failing_server() {
+        for status in [429, 500, 503] {
+            let (w, a, b) = pair(1 << 20);
+            let mut k = keeper(&a);
+            k.tick().unwrap();
+            a.approvals
+                .deny(&b.id.id(), Name::new("b").unwrap(), now_unix())
+                .unwrap();
+            {
+                let mut g = lock(&w);
+                g.rotate_on_request = true;
+                g.keys_fail = vec![status];
+            }
+            let e = k.tick().unwrap_err();
+            assert!(matches!(e, Error::Api(_)), "{status}: {e}");
+            assert_eq!(lock(&w).epochs.last(), Some(&1));
+            assert!(
+                k.retry_in().is_some_and(|d| d <= ROTATE_RETRY_LONGEST),
+                "{status}"
+            );
+            let ev = k.tick().unwrap();
+            assert!(
+                ev.iter()
+                    .any(|e| matches!(e, KeeperEvent::Rotated { epoch: 2, .. })),
+                "{status}: {ev:?}"
+            );
+            assert_eq!(k.retry_in(), None);
+        }
+    }
+
+    #[test]
+    fn a_deny_stamped_before_the_epoch_was_taken_still_rotates_when_it_happens_while_the_keeper_runs()
+     {
+        let (w, a, b) = pair(1 << 20);
+        let mut k = keeper(&a);
+        k.tick().unwrap();
+        // the clock was set back after the epoch mark was written
+        let earlier = now_unix().saturating_sub(7_200);
+        a.approvals
+            .deny(&b.id.id(), Name::new("b").unwrap(), earlier)
+            .unwrap();
+        lock(&w).rotate_on_request = true;
+        let ev = k.tick().unwrap();
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, KeeperEvent::Rotated { epoch: 2, .. })),
+            "{ev:?}"
+        );
+
+        // a deny already on record when a keeper starts is judged by its time against the epoch
+        let (w, a, b) = pair(1 << 20);
+        a.approvals
+            .deny(&b.id.id(), Name::new("b").unwrap(), 5)
+            .unwrap();
+        lock(&w).rotate_on_request = true;
+        let ev = keeper(&a).tick().unwrap();
+        assert!(
+            !ev.iter().any(|e| matches!(e, KeeperEvent::Rotated { .. })),
+            "{ev:?}"
+        );
     }
 
     #[test]

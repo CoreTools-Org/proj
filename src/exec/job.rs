@@ -4,6 +4,7 @@ use super::{
     audit::{self, Audit, Event, ExitLog, Kind, Side},
     env::{self, EnvPolicy},
     now_ms,
+    record::{self, Owner, Records},
     ring::{Chunk, FRAME_MAX, POOL_MAX, Pool, RING_DEFAULT, RING_MAX, Ring, Stream},
     spawn::{self, Caps, Cmd, Cwd, Io, Launch, Place, SpawnReq},
 };
@@ -41,6 +42,8 @@ const INPUT_CHUNK: usize = 64 * 1024;
 const SUP_IDLE: Duration = Duration::from_secs(60);
 // how often the processes below each running job are looked for
 const TRACK_EVERY: Duration = Duration::from_secs(1);
+// how often each running job's record is marked with the node still alive
+const TOUCH_EVERY: Duration = Duration::from_secs(5);
 // a job being ended is swept for descendants at once and again this much later, which catches what
 // forked while the first sweep signalled
 const SWEEP_AGAIN: Duration = Duration::from_millis(200);
@@ -348,6 +351,8 @@ struct Shared {
     root: PathBuf,
     home: Option<PathBuf>,
     audit: Option<Arc<Audit>>,
+    // kept with the audit log, so a node that dies leaves what it ran on record
+    records: Option<Records>,
     retain: Duration,
 }
 
@@ -670,6 +675,7 @@ impl Shared {
             (exit, ev)
         };
         let logged = self.audit.as_ref().map(|a| a.append(&ev));
+        let unrecorded = self.records.as_ref().map(|r| r.remove(id));
         {
             let mut g = self.lock();
             if let Some(e) = g.jobs.get_mut(&id) {
@@ -687,6 +693,9 @@ impl Shared {
             g.emit(JobEvent::Exited { job: id, exit });
             if let Some(Err(err)) = logged {
                 g.emit(JobEvent::AuditFailed(format!("exec audit log: {err}")));
+            }
+            if let Some(Err(err)) = unrecorded {
+                g.emit(JobEvent::AuditFailed(format!("exec job record: {err}")));
             }
         }
         self.cv.notify_all();
@@ -826,7 +835,15 @@ fn wait_job(
 }
 
 impl Table {
+    // what the jobs of a node that died left behind is ended before this table takes any
     pub fn new(cfg: TableCfg) -> io::Result<Self> {
+        let records = match &cfg.audit {
+            Some(a) => {
+                record::recover(a)?;
+                Some(Records::open(record::dir_of(a), Owner::me())?)
+            }
+            None => None,
+        };
         let sh = Arc::new(Shared {
             inner: Mutex::new(Inner::default()),
             cv: Condvar::new(),
@@ -835,6 +852,7 @@ impl Table {
             root: cfg.root,
             home: cfg.home,
             audit: cfg.audit,
+            records,
             retain: cfg.retain,
         });
         let spawner = Spawner::new()?;
@@ -917,6 +935,7 @@ impl Table {
             Cwd::Abs(p) => p.clone(),
             Cwd::Home => "~".into(),
         };
+        let started_ms = now_ms();
         let (id, ring) = {
             let mut g = self.sh.lock();
             if g.closed {
@@ -989,7 +1008,7 @@ impl Table {
                     input: None,
                     master: None,
                     tree: None,
-                    started_ms: now_ms(),
+                    started_ms,
                     deadline: None,
                     kill: None,
                     user_signalled: false,
@@ -1028,19 +1047,33 @@ impl Table {
         ev.decision = Some(grant.decision.clone());
         ev.reason = Some(grant.reason.clone());
         ev.env_dropped = built.dropped.clone();
-        let launched = Stop::new().and_then(|stop| {
-            self.spawner
-                .launch(Launch {
-                    cmd: req.cmd.clone(),
-                    arg0: req.arg0.clone(),
-                    dir,
-                    env: built.vars.clone(),
-                    stdin: req.stdin,
-                    pty: req.pty,
-                    limits,
-                })
-                .map(|l| (l, stop))
-        });
+        let launched = Stop::new()
+            .and_then(|stop| {
+                self.spawner
+                    .launch(Launch {
+                        cmd: req.cmd.clone(),
+                        arg0: req.arg0.clone(),
+                        dir,
+                        env: built.vars.clone(),
+                        stdin: req.stdin,
+                        pty: req.pty,
+                        limits,
+                    })
+                    .map(|l| (l, stop))
+            })
+            .and_then(
+                |(l, stop)| match self.record(id, caller, &ev, &l, started_ms) {
+                    Ok(()) => Ok((l, stop)),
+                    Err(e) => {
+                        let spawn::Launched {
+                            mut child, group, ..
+                        } = l;
+                        let _ = group.kill();
+                        let _ = child.wait();
+                        Err(io::Error::other(format!("cannot record the job: {e}")))
+                    }
+                },
+            );
         let (l, stop) = match launched {
             Ok(l) => l,
             Err(e) => {
@@ -1098,6 +1131,29 @@ impl Table {
             ev,
             built.dropped,
         ))
+    }
+
+    fn record(
+        &self,
+        id: JobId,
+        caller: &Caller,
+        ev: &Event,
+        l: &spawn::Launched,
+        started_ms: u64,
+    ) -> io::Result<()> {
+        let Some(r) = &self.sh.records else {
+            return Ok(());
+        };
+        r.write(
+            id,
+            &caller.key,
+            &caller.name,
+            &ev.argv,
+            ev.shell.as_deref(),
+            ev.cwd.as_deref().unwrap_or_default(),
+            l.child.id(),
+            started_ms,
+        )
     }
 
     fn retried(g: &Inner, caller: &Caller, req: &SpawnReq) -> Option<Result<Spawned, Error>> {
@@ -1515,6 +1571,7 @@ impl Drop for Table {
 fn supervise(sh: &Shared) {
     let mut g = sh.lock();
     let mut tracked: Option<Instant> = None;
+    let mut touched: Option<Instant> = None;
     loop {
         if g.stop {
             return;
@@ -1547,6 +1604,26 @@ fn supervise(sh: &Shared) {
             }
             g = sh.lock();
             continue;
+        }
+        if let Some(records) = &sh.records {
+            let started: Vec<JobId> = g
+                .jobs
+                .iter()
+                .filter(|(_, e)| e.live() && e.pid.is_some())
+                .map(|(id, _)| *id)
+                .collect();
+            if !started.is_empty() {
+                if touched.is_none_or(|t| now.saturating_duration_since(t) >= TOUCH_EVERY) {
+                    drop(g);
+                    for id in started {
+                        let _ = records.touch(id);
+                    }
+                    touched = Some(Instant::now());
+                    g = sh.lock();
+                    continue;
+                }
+                next = min_opt(next, touched.map(|t| t + TOUCH_EVERY));
+            }
         }
         let trees: Vec<Arc<Tree>> = g
             .jobs
@@ -2301,6 +2378,61 @@ mod tests {
         let text = std::fs::read_to_string(audit.path()).unwrap();
         assert!(!text.contains("hunter2"));
         drop(f);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_running_job_is_on_record_until_its_exit_is_logged() {
+        let root = scratch("record");
+        let audit = Arc::new(Audit::open(&root.join("audit")).unwrap());
+        let f = fixture_with("recorded", quick(), Some(audit.clone()), POOL_MAX);
+        let j = run(&f, &caller(1), sh("sleep 30", 1));
+        let file = record::dir_of(&audit).join(format!("{}.job", audit::job_id(j)));
+        let r: record::Record = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let pid = f.table.jobs(Actor::Local, false)[0].pid.unwrap();
+        assert_eq!((r.job, r.pid, r.key), (j, pid, caller(1).key));
+        assert_eq!(r.start, proc::start_time(pid));
+        assert_eq!(r.node, Owner::me());
+        f.table.kill(Actor::Local, j).unwrap();
+        done(&f, j);
+        assert!(!file.exists());
+        drop(f);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_table_started_after_a_node_died_ends_that_nodes_jobs() {
+        let root = scratch("crashed");
+        let audit = Arc::new(Audit::open(&root.join("audit")).unwrap());
+        let f = fixture_with("crashed", quick(), Some(audit.clone()), POOL_MAX);
+        let j = run(&f, &caller(1), sh("sleep 30 & exec sleep 30", 1));
+        let pid = f.table.jobs(Actor::Local, false)[0].pid.unwrap();
+        let file = record::dir_of(&audit).join(format!("{}.job", audit::job_id(j)));
+        let mut r: record::Record = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        r.node.start = Some(r.node.start.map_or(1, |s| s ^ 1));
+        crate::config::write_private(
+            file.parent().unwrap(),
+            file.file_name().unwrap().to_str().unwrap(),
+            &serde_json::to_vec(&r).unwrap(),
+        )
+        .unwrap();
+        let again = fixture_with("restarted", quick(), Some(audit.clone()), POOL_MAX);
+        let x = done(&f, j);
+        assert_eq!(x.signal, Some(libc::SIGKILL));
+        assert!(gone(pid));
+        let crashed: Vec<_> = audit
+            .tail(usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.exit
+                    .as_ref()
+                    .is_some_and(|x| x.reason == record::NODE_CRASH)
+            })
+            .collect();
+        assert_eq!(crashed.len(), 1);
+        assert_eq!(crashed[0].job, Some(audit::job_id(j)));
+        drop((f, again));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

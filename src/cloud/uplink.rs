@@ -130,7 +130,7 @@ impl Uplink {
         lock(&self.state).as_ref().map(|l| l.info.clone())
     }
 
-    // registers this machine as the host of a relay project named like the folder and hands the host its relay front
+    // makes a relay project named like the folder, hosted by this machine, and hands the host its relay front; a project of that name that exists already is a conflict, never taken over
     pub fn go_online(self: &Arc<Self>) -> Result<Online, UplinkError> {
         let _life = lock(&self.lifecycle);
         if self.closing.load(Ordering::Acquire) {
@@ -142,7 +142,7 @@ impl Uplink {
         let id = self.fronts.fetch_add(1, Ordering::Relaxed);
         let acct = require_account(&self.cfg.dirs)?;
         let name = self.cfg.project.as_str();
-        let project = session::register_relay_project(&acct, name)?;
+        let project = session::create_relay_project(&acct, name)?;
         let info = Online {
             label: format!("{}/{}", session::url_host(&acct.url), project.name),
             project_id: project.id.clone(),
@@ -193,6 +193,7 @@ impl Uplink {
             let why = format!("could not record the directory link: {e}");
             self.cfg.bus.update(|s| s.alert(why));
         }
+        session::watch_link(&self.cfg.dirs, &self.cfg.root, &info.project_id);
         let label = info.label.clone();
         self.cfg.bus.update(|s| s.host_addr = Some(label));
         let (watch, stopped) = bounded::<()>(0);
@@ -296,7 +297,11 @@ impl Uplink {
             }
         }
         live.relay.stop();
-        self.end_project(&live.acct, &live.info.project_id);
+        if live.relay.deposed() {
+            session::release_relay_project(&self.cfg.dirs, &self.cfg.root, &live.info.project_id);
+        } else {
+            self.end_project(&live.acct, &live.info.project_id);
+        }
         self.cfg.bus.update(|s| s.host_addr = None);
     }
 

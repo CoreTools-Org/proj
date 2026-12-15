@@ -45,7 +45,7 @@ run in every case. The machines of a project can also run commands for each othe
 curl -fsSL https://proj.sh | sh
 ```
 
-The script downloads the latest release for your machine, checks its SHA-256 and installs `proj` to `~/.local/bin`
+The script downloads the latest release for your machine, checks it against the `.sha256` file published beside it and installs `proj` to `~/.local/bin`
 (`PROJ_INSTALL_DIR` changes that, `PROJ_VERSION` pins a release). Prebuilt binaries cover macOS (Apple silicon and
 Intel) and Linux (x86_64 and arm64, static).
 
@@ -59,8 +59,12 @@ Extensions. `PROJ_NO_APP=1` installs only the bare binary there.
 irm https://proj.sh/install.ps1 | iex
 ```
 
-The script does the same for Windows 10 and 11 (x86_64 and arm64): it checks the SHA-256, installs `proj.exe` to
+The script does the same for Windows 10 and 11 (x86_64 and arm64): it checks the `.sha256` file, installs `proj.exe` to
 `~\.local\bin` (the same `PROJ_INSTALL_DIR` and `PROJ_VERSION` apply) and adds that directory to your user `PATH`.
+
+The install scripts check only that `.sha256` file. They cannot verify the ML-DSA-65 half of the release signature, so
+the check shows that the download is intact, not who published it. `proj update` does verify the signed release
+manifest, as described below and in [SECURITY.md](SECURITY.md).
 
 **Update**
 
@@ -68,9 +72,12 @@ The script does the same for Windows 10 and 11 (x86_64 and arm64): it checks the
 proj update
 ```
 
-This installs the latest release over the running binary with the same checks as the install script: HTTPS from the
-GitHub release only, the archive verified against its published SHA-256, and the new binary run once before it replaces
-the old one. `proj update --check` prints the current and latest versions and exits with 10 when an update is
+This installs the latest release over the running binary. It fetches from the GitHub release over HTTPS only and
+checks the signed release manifest: `SHA256SUMS.sig` holds an Ed25519 and an ML-DSA-65 signature over the release tag
+and `SHA256SUMS`, both must verify against the keys built into the running binary (`release-keys.txt`), and the archive
+must match its line in that manifest. The per-asset `.sha256` file is not used. Then it checks the archive's contents
+and runs the new binary once before it replaces the old one. A release without a valid signed manifest, which includes
+releases published before signing started, is refused. `proj update --check` prints the current and latest versions and exits with 10 when an update is
 available; `proj update --version X` installs a specific release, older ones included; `--json` prints the result as
 JSON. It needs `curl` and `tar` (Windows ships both in System32). When `proj` runs from `Proj.app`, `proj update` replaces the whole app (it needs
 `ditto` and `codesign`, which macOS has) with the same checks plus the Developer ID signature.
@@ -78,8 +85,11 @@ Running host and join sessions keep the old version until you restart them. A bi
 in a directory you cannot write, is left alone with a message.
 
 Protocol version 3 is a hard cut: a host and guest on different sides of it refuse each other with a message to run
-`proj update`, so update both machines. The first run after the update creates a new post-quantum identity and sets the
-old one aside; run `proj login` again and pair LAN peers again.
+`proj update`, so update both machines. The sessions that machines of one project open for commands and shared files
+have a version of their own, peer protocol 2, with the same rule: two machines on different versions refuse each
+other, so update every machine of a project. The first run after the update creates a new post-quantum identity and
+sets the old one aside; run `proj login` again, pair LAN peers again, and expect the first join of each relay host to
+compare a code again.
 
 **From source**
 
@@ -175,18 +185,20 @@ proj join --cloud orbit ./orbit         # mount it from any machine
   and fetches file contents the first time they are read. Compare-and-set, merge and ignore rules are the ones a LAN
   host applies. `proj share orbit EMAIL --role editor` (or `viewer`, which is read-only) invites someone else: membership is
   by invitation only and starts when they accept it from the console, the dashboard or Proj.app, so nothing is shared
-  before that. Inviting an address that is already a member changes its role at once.
+  before that. An invitation expires after 7 days. Inviting an address that is already a member changes its role at once.
 - **Relay projects.** `proj host --cloud orbit` hosts the project from one of your machines, and guests run
   `proj join --cloud orbit`. proj Cloud only relays: the Noise session is end to end between the host and each guest.
   When the network allows, the pair upgrades to a direct QUIC path, authenticated with a P-384 certificate whose hash
   was exchanged over the signalling channel, and falls back to the relay without dropping the session. A relay project
   is a session: it exists while it is hosted, and proj Cloud deletes it, with its shares, when the host quits or
-  has been gone for two minutes. Share it again for the next session.
+  has been gone for fifteen minutes. A host that comes back after the project was deleted registers it again under the
+  same name, so its approvals carry over. Share it again for the next session.
 - **Going online from a LAN host.** A plain `proj host` can also become a relay project while it runs, so a machine
   that only reaches the cloud, such as a sandbox, can join it: `proj host --upgrade` (the `o` key in the console, or
   the Go online button in Proj.app) needs `proj login`, keeps every LAN guest connected and re-pairs nothing, and the
-  relay guests are approved on this machine as usual. `proj host --offline` takes the cloud front down again and
-  leaves the LAN host running.
+  relay guests are approved on this machine as usual. It creates a new relay project named like the folder and fails
+  when a project of that name exists already. `proj host --offline` takes the cloud front down again and leaves the LAN
+  host running. `proj sandbox up` offers the upgrade when it finds that only a LAN host serves the project.
 - **Relay approval.** Sharing puts a machine on the roster, but the host decides. The first time a machine joins, the
   host shows its name, fingerprint, role and a code, and the guest shows the same code: press `a` to approve (or `v` to
   approve it read-only, `r` to reject) and `y` on the guest. The approval is kept on the host per machine key, and the
@@ -219,7 +231,8 @@ the mount survives reconnects and restarts of the box. For a relay project the b
 code to compare: the box pins the host this machine verified, and the host approves the box directly when this machine
 is the host. When this machine is an editor guest, it vouches for the box and the host shows a prompt for a sandbox
 that guest is creating; approve it there, or set `relay.vouch = auto` on the host to take such vouches without a prompt.
-Revoking a guest on the host revokes every box it vouched for. The box's sign-in is limited to that one project, at editor role or lower, whatever the rest of your account can reach.
+Revoking a guest on the host revokes every box it vouched for. The box's approval on the host lapses after 24 hours
+unless the box is attached, which renews it every 10 minutes. The box's sign-in is limited to that one project, at editor role or lower, whatever the rest of your account can reach.
 It runs the install script of the server you use and is approved as an editor, so create sandboxes only with a server
 you trust. The box starts with an exec policy that runs commands from machines approved there as editors without a prompt (see
 [remote machines](#remote-machines-and-shared-files)). Join the project once from this machine first so it has verified the host. An ephemeral machine is deleted from your account two minutes
@@ -271,7 +284,7 @@ proj shared get report.pdf --to ~/Downloads     # pull it; --tmp and --downloads
 ```
 
 - **Exec is off by default and the target decides.** A machine runs another's command only for a key it approved itself
-  as an editor, and only under its own `exec-policy.toml`, which `proj exec policy` and the Machines view edit and
+  as an editor for that project (an approval holds in one place only), and only under its own `exec-policy.toml`, which `proj exec policy` and the Machines view edit and
   nothing sent over the network can. Modes are `off`, `ask` (always prompt), `allow-list` (listed commands run, the rest
   prompt) and `allow-all`; patterns match the argument list, not a shell string, and deny rules win in every mode. A
   prompt shows the caller, the whole command, its folder, environment names and limits: `a` allows once, `A` allows and
@@ -280,16 +293,21 @@ proj shared get report.pdf --to ~/Downloads     # pull it; --tmp and --downloads
   [SECURITY.md](SECURITY.md) for what that does and does not protect.
 - **Jobs belong to the machine they run on.** `exec -d` starts one and `proj jobs` lists, follows, steers and ends it;
   stopping `proj exec` only detaches. Jobs end when that machine's `proj host` or `proj join` quits, and revoking the
-  caller kills its jobs. `proj exec` and `proj jobs wait` exit with the command's own code, and 255 when proj failed.
-  Windows targets run jobs on pipes only, without `--pty`.
+  caller kills its jobs. When a node dies uncleanly, the next node to start on that machine ends the jobs it left
+  behind. `proj exec` and `proj jobs wait` exit with the command's own code, and 255 when proj failed. `--on auto` picks
+  only machines this one has approved that take commands and have a free slot, and a viewer of the project may use it
+  only with `--include-self`. Windows targets run jobs on pipes only, without `--pty`.
 - **Shared files are not in the mount.** On relay and LAN projects a file stays on the machine that shared it and is
-  served while that machine's session runs; `--tmp` files go when it ends. On a cloud project the file is encrypted on
+  served while that machine's session runs, and is kept for as long as the project exists: a relay project ends with
+  its host's session, so its files go with it, and `--tmp` files go when the session ends. Only the machine that
+  shared a file can remove it. On a cloud project the file is encrypted on
   your machine before it leaves, names included, so the proj server holds ciphertext, sizes and timestamps. It needs the
   project owner's `cache` plan, is limited to 4 GiB a file and 1000 files a project, and counts against the owner's
   cache allowance in a counter of its own; the build cache is not involved. The owner sets how long files are kept in
   the web dashboard: `keep`, `after-session:<n>h|d` (the default is 24 hours, for temporary files) or `age:<n>h|d`.
-- **Pulls** go to the current directory or `--to PATH` (never cleaned up by proj), the downloads folder with
-  `--downloads`, or with `--tmp` a private path that the running session deletes when it ends.
+- **Pulls** go to the current directory or `--to PATH` (never cleaned up by proj; an existing file is replaced only
+  with `--force`, which needs `--to`), the downloads folder with `--downloads`, or with `--tmp` a private path that the
+  running session deletes when it ends.
 - **The project key needs no command.** A machine that holds it hands it to the project's machines it has approved; for
   one it has not approved, the console shows a short code to compare.
 
@@ -381,7 +399,9 @@ A paired guest can read and write the synced project and nothing else: paths are
 symlinks, gitignored files are never served, `.git` is read-only or claim-guarded, and every length in the protocol is
 bounded before anything is allocated. A guest cannot widen what is synced by editing a `.gitignore`. Remote commands
 run only under the target machine's own policy, which is off until its user turns it on, and a cloud project's shared
-files are encrypted before they leave your machine. Details and the threat model are in [SECURITY.md](SECURITY.md).
+files are encrypted before they leave your machine. Releases carry a manifest signed with Ed25519 and ML-DSA-65 that
+`proj update` verifies; the install scripts check only a plain SHA-256 file. Details and the threat model are in
+[SECURITY.md](SECURITY.md).
 Report problems privately through GitHub security advisories.
 
 ## Limits

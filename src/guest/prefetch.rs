@@ -332,6 +332,13 @@ pub(super) fn lower_priority() {
     }
 }
 
+// the calling thread's disk reads wait behind everyone else's; best effort
+pub(super) fn idle_io() {
+    #[cfg(unix)]
+    crate::sys::idle_thread_io();
+    // windows: skipped, it has no thread io priority apart from the background mode
+}
+
 // verifies and writes a batch's blobs; (items asked, whether the link closed)
 fn store(cache: &BlobCache, b: Batch, r: Result<Reply, RpcError>) -> (u64, bool) {
     let n = b.len() as u64;

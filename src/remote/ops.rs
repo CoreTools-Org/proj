@@ -181,13 +181,19 @@ fn milli(v: u32) -> f64 {
     f64::from(v) / 1000.0
 }
 
+// this machine's own role in the project roster is viewer
+fn is_viewer(ctx: &Ctx<'_>) -> bool {
+    let me = ctx.node.id();
+    ctx.node
+        .roster()
+        .iter()
+        .any(|e| e.key == me && e.role == Access::Viewer)
+}
+
 // the machines online, each with the key it signs in with
 pub fn node_rows(ctx: &Ctx<'_>) -> Vec<(PeerKey, NodeRow)> {
     let roster = ctx.node.roster();
-    let me = ctx.node.id();
-    let viewer = roster
-        .iter()
-        .any(|e| e.key == me && e.role == Access::Viewer);
+    let viewer = is_viewer(ctx);
     let via = match ctx.transport {
         Transport::Lan => "lan",
         Transport::Relay | Transport::Cloud => "server",
@@ -474,13 +480,11 @@ fn exec_spawn(ctx: &Ctx<'_>, req: &Value, io: &Io) -> Result<(), OpErr> {
                 os: s(req, "os"),
                 arch: s(req, "arch"),
                 include_self: b(req, "include_self"),
+                viewer: is_viewer(ctx),
             };
-            place(&nodes, &want).cloned().ok_or_else(|| {
-                OpErr::new(
-                    "not_found",
-                    "no online machine can take the job: none has a fresh beacon, allows exec, has a free job slot and matches the os and arch asked for",
-                )
-            })?
+            place(&nodes, &want, |n| approved(ctx, n))
+                .cloned()
+                .map_err(|why| OpErr::new("not_found", why.message()))?
         }
         m => find_node(ctx, &nodes, m)?,
     };

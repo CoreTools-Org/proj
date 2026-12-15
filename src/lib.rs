@@ -15,6 +15,7 @@ pub mod output;
 pub mod peer;
 pub mod project_ctx;
 pub mod proto;
+pub mod release_sig;
 pub mod remote;
 pub mod run;
 pub mod settings;

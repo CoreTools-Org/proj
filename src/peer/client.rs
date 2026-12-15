@@ -340,6 +340,27 @@ fn lost() -> PeerError {
     PeerError::Offline("the session to the target was lost".into())
 }
 
+pub const RESTARTED: &str =
+    "the machine restarted while this started; run it again to start a fresh one";
+
+// whether an op whose session dropped before its reply may be sent again
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Retry {
+    Never,
+    // safe on any session, the target's next run included
+    Always,
+    // only to the node process that may already have it: a spawn sent again to a restarted target
+    // could run twice, or once for a job the restart already ended
+    SameRun,
+}
+
+fn resend(retry: Retry, was: [u8; 16], now: [u8; 16]) -> Result<(), PeerError> {
+    if retry == Retry::SameRun && was != now {
+        return Err(PeerError::Offline(RESTARTED.into()));
+    }
+    Ok(())
+}
+
 // a typed, blocking client of one target; it redials with ik when its session drops
 #[derive(Clone)]
 pub struct PeerClient {
@@ -362,22 +383,27 @@ impl PeerClient {
         Ok(self.dial.session(&self.to)?.hello().clone())
     }
 
-    // `retry`: the op is safe to send again on a new session when the old one dropped before its reply
-    fn call(&self, op: PeerOp, retry: bool, wait: Duration) -> Result<PeerReply, PeerError> {
-        let mut tried = false;
+    // sent again at most once, on a new session, when the old one dropped before its reply
+    fn call(&self, op: PeerOp, retry: Retry, wait: Duration) -> Result<PeerReply, PeerError> {
+        let mut sent_to: Option<[u8; 16]> = None;
         loop {
             let s = self.dial.session(&self.to)?;
+            let now = s.hello().instance;
+            if let Some(was) = sent_to {
+                resend(retry, was, now)?;
+            }
+            let tried = sent_to.replace(now).is_some();
             match s.request(op.clone(), wait, |_| {}) {
                 Ok(Ok(r)) => return Ok(r),
                 Ok(Err(e)) => return Err(e.into()),
-                Err(Fail::Lost) if retry && !tried => tried = true,
+                Err(Fail::Lost) if retry != Retry::Never && !tried => {}
                 Err(Fail::Lost) => return Err(lost()),
                 Err(Fail::Timeout) => return Err(PeerError::Timeout),
             }
         }
     }
 
-    fn done(&self, op: PeerOp, retry: bool) -> Result<(), PeerError> {
+    fn done(&self, op: PeerOp, retry: Retry) -> Result<(), PeerError> {
         match self.call(op, retry, self.wait)? {
             PeerReply::Done => Ok(()),
             _ => Err(unexpected()),
@@ -385,22 +411,23 @@ impl PeerClient {
     }
 
     pub fn inventory(&self) -> Result<Inv, PeerError> {
-        match self.call(PeerOp::Inventory, true, self.wait)? {
+        match self.call(PeerOp::Inventory, Retry::Always, self.wait)? {
             PeerReply::Inventory(i) => Ok(i),
             _ => Err(unexpected()),
         }
     }
 
     pub fn jobs(&self, mine: bool) -> Result<Vec<JobView>, PeerError> {
-        match self.call(PeerOp::Jobs { mine }, true, self.wait)? {
+        match self.call(PeerOp::Jobs { mine }, Retry::Always, self.wait)? {
             PeerReply::Jobs(j) => Ok(j),
             _ => Err(unexpected()),
         }
     }
 
-    // a retry after a dropped session carries the same nonce, so the target hands back the same job
+    // a retry after a dropped session carries the same nonce, so the target hands back the same job; a
+    // target that restarted meanwhile is not asked again
     pub fn spawn(&self, req: SpawnReq) -> Result<Spawned, PeerError> {
-        match self.call(PeerOp::Spawn(req), true, self.wait)? {
+        match self.call(PeerOp::Spawn(req), Retry::SameRun, self.wait)? {
             PeerReply::Spawned { job, state } => Ok(Spawned { job, state }),
             _ => Err(unexpected()),
         }
@@ -438,7 +465,7 @@ impl PeerClient {
     }
 
     pub fn detach(&self, job: JobId) -> Result<(), PeerError> {
-        self.done(PeerOp::Detach { job }, true)
+        self.done(PeerOp::Detach { job }, Retry::Always)
     }
 
     // larger input goes in pieces the protocol allows, the end of input on the last one
@@ -455,18 +482,18 @@ impl PeerClient {
                     data: Bytes(p.to_vec()),
                     eof: eof && i + 1 == n,
                 },
-                false,
+                Retry::Never,
             )?;
         }
         Ok(())
     }
 
     pub fn signal(&self, job: JobId, sig: Sig) -> Result<(), PeerError> {
-        self.done(PeerOp::Signal { job, sig }, false)
+        self.done(PeerOp::Signal { job, sig }, Retry::Never)
     }
 
     pub fn resize(&self, job: JobId, rows: u16, cols: u16) -> Result<(), PeerError> {
-        self.done(PeerOp::Resize { job, rows, cols }, true)
+        self.done(PeerOp::Resize { job, rows, cols }, Retry::Always)
     }
 
     // `None` when the job was still running when `timeout` lapsed
@@ -476,32 +503,32 @@ impl PeerClient {
             job,
             timeout_ms: ms,
         };
-        match self.call(op, true, timeout + self.wait)? {
+        match self.call(op, Retry::Always, timeout + self.wait)? {
             PeerReply::Waited(e) => Ok(e),
             _ => Err(unexpected()),
         }
     }
 
     pub fn forget(&self, job: JobId) -> Result<(), PeerError> {
-        self.done(PeerOp::Forget { job }, true)
+        self.done(PeerOp::Forget { job }, Retry::Always)
     }
 
     pub fn shared_list(&self) -> Result<Vec<Offer>, PeerError> {
-        match self.call(PeerOp::SharedList, true, self.wait)? {
+        match self.call(PeerOp::SharedList, Retry::Always, self.wait)? {
             PeerReply::SharedList(o) => Ok(o),
             _ => Err(unexpected()),
         }
     }
 
     pub fn shared_stat(&self, id: ObjId) -> Result<Offer, PeerError> {
-        match self.call(PeerOp::SharedStat { id }, true, self.wait)? {
+        match self.call(PeerOp::SharedStat { id }, Retry::Always, self.wait)? {
             PeerReply::SharedStat(o) => Ok(o),
             _ => Err(unexpected()),
         }
     }
 
     pub fn shared_delete(&self, id: ObjId) -> Result<(), PeerError> {
-        self.done(PeerOp::SharedDelete { id }, true)
+        self.done(PeerOp::SharedDelete { id }, Retry::Always)
     }
 
     // the body as the target sends it; nothing is verified here, the caller checks its blake3
@@ -819,5 +846,21 @@ impl Drop for JobStream {
                 c.tell(PeerOp::Detach { job: self.job });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spawn_is_sent_again_only_to_the_node_run_that_may_have_it() {
+        let (a, b) = ([1; 16], [2; 16]);
+        assert!(resend(Retry::SameRun, a, a).is_ok());
+        match resend(Retry::SameRun, a, b) {
+            Err(PeerError::Offline(why)) => assert_eq!(why, RESTARTED),
+            r => panic!("a restarted target was asked again: {r:?}"),
+        }
+        assert!(resend(Retry::Always, a, b).is_ok());
     }
 }

@@ -34,6 +34,8 @@ const BATCH_BYTES: usize = 256 << 10;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 // requests of one session a target runs at once; the rest queue behind them
 const WORKERS: usize = 4;
+// a worker past the first that waited this long for a request leaves
+const WORKER_IDLE: Duration = Duration::from_secs(30);
 pub const MSG_ENDED: &str = "the other machine ended the handshake: it refused this machine, or it runs an older proj (then run `proj update` there)";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -666,10 +668,29 @@ pub struct PeerHello {
     pub caps: Caps,
     pub os: Name,
     pub arch: Name,
+    pub instance: [u8; 16],
 }
 
 pub(crate) fn this_os() -> Name {
     Name::new(std::env::consts::OS).unwrap_or_else(|_| Name::new("unknown").expect("valid name"))
+}
+
+// this process among every run of proj on any machine: its pid, start and the clock, hashed
+pub(crate) fn this_instance() -> [u8; 16] {
+    static ID: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let pid = std::process::id();
+        let mut h = blake3::Hasher::new();
+        h.update(&pid.to_le_bytes());
+        h.update(&crate::sys::proc::start_time(pid).unwrap_or(0).to_le_bytes());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        h.update(&now.to_le_bytes());
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&h.finalize().as_bytes()[..16]);
+        id
+    })
 }
 
 pub(crate) fn this_arch() -> Name {
@@ -683,13 +704,19 @@ fn check_hello(m: PeerMsg) -> Result<PeerHello, PeerError> {
             caps,
             os,
             arch,
+            instance,
         } => {
             if peer_proto != PEER_PROTO {
                 return Err(PeerError::Protocol(format!(
                     "the other machine speaks peer protocol {peer_proto}, this one {PEER_PROTO}; update proj on both"
                 )));
             }
-            Ok(PeerHello { caps, os, arch })
+            Ok(PeerHello {
+                caps,
+                os,
+                arch,
+                instance,
+            })
         }
         _ => Err(PeerError::Protocol(
             "a peer message arrived before the hello".into(),
@@ -720,6 +747,7 @@ pub(crate) fn send_hello(conn: &Conn, caps: Caps) -> bool {
         caps,
         os: this_os(),
         arch: this_arch(),
+        instance: this_instance(),
     }))
 }
 
@@ -898,24 +926,14 @@ pub(crate) fn serve(sess: Session, caller: CallerInfo, handler: Arc<dyn Handler>
     let Session { conn, inbox } = sess;
     let tx: Arc<dyn Tx> = Arc::new(SessionTx::new(conn.clone()));
     let (req_tx, req_rx) = bounded::<(ReqId, PeerOp)>(INFLIGHT_MAX);
-    let mut workers = Vec::with_capacity(WORKERS);
-    for _ in 0..WORKERS {
-        let (rx, h, c, tx) = (req_rx.clone(), handler.clone(), caller.clone(), tx.clone());
-        let spawned = thread::Builder::new()
-            .name("proj-peer-req".into())
-            .spawn(move || {
-                for (id, op) in rx.iter() {
-                    if let Some(res) = h.handle(&c, id, op, tx.clone()) {
-                        tx.send(PeerMsg::Resp { id, res });
-                    }
-                }
-            });
-        if let Ok(w) = spawned {
-            workers.push(w);
+    let (h, c, t) = (handler.clone(), caller.clone(), tx.clone());
+    let run = Arc::new(move |(id, op): (ReqId, PeerOp)| {
+        if let Some(res) = h.handle(&c, id, op, t.clone()) {
+            t.send(PeerMsg::Resp { id, res });
         }
-    }
-    drop(req_rx);
-    if workers.is_empty() {
+    });
+    let pool = Pool::start(req_rx, WORKERS, WORKER_IDLE, run);
+    if pool.is_none() {
         conn.close(CloseReason::Local);
     }
     for m in inbox.iter() {
@@ -929,11 +947,111 @@ pub(crate) fn serve(sess: Session, caller: CallerInfo, handler: Arc<dyn Handler>
             conn.close(CloseReason::Protocol(w));
             break;
         }
+        if let Some(p) = &pool {
+            p.grow();
+        }
     }
     drop(inbox);
     drop(req_tx);
-    for w in workers {
-        let _ = w.join();
+    if let Some(p) = pool {
+        p.join();
+    }
+}
+
+// the request workers of one session: one waits from the start, another joins while every one is busy and
+// requests queue, up to `max`; one past the first that waited `idle` for work leaves again
+struct Pool<J> {
+    rx: Receiver<J>,
+    run: Arc<dyn Fn(J) + Send + Sync>,
+    max: usize,
+    idle: Duration,
+    st: Mutex<PoolState>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    live: usize,
+    waiting: usize,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl<J: Send + 'static> Pool<J> {
+    // None when not even the first worker could start
+    fn start(
+        rx: Receiver<J>,
+        max: usize,
+        idle: Duration,
+        run: Arc<dyn Fn(J) + Send + Sync>,
+    ) -> Option<Arc<Self>> {
+        let p = Arc::new(Self {
+            rx,
+            run,
+            max: max.max(1),
+            idle,
+            st: Mutex::new(PoolState::default()),
+        });
+        let started = p.spawn(&mut lock(&p.st));
+        started.then_some(p)
+    }
+
+    fn spawn(self: &Arc<Self>, st: &mut PoolState) -> bool {
+        let me = self.clone();
+        let spawned = thread::Builder::new()
+            .name("proj-peer-req".into())
+            .spawn(move || me.work());
+        match spawned {
+            Ok(h) => {
+                st.live += 1;
+                st.waiting += 1;
+                st.threads.retain(|t| !t.is_finished());
+                st.threads.push(h);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    // called whenever a request was queued or taken
+    fn grow(self: &Arc<Self>) {
+        let mut st = lock(&self.st);
+        if st.waiting == 0 && st.live < self.max && !self.rx.is_empty() {
+            self.spawn(&mut st);
+        }
+    }
+
+    fn work(self: Arc<Self>) {
+        loop {
+            match self.rx.recv_timeout(self.idle) {
+                Ok(job) => {
+                    lock(&self.st).waiting -= 1;
+                    self.grow();
+                    (self.run)(job);
+                    lock(&self.st).waiting += 1;
+                }
+                Err(e) => {
+                    let mut st = lock(&self.st);
+                    let gone = e.is_disconnected() && self.rx.is_empty();
+                    if gone || (st.live > 1 && self.rx.is_empty()) {
+                        st.live -= 1;
+                        st.waiting -= 1;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // returns once the queue's sender is gone and every worker ran what was left
+    fn join(&self) {
+        loop {
+            let threads = std::mem::take(&mut lock(&self.st).threads);
+            if threads.is_empty() {
+                return;
+            }
+            for t in threads {
+                let _ = t.join();
+            }
+        }
     }
 }
 
@@ -1223,6 +1341,7 @@ pub(crate) mod tests {
                 caps: Caps::default(),
                 os: this_os(),
                 arch: this_arch(),
+                instance: this_instance(),
             }));
         }));
     }
@@ -1371,5 +1490,110 @@ pub(crate) mod tests {
         );
         assert!(!h.join().unwrap());
         assert!(matches!(r, Err(PeerError::KeyMismatch)), "{:?}", r.err());
+    }
+
+    // jobs that block until released, counting how many run at once
+    struct Gated {
+        open: Receiver<()>,
+        now: AtomicUsize,
+        most: AtomicUsize,
+        done: Mutex<Vec<u32>>,
+    }
+
+    fn gated_pool(idle: Duration) -> (Sender<u32>, Arc<Pool<u32>>, Arc<Gated>, Sender<()>) {
+        let (tx, rx) = bounded::<u32>(64);
+        let (open_tx, open) = bounded::<()>(0);
+        let g = Arc::new(Gated {
+            open,
+            now: AtomicUsize::new(0),
+            most: AtomicUsize::new(0),
+            done: Mutex::new(Vec::new()),
+        });
+        let gg = g.clone();
+        let run = Arc::new(move |j: u32| {
+            let n = gg.now.fetch_add(1, Ordering::SeqCst) + 1;
+            gg.most.fetch_max(n, Ordering::SeqCst);
+            let _ = gg.open.recv();
+            gg.now.fetch_sub(1, Ordering::SeqCst);
+            lock(&gg.done).push(j);
+        });
+        let p = Pool::start(rx, WORKERS, idle, run).unwrap();
+        (tx, p, g, open_tx)
+    }
+
+    fn eventually(what: &str, f: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !f() {
+            assert!(Instant::now() < until, "{what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn request_workers_start_as_one_and_grow_only_while_all_are_busy_and_requests_wait() {
+        let (tx, p, g, open) = gated_pool(Duration::from_secs(30));
+        assert_eq!(lock(&p.st).live, 1);
+        tx.send(1).unwrap();
+        p.grow();
+        eventually("the first request runs", || {
+            g.now.load(Ordering::SeqCst) == 1
+        });
+        assert_eq!(lock(&p.st).live, 1, "an idle worker was there for it");
+        // a second request does not wait behind the first: a worker joins for it
+        tx.send(2).unwrap();
+        p.grow();
+        eventually("the second request runs", || {
+            g.now.load(Ordering::SeqCst) == 2
+        });
+        for j in 3..8 {
+            tx.send(j).unwrap();
+            p.grow();
+        }
+        eventually("four run at once", || {
+            g.now.load(Ordering::SeqCst) == WORKERS
+        });
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(g.most.load(Ordering::SeqCst), WORKERS);
+        assert_eq!(lock(&p.st).live, WORKERS);
+        assert_eq!(p.rx.len(), 3, "the rest queue behind them");
+        for _ in 0..7 {
+            open.send(()).unwrap();
+        }
+        eventually("every request ran", || lock(&g.done).len() == 7);
+        drop(tx);
+        p.join();
+        let mut done = lock(&g.done).clone();
+        done.sort_unstable();
+        assert_eq!(done, (1..8).collect::<Vec<_>>());
+        assert_eq!(lock(&p.st).live, 0);
+    }
+
+    #[test]
+    fn extra_request_workers_leave_once_idle_and_the_first_stays() {
+        let (tx, p, g, open) = gated_pool(Duration::from_millis(40));
+        for j in 0..WORKERS as u32 {
+            tx.send(j).unwrap();
+            p.grow();
+        }
+        eventually("all workers busy", || {
+            g.now.load(Ordering::SeqCst) == WORKERS
+        });
+        for _ in 0..WORKERS {
+            open.send(()).unwrap();
+        }
+        eventually("the extras left", || lock(&p.st).live == 1);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(lock(&p.st).live, 1, "the last worker left too");
+        // the one left still takes work, and the pool grows again when it is busy
+        tx.send(10).unwrap();
+        p.grow();
+        tx.send(11).unwrap();
+        p.grow();
+        eventually("both run", || g.now.load(Ordering::SeqCst) == 2);
+        open.send(()).unwrap();
+        open.send(()).unwrap();
+        drop(tx);
+        p.join();
+        assert_eq!(lock(&g.done).len(), WORKERS + 2);
     }
 }

@@ -3,6 +3,7 @@ pub mod env;
 pub mod job;
 pub mod pattern;
 pub mod policy;
+pub mod record;
 pub mod ring;
 pub mod spawn;
 

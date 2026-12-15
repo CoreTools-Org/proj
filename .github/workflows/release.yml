@@ -225,9 +225,75 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # the signer is built in a job that never sees the key; the sign job below only runs the finished binary
+  signer:
+    name: build release signer
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --locked --release --manifest-path tools/release-sign/Cargo.toml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signer
+          path: tools/release-sign/target/release/release-sign
+          if-no-files-found: error
+          retention-days: 1
+
+  # signs the manifest of every asset with the release key; the key lives in the macos-signing environment so the same
+  # reviewers and tag-only rule gate it, and the signature is checked against the keys built into the signer before release
+  sign:
+    name: sign release
+    needs: [build, macos-app, signer]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: macos-signing
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: proj-*
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signer
+          path: signer
+      - name: manifest
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c ./*.sha256
+          sha256sum proj-*.tar.gz proj-*.zip Proj-macos.zip > SHA256SUMS
+          cat SHA256SUMS
+      - name: sign
+        env:
+          PROJ_RELEASE_SIGNING_KEY: ${{ secrets.PROJ_RELEASE_SIGNING_KEY }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          chmod 755 signer/release-sign
+          signer/release-sign sign "$TAG" dist/SHA256SUMS > dist/SHA256SUMS.sig
+          signer/release-sign verify "$TAG" dist/SHA256SUMS dist/SHA256SUMS.sig
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proj-release-manifest
+          path: |
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sig
+          if-no-files-found: error
+          retention-days: 7
+
   publish:
     name: publish release
-    needs: [build, macos-app]
+    needs: [build, macos-app, sign]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -242,8 +308,7 @@ jobs:
         working-directory: dist
         run: |
           sha256sum -c ./*.sha256
-          sha256sum proj-*.tar.gz proj-*.zip Proj-macos.zip > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
       - name: create release
         env:
           GH_TOKEN: ${{ github.token }}

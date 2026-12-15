@@ -58,9 +58,10 @@ pub fn api_err(e: SharedError) -> OpErr {
         SharedError::TooManyObjects(_)
         | SharedError::QuotaExceeded(_)
         | SharedError::TooLarge(_) => OpErr::new("limit", e.to_string()),
-        SharedError::Transport(_) | SharedError::Unavailable(_) | SharedError::RequestTimeout => {
-            OpErr::new("offline", e.to_string())
-        }
+        SharedError::Transport(_)
+        | SharedError::Unavailable(_)
+        | SharedError::RequestTimeout
+        | SharedError::GaveUp { .. } => OpErr::new("offline", e.to_string()),
         _ => OpErr::new("protocol", e.to_string()),
     }
 }

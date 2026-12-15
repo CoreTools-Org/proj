@@ -139,6 +139,7 @@ pub fn run(dirs: &Dirs, o: &Opts) -> Vec<Check> {
     out.push(github());
     out.push(build_cache());
     out.push(trust_files(&dirs.config));
+    out.extend(account_key(dirs));
     out.push(config_file());
     out.push(server_url());
     #[cfg(target_os = "macos")]
@@ -335,7 +336,7 @@ fn build_cache_at(root: &std::path::Path, central: &crate::cloud::buildcache::De
         let detail = if cfg.enabled_explicit || central.enabled.is_some() {
             "disabled by .proj or the config file"
         } else {
-            "off (opt-in): enable with `proj config set build_cache.enabled true` or `enabled = true` in .proj"
+            "off (opt-in): only the user turns it on, in their own terminal"
         };
         return check(N, Level::Info, detail, None);
     }
@@ -1474,6 +1475,79 @@ fn windows_long_paths() -> Check {
     }
 }
 
+// the key the server holds for this machine as the host of a relay project, against this machine's identity: a
+// login from before the identity changed still loads, and only the next host or join finds the mismatch
+fn account_key(dirs: &Dirs) -> Option<Check> {
+    use crate::cloud::{Account, api::ApiError};
+    const N: &str = "account key";
+    let acct = match Account::load(dirs) {
+        Ok(Some(a)) => a,
+        Ok(None) => return None,
+        Err(e) => return Some(check(N, Level::Warn, e.to_string(), None)),
+    };
+    let own = crate::crypto::trust::Identity::load(dirs.trust_dir())
+        .ok()?
+        .public;
+    let api = acct.api();
+    let skipped = |e: ApiError| check(N, Level::Info, format!("skipped: {e}"), None);
+    let projects = match api.projects() {
+        Ok(p) => p,
+        Err(e) => return Some(skipped(e)),
+    };
+    let mut registered = Vec::new();
+    for p in projects
+        .iter()
+        .filter(|p| p.mode == "relay" && p.role == "owner")
+    {
+        match api.connect(&p.id) {
+            Ok(info) if info.host_machine.as_deref() == Some(acct.machine_id.as_str()) => {
+                registered.push((p.name.clone(), info.host_key));
+            }
+            Ok(_) => {}
+            Err(e) => return Some(skipped(e)),
+        }
+    }
+    Some(registered_key_check(&own, &registered))
+}
+
+fn registered_key_check(
+    own: &crate::crypto::trust::PublicKeys,
+    registered: &[(String, String)],
+) -> Check {
+    use crate::crypto::trust::PublicKeys;
+    const N: &str = "account key";
+    if registered.is_empty() {
+        return check(
+            N,
+            Level::Info,
+            "the server holds no host key for this machine, so there is nothing to compare",
+            None,
+        );
+    }
+    let stale: Vec<&str> = registered
+        .iter()
+        .filter(|(_, key)| PublicKeys::from_export(key).as_ref() != Some(own))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if stale.is_empty() {
+        return check(
+            N,
+            Level::Pass,
+            "the server's key for this machine matches its identity",
+            None,
+        );
+    }
+    check(
+        N,
+        Level::Warn,
+        format!(
+            "the server holds another key for this machine as host of {}: the login predates this identity",
+            stale.join(", ")
+        ),
+        Some("run `proj login` again".into()),
+    )
+}
+
 fn trust_files(dir: &Path) -> Check {
     const N: &str = "trust files";
     #[cfg(unix)]
@@ -1834,7 +1908,7 @@ mod tests {
         assert_eq!(c.level, Level::Info);
         assert_eq!(
             c.detail,
-            "off (opt-in): enable with `proj config set build_cache.enabled true` or `enabled = true` in .proj"
+            "off (opt-in): only the user turns it on, in their own terminal"
         );
         std::fs::write(dir.join(PROJ_FILE), "[cache]\nenabled = false\n").unwrap();
         let c = build_cache_at(&dir, &Defaults::default());
@@ -1997,5 +2071,37 @@ mod tests {
             render_json(&c),
             "[{\"check\":\"a\",\"level\":\"info\",\"detail\":\"d\",\"fix\":\"proj skills install\",\"run\":[\"proj\",\"skills\",\"install\"]}]"
         );
+    }
+
+    #[test]
+    fn a_login_from_before_the_identity_changed_is_told_to_log_in_again() {
+        use crate::crypto::trust::{Identity, PublicKeys};
+        let dir = std::env::temp_dir().join(format!("proj-doctor-acct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::sys::private::create_new_dir(&dir).unwrap();
+        let own = Identity::load_or_create(&dir).unwrap().public;
+        let other = {
+            let sub = dir.join("other");
+            crate::sys::private::create_new_dir(&sub).unwrap();
+            Identity::load_or_create(&sub).unwrap().public
+        };
+        assert_ne!(own, other);
+        let export = |k: &PublicKeys| k.export();
+        let c = registered_key_check(&own, &[("orbit".into(), export(&own))]);
+        assert_eq!(c.level, Level::Pass);
+        let c = registered_key_check(
+            &own,
+            &[
+                ("orbit".into(), export(&own)),
+                ("moon".into(), export(&other)),
+                ("junk".into(), "not a key".into()),
+            ],
+        );
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.detail.contains("moon, junk") && !c.detail.contains("orbit"));
+        assert_eq!(c.fix.as_deref(), Some("run `proj login` again"));
+        let c = registered_key_check(&own, &[]);
+        assert_eq!(c.level, Level::Info);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

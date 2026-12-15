@@ -184,6 +184,10 @@ pub trait Handler: Send + Sync {
     fn detach_caller(&self, caller: &CallerInfo);
     // the key lost its standing: its jobs are killed
     fn revoke_caller(&self, key: &PeerKey);
+    // the keys, other than this machine's own, that own a job still running
+    fn job_callers(&self) -> Vec<PeerKey> {
+        Vec::new()
+    }
     fn beacon(&self, seq: u64) -> Beacon;
     fn caps(&self) -> Caps;
 }
@@ -209,6 +213,10 @@ impl Handler for services::Services {
 
     fn revoke_caller(&self, key: &PeerKey) {
         services::Services::revoke_caller(self, key)
+    }
+
+    fn job_callers(&self) -> Vec<PeerKey> {
+        services::Services::job_callers(self)
     }
 
     fn beacon(&self, seq: u64) -> Beacon {
@@ -533,6 +541,15 @@ impl Drop for Reserved {
 
 type OutSlot = Arc<Mutex<Option<Arc<Caller>>>>;
 
+// a slot locked by a dial in progress holds no live session yet, and is never waited for
+fn try_slot(slot: &OutSlot) -> Option<std::sync::MutexGuard<'_, Option<Arc<Caller>>>> {
+    match slot.try_lock() {
+        Ok(g) => Some(g),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 struct NodeInner {
     transport: Transport,
     name: Name,
@@ -547,6 +564,8 @@ struct NodeInner {
     limits: Mutex<SigLimits>,
     machine: Mutex<Option<String>>,
     live: Mutex<Vec<LiveSession>>,
+    // callers whose jobs a deny poll already ended, until their jobs are gone or they are approved again
+    swept: Mutex<HashSet<PeerKey>>,
     opening: Slots,
     // the streams of sessions still in their handshake, shut down on stop
     handshaking: Mutex<HashMap<u64, PairStream>>,
@@ -599,6 +618,7 @@ impl Node {
             limits: Mutex::new(SigLimits::default()),
             machine: Mutex::new(None),
             live: Mutex::new(Vec::new()),
+            swept: Mutex::new(HashSet::new()),
             opening: Arc::default(),
             handshaking: Mutex::new(HashMap::new()),
             next_tag: AtomicU64::new(1),
@@ -728,10 +748,8 @@ impl Node {
                 let _ = h.join();
             }
         }
-        let callers: Vec<Arc<Caller>> = lock(&inner.outgoing)
-            .values()
-            .filter_map(|s| lock(s).take())
-            .collect();
+        let slots: Vec<OutSlot> = lock(&inner.outgoing).values().cloned().collect();
+        let callers: Vec<Arc<Caller>> = slots.iter().filter_map(|s| lock(s).take()).collect();
         for c in callers {
             c.close();
             c.join();
@@ -783,14 +801,9 @@ impl Dial for NodeInner {
 }
 
 impl NodeInner {
-    // a slot locked by a dial in progress holds no live session yet, and is not waited for
     fn held_session(&self, to: &PeerKey) -> Option<Arc<Caller>> {
         let slot = lock(&self.outgoing).get(to)?.clone();
-        let g = match slot.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
+        let g = try_slot(&slot)?;
         g.as_ref().filter(|c| c.is_live()).cloned()
     }
 
@@ -842,7 +855,7 @@ impl NodeInner {
         }
     }
 
-    // the soonest of: the roster going stale, the next beacon check, a deny poll while sessions live and an
+    // the soonest of: the roster going stale, the next beacon check, a deny poll while sessions or jobs live and an
     // outgoing session reaching its idle limit; a busy session cannot reach it sooner than OUT_IDLE from now
     fn next_wake(&self, now: Instant, deny_at: Instant) -> Duration {
         let mut at = now + HEARTBEAT;
@@ -860,12 +873,14 @@ impl NodeInner {
             let checked = lock(&self.beacon).checked;
             at = at.min(checked.map_or(now, |c| c + BEACON_MIN));
         }
-        if lock(&self.live).iter().any(|s| !s.conn.is_closed()) {
+        if lock(&self.live).iter().any(|s| !s.conn.is_closed())
+            || !self.services.job_callers().is_empty()
+        {
             at = at.min(deny_at + DENY_POLL);
         }
         let slots: Vec<OutSlot> = lock(&self.outgoing).values().cloned().collect();
         for slot in slots {
-            let Ok(g) = slot.try_lock() else {
+            let Some(g) = try_slot(&slot) else {
                 continue;
             };
             if let Some(c) = g.as_ref().filter(|c| c.is_live())
@@ -981,8 +996,11 @@ impl NodeInner {
     }
 
     fn expire_idle(&self, now: Instant) {
-        for slot in lock(&self.outgoing).values() {
-            let g = lock(slot);
+        let slots: Vec<OutSlot> = lock(&self.outgoing).values().cloned().collect();
+        for slot in slots {
+            let Some(g) = try_slot(&slot) else {
+                continue;
+            };
             if let Some(c) = g.as_ref()
                 && c.idle_for(now).is_some_and(|d| d >= OUT_IDLE)
             {
@@ -991,15 +1009,27 @@ impl NodeInner {
         }
     }
 
-    // a deny written by `proj forget` in another process ends that key's sessions here too
+    // a deny written by `proj forget` in another process ends that key's sessions here too, and the jobs of a
+    // caller that lost its approval, whether or not a session is still open
     fn poll_denies(&self) {
         let keys: HashSet<PeerKey> = lock(&self.live)
             .iter()
             .filter(|s| !s.conn.is_closed())
             .map(|s| s.key)
             .collect();
+        let mut swept = lock(&self.swept);
         for k in keys {
             if matches!(self.approvals.standing(&k), Standing::Denied(_)) {
+                swept.insert(k);
+                self.revoke(&k);
+            }
+        }
+        let owners: HashSet<PeerKey> = self.services.job_callers().into_iter().collect();
+        swept.retain(|k| owners.contains(k));
+        for k in owners {
+            if matches!(self.approvals.standing(&k), Standing::Approved(_)) {
+                swept.remove(&k);
+            } else if swept.insert(k) {
                 self.revoke(&k);
             }
         }
@@ -1566,6 +1596,7 @@ mod tests {
         credits: AtomicU64,
         callers: Mutex<Vec<CallerInfo>>,
         revoked: Mutex<Vec<PeerKey>>,
+        owners: Mutex<Vec<PeerKey>>,
         workers: Mutex<Vec<JoinHandle<()>>>,
     }
 
@@ -1580,6 +1611,7 @@ mod tests {
                 credits: AtomicU64::new(0),
                 callers: Mutex::new(Vec::new()),
                 revoked: Mutex::new(Vec::new()),
+                owners: Mutex::new(Vec::new()),
                 workers: Mutex::new(Vec::new()),
             })
         }
@@ -1704,6 +1736,10 @@ mod tests {
 
         fn revoke_caller(&self, key: &PeerKey) {
             lock(&self.revoked).push(*key);
+        }
+
+        fn job_callers(&self) -> Vec<PeerKey> {
+            lock(&self.owners).clone()
         }
 
         fn beacon(&self, seq: u64) -> Beacon {
@@ -2269,5 +2305,75 @@ mod tests {
         b.node.inner.on_roster(b.node.roster());
         assert!(b.node.inner.listed(&a.key()).is_some());
         c.inventory().unwrap();
+    }
+
+    #[test]
+    fn a_deny_reaches_the_jobs_of_a_caller_with_no_session_once() {
+        let (_hub, a, b) = two(true, true, 0);
+        approve_both(&a, &b);
+        lock(&b.fake.owners).push(a.key());
+        b.node.inner.poll_denies();
+        assert!(
+            lock(&b.fake.revoked).is_empty(),
+            "an approved caller keeps its jobs"
+        );
+        let now = Instant::now();
+        assert!(
+            b.node.inner.next_wake(now, now) <= DENY_POLL,
+            "a job with no session still wakes the poll"
+        );
+        b.approvals.deny(&a.key(), name("laptop"), 1).unwrap();
+        b.node.inner.poll_denies();
+        assert_eq!(lock(&b.fake.revoked).clone(), vec![a.key()]);
+        b.node.inner.poll_denies();
+        assert_eq!(
+            lock(&b.fake.revoked).len(),
+            1,
+            "a caller already swept is not revoked again while its jobs wind down"
+        );
+        lock(&b.fake.owners).clear();
+        b.node.inner.poll_denies();
+        assert!(lock(&b.node.inner.swept).is_empty());
+    }
+
+    #[test]
+    fn a_caller_whose_approval_is_gone_loses_its_jobs_and_one_approved_again_is_spared() {
+        let (_hub, a, b) = two(true, true, 0);
+        lock(&b.fake.owners).push(a.key());
+        b.node.inner.poll_denies();
+        assert_eq!(
+            lock(&b.fake.revoked).clone(),
+            vec![a.key()],
+            "no standing at all ends its jobs"
+        );
+        b.approvals
+            .approve(approval_of(&a.id.public, Ceiling::Editor, Via::Sas))
+            .unwrap();
+        b.node.inner.poll_denies();
+        assert!(lock(&b.node.inner.swept).is_empty());
+        lock(&b.fake.revoked).clear();
+        b.node.inner.poll_denies();
+        assert!(lock(&b.fake.revoked).is_empty());
+    }
+
+    #[test]
+    fn a_dial_holding_its_slot_never_stalls_the_dispatcher() {
+        let (_hub, a, _b) = two(true, true, 0);
+        let slot = OutSlot::default();
+        lock(&a.node.inner.outgoing).insert(PeerKey([9; 32]), slot.clone());
+        let stalled = lock(&slot);
+        let inner = a.node.inner.clone();
+        let (done, finished) = crossbeam_channel::bounded(1);
+        let t = thread::spawn(move || {
+            let now = Instant::now();
+            inner.tick(now + OUT_IDLE);
+            inner.next_wake(now, now);
+            assert!(inner.held_session(&PeerKey([9; 32])).is_none());
+            let _ = done.send(());
+        });
+        let ran = finished.recv_timeout(WAIT);
+        drop(stalled);
+        t.join().unwrap();
+        assert!(ran.is_ok(), "the tick waited for a dial in progress");
     }
 }

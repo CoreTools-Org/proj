@@ -498,6 +498,7 @@ fn forward(cmds: &Sender<UiCmd>, line: &Value, sent: &Sent) {
 
 #[derive(Default)]
 struct Sent {
+    ver: Option<u64>,
     snap: Option<UiSnapshot>,
     // exec requests the terminal was shown cut
     cut: Vec<u64>,
@@ -668,14 +669,18 @@ fn merge_tail(rows: &mut Vec<Entry>, first: u64, entries: Vec<Entry>) {
 
 // false once the terminal is gone
 fn push(bus: &UiBus, wire: &Io, sent: &mut Sent) -> bool {
-    let snap = bus.read();
-    if sent.snap.as_ref() != Some(&snap) {
-        let cut = cut_asks(&snap);
-        if !wire.line(snap_line(&snap)) {
-            return false;
+    let ver = bus.version();
+    if sent.ver != Some(ver) {
+        let snap = bus.read();
+        if sent.snap.as_ref() != Some(&snap) {
+            let cut = cut_asks(&snap);
+            if !wire.line(snap_line(&snap)) {
+                return false;
+            }
+            sent.cut = cut;
+            sent.snap = Some(snap);
         }
-        sent.cut = cut;
-        sent.snap = Some(snap);
+        sent.ver = Some(ver);
     }
     let feed = bus.feed();
     let version = feed.version();

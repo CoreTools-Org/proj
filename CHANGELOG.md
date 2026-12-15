@@ -1,5 +1,89 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+* Peer protocol 2: the peer hello carries a per-run instance id, so a machine on 0.4.0 and one on this release refuse
+  each other's peer sessions ("update proj on both"). Update every machine of a project together.
+* Releases are signed. `proj update` downloads `SHA256SUMS` and `SHA256SUMS.sig` and accepts an archive only when both
+  the Ed25519 and the ML-DSA-65 signature over the tag and the manifest verify against the keys built into the
+  binary (`release-keys.txt`); a release without a valid signature is refused, so `proj update --version` can no longer
+  install 0.4.0 or older. `install.sh` and `install.ps1` still
+  check only the per-asset `.sha256` file, because ML-DSA cannot be verified in shell; the 0.4.0 and older updaters
+  do the same, so the update to this release is the last one that trusts the checksum alone.
+
+### Security
+
+* The release signing key lives only in the `macos-signing` environment and reaches a single workflow step; the
+  signer is built in a job that never sees the key, and the signature is verified against the keys built into the
+  signer before a release is published.
+* A deny or a forget of a machine now ends its detached jobs even when its peer session has closed; before, only a
+  caller with an open session was swept.
+* `proj exec --on auto` only places a job on a machine that approved this one, and a viewer is refused.
+* A machine that crashed no longer leaves its remote jobs running unseen: a job record with the process start time is
+  kept per running job, and the next node start ends every job whose node died and logs a `node-crash` exit. A spawn
+  retried across a restart of the target is refused instead of running twice.
+* After a deploy, a 0.3.x client that asks for a sign-in challenge is told to run `proj update`, and a new sign-in
+  retires the account's machines that were registered before the post-quantum keys.
+
+### Performance
+
+* Range and fill writes of the guest cache land on the cache's lander thread instead of the connection reader, so a
+  large cold read no longer stalls other replies; a foreground read and the startup verifier share one hash of a
+  blob instead of both hashing it, and the verifier reads at idle I/O priority.
+* LAN peer sessions use the TCP socket directly: the socketpair and its two copy threads are gone.
+* A peer session starts one request worker and grows to four only while all are busy; the FUSE worker pool is sized
+  to the machine (2 per core, 8 to 32); the fleet view is rebuilt when something changes instead of every second.
+* The second-terminal mirror skips the snapshot clone when nothing changed.
+* The server draws shared-storage part memory from a 2 GiB pool (`SHARED_PART_MEMORY`, at most 8 GiB) in which every
+  account and every client address is owed a floor, a body that sends nothing for 15 seconds or stays under 64 KiB/s
+  is cut, and one account alone can still use the whole pool.
+
+### Added
+
+* `proj shared reset-epoch PROJECT [--yes]` lets a project's owner recover a machine whose shared key epoch mark is
+  above the server's after the server restored a backup that lost its newest epochs: it asks the server for the latest
+  epoch, shows what changes, confirms (a terminal prompt, or `--yes`), lowers only that project's mark to the server's
+  epoch and appends a line to `state/audit/shared.jsonl`. It is a human recovery step, never run automatically, and
+  has to be run on every machine that remembers the higher epoch.
+
+### Fixes
+
+* A full cache disk evicts the coldest cache blobs and retries the write once, names the volume in an alert and fails
+  the read with ENOSPC instead of EIO.
+* A shared upload that is cut off keeps its object and resumes for up to 15 minutes without progress instead of being
+  deleted; a key rotation after a deny is retried until it succeeds, and two denials within ten minutes both rotate.
+* A relay host that was away for minutes registers its project again under the same name when the server removed it,
+  and the server keeps a relay project for 15 minutes after its host leaves. Going online never adopts or deletes a
+  relay project of the same name, and a host the server replaced never deletes the project.
+* A slow first-contact prompt or dial no longer freezes the peer dispatcher.
+* A failed temp pull leaves no partial file behind, the temp pull tree is swept after a day or above 8 GiB, and a
+  shared publish names its copy only after its record is written.
+* The agent skill refresh notice is not printed by commands that pass another program's output through.
+* The host console's help sheet lists the `d` and `o` keys.
+* Each LAN project of a machine has its own shared-files store (`lan-<host>-<project>`) instead of one store per host,
+  so two `proj host` folders on one machine no longer share files or offers. A node that starts beside a running one
+  in the same store no longer deletes the other's unfinished shared copies.
+* A node that starts removes the shared-file stores of other relay projects that no node has used for two days and of
+  LAN projects unused for 30 days, which a relay project's deleted-and-recreated id left on disk forever; it never
+  touches a store a running node holds or a cloud project's. The old one-store-per-host LAN stores are removed the same way. `proj shared put --help`, the README, the docs and the
+  skill now say that files are kept for as long as the project exists, that a relay project's go with its session and
+  that `--tmp` files go when the session ends.
+* `proj update` and the first command of a new release say once to run `proj skills install` when an installed agent
+  skill is behind; nothing refreshes it on its own.
+* The messages an agent can read (`proj env` on stderr, the `build cache` line of `proj doctor`, the agent skill) no
+  longer carry the command that turns the build cache on; they say the cache is off and that only the user turns it on,
+  in their own terminal.
+* `proj doctor` gains an `account key` check when signed in: it compares the key the server holds for this machine as
+  host of your relay projects with this machine's identity and says "run `proj login` again" when a login predates the
+  identity migration (skipped when the server cannot be reached). A key mismatch or unusable host key on connect now
+  says to run `proj login` again on the host.
+* `proj shared rm` on another machine's file of a relay or LAN project stops before sending and says that only the
+  machine that shares a file can remove it, and on which machine to run it.
+* `proj share PROJECT EMAIL` for an address that already is a member says that the role changed at once (or that it is
+  unchanged) instead of that access starts when they accept.
+
 ## 0.4.0
 
 ### Breaking changes

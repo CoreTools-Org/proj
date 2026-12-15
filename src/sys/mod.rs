@@ -69,8 +69,9 @@ pub mod windows {
 use fs_unix as fs_impl;
 #[cfg(unix)]
 pub use fs_unix::{
-    SWAP_MOVES, clone_at, exchange_checked, fdatasync, fsync, full_fsync, lower_thread_priority,
-    move_over_checked, open_beneath_mode, peer_uid, probe_fold, rename_noreplace, stat_key_at,
+    SWAP_MOVES, clone_at, exchange_checked, fdatasync, fsync, full_fsync, idle_thread_io,
+    lower_thread_priority, move_over_checked, open_beneath_mode, peer_uid, probe_fold,
+    rename_noreplace, stat_key_at,
 };
 #[cfg(windows)]
 use fs_windows as fs_impl;

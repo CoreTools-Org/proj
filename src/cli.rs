@@ -27,7 +27,7 @@ use crate::output::{
 };
 use crate::peer::{
     Transport,
-    live::{NodeSpec, lan_project},
+    live::{NodeSpec, lan_project_in},
 };
 use crate::proto::{
     Name, PROTO,
@@ -419,7 +419,7 @@ pub enum Cmd {
     )]
     Shared {
         #[command(subcommand)]
-        cmd: SharedCmd,
+        cmd: SharedSub,
         #[arg(
             long,
             global = true,
@@ -429,7 +429,7 @@ pub enum Cmd {
         project: Option<String>,
     },
     #[command(
-        about = "Install the latest proj release over this binary, or over the whole Proj app when proj runs from it (checked against the release's SHA-256)"
+        about = "Install the latest proj release over this binary, or over the whole Proj app when proj runs from it (checked against the release's signed manifest)"
     )]
     Update {
         #[arg(
@@ -938,9 +938,26 @@ pub enum JobsCmd {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum SharedSub {
+    #[command(flatten)]
+    Files(SharedCmd),
+    #[command(
+        name = "reset-epoch",
+        about = "Owner only, a human recovery step: lower this machine's shared key epoch mark to the server's after the server lost data",
+        long_about = "Owner only. Shared storage remembers, per project and machine, the highest key epoch this machine held, so a server that answers with an older one cannot make it seal under a key a removed machine may hold. After the server restores a backup that lost its newest epochs, every machine that remembers a newer epoch refuses to seal or rotate. This asks the server for its latest epoch and, once you confirm, lowers this machine's mark to it. Files sealed under the epochs in between can no longer be opened by this machine if they were lost with the restore. Run it on every machine of the project that refuses. This is a human recovery step: nothing runs it automatically and agents must never run it. Without a terminal it needs --yes."
+    )]
+    ResetEpoch {
+        #[arg(value_name = "PROJECT")]
+        name: String,
+        #[arg(long, short = 'y', help = "Do not ask for confirmation")]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum SharedCmd {
     #[command(
-        about = "Share a file: on relay and LAN projects it stays on this machine and goes when its session ends; on cloud projects it is end-to-end encrypted on the proj server"
+        about = "Share a file: on relay and LAN projects it stays on this machine for as long as the project exists (a relay project ends with its session, so its files go with it; --tmp files go when the session ends); on cloud projects it is end-to-end encrypted on the proj server"
     )]
     Put {
         #[arg(value_name = "FILE")]
@@ -954,7 +971,7 @@ pub enum SharedCmd {
         #[arg(
             long,
             conflicts_with = "keep",
-            help = "Temporary: kept as the project's retention says for temporary files"
+            help = "Temporary: goes when this machine's session ends on relay and LAN projects; on cloud projects the project's retention says"
         )]
         tmp: bool,
         #[arg(long, value_name = "DUR", help = "Keep it this long, such as 7d")]
@@ -1138,6 +1155,7 @@ pub fn run() -> ExitCode {
     let out = Out::detect(no_tui, cli.json);
     migrate_identity(&out);
     let Some(cmd) = cli.cmd else {
+        skills_notice(&out);
         if headless {
             Cli::command()
                 .error(
@@ -1157,6 +1175,20 @@ pub fn run() -> ExitCode {
     if cli.json && !supports_json(&cmd) {
         out.error("--json is not supported by this command");
         return ExitCode::from(EXIT_USAGE);
+    }
+    // commands that run another program, or that an agent drives, keep their stderr to themselves
+    if !matches!(
+        cmd,
+        Cmd::Run { .. }
+            | Cmd::Shell
+            | Cmd::Env { .. }
+            | Cmd::Gocache
+            | Cmd::Exec { .. }
+            | Cmd::Jobs { .. }
+            | Cmd::Shared { .. }
+            | Cmd::Skills { .. }
+    ) {
+        skills_notice(&out);
     }
     let out = &out;
     let r = match cmd {
@@ -1295,7 +1327,14 @@ pub fn run() -> ExitCode {
             all,
             project,
         } => crate::remote::cmd::jobs(out, project.as_deref(), on.as_deref(), all, cmd.as_ref()),
-        Cmd::Shared { cmd, project } => crate::remote::cmd::shared(out, project.as_deref(), &cmd),
+        Cmd::Shared {
+            cmd: SharedSub::Files(cmd),
+            project,
+        } => crate::remote::cmd::shared(out, project.as_deref(), &cmd),
+        Cmd::Shared {
+            cmd: SharedSub::ResetEpoch { name, yes },
+            project,
+        } => cmd_shared_reset_epoch(out, project.as_deref(), &name, yes),
         Cmd::Update { check, version } => cmd_update(out, check, version),
         Cmd::Bench { path, quick } => cmd_bench(path, quick, out.json()),
     };
@@ -1347,6 +1386,16 @@ fn migrate_identity(out: &Out) {
         Ok(true) => out.warn(trust::MIGRATION_NOTICE),
         Ok(false) => {}
         Err(e) => out.warn(&format!("cannot set the old identity aside: {e}")),
+    }
+}
+
+// a new release may ship a changed agent skill; its first run says so once when the installed copy is older
+fn skills_notice(out: &Out) {
+    let (Ok(dirs), Ok(home)) = (Dirs::discover(), config::home()) else {
+        return;
+    };
+    if let Some(hint) = skills::refresh_notice(&home, &dirs.state, env!("CARGO_PKG_VERSION")) {
+        out.note(hint);
     }
 }
 
@@ -1855,7 +1904,7 @@ fn prepare_host(mut a: HostArgs, quiet: bool) -> Result<Prepared, Coded> {
         approvals,
         machine,
         root.clone(),
-        lan_project(&identity.id()),
+        lan_project_in(&identity.id(), &config::path_id(&root)),
         Transport::Lan,
         None,
     );
@@ -1982,7 +2031,8 @@ fn warn_line(msg: &str) -> String {
     format!("proj: {}", crate::output::style::safe_text(msg))
 }
 
-const CACHE_OFF_HINT: &str = "build cache is off (opt-in); enable it with `proj config set build_cache.enabled true` or `enabled = true` under [cache] in .proj";
+const CACHE_OFF_HINT: &str =
+    "build cache is off (opt-in); only the user turns it on, in their own terminal";
 
 // the .proj of the directory proj join runs in; a broken file only warns, since the flag may be enough
 fn ram_for_join(flag: Option<&str>, central: &Settings) -> Result<Ram, Coded> {
@@ -2933,11 +2983,21 @@ fn register_coded(e: session::RegisterError) -> Coded {
     }
 }
 
+const UNUSABLE_HOST_KEY: &str =
+    "the server sent an unusable host key; run `proj login` again on the host";
+
 fn net_coded(e: NetError) -> Coded {
     match e {
+        NetError::Handshake(m) if m.contains("unusable host key") => coded(
+            EXIT_AUTH,
+            format!("{m}; run `proj login` again on the host"),
+        ),
         NetError::Handshake(m) | NetError::Ended(m) => coded(EXIT_AUTH, m),
         NetError::Io(e) => coded(EXIT_ENV, e.to_string()),
-        NetError::KeyMismatch => coded(EXIT_AUTH, "the project host's key does not match"),
+        NetError::KeyMismatch => coded(
+            EXIT_AUTH,
+            "the project host's key does not match; run `proj login` again on the host",
+        ),
         other => coded(EXIT_FAIL, format!("{other:?}")),
     }
 }
@@ -3228,6 +3288,104 @@ fn cmd_cloud_delete(out: &Out, name: &str, yes: bool) -> Result<u8, Coded> {
     Ok(EXIT_OK)
 }
 
+// whether to ask: a person at a terminal is asked unless --yes; with no terminal, --yes is required
+fn reset_epoch_asks(yes: bool, tty: bool) -> Result<bool, Coded> {
+    match (yes, tty) {
+        (true, _) => Ok(false),
+        (false, true) => Ok(true),
+        (false, false) => Err(coded(
+            EXIT_USAGE,
+            "pass --yes to reset the epoch mark without a prompt",
+        )),
+    }
+}
+
+fn reset_epoch_coded(e: crate::cloud::shared::ResetError) -> Coded {
+    use crate::cloud::shared::ResetError;
+    match e {
+        ResetError::NotOwner => coded(EXIT_AUTH, e.to_string()),
+        ResetError::NoMark | ResetError::NotBelow { .. } | ResetError::Unlogged(_) => {
+            coded(EXIT_FAIL, e.to_string())
+        }
+        ResetError::Failed(f) => {
+            let o = crate::remote::cloud::err(f);
+            coded(crate::output::remote::error_exit(o.code), o.message)
+        }
+    }
+}
+
+fn cmd_shared_reset_epoch(
+    out: &Out,
+    scope: Option<&str>,
+    name: &str,
+    yes: bool,
+) -> Result<u8, Coded> {
+    use std::io::Write as _;
+    if scope.is_some() {
+        return Err(coded(
+            EXIT_USAGE,
+            "name the project once: proj shared reset-epoch PROJECT",
+        ));
+    }
+    let ask = reset_epoch_asks(yes, io::stdin().is_terminal() && !out.json())?;
+    let dirs = setup_dirs()?;
+    let api = account(&dirs)?.api();
+    let p = out
+        .working("looking up the project", || api.resolve_project(name))
+        .map_err(api_coded)?;
+    if p.mode != "cloud" {
+        return Err(coded(
+            EXIT_USAGE,
+            format!(
+                "'{}' is a relay project; only cloud projects have shared key epochs",
+                p.name
+            ),
+        ));
+    }
+    let identity = Identity::load(dirs.trust_dir())
+        .map_err(|e| coded(EXIT_ENV, format!("identity key: {e}")))?;
+    let approvals = Approvals::load(dirs.trust_dir())
+        .map_err(|e| coded(EXIT_ENV, format!("approvals store: {e}")))?;
+    let shared = crate::cloud::shared::Shared::new(
+        Arc::new(api),
+        &p.id,
+        Arc::new(identity),
+        Arc::new(approvals),
+        dirs.state.join("shared-spool"),
+    );
+    let plan = out
+        .working("asking the server for its latest epoch", || {
+            shared.epoch_reset_plan(&p.role)
+        })
+        .map_err(reset_epoch_coded)?;
+    if !out.json() {
+        out.block(&crate::output::remote::epoch_reset_plan(
+            &p.name,
+            plan.mark,
+            plan.server,
+        ));
+    }
+    if ask {
+        print!("{}", crate::output::remote::epoch_reset_prompt());
+        io::stdout().flush().ok();
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).map_err(Coded::from)?;
+        if !matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+            return Err(coded(EXIT_FAIL, "not confirmed; the mark is unchanged"));
+        }
+    }
+    shared
+        .reset_epoch(&plan, &p.name, &crate::exec::audit::dir(&dirs))
+        .map_err(reset_epoch_coded)?;
+    out.block(&crate::output::remote::epoch_reset_done(
+        out.json(),
+        &p.name,
+        plan.mark,
+        plan.server,
+    ));
+    Ok(EXIT_OK)
+}
+
 fn cmd_cloud_push(out: &Out, name: &str, path: Option<PathBuf>) -> Result<u8, Coded> {
     let raw = path.unwrap_or_else(|| PathBuf::from("."));
     let root = crate::sys::paths::canonicalize(&raw)
@@ -3278,7 +3436,7 @@ fn cmd_cloud_push(out: &Out, name: &str, path: Option<PathBuf>) -> Result<u8, Co
     let sess = out.working("connecting", || -> Result<_, Coded> {
         let info = dialer.connect_info().map_err(net_coded)?;
         let host_key = PublicKeys::from_export(&info.host_key)
-            .ok_or_else(|| coded(EXIT_FAIL, "the server sent an unusable host key"))?;
+            .ok_or_else(|| coded(EXIT_FAIL, UNUSABLE_HOST_KEY))?;
         let hello = HsHello {
             proto: PROTO,
             role: Role::Guest,
@@ -3444,7 +3602,11 @@ fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result
         out
     });
     let fatal = relay.fatal();
-    drop(end);
+    if relay.deposed() {
+        end.release();
+    } else {
+        drop(end);
+    }
     sandbox::offer_after_host(
         &Out::detect(false, false),
         &dirs,
@@ -3545,7 +3707,7 @@ fn prepare_join_cloud(
     let dialer = CloudDialer::new(acct, project.id.clone(), label.clone());
     let info = dialer.connect_info().map_err(net_coded)?;
     let host_key = PublicKeys::from_export(&info.host_key)
-        .ok_or_else(|| coded(EXIT_FAIL, "the server sent an unusable host key"))?;
+        .ok_or_else(|| coded(EXIT_FAIL, UNUSABLE_HOST_KEY))?;
     let read_only = info.read_only || info.role == "viewer";
     let (bus, wake) = UiBus::new(Role::Guest);
     bus.update(|s| {
@@ -3688,9 +3850,27 @@ fn cmd_share(out: &Out, project: &str, email: Option<&str>, role: ShareRole) -> 
             out.block(&acct_out::members(out, &roster.members, &roster.invites));
         }
         Some(e) => {
-            out.working("inviting", || api.add_member(&p.id, e, role.as_str()))
+            let roster = out
+                .working("loading members", || api.roster(&p.id))
                 .map_err(api_coded)?;
-            out.block(&acct_out::shared(out, e, &p.name, role.as_str()));
+            let was = roster
+                .members
+                .iter()
+                .find(|m| m.email.eq_ignore_ascii_case(e))
+                .map(|m| m.role.as_str());
+            out.working(
+                if was.is_some() {
+                    "changing the role"
+                } else {
+                    "inviting"
+                },
+                || api.add_member(&p.id, e, role.as_str()),
+            )
+            .map_err(api_coded)?;
+            out.block(&match was {
+                Some(was) => acct_out::role_set(out, e, &p.name, role.as_str(), was),
+                None => acct_out::shared(out, e, &p.name, role.as_str()),
+            });
         }
     }
     Ok(EXIT_OK)
@@ -4650,7 +4830,17 @@ fn cmd_status(out: &Out) -> Result<u8, Coded> {
 }
 
 // an install is update::run's, which prints its own progress lines
+// the update replaces this binary on disk, so the skill this run embeds is the old release's: only an
+// installed copy that was already behind is known here, and the next run of the new binary says the rest
 fn cmd_update(out: &Out, check: bool, version: Option<String>) -> Result<u8, Coded> {
+    let code = update_flow(out, check, version)?;
+    if !check && code == EXIT_OK && config::home().is_ok_and(|h| skills::any_outdated(&h)) {
+        out.note(skills::REFRESH_HINT);
+    }
+    Ok(code)
+}
+
+fn update_flow(out: &Out, check: bool, version: Option<String>) -> Result<u8, Coded> {
     let json = out.json();
     if json || !out.styled() || (!check && version.is_some()) {
         return update::run(&update::Opts {
@@ -6274,7 +6464,10 @@ mod tests {
     #[test]
     fn shared_subcommands_and_their_conflicts() {
         let shared = |args: &[&str]| match parse(args) {
-            Cmd::Shared { cmd, project } => (cmd, project),
+            Cmd::Shared {
+                cmd: SharedSub::Files(cmd),
+                project,
+            } => (cmd, project),
             other => panic!("{other:?}"),
         };
         assert!(matches!(
@@ -6352,6 +6545,58 @@ mod tests {
             fails(&["shared", "grant", "m"]),
             ErrorKind::InvalidSubcommand
         );
+    }
+
+    #[test]
+    fn shared_reset_epoch_takes_one_project_and_an_optional_yes() {
+        let reset = |args: &[&str]| match parse(args) {
+            Cmd::Shared {
+                cmd: SharedSub::ResetEpoch { name, yes },
+                project,
+            } => (name, yes, project),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            reset(&["shared", "reset-epoch", "web"]),
+            ("web".to_owned(), false, None)
+        );
+        assert_eq!(
+            reset(&["shared", "reset-epoch", "web", "--yes"]),
+            ("web".to_owned(), true, None)
+        );
+        assert_eq!(
+            fails(&["shared", "reset-epoch"]),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    #[test]
+    fn reset_epoch_asks_a_person_and_refuses_a_script_without_yes() {
+        assert!(reset_epoch_asks(false, true).unwrap());
+        assert!(!reset_epoch_asks(true, true).unwrap());
+        assert!(!reset_epoch_asks(true, false).unwrap());
+        let e = reset_epoch_asks(false, false).unwrap_err();
+        assert_eq!(e.code, EXIT_USAGE);
+        assert!(e.msg.contains("--yes"), "{}", e.msg);
+    }
+
+    #[test]
+    fn reset_epoch_refusals_use_the_auth_and_failure_exit_codes() {
+        use crate::cloud::shared::ResetError;
+        let code = |e| reset_epoch_coded(e).code;
+        assert_eq!(code(ResetError::NotOwner), EXIT_AUTH);
+        assert_eq!(code(ResetError::NoMark), EXIT_FAIL);
+        assert_eq!(
+            code(ResetError::NotBelow {
+                mark: 3,
+                server: Some(3)
+            }),
+            EXIT_FAIL
+        );
+        let down = crate::cloud::shared::Error::Api(crate::cloud::api::SharedError::Transport(
+            "down".into(),
+        ));
+        assert_eq!(code(ResetError::Failed(down)), EXIT_NOT_RUNNING);
     }
 
     #[test]

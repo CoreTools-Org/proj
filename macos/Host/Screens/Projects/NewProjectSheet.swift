@@ -24,7 +24,7 @@ struct NewProjectSheet: View {
                     }
                     ToggleRow(
                         title: "Relay project",
-                        detail: "This machine hosts and the cloud only relays; nothing is stored in the cloud. The project is removed when its host stops or stays offline for two minutes.",
+                        detail: "This machine hosts and the cloud only relays; nothing is stored in the cloud. The project is removed when its host stops or stays offline for fifteen minutes.",
                         isOn: $relay
                     )
                 }

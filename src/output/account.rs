@@ -800,6 +800,53 @@ pub fn shared(out: &Out, email: &str, project: &str, role: &str) -> String {
     ])
 }
 
+// an existing member's role changes at once, unlike an invitee's access, which waits for them to accept
+pub fn role_set(out: &Out, email: &str, project: &str, role: &str, was: &str) -> String {
+    if was == role {
+        let text = format!("{email} already has the role {role} on '{project}': nothing changed");
+        if !out.styled() {
+            return format!("{text}\n");
+        }
+        let t = &out.theme;
+        return one(
+            out,
+            Mark::Info,
+            vec![
+                seg(clean(email, 96), t.bold),
+                seg(" already has the role ", t.text),
+                seg(clean(role, 16), t.bold),
+                seg(" on ", t.text),
+                seg(clean(project, 64), t.bold),
+                seg(": nothing changed", t.text),
+            ],
+        );
+    }
+    if !out.styled() {
+        return format!(
+            "set {email} to {role} on '{project}' (was {was}): the new role applies at once\n"
+        );
+    }
+    let t = &out.theme;
+    let l = out.status_line(
+        Mark::Ok,
+        vec![
+            seg("set ", t.text),
+            seg(clean(email, 96), t.bold),
+            seg(" to ", t.text),
+            seg(clean(role, 16), t.bold),
+            seg(" on ", t.text),
+            seg(clean(project, 64), t.bold),
+        ],
+    );
+    out.lines(&[
+        l,
+        out.hint_line(&format!(
+            "they were {}; the new role applies at once",
+            clean(was, 16)
+        )),
+    ])
+}
+
 pub fn unshared(out: &Out, email: &str, project: &str) -> String {
     if !out.styled() {
         return format!("removed {email} from '{project}'\n");
@@ -1549,5 +1596,40 @@ mod tests {
                 "{p:?}"
             );
         }
+    }
+
+    #[test]
+    fn sharing_says_whether_access_waits_for_an_accept_or_a_role_changed_at_once() {
+        let plain = Out::plain(false);
+        let invite = shared(&plain, "a@x.io", "orbit", "editor");
+        assert!(
+            invite.contains("access starts when they accept"),
+            "{invite}"
+        );
+        let changed = role_set(&plain, "a@x.io", "orbit", "editor", "viewer");
+        assert_eq!(
+            changed,
+            "set a@x.io to editor on 'orbit' (was viewer): the new role applies at once\n"
+        );
+        assert!(!changed.contains("accept"));
+        let same = role_set(&plain, "a@x.io", "orbit", "editor", "editor");
+        assert_eq!(
+            same,
+            "a@x.io already has the role editor on 'orbit': nothing changed\n"
+        );
+        let out = styled(100);
+        let invite = shown(&shared(&out, "a@x.io", "orbit", "editor"));
+        assert!(
+            invite.contains("access starts when they accept"),
+            "{invite}"
+        );
+        let changed = shown(&role_set(&out, "a@x.io", "orbit", "viewer", "editor"));
+        assert!(
+            changed.contains("set a@x.io to viewer on orbit"),
+            "{changed}"
+        );
+        assert!(changed.contains("applies at once") && !changed.contains("accept"));
+        let same = shown(&role_set(&out, "a@x.io", "orbit", "viewer", "viewer"));
+        assert!(same.contains("nothing changed"), "{same}");
     }
 }

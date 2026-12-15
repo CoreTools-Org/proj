@@ -62,7 +62,7 @@ pub fn io_err(e: &io::Error) -> OpErr {
     };
     let mut message = e.to_string();
     if code == "exists" {
-        message.push_str("; pass --force to replace it");
+        message.push_str("; pass --to PATH --force to replace it");
     }
     OpErr::new(code, message)
 }

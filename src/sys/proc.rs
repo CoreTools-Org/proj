@@ -118,9 +118,50 @@ pub fn start_time(pid: u32) -> Option<u64> {
     {
         bsd_info(pid).map(|i| i.pbi_start_tvsec * 1_000_000 + i.pbi_start_tvusec)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        win::created(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         let _ = pid;
+        None
+    }
+}
+
+// which boot of the machine this is, where start times count from boot; None where they do not
+pub fn boot_id() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(id.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+    // kern.boottime moves when the clock is stepped; the boot session uuid does not
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        // safety: the name is nul-terminated and buf is writable for len bytes.
+        let r = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if r != 0 {
+            return None;
+        }
+        let id = std::ffi::CStr::from_bytes_until_nul(&buf[..len.min(buf.len())])
+            .ok()?
+            .to_str()
+            .ok()?;
+        Some(id.trim().to_owned()).filter(|s| !s.is_empty())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
         None
     }
 }
@@ -128,9 +169,177 @@ pub fn start_time(pid: u32) -> Option<u64> {
 // (parent pid, start time) from a /proc/<pid>/stat line
 #[cfg(target_os = "linux")]
 fn stat_fields(stat: &str) -> Option<(u32, u64)> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    let f: Vec<&str> = rest.split_whitespace().collect();
+    let f = stat_rest(stat)?;
     Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
+}
+
+// the fields after the command name, which may itself hold spaces and parentheses
+#[cfg(target_os = "linux")]
+fn stat_rest(stat: &str) -> Option<Vec<&str>> {
+    Some(stat[stat.rfind(')')? + 1..].split_whitespace().collect())
+}
+
+// `t` in the unit start_time uses: clock ticks since boot on linux, microseconds since the epoch on macos
+#[cfg(unix)]
+fn start_at(t: std::time::SystemTime) -> Option<u64> {
+    let since_epoch = t.duration_since(std::time::UNIX_EPOCH).ok()?;
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let btime: u64 = stat
+            .lines()
+            .find_map(|l| l.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()?;
+        // safety: sysconf only reads the named setting.
+        let hz = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+        let ms = u64::try_from(since_epoch.as_millis())
+            .ok()?
+            .saturating_sub(btime * 1000);
+        Some(ms.saturating_mul(hz) / 1000)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        u64::try_from(since_epoch.as_micros()).ok()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = since_epoch;
+        None
+    }
+}
+
+// every process in session `sid` that started at `since` or later, and no later than `until` when
+// given, other than this one
+#[cfg(unix)]
+fn in_session(sid: u32, since: u64, until: Option<u64>) -> Vec<Proc> {
+    let me = std::process::id();
+    #[cfg(target_os = "linux")]
+    let all: Vec<Proc> = {
+        let Ok(rd) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        rd.flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(|pid| {
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                let f = stat_rest(&stat)?;
+                let (s, start): (u32, u64) = (f.get(3)?.parse().ok()?, f.get(19)?.parse().ok()?);
+                (s == sid).then_some(Proc { pid, start })
+            })
+            .collect()
+    };
+    #[cfg(target_os = "macos")]
+    let all: Vec<Proc> = all_pids()
+        .into_iter()
+        .filter(|pid| {
+            i32::try_from(*pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+                .and_then(|p| rustix::process::getsid(Some(p)).ok())
+                .is_some_and(|s| u32::try_from(s.as_raw_nonzero().get()) == Ok(sid))
+        })
+        .filter_map(|pid| start_time(pid).map(|start| Proc { pid, start }))
+        .collect();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let all: Vec<Proc> = {
+        let _ = sid;
+        Vec::new()
+    };
+    all.into_iter()
+        .filter(|p| p.pid != me && p.start >= since && until.is_none_or(|u| p.start <= u))
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<u32> {
+    let mut cap = 4096usize;
+    loop {
+        let mut buf: Vec<libc::pid_t> = vec![0; cap];
+        let bytes = libc::c_int::try_from(cap * std::mem::size_of::<libc::pid_t>())
+            .unwrap_or(libc::c_int::MAX);
+        // safety: buf is writable for `bytes` bytes.
+        let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
+        let Ok(n) = usize::try_from(n) else {
+            return Vec::new();
+        };
+        if n < cap || cap >= 1 << 20 {
+            buf.truncate(n.min(cap));
+            return buf
+                .into_iter()
+                .filter_map(|p| u32::try_from(p).ok())
+                .filter(|p| *p > 0)
+                .collect();
+        }
+        cap *= 4;
+    }
+}
+
+// what became of a job recorded before a restart
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    Signalled,
+    // nothing of the job was left to find
+    Gone,
+    // the pid names a process that cannot be told to be the leader, so nothing was signalled
+    NotOurs,
+}
+
+// how long after the last sign of its node a process may have started and still be the job's
+#[cfg(unix)]
+const ALIVE_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+
+// ends what is left of a job recorded before a restart: its leader while it is still the recorded
+// process, and whatever of its session started after it, frozen and swept as a live job's tree is.
+// a pid now naming another process is never touched, nor anything in that process's session. once
+// the leader is gone its session id may have passed to another process, so only members that
+// started by `alive` (the last moment the node was known to run, None when unknown) are taken
+pub fn end_recorded(leader: Proc, alive: Option<std::time::SystemTime>) -> Ended {
+    #[cfg(unix)]
+    {
+        let same = start_time(leader.pid) == Some(leader.start);
+        let gone = unix::Group::from_pid(leader.pid, false).is_none_or(|g| !g.alive());
+        if !same && !gone {
+            return Ended::NotOurs;
+        }
+        let found = if same {
+            in_session(leader.pid, leader.start, None)
+        } else {
+            match alive.and_then(|t| start_at(t + ALIVE_SLACK)) {
+                Some(until) => in_session(leader.pid, leader.start, Some(until)),
+                None => Vec::new(),
+            }
+        };
+        if !same && found.is_empty() {
+            return Ended::Gone;
+        }
+        let tree = Tree {
+            leader,
+            seen: Mutex::new(HashSet::new()),
+        };
+        tree.remember(found);
+        tree.kill();
+        Ended::Signalled
+    }
+    #[cfg(windows)]
+    {
+        let _ = alive;
+        match start_time(leader.pid) {
+            Some(s) if s == leader.start => {
+                if win::Group::from_pid(leader.pid, false).is_some_and(|g| g.kill().is_ok()) {
+                    Ended::Signalled
+                } else {
+                    Ended::Gone
+                }
+            }
+            Some(_) => Ended::NotOurs,
+            None if win::Group::from_pid(leader.pid, false).is_some_and(|g| g.alive()) => {
+                Ended::NotOurs
+            }
+            None => Ended::Gone,
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -588,7 +797,7 @@ mod win {
         sync::Arc,
     };
     use windows_sys::Win32::{
-        Foundation::{HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE},
+        Foundation::{FILETIME, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE},
         System::{
             Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent},
             Diagnostics::ToolHelp::{
@@ -604,9 +813,9 @@ mod win {
                 SetInformationJobObject, TerminateJobObject,
             },
             Threading::{
-                CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetExitCodeProcess, OpenProcess,
-                OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, ResumeThread,
-                THREAD_SUSPEND_RESUME, TerminateProcess,
+                CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, GetExitCodeProcess, GetProcessTimes,
+                OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+                ResumeThread, THREAD_SUSPEND_RESUME, TerminateProcess,
             },
         },
     };
@@ -623,6 +832,29 @@ mod win {
         }
         // safety: h is a fresh handle returned to us alone.
         Ok(unsafe { OwnedHandle::from_raw_handle(h as _) })
+    }
+
+    // when the process was created, in 100 ns units since 1601
+    pub(super) fn created(pid: u32) -> Option<u64> {
+        // safety: the process handle is opened for this call and closed by its owner.
+        let p = owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }).ok()?;
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // safety: p is a live process handle and the four times are valid for writes.
+        let ok = unsafe {
+            GetProcessTimes(
+                p.as_raw_handle() as HANDLE,
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        (ok != 0)
+            .then(|| u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
     }
 
     // a process created suspended has exactly one thread, which is resumed once it sits in the job

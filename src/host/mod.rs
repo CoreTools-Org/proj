@@ -1595,8 +1595,12 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
     let peers = node.as_ref().map(|n| n.handle().node().clone());
     let mut host = Host::new(&engine, trust, peers);
     host.uplink = cfg.uplink.take();
-    let mut rx = match relay_front {
-        Some(f) => host.attach_relay(f),
+    let mut rx = match relay_front.map(|f| host.attach_relay(f)) {
+        Some(Ok(rx)) => rx,
+        Some(Err(e)) => {
+            core.ui(|s| s.alert(format!("the relay front did not attach: {e}")));
+            RelayRx::off()
+        }
         None => RelayRx::off(),
     };
     let mut ctl_rx: Receiver<HostCtl> = cfg.ctl.take().unwrap_or_else(never);
@@ -1802,15 +1806,21 @@ impl<'a> Host<'a> {
 
 impl Host<'_> {
     // the relay front goes up beside whatever front the host has; its guests are admitted by the roster and approvals
-    fn attach_relay(&mut self, front: RelayFront) -> RelayRx {
+    fn attach_relay(&mut self, front: RelayFront) -> io::Result<RelayRx> {
+        if front.relay.is_halted() {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "the relay front was stopped before this host took it",
+            ));
+        }
         let (tx, vouch) = bounded(VOUCH_QUEUE);
         self.engine.on_vouch(tx);
         self.relay = Some(front.relay);
-        RelayRx {
+        Ok(RelayRx {
             incoming: front.incoming,
             revoke: front.revoke,
             vouch,
-        }
+        })
     }
 
     // only the relay front ends: its sessions, prompts and cooldowns go, and the lan front and its guests stay
@@ -2476,9 +2486,16 @@ impl Host<'_> {
                     )));
                     return None;
                 }
-                let next = self.attach_relay(front);
-                let _ = reply.send(Ok(()));
-                Some(next)
+                match self.attach_relay(front) {
+                    Ok(next) => {
+                        let _ = reply.send(Ok(()));
+                        Some(next)
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        None
+                    }
+                }
             }
             HostCtl::GoOffline { reply } => {
                 let refused = if self.relay.is_none() {
@@ -5841,7 +5858,7 @@ mod node_tests {
     use crate::peer::{
         PeerError, Transport,
         live::{
-            self, NodeSpec, lan_project,
+            self, NodeSpec, lan_project_in,
             tests::{dir, eventually},
         },
     };
@@ -5857,7 +5874,7 @@ mod node_tests {
         let id = Arc::new(Identity::load_or_create(&config).unwrap());
         let (bus, _wake) = UiBus::new(Role::Host);
         let spec = NodeSpec {
-            project_id: lan_project(&id.id()),
+            project_id: lan_project_in(&id.id(), "host-node"),
             transport: Transport::Lan,
             name: Name::new("host").unwrap(),
             identity: id,
@@ -6164,6 +6181,35 @@ mod online_tests {
         });
         assert!(answers(&lan));
         drop(back);
+        run.stop();
+    }
+
+    #[test]
+    fn a_relay_front_stopped_before_the_host_took_it_is_refused_and_attaches_nothing() {
+        let run = Running::start("online-late-front", || Front::Lan);
+        let sandbox = Identity::generate().unwrap();
+        let dead = Feed::new(&sandbox);
+        dead.admit.halt();
+        let e = ask(&run.ctl, |reply| HostCtl::GoOnline {
+            front: dead.front(),
+            reply,
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+        let e = ask(&run.ctl, |reply| HostCtl::GoOffline { reply }).unwrap_err();
+        assert_eq!(
+            e.kind(),
+            io::ErrorKind::NotConnected,
+            "nothing was attached"
+        );
+
+        let live = Feed::new(&sandbox);
+        ask(&run.ctl, |reply| HostCtl::GoOnline {
+            front: live.front(),
+            reply,
+        })
+        .unwrap();
+        ask(&run.ctl, |reply| HostCtl::GoOffline { reply }).unwrap();
         run.stop();
     }
 

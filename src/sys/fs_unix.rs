@@ -570,6 +570,43 @@ pub fn lower_thread_priority() {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn lower_thread_priority() {}
 
+// the calling thread's disk io waits behind everyone else's: the idle class on linux, throttled on macos
+#[cfg(target_os = "linux")]
+pub fn idle_thread_io() {
+    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+    const IOPRIO_CLASS_IDLE: libc::c_long = 3;
+    const IOPRIO_CLASS_SHIFT: u32 = 13;
+    let tid = rustix::thread::gettid();
+    // safety: ioprio_set takes three plain integers and only changes the io priority of the thread named by tid.
+    let _ = unsafe {
+        libc::syscall(
+            libc::SYS_ioprio_set,
+            IOPRIO_WHO_PROCESS,
+            libc::c_long::from(tid.as_raw_pid()),
+            IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT,
+        )
+    };
+}
+
+#[cfg(target_os = "macos")]
+pub fn idle_thread_io() {
+    const IOPOL_TYPE_DISK: libc::c_int = 0;
+    const IOPOL_SCOPE_THREAD: libc::c_int = 1;
+    const IOPOL_THROTTLE: libc::c_int = 3;
+    unsafe extern "C" {
+        fn setiopolicy_np(
+            iotype: libc::c_int,
+            scope: libc::c_int,
+            policy: libc::c_int,
+        ) -> libc::c_int;
+    }
+    // safety: the call takes three plain integers and only changes the io policy of the calling thread.
+    let _ = unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE) };
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn idle_thread_io() {}
+
 // (case_fold, norm_fold) of the volume holding dir, learned from an internal probe name that is removed again
 pub fn probe_fold(dir: BorrowedFd<'_>) -> io::Result<(bool, bool)> {
     let mut r = [0u8; 8];

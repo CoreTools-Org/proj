@@ -102,6 +102,14 @@ mod nested {
             p,
             &["submodule", "add", "-q", origin.to_str().unwrap(), SUB],
         );
+        // the guest refuses a config whose remote is a local path, so the fixture names one it accepts
+        let url = "https://example.invalid/sub.git";
+        git(
+            p,
+            &["config", "-f", ".gitmodules", "submodule.libs/sub.url", url],
+        );
+        git(p, &["config", "submodule.libs/sub.url", url]);
+        git(&p.join(SUB), &["remote", "set-url", "origin", url]);
         let deep = p.join(DEEP);
         fs::create_dir_all(&deep).unwrap();
         seed(&deep, "deep");

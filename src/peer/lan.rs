@@ -19,7 +19,7 @@ use crossbeam_channel::{Sender, bounded};
 use std::{
     collections::{HashMap, VecDeque},
     io,
-    net::{SocketAddr, TcpStream},
+    net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicU64, Ordering},
@@ -474,8 +474,7 @@ impl Signaller for LanSig {
                 .sh
                 .host_addr
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no host address"))?;
-            let tcp = TcpStream::connect_timeout(&addr, DIAL_TIMEOUT)?;
-            return crate::net::conn::bridge_tcp(tcp);
+            return crate::net::conn::dial_peer(addr, DIAL_TIMEOUT);
         }
         let session = offer.session;
         // the session stays opened until its splice is in, so segments arriving meanwhile wait early

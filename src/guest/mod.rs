@@ -69,7 +69,7 @@ mod live {
     use crate::peer::{
         SignalCfg, Transport,
         lan::LanSig,
-        live::{NodeRun, NodeSpec, lan_project},
+        live::{NodeRun, NodeSpec, lan_project_in},
     };
     use crate::proto::{
         BATCH_MAX, Bye, Change, ExcludeSrc, Hash32, Hello, IndexId, Kind, Msg, Name, Notice,
@@ -771,6 +771,14 @@ mod live {
             },
             remote.clone(),
         )?);
+        let full = bus.clone();
+        cache.on_full(Box::new(move |dir| {
+            let text = format!(
+                "the cache volume holding {} is full; free space there",
+                dir.display()
+            );
+            full.update(|s| s.alert(text));
+        }));
         let ram_watch = match cfg.ram {
             Some(cap) => Some(Watch::system(cache.enable_ram(cap))?),
             None => None,
@@ -1319,6 +1327,7 @@ mod live {
             let mounted = self.mounted.as_ref().map(|m| m.path());
             #[cfg(not(windows))]
             let mounted: Option<&std::path::Path> = None;
+            let scope = crate::config::path_id(&spec.root);
             spec.root = padded::node_root(&spec.root, mounted);
             let (signal, lan) = match spec.transport {
                 Transport::Lan => {
@@ -1328,7 +1337,7 @@ mod live {
                         spec.host_addr,
                         true,
                     );
-                    spec.project_id = lan_project(&self.key);
+                    spec.project_id = lan_project_in(&self.key, &scope);
                     (SignalCfg::With(Arc::new(lan.clone())), Some(lan))
                 }
                 Transport::Relay | Transport::Cloud => match spec.account.clone() {

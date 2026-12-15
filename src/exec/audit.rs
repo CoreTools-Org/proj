@@ -199,7 +199,7 @@ fn open_live(dir: &Path) -> io::Result<File> {
 }
 
 // the file exists, is ours and private, created so if it was missing
-fn ensure_private(p: &Path) -> io::Result<File> {
+pub(super) fn ensure_private(p: &Path) -> io::Result<File> {
     match private::open(p) {
         Ok(f) => Ok(f),
         Err(e) if e.kind() == io::ErrorKind::NotFound => match private::create(p) {
@@ -224,10 +224,10 @@ fn same_file(f: &File, p: &Path) -> bool {
 }
 
 // an exclusive lock on the shared lock file for as long as it lives; a filesystem without locks gets none
-struct Held<'a>(&'a File, bool);
+pub(super) struct Held<'a>(&'a File, bool);
 
 impl<'a> Held<'a> {
-    fn take(f: &'a File) -> Self {
+    pub(super) fn take(f: &'a File) -> Self {
         use crate::sys::fs::{FlockOperation, flock};
         Held(f, flock(f, FlockOperation::LockExclusive).is_ok())
     }
@@ -262,6 +262,10 @@ impl Audit {
             }),
             lock,
         })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn path(&self) -> PathBuf {

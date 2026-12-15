@@ -1548,41 +1548,27 @@ impl ListenGate<'_> {
     }
 }
 
-// a tcp connection as one end of a stream pair, for code that runs over stream pairs; when either side closes,
-// both are shut down and the copying threads end
-pub(crate) fn bridge_tcp(tcp: TcpStream) -> io::Result<PairStream> {
-    let (mine, theirs) = crate::sys::ipc::pair()?;
+// a peer session over a tcp connection itself: the session code only reads, writes, times out, clones and shuts
+// down its stream, which a connected socket does as it is, so no stream pair or copying threads sit in between
+pub(crate) fn peer_stream(tcp: TcpStream) -> io::Result<PairStream> {
     tcp.set_nodelay(true)?;
-    let (t1, p1) = (tcp.try_clone()?, theirs.try_clone()?);
-    let (t2, p2) = (tcp, theirs);
-    let up = move || {
-        let _ = io::copy(&mut &p1, &mut &t1);
-        let _ = t1.shutdown(Shutdown::Both);
-        let _ = p1.shutdown(Shutdown::Both);
-    };
-    let (t3, p3) = (t2.try_clone()?, p2.try_clone()?);
-    let down = move || {
-        let _ = io::copy(&mut &t2, &mut &p2);
-        let _ = t2.shutdown(Shutdown::Both);
-        let _ = p2.shutdown(Shutdown::Both);
-    };
-    if let Err(e) = thread::Builder::new()
-        .name("proj-peer-pipe".into())
-        .spawn(down)
-    {
-        let _ = t3.shutdown(Shutdown::Both);
-        let _ = p3.shutdown(Shutdown::Both);
-        return Err(e);
-    }
-    if let Err(e) = thread::Builder::new()
-        .name("proj-peer-pipe".into())
-        .spawn(up)
-    {
-        let _ = t3.shutdown(Shutdown::Both);
-        let _ = p3.shutdown(Shutdown::Both);
-        return Err(e);
-    }
-    Ok(mine)
+    SockRef::from(&tcp).set_tcp_keepalive(
+        &TcpKeepalive::new()
+            .with_time(KEEPALIVE)
+            .with_interval(KEEPALIVE_INTERVAL),
+    )?;
+    #[cfg(unix)]
+    let s = PairStream::from(std::os::fd::OwnedFd::from(tcp));
+    #[cfg(windows)]
+    let s = tcp;
+    Ok(s)
+}
+
+// a lan peer node dialled with the socket buffers a session connection gets
+pub(crate) fn dial_peer(addr: SocketAddr, timeout: Duration) -> io::Result<PairStream> {
+    let s = new_socket(&addr)?;
+    s.connect_timeout(&addr.into(), timeout)?;
+    peer_stream(s.into())
 }
 
 fn reject(s: &TcpStream, r: Reject) {
@@ -1613,7 +1599,7 @@ fn handshake_in(s: TcpStream, ip: IpAddr, ctx: &Ctx) -> Result<Incoming, NetErro
         };
         tcp.set_read_timeout(None).map_err(NetError::Io)?;
         tcp.set_write_timeout(None).map_err(NetError::Io)?;
-        let stream = bridge_tcp(tcp).map_err(NetError::Io)?;
+        let stream = peer_stream(tcp).map_err(NetError::Io)?;
         return Ok(Incoming::Peer(PeerIn { stream, est, hello }));
     }
     let mode = est.mode;
@@ -2342,8 +2328,7 @@ pub(crate) mod tests {
         let guest = Identity::generate().unwrap();
         let t = Timeouts::default();
         let dial_peer = |id: &Identity| {
-            let tcp = TcpStream::connect(l.local_addr()).unwrap();
-            let s = bridge_tcp(tcp).unwrap();
+            let s = dial_peer(l.local_addr(), Duration::from_secs(5)).unwrap();
             session::dial(s, id, None, &Name::new("g").unwrap(), Role::Host, &t)
         };
         // an xx initiator finishes before the responder judges it, so a refusal arrives as the first frame

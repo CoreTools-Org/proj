@@ -832,7 +832,10 @@ pub enum SharedError {
     NoEpoch,
     RotateRequired,
     StaleEpoch(String),
-    EpochNotDue,
+    // a new epoch is accepted at most once per rotation window; the server names the seconds left
+    EpochNotDue {
+        retry_after: Option<u64>,
+    },
     TooManyObjects(String),
     PartBusy,
     PartsMissing(String),
@@ -854,6 +857,11 @@ pub enum SharedError {
     },
     Transport(String),
     Decode(String),
+    // an upload kept for `waited_secs` of retrying without progress, then given up on and removed
+    GaveUp {
+        waited_secs: u64,
+        cause: Box<SharedError>,
+    },
 }
 
 impl SharedError {
@@ -895,7 +903,7 @@ impl fmt::Display for SharedError {
             SharedError::StaleEpoch(m) => {
                 write!(f, "the shared key changed while this ran ({m}); try again")
             }
-            SharedError::EpochNotDue => f.write_str(
+            SharedError::EpochNotDue { .. } => f.write_str(
                 "the project has a shared key already; a new one is made only after someone loses access",
             ),
             SharedError::PartBusy => {
@@ -919,11 +927,23 @@ impl fmt::Display for SharedError {
                 code,
                 message,
             } => write!(f, "{code}: {message} (HTTP {status})"),
+            SharedError::GaveUp { waited_secs, cause } => write!(
+                f,
+                "the upload was removed after {} of retrying without progress: {cause}",
+                wait_text(*waited_secs)
+            ),
         }
     }
 }
 
 impl std::error::Error for SharedError {}
+
+fn wait_text(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        _ => format!("{}m {:02}s", secs / 60, secs % 60),
+    }
+}
 
 pub(crate) fn map_shared(
     base: &str,
@@ -944,7 +964,7 @@ pub(crate) fn map_shared(
         (409, "no_epoch") => SharedError::NoEpoch,
         (409, "rotate_required") => SharedError::RotateRequired,
         (409, "stale_epoch") => SharedError::StaleEpoch(message),
-        (409, "epoch_not_due") => SharedError::EpochNotDue,
+        (409, "epoch_not_due") => SharedError::EpochNotDue { retry_after },
         (409, "too_many_objects") => SharedError::TooManyObjects(message),
         (409, "part_busy") => SharedError::PartBusy,
         (409, "parts_missing") => SharedError::PartsMissing(message),
@@ -1603,7 +1623,16 @@ mod tests {
             shared(409, "stale_epoch"),
             E::StaleEpoch("m-stale_epoch".into())
         );
-        assert_eq!(shared(409, "epoch_not_due"), E::EpochNotDue);
+        assert_eq!(
+            shared(409, "epoch_not_due"),
+            E::EpochNotDue { retry_after: None }
+        );
+        assert_eq!(
+            map_shared("https://x", 409, r#"{"error":"epoch_not_due"}"#, Some(42)),
+            E::EpochNotDue {
+                retry_after: Some(42)
+            }
+        );
         assert_eq!(
             shared(409, "too_many_objects"),
             E::TooManyObjects("m-too_many_objects".into())
@@ -1716,6 +1745,15 @@ mod tests {
             shared(507, "quota_exceeded").to_string(),
             "m-quota_exceeded"
         );
+        let gave_up = SharedError::GaveUp {
+            waited_secs: 905,
+            cause: Box::new(SharedError::Transport("connection reset".into())),
+        };
+        assert_eq!(
+            gave_up.to_string(),
+            "the upload was removed after 15m 05s of retrying without progress: connection reset"
+        );
+        assert_eq!(gave_up.retry_after(), None);
     }
 
     #[test]

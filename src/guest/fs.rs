@@ -77,9 +77,18 @@ const EAGER_TRIES: usize = 4;
 const VIEWS_MAX: usize = 64;
 // guard verdicts on .git files kept per version and path
 const VERDICTS_MAX: usize = 4096;
-// a cold open blocks its worker for a round trip, so there are enough of them for a burst of opens
+// a cold open blocks its worker for a round trip, so there are enough of them for a burst of opens; each holds
+// a large read buffer, so a small machine runs fewer
 #[cfg(target_os = "linux")]
-const WORKERS: usize = 32;
+const WORKERS_MIN: usize = 8;
+#[cfg(target_os = "linux")]
+const WORKERS_MAX: usize = 32;
+#[cfg(target_os = "linux")]
+fn workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(WORKERS_MIN, |n| n.get().saturating_mul(2))
+        .clamp(WORKERS_MIN, WORKERS_MAX)
+}
 #[cfg(target_os = "linux")]
 const CAP_SYS_ADMIN: u32 = 21;
 #[cfg(target_os = "linux")]
@@ -6265,7 +6274,7 @@ pub fn mount(core: Arc<Core>, at: &Path, allow_other: bool) -> io::Result<Mounte
     } else {
         SessionACL::Owner
     };
-    cfg.n_threads = Some(WORKERS);
+    cfg.n_threads = Some(workers());
     cfg.clone_fd = true;
     let session = Session::new(GuestFs::new(core.clone()), at, &cfg)?;
     let bg = session.spawn()?;

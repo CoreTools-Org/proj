@@ -560,9 +560,88 @@ pub fn path_line(out: &Out, key: &str, path: &str) -> String {
     format!("{path}\n")
 }
 
+// the epochs a project's key may have used between the server's and this machine's mark
+fn epochs_between(server: Option<u32>, mark: u32) -> String {
+    let first = server.map_or(1, |e| e + 1);
+    if first >= mark {
+        format!("epoch {mark}")
+    } else {
+        format!("epochs {first} to {mark}")
+    }
+}
+
+fn epoch_word(epoch: Option<u32>) -> String {
+    epoch.map_or_else(|| "no epoch".to_owned(), |e| format!("epoch {e}"))
+}
+
+// what `proj shared reset-epoch` shows before it asks
+pub fn epoch_reset_plan(project: &str, mark: u32, server: Option<u32>) -> String {
+    let name = clean(project, 64);
+    let lost = epochs_between(server, mark);
+    format!(
+        "'{name}': this machine remembers shared key epoch {mark}, the server's latest is {}.\n\
+         Lowering the mark lets this machine seal and rotate under the server's epoch again.\n\
+         Files sealed under {lost} can no longer be opened by this machine if they were lost with the restore, and the server reuses those epoch numbers for new keys.\n\
+         This is a recovery step for a person after the server lost data; scripts and agents must not run it.\n",
+        epoch_word(server)
+    )
+}
+
+pub fn epoch_reset_prompt() -> String {
+    "Lower this machine's mark? [y/N] ".to_owned()
+}
+
+#[derive(Serialize)]
+struct EpochResetDone<'a> {
+    project: &'a str,
+    from: u32,
+    to: Option<u32>,
+}
+
+pub fn epoch_reset_done(json: bool, project: &str, from: u32, to: Option<u32>) -> String {
+    if json {
+        return json_pretty(&EpochResetDone { project, from, to });
+    }
+    let name = clean(project, 64);
+    format!(
+        "lowered the shared key mark of '{name}' from epoch {from} to {}\n\
+         every other machine of this project that remembers a higher epoch keeps refusing to seal or rotate until `proj shared reset-epoch {name}` has been run on it too\n",
+        to.map_or_else(
+            || "no epoch, the server holds none".to_owned(),
+            |e| format!("epoch {e}")
+        )
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epoch_reset_texts_name_the_marks_the_lost_epochs_and_the_other_machines() {
+        let plan = epoch_reset_plan("web", 5, Some(2));
+        assert!(plan.contains("epoch 5"), "{plan}");
+        assert!(plan.contains("latest is epoch 2"), "{plan}");
+        assert!(plan.contains("epochs 3 to 5"), "{plan}");
+        assert!(
+            plan.contains("scripts and agents must not run it"),
+            "{plan}"
+        );
+        assert!(epoch_reset_plan("web", 3, Some(2)).contains("under epoch 3 can"));
+        let none = epoch_reset_plan("web", 2, None);
+        assert!(none.contains("latest is no epoch"), "{none}");
+        assert!(none.contains("epochs 1 to 2"), "{none}");
+        let done = epoch_reset_done(false, "web", 5, Some(2));
+        assert!(done.contains("from epoch 5 to epoch 2"), "{done}");
+        assert!(done.contains("every other machine"), "{done}");
+        assert!(done.contains("proj shared reset-epoch web"), "{done}");
+        let json: serde_json::Value =
+            serde_json::from_str(&epoch_reset_done(true, "web", 5, None)).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"project": "web", "from": 5, "to": null})
+        );
+    }
 
     #[test]
     fn stream_events_have_fixed_golden_lines() {
