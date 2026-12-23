@@ -22,7 +22,7 @@ use crate::{
     links,
     net::conn::{CloseReason, Dial, Dialer, In},
     output::{
-        Mark, Out,
+        Mark, Out, pretty,
         sandbox::{self as view, BoxRow, KeyStatus},
     },
     proto::{
@@ -31,6 +31,7 @@ use crate::{
     },
     update::parse_version,
 };
+use serde_json::json;
 use std::{
     collections::{BTreeMap, HashMap},
     env,
@@ -71,11 +72,25 @@ pub enum Fail {
     Auth(String),
     NoMatch(String),
     Failed(String),
+    // the same, with the `--json` error code and whether to try again
+    Tagged(Box<Fail>, String, bool),
 }
 
 impl Fail {
+    fn tagged(self, code: &str, retryable: bool) -> Self {
+        Fail::Tagged(Box::new(self), code.to_owned(), retryable)
+    }
+
+    pub fn tag(&self) -> Option<(&str, bool)> {
+        match self {
+            Fail::Tagged(_, code, retryable) => Some((code, *retryable)),
+            _ => None,
+        }
+    }
+
     pub fn code(&self) -> u8 {
         match self {
+            Fail::Tagged(f, ..) => f.code(),
             Fail::Usage(_) => EXIT_USAGE,
             Fail::Env(_) => EXIT_ENV,
             Fail::Auth(_) => EXIT_AUTH,
@@ -93,12 +108,16 @@ impl Fail {
             Fail::Auth(m) => Fail::Auth(add(m)),
             Fail::NoMatch(m) => Fail::NoMatch(add(m)),
             Fail::Failed(m) => Fail::Failed(add(m)),
+            Fail::Tagged(f, code, retryable) => {
+                Fail::Tagged(Box::new(f.with_note(more)), code, retryable)
+            }
         }
     }
 
     pub fn into_msg(self) -> String {
         match self {
             Fail::Usage(m) | Fail::Env(m) | Fail::Auth(m) | Fail::NoMatch(m) | Fail::Failed(m) => m,
+            Fail::Tagged(f, ..) => f.into_msg(),
         }
     }
 }
@@ -106,14 +125,25 @@ impl Fail {
 impl From<InstaError> for Fail {
     fn from(e: InstaError) -> Self {
         let m = e.to_string();
-        if e.is_auth() {
+        let tag = match &e {
+            InstaError::Api(a) => Some((a.code.clone(), matches!(a.status, 408 | 429 | 500..=599))),
+            InstaError::Transport(_) => Some(("network".to_owned(), true)),
+            InstaError::Timeout(_) => Some(("timeout".to_owned(), true)),
+            _ => None,
+        };
+        let fail = if e.is_auth() {
             Fail::Auth(m)
         } else if e.is_not_found() {
-            Fail::NoMatch(m)
+            // left untagged: callers match on it
+            return Fail::NoMatch(m);
         } else if matches!(e, InstaError::Transport(_)) {
             Fail::Env(m)
         } else {
             Fail::Failed(m)
+        };
+        match tag {
+            Some((code, retryable)) => fail.tagged(&code, retryable),
+            None => fail,
         }
     }
 }
@@ -121,12 +151,15 @@ impl From<InstaError> for Fail {
 impl From<ApiError> for Fail {
     fn from(e: ApiError) -> Self {
         let m = e.to_string();
+        let (code, retryable) = e.tag();
         match e {
             ApiError::NotSignedIn | ApiError::Transport(_) => Fail::Env(m),
             ApiError::PlanRequired { .. } => Fail::Auth(m),
-            ApiError::NotFound(_) => Fail::NoMatch(m),
+            // left untagged: callers match on it, and the exit code already says not_found
+            ApiError::NotFound(_) => return Fail::NoMatch(m),
             _ => Fail::Failed(m),
         }
+        .tagged(&code, retryable)
     }
 }
 
@@ -684,13 +717,21 @@ pub fn key_set(out: &Out, dirs: &Dirs) -> Result<u8, Fail> {
     };
     instabox::save_key(dirs, &key)
         .map_err(|e| Fail::Failed(format!("cannot store the key: {e}")))?;
-    let text = match me {
-        Some(me) => format!("saved the instabox key for {}", me.login),
+    let login = me.map(|me| me.login);
+    let text = match &login {
+        Some(login) => format!("saved the instabox key for {login}"),
         None => "saved the instabox key".to_owned(),
     };
     out.block(&view::line(out, Mark::Ok, &text));
-    if env::var(instabox::KEY_ENV).is_ok_and(|v| !v.trim().is_empty()) {
+    let overridden = env::var(instabox::KEY_ENV).is_ok_and(|v| !v.trim().is_empty());
+    if overridden {
         out.note("INSTABOX_API_KEY is set and overrides the stored key");
+    }
+    if out.json() {
+        print_object(
+            out,
+            json!({"key": "saved", "login": login, "env_override": overridden}),
+        );
     }
     Ok(EXIT_OK)
 }
@@ -704,8 +745,13 @@ pub fn key_rm(out: &Out, dirs: &Dirs) -> Result<u8, Fail> {
         "no instabox key was stored"
     };
     out.block(&view::line(out, Mark::Ok, text));
-    if env::var(instabox::KEY_ENV).is_ok_and(|v| !v.trim().is_empty()) {
+    let overridden = env::var(instabox::KEY_ENV).is_ok_and(|v| !v.trim().is_empty());
+    if overridden {
         out.note("INSTABOX_API_KEY is still set in the environment");
+    }
+    if out.json() {
+        let key = if had { "removed" } else { "none" };
+        print_object(out, json!({"key": key, "env_override": overridden}));
     }
     Ok(EXIT_OK)
 }
@@ -789,10 +835,13 @@ fn resolve_project(
 
 fn enroll_fail(e: ApiError) -> Fail {
     match &e {
-        ApiError::Status { status: 429, .. } => Fail::Failed(
+        ApiError::Status {
+            status: 429, code, ..
+        } => Fail::Failed(
             "too many enrollment keys are live; wait for one to expire (30 minutes) or for its machine to disconnect"
                 .to_owned(),
-        ),
+        )
+        .tagged(code, true),
         ApiError::Status { status: 403, .. } => {
             Fail::Auth("your proj plan cannot use cloud; see `proj whoami`".to_owned())
         }
@@ -1377,14 +1426,32 @@ pub fn up(out: &Out, dirs: &Dirs, a: UpArgs, interactive: bool) -> Result<u8, Fa
     };
     match set_up(out, &ib, &machine, &name, &ctx, &a, &enrollment.token) {
         Ok(mount) => {
-            out.block(&view::ready(out, &name, &project.name, &mount, a.cd));
+            if out.json() {
+                print_object(
+                    out,
+                    json!({
+                        "name": name,
+                        "id": machine.id,
+                        "project": project.name,
+                        "project_id": project.id,
+                        "mount": mount,
+                        "cd": a.cd,
+                    }),
+                );
+            } else {
+                out.block(&view::ready(out, &name, &project.name, &mount, a.cd));
+            }
             Ok(EXIT_OK)
         }
         Err(msg) => {
-            out.error(&msg);
-            out.note(&format!(
+            let kept = format!(
                 "box '{name}' was kept; retry with `proj sandbox up --name {name}` or delete it with `proj sandbox rm {name}`"
-            ));
+            );
+            if out.json() {
+                return Err(Fail::Failed(format!("{msg}\n{kept}")));
+            }
+            out.error(&msg);
+            out.note(&kept);
             settle(out, dirs, &ib, &machine, &name, interactive);
             Ok(EXIT_FAIL)
         }
@@ -1528,7 +1595,9 @@ fn apply(
     m: &Machine,
     name: &str,
     choice: Choice,
-) -> Result<(), InstaError> {
+) -> Result<bool, InstaError> {
+    // whether the box's machine was revoked too
+    let mut machine_revoked = false;
     match choice {
         Choice::Delete => {
             // read again: setup may have recorded the machine since `m` was fetched
@@ -1539,6 +1608,7 @@ fn apply(
             })?;
             match out.working("revoking the box's machine", || revoke_box(dirs, &latest)) {
                 Ok(revoked) => {
+                    machine_revoked = revoked;
                     let also = if revoked {
                         " and revoked its machine"
                     } else {
@@ -1568,7 +1638,24 @@ fn apply(
             ));
         }
     }
-    Ok(())
+    Ok(machine_revoked)
+}
+
+// the one object a command prints with --json
+fn print_object(out: &Out, v: serde_json::Value) {
+    out.block(&format!("{}\n", pretty(&v)));
+}
+
+fn print_change(out: &Out, m: &Machine, name: &str, choice: Choice, machine_revoked: bool) {
+    let action = match choice {
+        Choice::Delete => "deleted",
+        Choice::Pause => "paused",
+        Choice::Keep => "kept",
+    };
+    print_object(
+        out,
+        json!({"name": name, "id": m.id, "action": action, "machine_revoked": machine_revoked}),
+    );
 }
 
 // a box that proj made, by name
@@ -1628,7 +1715,10 @@ pub fn down(
             Choice::Keep
         }
     };
-    apply(out, dirs, &ib, &m, name, choice)?;
+    let revoked = apply(out, dirs, &ib, &m, name, choice)?;
+    if out.json() {
+        print_change(out, &m, name, choice, revoked);
+    }
     Ok(EXIT_OK)
 }
 
@@ -1643,7 +1733,10 @@ pub fn rm(out: &Out, dirs: &Dirs, name: &str, yes: bool, interactive: bool) -> R
             return Err(Fail::Failed("not confirmed; nothing deleted".into()));
         }
     }
-    apply(out, dirs, &ib, &m, name, Choice::Delete)?;
+    let revoked = apply(out, dirs, &ib, &m, name, Choice::Delete)?;
+    if out.json() {
+        print_change(out, &m, name, Choice::Delete, revoked);
+    }
     Ok(EXIT_OK)
 }
 

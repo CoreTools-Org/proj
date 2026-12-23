@@ -49,6 +49,25 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+impl ApiError {
+    // the code of a `--json` error object, and whether the same call may work later
+    pub fn tag(&self) -> (String, bool) {
+        let (code, retryable) = match self {
+            ApiError::NotSignedIn => ("not_signed_in", false),
+            ApiError::PlanRequired { .. } => ("plan_required", false),
+            ApiError::Conflict(_) => ("conflict", false),
+            ApiError::NotFound(_) => ("not_found", false),
+            ApiError::Status { status, code, .. } => {
+                return (code.clone(), matches!(*status, 408 | 429 | 500..=599));
+            }
+            ApiError::Transport(_) => ("network", true),
+            ApiError::Decode(_) => ("protocol", false),
+            ApiError::Local(_) => ("failed", false),
+        };
+        (code.to_owned(), retryable)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct UserInfo {
     pub id: String,

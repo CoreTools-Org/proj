@@ -8,7 +8,7 @@ use super::{
 };
 use crate::cloud::{direct::parse_session, path::PathRole};
 use crate::crypto::trust::{PeerKey, hex};
-use crate::net::conn::{Link, Out, Prio};
+use crate::net::conn::{CloseReason, Link, Out, Prio};
 use crate::proto::{
     Msg, Name,
     hs::Role,
@@ -32,6 +32,12 @@ pub const OPENS_PER_MIN: usize = 20;
 const OPEN_WINDOW: Duration = Duration::from_secs(60);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const HOST_TARGET: &str = "host-";
+// how long the host may take to refuse the open that asks whether it still listens to this session
+const PLACE_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(400)
+} else {
+    Duration::from_secs(3)
+};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -132,6 +138,7 @@ struct GuestState {
     // every machine heard of while this node runs; leaving the presence does not take a key off the roster
     known: HashMap<PeerKey, RosterEntry>,
     beacon: Option<Beacon>,
+    joins: u64,
     stopped: bool,
 }
 
@@ -165,7 +172,7 @@ impl LanSig {
         }
     }
 
-    // a sync session with the host is up: it takes signals from now on and the host hears of this node
+    // a sync session with the host is up: it takes signals from now on and the host hears of this node if it runs
     pub fn attach(&self, link: Link) {
         link.accept_signals();
         let (events, beacon) = {
@@ -174,12 +181,12 @@ impl LanSig {
                 return;
             }
             st.link = Some(link.clone());
+            st.joins += 1;
             st.host = Some(link.peer());
             (st.events.clone(), st.beacon.clone())
         };
-        let view = own_view(&self.sh.me, &self.sh.name, beacon);
-        let _ = link.send(Msg::Signal(Signal::Presence(vec![view])));
         if let Some(tx) = events {
+            self.sh.announce(&link, beacon);
             self.sh.hello(&tx);
         }
     }
@@ -211,6 +218,11 @@ impl LanSig {
 }
 
 impl GuestSide {
+    fn announce(&self, link: &Link, beacon: Option<Beacon>) {
+        let view = own_view(&self.me, &self.name, beacon);
+        let _ = link.send(Msg::Signal(Signal::Presence(vec![view])));
+    }
+
     fn hello(&self, tx: &Sender<SigEvent>) {
         let _ = tx.send(SigEvent::Online(true));
         let _ = tx.send(SigEvent::Hello {
@@ -408,15 +420,16 @@ impl GuestSide {
 
 impl Signaller for LanSig {
     fn start(&self, events: Sender<SigEvent>) -> io::Result<()> {
-        let (linked, roster) = {
+        let (link, roster) = {
             let mut st = lock(&self.sh.st);
             st.events = Some(events.clone());
             (
-                st.link.is_some(),
+                st.link.clone(),
                 st.known.values().cloned().collect::<Vec<_>>(),
             )
         };
-        if linked {
+        if let Some(l) = link {
+            self.sh.announce(&l, None);
             self.sh.hello(&events);
         }
         if !roster.is_empty() {
@@ -575,6 +588,49 @@ impl Signaller for LanSig {
             Role::Peer
         }
     }
+
+    // every host refuses an open to itself, and hears only the one session it keeps for this machine
+    fn holds_place(&self) -> Option<bool> {
+        let session: SessionId = random().ok()?;
+        let (tx, rx) = bounded(1);
+        let (link, host, joins) = {
+            let mut st = lock(&self.sh.st);
+            let (link, host) = (st.link.clone()?, st.host?);
+            st.pending.insert(session, tx);
+            (link, host, st.joins)
+        };
+        let ask = Signal::Open {
+            session,
+            secret: [0; 32],
+            from: self.sh.me.0,
+            to: host.0,
+        };
+        let sent = link.send(Msg::Signal(ask)).is_ok();
+        let answered = sent && rx.recv_timeout(PLACE_WAIT).is_ok();
+        let mut st = lock(&self.sh.st);
+        st.pending.remove(&session);
+        (sent && st.link.is_some() && st.joins == joins).then_some(answered)
+    }
+
+    // a host that keeps every session of a machine needs to hear of the node again; an older one keeps the newest
+    // alone, so the connection is made anew
+    fn regain(&self) -> bool {
+        let (link, beacon) = {
+            let st = lock(&self.sh.st);
+            (st.link.clone(), st.beacon.clone())
+        };
+        let Some(link) = link else { return false };
+        self.sh.announce(&link, beacon);
+        if (0..2).any(|_| self.holds_place() != Some(false)) {
+            return false;
+        }
+        link.close(CloseReason::Local);
+        true
+    }
+
+    fn joins(&self) -> u64 {
+        lock(&self.sh.st).joins
+    }
 }
 
 // ---- the host side ----
@@ -621,7 +677,10 @@ struct HostNode {
 
 #[derive(Default)]
 struct HubState {
+    // the session of each guest machine that carries its node's signals
     members: HashMap<PeerKey, Member>,
+    // the other sessions of those machines, newest last; one takes the place when it announces the node
+    others: Vec<(PeerKey, Member)>,
     sessions: HashMap<SessionId, Spliced>,
     node: Option<HostNode>,
     known: HashMap<PeerKey, RosterEntry>,
@@ -712,21 +771,18 @@ impl LanHub {
     // a guest's sync session attached; it may signal from now on
     pub fn joined(&self, key: PeerKey, gid: u64, link: &Link) {
         link.accept_signals();
-        let mut out = Vec::new();
-        {
-            let mut st = lock(&self.sh.st);
-            self.sh.drop_member(&mut st, &key, &mut out);
-            st.members.insert(
-                key,
-                Member {
-                    gid,
-                    link: link.clone(),
-                    view: None,
-                    opens: VecDeque::new(),
-                },
-            );
+        let new = Member {
+            gid,
+            link: link.clone(),
+            view: None,
+            opens: VecDeque::new(),
+        };
+        let mut st = lock(&self.sh.st);
+        if st.members.get(&key).is_some_and(|m| m.view.is_some()) {
+            st.others.push((key, new));
+        } else if let Some(old) = st.members.insert(key, new) {
+            st.others.push((key, old));
         }
-        deliver(out);
     }
 
     // a guest's sync session ended: its sessions end and the others hear it left
@@ -735,9 +791,14 @@ impl LanHub {
         {
             let mut st = lock(&self.sh.st);
             if st.members.get(&key).is_none_or(|m| m.gid != gid) {
+                st.others.retain(|(_, m)| m.gid != gid);
                 return;
             }
             self.sh.drop_member(&mut st, &key, &mut out);
+            if let Some(i) = st.others.iter().rposition(|(k, _)| *k == key) {
+                let (_, next) = st.others.remove(i);
+                st.members.insert(key, next);
+            }
             self.sh.fan_out(&st);
         }
         deliver(out);
@@ -749,7 +810,18 @@ impl LanHub {
         let r = {
             let mut st = lock(&self.sh.st);
             if st.members.get(&from).is_none_or(|m| m.gid != gid) {
-                return Ok(());
+                let runs = matches!(&s, Signal::Presence(l) if !l.is_empty());
+                let at = st.others.iter().position(|(_, m)| m.gid == gid);
+                let Some(i) = at.filter(|_| runs) else {
+                    return Ok(());
+                };
+                let (_, next) = st.others.remove(i);
+                self.sh
+                    .end_sessions(&mut st, |x| x.involves(&from), &from, &mut out);
+                if let Some(mut old) = st.members.insert(from, next) {
+                    old.view = None;
+                    st.others.push((from, old));
+                }
             }
             self.sh.signal(&mut st, from, s, &mut out)
         };
@@ -912,6 +984,10 @@ impl HubShared {
         list: Vec<NodeView>,
         out: &mut Vec<Outgoing>,
     ) -> Result<(), &'static str> {
+        // a mount beside the host on its own machine, where the host's node is the one node
+        if from == self.me && st.node.is_some() {
+            return Ok(());
+        }
         let view = match list.as_slice() {
             [] => None,
             [v] if v.key == from.0 => {
@@ -1568,6 +1644,74 @@ pub(crate) mod tests {
         a.lan.close(&offer.id);
         drop(c);
         presence_of(&ra, &[a.key(), b.key()], None);
+    }
+
+    fn beside(host: &Lan, g: &Guest) -> (LanSig, Session) {
+        let s = host.session(&g.id, "again");
+        let lan = LanSig::new(g.key(), name("again"), None, false);
+        lan.attach(s.link.clone());
+        (lan, s)
+    }
+
+    #[test]
+    fn a_second_session_of_a_machine_leaves_its_node_and_takes_it_over_when_it_ends() {
+        let host = Lan::new();
+        let (a, b) = (Guest::join(&host, "a"), Guest::join(&host, "b"));
+        let rb = b.events();
+        presence_of(&rb, &[a.key(), b.key()], None);
+        let (second, s2) = beside(&host, &a);
+
+        // the first one's node is still the one the others reach
+        a.lan.beacon(&beacon());
+        presence_of(&rb, &[a.key(), b.key()], Some(a.key()));
+        let offer = a.lan.open(&b.key(), live_wait()).unwrap();
+        a.lan.close(&offer.id);
+
+        let key = a.key();
+        drop(a);
+        presence_of(&rb, &[b.key()], None);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        second.start(tx).unwrap();
+        presence_of(&rb, &[key, b.key()], None);
+        drop(s2);
+    }
+
+    #[test]
+    fn a_session_whose_node_starts_later_takes_the_machines_place_once() {
+        let host = Lan::new();
+        let b = Guest::join(&host, "b");
+        let id = Arc::new(Identity::generate().unwrap());
+        let (s1, s2) = (host.session(&id, "one"), host.session(&id, "two"));
+        let one = LanSig::new(id.id(), name("one"), None, false);
+        one.attach(s1.link.clone());
+        assert_eq!(
+            host.hub.announced(),
+            [b.key()],
+            "a node that does not run is not told of"
+        );
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        one.start(tx).unwrap();
+        eventually("the first session's node", || {
+            host.hub.announced().contains(&id.id())
+        });
+        drop(s2);
+        thread::sleep(Duration::from_millis(200));
+        assert!(host.hub.announced().contains(&id.id()));
+    }
+
+    #[test]
+    fn a_mount_beside_the_host_never_stands_for_the_hosts_own_node() {
+        let host = Lan::new();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        host.hub.host_sig(name("host")).start(tx).unwrap();
+        let s = host.session(&host.id, "mount");
+        let own = own_view(&host.id.id(), &name("mount"), None);
+        s.link
+            .send(Msg::Signal(Signal::Presence(vec![own])))
+            .unwrap();
+        let b = Guest::join(&host, "b");
+        presence_of(&b.events(), &[host.id.id(), b.key()], None);
+        assert_eq!(host.hub.announced().len(), 2);
     }
 
     #[test]

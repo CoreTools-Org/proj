@@ -1,20 +1,53 @@
 // nothing is followed, locked directories are opened on the way down, other devices are left alone
+use super::cache::{BlobCache, CacheConfig, RemoteSlot};
 #[cfg(unix)]
 use super::fsops;
 use crate::config::{Dirs, write_private};
 use crate::crypto::trust::{PeerKey, now_unix};
+use crate::sys::{
+    self, DirLock,
+    fd::AsFd,
+    fs::{Errno, Mode, OFlags},
+};
 use std::{
     ffi::OsStr,
     io,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 #[cfg(unix)]
+use unix_walk::clear_locked_dir;
+#[cfg(unix)]
 pub use unix_walk::{device_of, is_mounted_over, wipe_host_dir};
+#[cfg(windows)]
+use win_walk::clear_locked_dir;
 #[cfg(windows)]
 pub use win_walk::{device_of, is_mounted_over, wipe_host_dir};
 
 pub const MARKER: &str = "session.live";
+// sessions with one host that this device can have at a time
+pub const SLOTS_MAX: usize = 16;
+const FPR_HEX: usize = 16;
+// a slot whose folder is removed under each new try is being left by its last session
+const CLAIM_TRIES: usize = 64;
+
+// the folder of a host's n-th session here; the first has the plain name every proj knows
+pub fn slot_name(fpr: &str, n: usize) -> String {
+    if n <= 1 {
+        fpr.to_owned()
+    } else {
+        format!("{fpr}-{n}")
+    }
+}
+
+// the host fingerprint of a slot's folder, None for any name `slot_name` does not make
+pub fn slot_host(name: &str) -> Option<&str> {
+    let fpr = name.get(..FPR_HEX)?;
+    let ours = fpr.bytes().all(|b| b.is_ascii_hexdigit())
+        && (1..=SLOTS_MAX).any(|n| slot_name(fpr, n) == name);
+    ours.then_some(fpr)
+}
 
 #[derive(Debug)]
 pub struct Failure {
@@ -54,24 +87,61 @@ impl Summary {
     }
 }
 
-// the two directories one host owns on this machine, with the roots they must sit directly under
+// the two directories of one session of a host on this machine, with the roots they must sit directly under
 pub struct HostPaths {
-    fpr: String,
+    name: String,
     state_root: PathBuf,
     state: PathBuf,
     cache_root: PathBuf,
     cache: PathBuf,
+    // the lock on the cache directory, held from the claim until both directories are gone
+    lock: Option<Arc<DirLock>>,
+    crashed: bool,
 }
 
 impl HostPaths {
     pub fn new(dirs: &Dirs, host: &PeerKey) -> Self {
+        Self::named(dirs, &host.fpr_hex())
+    }
+
+    pub fn named(dirs: &Dirs, name: &str) -> Self {
+        let (state_root, cache_root) = (dirs.host_state_root(), dirs.cache.clone());
         Self {
-            fpr: host.fpr_hex(),
-            state_root: dirs.host_state_root(),
-            state: dirs.host_state_dir(host),
-            cache_root: dirs.cache.clone(),
-            cache: dirs.blob_cache_dir(host),
+            name: name.to_owned(),
+            state: state_root.join(name),
+            state_root,
+            cache: cache_root.join(name),
+            cache_root,
+            lock: None,
+            crashed: false,
         }
+    }
+
+    // the first slot of this host whose lock can be taken; slots no session holds are cleared on the way out
+    pub fn claim(dirs: &Dirs, host: &PeerKey) -> io::Result<Self> {
+        let fpr = host.fpr_hex();
+        for n in 1..=SLOTS_MAX {
+            let mut own = Self::named(dirs, &slot_name(&fpr, n));
+            match own.take_lock() {
+                Ok(l) => own.lock = Some(Arc::new(l)),
+                Err(e) if sys::is_locked(&e) => continue,
+                Err(e) => return Err(e),
+            }
+            for m in (1..=SLOTS_MAX).filter(|m| *m != n) {
+                let dead = Self::named(dirs, &slot_name(&fpr, m));
+                let crashed = marker_present(&dead.state);
+                if dead.wipe().is_ok_and(|sum| sum.removed > 0) {
+                    own.crashed |= crashed;
+                }
+            }
+            return Ok(own);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            format!(
+                "this device already has {SLOTS_MAX} sessions with this host, the most it can have; quit one of them first (`proj status` lists them)"
+            ),
+        ))
     }
 
     pub fn state(&self) -> &Path {
@@ -82,12 +152,101 @@ impl HostPaths {
         &self.cache
     }
 
-    // the cache goes first: its directory lock refuses the whole wipe while a proj process still has it open
+    // whether an earlier session with this host ended without cleaning up
+    pub fn crashed(&self) -> bool {
+        self.crashed || marker_present(&self.state)
+    }
+
+    // the blob cache of a claimed slot shares its lock, so the slot stays taken while either is in use
+    pub fn open_cache(&self, cfg: &CacheConfig, remote: Arc<RemoteSlot>) -> io::Result<BlobCache> {
+        match &self.lock {
+            Some(l) => BlobCache::open_locked(cfg, remote, l.clone()),
+            None => BlobCache::open(cfg, remote),
+        }
+    }
+
+    fn take_lock(&self) -> io::Result<DirLock> {
+        check_target(&self.cache_root, &self.name, &self.cache)?;
+        for _ in 0..CLAIM_TRIES {
+            // a link or file standing there is removed, never followed
+            if std::fs::symlink_metadata(&self.cache).is_ok_and(|m| !m.is_dir()) {
+                wipe_host_dir(&self.cache_root, &self.name, &self.cache)?;
+            }
+            sys::private::create_dir(&self.cache)?;
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let fd = match sys::fs::open(self.cache.as_path(), flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let lock = match sys::lock_dir(fd.as_fd()) {
+                Ok(l) => l,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if lock.is_at(&self.cache) {
+                return Ok(lock);
+            }
+        }
+        Err(in_use(&self.cache))
+    }
+
+    // refused while a proj process still has the cache open. a claimed slot keeps its empty, locked cache
+    // directory until it is dropped, so no other session takes the slot before its state is gone too
     pub fn wipe(&self) -> io::Result<Summary> {
-        let mut sum = wipe_host_dir(&self.cache_root, &self.fpr, &self.cache)?;
-        sum.merge(wipe_host_dir(&self.state_root, &self.fpr, &self.state)?);
+        let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        let taken = match &self.lock {
+            Some(l) if Arc::strong_count(l) > 1 => return Err(in_use(&self.cache)),
+            Some(_) => None,
+            None if !there(&self.cache) && !there(&self.state) => return Ok(Summary::default()),
+            None => Some(self.take_lock().map_err(|e| {
+                if sys::is_locked(&e) {
+                    in_use(&self.cache)
+                } else {
+                    e
+                }
+            })?),
+        };
+        let mut sum = wipe_host_dir(&self.state_root, &self.name, &self.state)?;
+        sum.merge(clear_locked_dir(&self.cache_root, &self.name, &self.cache)?);
+        if let Some(l) = taken {
+            sum.removed += u64::from(self.let_go(l));
+        }
         Ok(sum)
     }
+
+    // the cache directory goes under its own lock, and only when it is empty
+    fn let_go(&self, lock: DirLock) -> bool {
+        #[cfg(windows)]
+        let _ = only_lock_left(&self.cache)
+            .then(|| std::fs::remove_file(self.cache.join(sys::DIR_LOCK_FILE)));
+        let gone = std::fs::remove_dir(&self.cache).is_ok();
+        drop(lock);
+        gone
+    }
+}
+
+impl Drop for HostPaths {
+    fn drop(&mut self) {
+        if let Some(l) = self.lock.take().and_then(Arc::into_inner) {
+            self.let_go(l);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn only_lock_left(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten()
+            .all(|e| e.file_name() == OsStr::new(sys::DIR_LOCK_FILE))
+    })
+}
+
+fn in_use(dir: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        format!("{} is in use by another proj process", dir.display()),
+    )
 }
 
 fn marker_body(pid: u32, started_unix: u64) -> String {
@@ -114,9 +273,10 @@ fn refuse(target: &Path, why: &str) -> io::Error {
     )
 }
 
-// only `<root>/<fpr>` is ever removed: a direct child of the root, named exactly the host fingerprint
+// only `<root>/<fpr>` is ever removed: a direct child of the root, named exactly the host fingerprint or one of its slots
 fn check_target(root: &Path, fpr: &str, target: &Path) -> io::Result<()> {
-    if fpr.is_empty() || !fpr.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let hex = !fpr.is_empty() && fpr.bytes().all(|b| b.is_ascii_hexdigit());
+    if !hex && slot_host(fpr).is_none() {
         return Err(refuse(target, "the host fingerprint is not hex"));
     }
     if !root.is_absolute() || !target.is_absolute() {
@@ -143,7 +303,7 @@ fn check_target(root: &Path, fpr: &str, target: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 mod unix_walk {
-    use super::{Failure, Summary, check_target, fsops, refuse};
+    use super::{Failure, Summary, check_target, fsops, in_use, refuse};
     use rustix::{
         fs::{
             AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat, fchmod, flock, fstat,
@@ -331,6 +491,15 @@ mod unix_walk {
 
     // `target` must be `<root>/<fpr>`; the exclusive lock refuses a cache another proj process holds
     pub fn wipe_host_dir(root: &Path, fpr: &str, target: &Path) -> io::Result<Summary> {
+        walk(root, fpr, target, false)
+    }
+
+    // empties a `<root>/<fpr>` whose lock the caller holds, and leaves the directory itself
+    pub(super) fn clear_locked_dir(root: &Path, fpr: &str, target: &Path) -> io::Result<Summary> {
+        walk(root, fpr, target, true)
+    }
+
+    fn walk(root: &Path, fpr: &str, target: &Path, held: bool) -> io::Result<Summary> {
         check_target(root, fpr, target)?;
         let root_fd = match crate::sys::fs::open(
             root,
@@ -364,12 +533,13 @@ mod unix_walk {
         let Some(fd) = w.open_dir(&root_fd, name.as_c_str(), &st) else {
             return Ok(w.sum);
         };
+        if held {
+            w.clear(&fd);
+            return Ok(w.sum);
+        }
         if let Err(e) = flock(&fd, FlockOperation::NonBlockingLockExclusive) {
             return Err(if e == Errno::WOULDBLOCK {
-                io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!("{} is in use by another proj process", target.display()),
-                )
+                in_use(target)
             } else {
                 e.into()
             });
@@ -384,9 +554,9 @@ mod unix_walk {
 // the same walk on windows: nothing followed, other volumes left alone, the read-only attribute cleared before a delete
 #[cfg(windows)]
 mod win_walk {
-    use super::{Failure, Summary, check_target};
+    use super::{Failure, Summary, check_target, in_use};
     use crate::sys::{
-        self, DirLock,
+        self, DIR_LOCK_FILE, DirLock,
         fd::{AsFd, BorrowedFd, OwnedFd},
         fs::{AtFlags, Errno, Mode, OFlags, openat, unlinkat},
         kind_of_mode,
@@ -481,13 +651,13 @@ mod win_walk {
             }
         }
 
-        fn clear(&mut self, dir: BorrowedFd<'_>) -> bool {
+        fn clear(&mut self, dir: BorrowedFd<'_>, but: Option<&str>) -> bool {
             let mut names = Vec::new();
             if let Err(e) = sys::read_names(dir, &mut names) {
                 return self.fail(e);
             }
             let mut empty = true;
-            for n in &names {
+            for n in names.iter().filter(|n| but != Some(n.as_str())) {
                 self.rel.push(n);
                 empty &= self.entry(dir, n);
                 self.rel.pop();
@@ -516,7 +686,7 @@ mod win_walk {
             let Some(fd) = self.open_dir(parent, name, &st) else {
                 return false;
             };
-            let empty = self.clear(fd.as_fd());
+            let empty = self.clear(fd.as_fd(), None);
             drop(fd);
             empty && self.unlink(parent, name, AtFlags::REMOVEDIR, 0)
         }
@@ -524,6 +694,15 @@ mod win_walk {
 
     // `target` must be `<root>/<fpr>`; the directory lock refuses a cache another proj process holds
     pub fn wipe_host_dir(root: &Path, fpr: &str, target: &Path) -> io::Result<Summary> {
+        walk(root, fpr, target, false)
+    }
+
+    // empties a `<root>/<fpr>` whose lock the caller holds, and leaves the directory and its lock file
+    pub(super) fn clear_locked_dir(root: &Path, fpr: &str, target: &Path) -> io::Result<Summary> {
+        walk(root, fpr, target, true)
+    }
+
+    fn walk(root: &Path, fpr: &str, target: &Path, held: bool) -> io::Result<Summary> {
         check_target(root, fpr, target)?;
         let root_fd =
             match crate::sys::fs::open(root, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()) {
@@ -552,20 +731,16 @@ mod win_walk {
         let Some(fd) = w.open_dir(root_fd.as_fd(), fpr, &st) else {
             return Ok(w.sum);
         };
+        if held {
+            w.clear(fd.as_fd(), Some(DIR_LOCK_FILE));
+            return Ok(w.sum);
+        }
         let lock: DirLock = match sys::lock_dir(fd.as_fd()) {
             Ok(l) => l,
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || Errno::from_io_error(&e) == Some(Errno::AGAIN) =>
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    format!("{} is in use by another proj process", target.display()),
-                ));
-            }
+            Err(e) if sys::is_locked(&e) => return Err(in_use(target)),
             Err(e) => return Err(e),
         };
-        let empty = w.clear(fd.as_fd());
+        let empty = w.clear(fd.as_fd(), None);
         drop(lock);
         drop(fd);
         if empty {
@@ -898,6 +1073,211 @@ mod tests {
         assert_eq!(fs::read(dirs.config.join("identity")).unwrap(), b"secret");
         assert_eq!(fs::read(dirs.config.join("peers")).unwrap(), b"trusted");
         assert!(paths.wipe().unwrap().is_clean());
+    }
+
+    const KEY: PeerKey = PeerKey([3; 32]);
+
+    fn dirs_in(t: &Tmp) -> Dirs {
+        let dirs = Dirs::under(&t.0);
+        crate::config::ensure_private_dir(&dirs.cache).unwrap();
+        crate::config::ensure_private_dir(&dirs.host_state_root()).unwrap();
+        dirs
+    }
+
+    fn slot_of(p: &HostPaths) -> String {
+        p.cache().file_name().unwrap().to_str().unwrap().to_owned()
+    }
+
+    fn live(p: &HostPaths) {
+        crate::config::ensure_private_dir(p.state()).unwrap();
+        mark_live(p.state()).unwrap();
+        fs::create_dir_all(p.cache().join("blobs/ab")).unwrap();
+        put(&p.cache().join("blobs/ab/blob"), b"b", 0o600);
+    }
+
+    // the directory as an older proj holds it, by its own flock alone
+    fn hold(dir: &Path) -> std::os::fd::OwnedFd {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let fd = crate::sys::fs::open(dir, flags, Mode::empty()).unwrap();
+        flock(&fd, FlockOperation::NonBlockingLockExclusive).unwrap();
+        fd
+    }
+
+    #[test]
+    fn sessions_of_one_host_get_folders_of_their_own_and_free_them_when_they_end() {
+        let t = Tmp::new();
+        let dirs = dirs_in(&t);
+        let fpr = KEY.fpr_hex();
+        let first = HostPaths::claim(&dirs, &KEY).unwrap();
+        live(&first);
+        let second = HostPaths::claim(&dirs, &KEY).unwrap();
+        assert!(!second.crashed(), "a live sibling did not crash");
+        live(&second);
+        assert_eq!(slot_of(&first), fpr, "the first keeps the plain name");
+        assert_eq!(slot_of(&second), format!("{fpr}-2"));
+        assert!(first.cache().join("blobs/ab/blob").is_file());
+
+        // clearing a claimed slot keeps it claimed until the session lets go of it
+        assert!(first.wipe().unwrap().is_clean());
+        assert!(gone(first.state()));
+        assert_eq!(names(first.cache()), 0);
+        let third = HostPaths::claim(&dirs, &KEY).unwrap();
+        assert_eq!(slot_of(&third), format!("{fpr}-3"));
+        let (at, state) = (first.cache().to_owned(), first.state().to_owned());
+        drop(first);
+        assert!(gone(&at) && gone(&state));
+        assert!(second.state().join(MARKER).is_file(), "the sibling stays");
+        assert_eq!(slot_of(&HostPaths::claim(&dirs, &KEY).unwrap()), fpr);
+    }
+
+    fn names(p: &Path) -> usize {
+        fs::read_dir(p).unwrap().count()
+    }
+
+    #[test]
+    fn slots_claimed_at_once_are_all_different_and_the_last_one_is_refused_by_name() {
+        let t = Tmp::new();
+        let dirs = dirs_in(&t);
+        let start = std::sync::Barrier::new(SLOTS_MAX + 4);
+        let got: Vec<io::Result<HostPaths>> = std::thread::scope(|sc| {
+            let all: Vec<_> = (0..SLOTS_MAX + 4)
+                .map(|_| {
+                    sc.spawn(|| {
+                        start.wait();
+                        HostPaths::claim(&dirs, &KEY)
+                    })
+                })
+                .collect();
+            all.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        let mut taken: Vec<String> = got.iter().flatten().map(slot_of).collect();
+        let n = taken.len();
+        taken.sort();
+        taken.dedup();
+        assert_eq!(taken.len(), n, "no slot twice");
+        // a claim that clears a dead slot holds it for a moment, which another may pass over
+        let mut held: Vec<HostPaths> = got.into_iter().flatten().collect();
+        while held.len() < SLOTS_MAX {
+            held.push(HostPaths::claim(&dirs, &KEY).unwrap());
+        }
+        let e = HostPaths::claim(&dirs, &KEY).err().unwrap();
+        assert!(
+            e.to_string().contains("16 sessions") && e.to_string().contains("proj status"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_slot_a_crashed_session_left_is_cleared_by_the_next_join_which_says_so() {
+        let t = Tmp::new();
+        let dirs = dirs_in(&t);
+        let dead = HostPaths::named(&dirs, &slot_name(&KEY.fpr_hex(), 3));
+        live(&dead);
+        let other = HostPaths::named(&dirs, "ffffffffffffffff-2");
+        live(&other);
+        let next = HostPaths::claim(&dirs, &KEY).unwrap();
+        assert_eq!(slot_of(&next), KEY.fpr_hex());
+        assert!(next.crashed());
+        assert!(gone(dead.state()) && gone(dead.cache()));
+        assert!(other.state().join(MARKER).is_file(), "another host's stays");
+        drop(next);
+
+        let plain = HostPaths::new(&dirs, &KEY);
+        live(&plain);
+        let again = HostPaths::claim(&dirs, &KEY).unwrap();
+        assert!(again.crashed());
+        assert!(again.wipe().unwrap().is_clean());
+        assert!(!again.crashed());
+    }
+
+    #[test]
+    fn an_older_proj_and_a_new_one_leave_each_others_folders_alone() {
+        let t = Tmp::new();
+        let dirs = dirs_in(&t);
+        let old = HostPaths::new(&dirs, &KEY);
+        live(&old);
+        let held = hold(old.cache());
+        let new = HostPaths::claim(&dirs, &KEY).unwrap();
+        assert_eq!(slot_of(&new), format!("{}-2", KEY.fpr_hex()));
+        assert!(old.state().join(MARKER).is_file());
+        assert!(old.cache().join("blobs/ab/blob").is_file());
+        drop((held, new));
+
+        // the other way round: the older one wipes the plain folder first, and is refused while it is taken
+        let new = HostPaths::claim(&dirs, &KEY).unwrap();
+        live(&new);
+        let e = wipe_host_dir(&dirs.cache, &KEY.fpr_hex(), new.cache()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        assert!(new.state().join(MARKER).is_file());
+    }
+
+    #[test]
+    fn an_open_cache_keeps_its_slot_and_refuses_the_wipe() {
+        let t = Tmp::new();
+        let dirs = dirs_in(&t);
+        let paths = HostPaths::claim(&dirs, &KEY).unwrap();
+        let cfg = CacheConfig {
+            dir: paths.cache().to_owned(),
+            cap: Some(1 << 20),
+        };
+        let cache = paths.open_cache(&cfg, RemoteSlot::new()).unwrap();
+        let e = paths.wipe().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        let at = paths.cache().to_owned();
+        drop(paths);
+        assert!(
+            at.join("blobs").is_dir(),
+            "nothing goes under an open cache"
+        );
+        let next = HostPaths::claim(&dirs, &KEY).unwrap();
+        assert_eq!(slot_of(&next), format!("{}-2", KEY.fpr_hex()));
+        drop((cache, next));
+        assert_eq!(
+            slot_of(&HostPaths::claim(&dirs, &KEY).unwrap()),
+            KEY.fpr_hex()
+        );
+    }
+
+    #[test]
+    fn only_the_exact_names_of_slots_are_ever_removed() {
+        for n in [
+            "00112233aabbccdd-0",
+            "00112233aabbccdd-1",
+            "00112233aabbccdd-02",
+            "00112233aabbccdd-17",
+            "00112233aabbccdd-2x",
+            "00112233aabbccdd-",
+            "00112233aabbccdd--2",
+            "00112233aabbccdd-2-3",
+            "00112233aabbccd-2",
+            "0112233aabbccddee-2",
+            "00112233aabbccdg-2",
+            "",
+        ] {
+            assert_eq!(slot_host(n), None, "{n}");
+            let e = check_target(Path::new("/c"), n, &Path::new("/c").join(n)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{n}");
+        }
+        for n in [FPR, "00112233aabbccdd-2", "00112233aabbccdd-16"] {
+            assert_eq!(slot_host(n), Some(FPR));
+            assert!(check_target(Path::new("/c"), n, &Path::new("/c").join(n)).is_ok());
+        }
+        assert!(check_target(Path::new("/c"), FPR, Path::new("/c/00112233aabbccdd-2")).is_err());
+    }
+
+    #[test]
+    fn a_link_standing_where_a_slot_belongs_is_replaced_and_not_followed() {
+        let t = Tmp::new();
+        let dirs = dirs_in(&t);
+        let outside = t.path("outside");
+        fs::create_dir_all(&outside).unwrap();
+        put(&outside.join("precious.txt"), b"keep", 0o644);
+        symlink(&outside, dirs.blob_cache_dir(&KEY)).unwrap();
+        let p = HostPaths::claim(&dirs, &KEY).unwrap();
+        assert!(fs::symlink_metadata(p.cache()).unwrap().is_dir());
+        p.wipe().unwrap();
+        drop(p);
+        assert_eq!(fs::read(outside.join("precious.txt")).unwrap(), b"keep");
     }
 
     #[test]

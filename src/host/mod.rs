@@ -26,9 +26,10 @@ use crate::net::conn::{
 };
 use crate::net::discover;
 use crate::peer::{
-    Node, SignalCfg,
+    SignalCfg,
     lan::LanHub,
-    live::{NodeRun, NodeSpec},
+    live::NodeSpec,
+    seat::{NodeSeat, Seat},
 };
 use crate::proto::{
     BATCH_MAX, Body, Bye, Change, DeltaOp, ExcludeSrc, FILE_MAX, FRAME_MAX, FsTraits, Hash32,
@@ -1534,6 +1535,7 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
     let mut advert = None;
     let mut signal = None;
     let mut trust = None;
+    let mut own = None;
     let mut lan_rx: Receiver<Result<Incoming, NetError>> = never();
     match lan {
         Some((id, t)) => {
@@ -1543,6 +1545,16 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
                 signal = Some(SignalCfg::With(Arc::new(hub.host_sig(spec.name.clone()))));
             }
             let l = Listener::bind(cfg.listen, id.clone(), t.clone(), cfg.allow_pairing)?;
+            own = Some(id.id());
+            let at = l.local_addr();
+            ui.update(|s| {
+                if let Some(shown) = s.listen.as_mut().filter(|a| a.port() == 0) {
+                    shown.set_port(at.port());
+                }
+            });
+            if let Some(spec) = &mut cfg.peer {
+                spec.host_addr = Some(at);
+            }
             l.set_hello(HsHello {
                 proto: PROTO,
                 role: Role::Host,
@@ -1580,7 +1592,7 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
         }
     }
     let node = match (cfg.peer.take(), signal) {
-        (Some(spec), Some(signal)) => match NodeRun::start(spec, signal) {
+        (Some(spec), Some(signal)) => match NodeSeat::start(spec, signal) {
             Ok(n) => Some(n),
             Err(e) => {
                 core.ui(|s| s.alert(format!("the peer node did not start: {e}")));
@@ -1592,8 +1604,9 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
     if let (Some(_), Some(l)) = (&node, &listener) {
         l.accept_peers(true);
     }
-    let peers = node.as_ref().map(|n| n.handle().node().clone());
+    let peers = node.as_ref().map(|n| n.seat().clone());
     let mut host = Host::new(&engine, trust, peers);
+    host.own = own;
     host.uplink = cfg.uplink.take();
     let mut rx = match relay_front.map(|f| host.attach_relay(f)) {
         Some(Ok(rx)) => rx,
@@ -1738,7 +1751,9 @@ struct Host<'a> {
     // when each guest's recent vouches arrived
     vouches: FxHashMap<PeerKey, VecDeque<Instant>>,
     // this host's peer node, which takes paired guests' peer sessions from the listener
-    peers: Option<Arc<Node>>,
+    peers: Option<Arc<Seat>>,
+    // the key this machine signs in with on the lan
+    own: Option<PeerKey>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1788,7 +1803,7 @@ impl RelayRx {
 }
 
 impl<'a> Host<'a> {
-    fn new(engine: &'a Engine, trust: Option<Arc<Trust>>, peers: Option<Arc<Node>>) -> Self {
+    fn new(engine: &'a Engine, trust: Option<Arc<Trust>>, peers: Option<Arc<Seat>>) -> Self {
         Self {
             engine,
             core: engine.core().clone(),
@@ -1800,6 +1815,7 @@ impl<'a> Host<'a> {
             cooling: FxHashMap::default(),
             vouches: FxHashMap::default(),
             peers,
+            own: None,
         }
     }
 }
@@ -1851,6 +1867,10 @@ impl Host<'_> {
         }
     }
 
+    fn is_own(&self, key: &PeerKey) -> bool {
+        self.own == Some(*key) || self.relay.as_ref().is_some_and(|r| r.is_own(key))
+    }
+
     fn admitted_by_relay(&self, key: &PeerKey) -> Option<Attach> {
         self.relay.as_ref().and_then(|r| r.admitted(key))
     }
@@ -1870,6 +1890,14 @@ impl Host<'_> {
                 let who = Attach {
                     name: sess.hello.name.clone(),
                     read_only: a.read_only,
+                };
+                let _ = self.engine.attach(sess, who);
+            }
+            // a mount of the project on the machine that hosts it, which could write to the root anyway
+            Incoming::Own(sess) => {
+                let who = Attach {
+                    name: sess.hello.name.clone(),
+                    read_only: false,
                 };
                 let _ = self.engine.attach(sess, who);
             }
@@ -1896,7 +1924,7 @@ impl Host<'_> {
             }
             // dropping the stream refuses it when no node runs here
             Incoming::Peer(p) => {
-                if let Some(n) = &self.peers {
+                if let Some(n) = self.peers.as_ref().and_then(|s| s.node()) {
                     n.adopt(p.stream, p.est, p.hello);
                 }
             }
@@ -2359,6 +2387,7 @@ impl Host<'_> {
                         // nobody on the other side compares a code
                         None => p.guest_ok = true,
                     }
+                    self.core.ui(|s| s.accepted = Some(id));
                     self.finish_pairing();
                 }
             }
@@ -2392,6 +2421,11 @@ impl Host<'_> {
                     .find(|g| g.id == id)
                     .map(|g| (g.key, g.name.clone()));
                 let Some((k, name)) = guest else { return };
+                // this machine's own mount only ends: it has no trust entry or approval to take away
+                if self.is_own(&k) {
+                    self.engine.drop_key(&k);
+                    return;
+                }
                 // a revoked relay guest needs `proj trust allow` and a fresh code before it attaches again
                 if let Some(relay) = self.relay.clone() {
                     let _ = self.deny_key(&relay, &k, &name);
@@ -6137,6 +6171,83 @@ mod online_tests {
             self.cmds.send(UiCmd::Quit).unwrap();
             self.serving.take().unwrap().join().unwrap().unwrap();
         }
+    }
+
+    #[test]
+    fn a_mount_on_the_hosting_machine_attaches_at_once_and_is_written_nowhere() {
+        let run = Running::start("own-mount", || Front::Lan);
+        drop(run.lan_session());
+        let hello = HsHello {
+            proto: PROTO,
+            role: Role::Guest,
+            name: Name::new("me").unwrap(),
+            verify: false,
+        };
+        let both: Vec<Session> = (0..2)
+            .map(|_| {
+                let s = TcpDialer(run.listen)
+                    .dial(&run.host, Dial::Pair, &hello)
+                    .unwrap();
+                assert!(s.own);
+                greet(&s);
+                s
+            })
+            .collect();
+        eventually("both mounts to attach", || {
+            let s = run.bus.read();
+            s.peers
+                .iter()
+                .filter(|p| p.fpr == run.host.id().fpr())
+                .count()
+                == 2
+        });
+        assert!(both.iter().all(answers));
+        assert_eq!(run.bus.read().pairing, None, "no prompt on the host");
+        let config = run._d.0.join("config");
+        assert!(
+            Trust::load(&config).unwrap().get(&run.host.id()).is_none(),
+            "nothing is trusted for it"
+        );
+
+        // a stranger under the same name is asked about
+        let other = Identity::generate().unwrap();
+        let s = TcpDialer(run.listen)
+            .dial(&other, Dial::Pair, &hello)
+            .unwrap();
+        assert!(!s.own);
+        eventually("the prompt for the stranger", || {
+            run.bus.read().pairing.is_some()
+        });
+
+        let id = run
+            .bus
+            .read()
+            .peers
+            .iter()
+            .find(|p| p.fpr == run.host.id().fpr())
+            .map(|p| p.id)
+            .unwrap();
+        run.cmds.send(UiCmd::Revoke(id)).unwrap();
+        assert!(both.iter().all(closed));
+        assert!(Trust::load(&config).unwrap().get(&run.host.id()).is_none());
+        run.stop();
+    }
+
+    #[test]
+    fn an_accepted_pairing_is_marked_until_the_guest_confirms() {
+        let r = rig();
+        let (me, guest) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let mut host = Host::new(&r.engine, Some(r.trust.clone()), None);
+        let (g, h) = pair_between(&me, &guest);
+        host.incoming(Incoming::Pairing(h));
+        let id = r.bus.read().pairing.as_ref().map(|p| p.peer).unwrap();
+        assert_ne!(r.bus.read().accepted, Some(id));
+        host.command(UiCmd::Accept(id, None));
+        let s = r.bus.read();
+        assert_eq!(s.accepted, Some(id));
+        assert!(s.pairing.is_some(), "the code is still compared");
+        assert!(crate::tui::pending::list(&s).is_empty());
+        drop(g);
     }
 
     #[test]

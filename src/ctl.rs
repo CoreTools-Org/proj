@@ -4,7 +4,7 @@ use crate::crypto::{
 };
 use crate::proto::hs::Ceiling;
 use crate::sys::ipc::{self, CtlListener, CtlStream, same_user};
-use crossbeam_channel::{Receiver, Sender, bounded, select};
+use crossbeam_channel::{Receiver, Sender, after, bounded, select, unbounded};
 use serde_json::Value;
 use std::{
     fs,
@@ -28,6 +28,8 @@ pub const RESP_MAX: u64 = 1 << 20;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 // how long a stopping server lets open streams write their last line before it closes them
 const SAY_GOODBYE: Duration = Duration::from_millis(500);
+// a session that runs answers its status at once
+const REPORT_WAIT: Duration = Duration::from_secs(1);
 // how long a finished stream waits for its reader to notice the hang-up
 const READER_GRACE: Duration = Duration::from_millis(500);
 // going online or offline makes several cloud calls of up to 30 s each plus two waits on the host loop,
@@ -132,6 +134,111 @@ impl CtlReq {
     }
 }
 
+// what only a running host takes, bar `sync`. any other session, as an older proj, answers these as unknown
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionReq {
+    // every session: deliver what is held, or report on a pass already started
+    Sync { pass: Option<u64> },
+    // whether the host's fronts are up: `up` or `starting`
+    Up,
+    // quit cleanly; `keep` lets go of a relay project instead of deleting it
+    Stop { keep: bool },
+    // the open pairing and approval requests, one record a line
+    Pending,
+    Answer { id: String, answer: Answer },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Accept {
+        role: Option<Ceiling>,
+        remember: bool,
+    },
+    Reject {
+        forever: bool,
+    },
+}
+
+pub const UNKNOWN_REQUEST: &str = "error: unknown request\n";
+
+// whether a session did not know the request at all
+pub fn is_unknown_request(reply: &str) -> bool {
+    reply == UNKNOWN_REQUEST
+}
+
+pub fn request_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+impl SessionReq {
+    fn encode(&self) -> io::Result<String> {
+        match self {
+            Self::Up => Ok("up\n".into()),
+            Self::Sync { pass: None } => Ok("sync\n".into()),
+            Self::Sync { pass: Some(p) } => Ok(format!("sync {p}\n")),
+            Self::Stop { keep: false } => Ok("stop\n".into()),
+            Self::Stop { keep: true } => Ok("stop keep\n".into()),
+            Self::Pending => Ok("pending\n".into()),
+            Self::Answer { id, answer } if request_id_ok(id) => Ok(match *answer {
+                Answer::Accept {
+                    role: Some(_),
+                    remember: true,
+                } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "an answer takes a role or remember, not both",
+                    ));
+                }
+                Answer::Accept {
+                    role: Some(c),
+                    remember: false,
+                } => format!("accept {id} {}\n", ceiling_word(c)),
+                Answer::Accept {
+                    role: None,
+                    remember: true,
+                } => format!("accept {id} remember\n"),
+                Answer::Accept {
+                    role: None,
+                    remember: false,
+                } => format!("accept {id}\n"),
+                Answer::Reject { forever: false } => format!("reject {id}\n"),
+                Answer::Reject { forever: true } => format!("reject {id} forever\n"),
+            }),
+            Self::Answer { .. } => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid request id",
+            )),
+        }
+    }
+
+    fn parse(line: &str) -> Option<Self> {
+        let words: Vec<&str> = line.strip_suffix('\n')?.split(' ').collect();
+        let answer = |id: &str, answer| {
+            request_id_ok(id).then(|| Self::Answer {
+                id: id.to_owned(),
+                answer,
+            })
+        };
+        let accept = |role, remember| Answer::Accept { role, remember };
+        match words.as_slice() {
+            ["up"] => Some(Self::Up),
+            ["sync"] => Some(Self::Sync { pass: None }),
+            ["sync", p] => Some(Self::Sync {
+                pass: Some(p.parse().ok()?),
+            }),
+            ["stop"] => Some(Self::Stop { keep: false }),
+            ["stop", "keep"] => Some(Self::Stop { keep: true }),
+            ["pending"] => Some(Self::Pending),
+            ["accept", id] => answer(id, accept(None, false)),
+            ["accept", id, "remember"] => answer(id, accept(None, true)),
+            ["accept", id, role] => answer(id, accept(Some(parse_ceiling(role)?), false)),
+            ["reject", id] => answer(id, Answer::Reject { forever: false }),
+            ["reject", id, "forever"] => answer(id, Answer::Reject { forever: true }),
+            _ => None,
+        }
+    }
+}
+
 // one json request as the session runs it: lines go out through `emit`, follow-up client lines come in on `input`
 pub struct Io {
     out: Sender<String>,
@@ -193,6 +300,7 @@ pub struct Handler {
     text: Box<dyn Fn(CtlReq) -> String + Send>,
     json: Option<Arc<dyn JsonOps>>,
     lifecycle: Option<Lifecycle>,
+    session: Option<Box<dyn Fn(SessionReq) -> String + Send>>,
 }
 
 impl Handler {
@@ -201,7 +309,13 @@ impl Handler {
             text: Box::new(f),
             json: None,
             lifecycle: None,
+            session: None,
         }
+    }
+
+    pub fn with_session(mut self, f: impl Fn(SessionReq) -> String + Send + 'static) -> Self {
+        self.session = Some(Box::new(f));
+        self
     }
 
     // going online and offline run on their own thread, so a status request is not held behind a cloud call
@@ -228,14 +342,20 @@ pub struct CtlServer {
     halt: Option<Sender<()>>,
     conns: Arc<Mutex<Vec<Conn>>>,
     thread: Option<JoinHandle<()>>,
+    claim: Option<ipc::Claim>,
+    // the socket file this server made
+    bound: Option<(u64, u64)>,
 }
+
+// how long to wait for whoever holds a socket that does not answer: it is starting up or going away
+const CLAIM_WAIT: Duration = Duration::from_millis(500);
 
 // the first candidate that takes a socket wins; vm shared folders (virtiofs, 9p) refuse unix sockets
 pub fn serve_first(paths: &[PathBuf], handler: Handler) -> io::Result<CtlServer> {
     let mut last = io::Error::new(io::ErrorKind::InvalidInput, "no control socket path");
     for path in paths {
         match listen(path) {
-            Ok(l) => return spawn(path, l, handler),
+            Ok((l, claim)) => return spawn(path, l, claim, handler),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -251,11 +371,20 @@ pub fn serve_first(paths: &[PathBuf], handler: Handler) -> io::Result<CtlServer>
 }
 
 pub fn serve(path: &Path, handler: Handler) -> io::Result<CtlServer> {
-    let l = listen(path)?;
-    spawn(path, l, handler)
+    let (l, claim) = listen(path)?;
+    spawn(path, l, claim, handler)
 }
 
-fn listen(path: &Path) -> io::Result<CtlListener> {
+fn taken() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "another proj host is already running",
+    )
+}
+
+// the claim is held around the check, the removal of a stale file and the bind, and then for as long as the
+// server lives. a session of an older proj takes none and is found by its answering socket
+fn listen(path: &Path) -> io::Result<(CtlListener, ipc::Claim)> {
     let dir = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -263,13 +392,20 @@ fn listen(path: &Path) -> io::Result<CtlListener> {
         )
     })?;
     check_private_dir(dir)?;
+    let until = std::time::Instant::now() + CLAIM_WAIT;
+    let claim = loop {
+        if let Some(c) = ipc::Claim::take(path)? {
+            break c;
+        }
+        if ipc::connect(path).is_ok() || std::time::Instant::now() >= until {
+            return Err(taken());
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
     match ipc::is_socket(path) {
         Ok(true) => {
             if ipc::connect(path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    "another proj host is already running",
-                ));
+                return Err(taken());
             }
             fs::remove_file(path)?;
         }
@@ -282,10 +418,16 @@ fn listen(path: &Path) -> io::Result<CtlListener> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    ipc::bind(path)
+    Ok((ipc::bind(path)?, claim))
 }
 
-fn spawn(path: &Path, l: CtlListener, handler: Handler) -> io::Result<CtlServer> {
+fn spawn(
+    path: &Path,
+    l: CtlListener,
+    claim: ipc::Claim,
+    handler: Handler,
+) -> io::Result<CtlServer> {
+    let bound = ipc::identity(path);
     let stop = Arc::new(AtomicBool::new(false));
     let (halt, halted) = bounded::<()>(0);
     let conns: Arc<Mutex<Vec<Conn>>> = Arc::default();
@@ -299,6 +441,8 @@ fn spawn(path: &Path, l: CtlListener, handler: Handler) -> io::Result<CtlServer>
         halt: Some(halt),
         conns,
         thread: Some(thread),
+        claim: Some(claim),
+        bound,
     })
 }
 
@@ -386,9 +530,8 @@ fn handle(
         }
     };
     if !line.starts_with('{') {
-        let parsed = (line.len() < REQ_MAX)
-            .then(|| CtlReq::parse(&format!("{line}\n")))
-            .flatten();
+        let short = (line.len() < REQ_MAX).then(|| format!("{line}\n"));
+        let parsed = short.as_deref().and_then(CtlReq::parse);
         if let (Some(req @ (CtlReq::GoOnline | CtlReq::GoOffline)), Some(f)) =
             (&parsed, &handler.lifecycle)
         {
@@ -396,7 +539,13 @@ fn handle(
         }
         let resp = match parsed {
             Some(req) => (handler.text)(req),
-            None => "error: unknown request\n".into(),
+            None => match (
+                &handler.session,
+                short.as_deref().and_then(SessionReq::parse),
+            ) {
+                (Some(f), Some(req)) => f(req),
+                _ => UNKNOWN_REQUEST.into(),
+            },
         };
         (&*sock).write_all(resp.as_bytes())?;
         return sock.shutdown(Shutdown::Write);
@@ -580,10 +729,16 @@ impl Drop for CtlServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.halt = None;
-        let _ = ipc::connect(&self.path);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        // a path that is someone else's by now cannot wake our accept, so that thread is left behind
+        if ipc::identity(&self.path) == self.bound {
+            let _ = ipc::connect(&self.path);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+            // gone with the listener and under the claim, so a successor's socket is never the one removed
+            let _ = fs::remove_file(&self.path);
         }
+        self.claim = None;
         let live: Vec<Conn> = std::mem::take(&mut *crate::sys::lock(&self.conns));
         // every stream is told the session is stopping before its socket is closed on it
         let until = std::time::Instant::now() + SAY_GOODBYE;
@@ -596,15 +751,55 @@ impl Drop for CtlServer {
             ipc::hang_up(&c.sock);
             let _ = c.thread.join();
         }
-        let _ = fs::remove_file(&self.path);
     }
 }
 
 pub fn request(path: &Path, req: &CtlReq) -> io::Result<String> {
-    let line = req.encode()?;
-    let c = ipc::connect(path)?;
+    exchange(path, &req.encode()?, req.wait())
+}
+
+pub fn request_session(path: &Path, req: &SessionReq) -> io::Result<String> {
+    exchange(path, &req.encode()?, IO_TIMEOUT)
+}
+
+// the status of every session that answers, all asked at once: one that is suspended costs the rest no time, and
+// nothing is waited for once `stop` is told
+pub fn reports(paths: &[PathBuf], stop: &Receiver<()>) -> Vec<(PathBuf, String)> {
+    let (tx, rx) = unbounded();
+    for (i, p) in paths.iter().enumerate() {
+        let (tx, p) = (tx.clone(), p.clone());
+        let _ = thread::Builder::new()
+            .name("proj-ctl-ask".into())
+            .spawn(move || {
+                let line = CtlReq::Status.encode();
+                let r = line.and_then(|l| talk(ipc::connect_now(&p)?, &l, REPORT_WAIT));
+                let _ = tx.send((i, r));
+            });
+    }
+    drop(tx);
+    let over = after(REPORT_WAIT);
+    let mut out = vec![None; paths.len()];
+    loop {
+        select! {
+            recv(rx) -> m => match m {
+                Ok((i, r)) => out[i] = r.ok(),
+                Err(_) => break,
+            },
+            recv(stop) -> _ => return Vec::new(),
+            recv(over) -> _ => break,
+        }
+    }
+    let found = paths.iter().zip(out);
+    found.filter_map(|(p, r)| Some((p.clone(), r?))).collect()
+}
+
+fn exchange(path: &Path, line: &str, wait: Duration) -> io::Result<String> {
+    talk(ipc::connect(path)?, line, wait)
+}
+
+fn talk(c: CtlStream, line: &str, wait: Duration) -> io::Result<String> {
     same_user(&c)?;
-    c.set_read_timeout(Some(req.wait()))?;
+    c.set_read_timeout(Some(wait))?;
     c.set_write_timeout(Some(IO_TIMEOUT))?;
     (&c).write_all(line.as_bytes())?;
     // a server that answered and hung up first makes the half-close fail, with its reply still readable
@@ -655,6 +850,11 @@ impl JsonSender {
     pub fn close(&self) {
         let _ = self.0.shutdown(Shutdown::Write);
     }
+
+    // ends the whole request, also for the thread that reads its lines
+    pub fn hang_up(&self) {
+        ipc::hang_up(&self.0);
+    }
 }
 
 pub fn call(path: &Path, req: &Value) -> io::Result<JsonCall> {
@@ -679,6 +879,12 @@ pub fn call(path: &Path, req: &Value) -> io::Result<JsonCall> {
 }
 
 impl JsonCall {
+    // how long the next line may take, for an op that answers at once
+    pub fn within(self, wait: Duration) -> io::Result<Self> {
+        self.sock.set_read_timeout(Some(wait))?;
+        Ok(self)
+    }
+
     pub fn sender(&self) -> JsonSender {
         JsonSender(self.sock.clone())
     }
@@ -800,6 +1006,100 @@ mod tests {
             CtlReq::parse("forget laptop\n"),
             Some(CtlReq::Forget("laptop".into()))
         );
+    }
+
+    #[test]
+    fn session_requests_round_trip_and_refuse_bad_ids_and_roles() {
+        let answer = |id: &str, answer| SessionReq::Answer {
+            id: id.into(),
+            answer,
+        };
+        for req in [
+            SessionReq::Stop { keep: false },
+            SessionReq::Stop { keep: true },
+            SessionReq::Pending,
+            SessionReq::Sync { pass: None },
+            SessionReq::Sync { pass: Some(4) },
+            SessionReq::Up,
+            answer(
+                "pair-3-ab12",
+                Answer::Accept {
+                    role: None,
+                    remember: false,
+                },
+            ),
+            answer(
+                "pair-3-ab12",
+                Answer::Accept {
+                    role: Some(Ceiling::Viewer),
+                    remember: false,
+                },
+            ),
+            answer(
+                "exec-1-cd34",
+                Answer::Accept {
+                    role: None,
+                    remember: true,
+                },
+            ),
+            answer("exec-1-cd34", Answer::Reject { forever: true }),
+            answer("pair-3-ab12", Answer::Reject { forever: false }),
+        ] {
+            assert_eq!(SessionReq::parse(&req.encode().unwrap()), Some(req));
+        }
+        assert!(
+            answer("a b", Answer::Reject { forever: false })
+                .encode()
+                .is_err()
+        );
+        assert_eq!(SessionReq::parse("accept x-1 owner\n"), None);
+        assert_eq!(SessionReq::parse("stop now\n"), None);
+        assert_eq!(SessionReq::parse("status\n"), None);
+    }
+
+    #[test]
+    fn a_session_without_these_requests_answers_them_as_an_older_proj_does() {
+        let d = sock_dir("sess");
+        let old = d.join("o.sock");
+        let new = d.join("n.sock");
+        let plain = serve(&old, Handler::text(|_| "ok\n".into())).unwrap();
+        let host = serve(
+            &new,
+            Handler::text(|_| "ok\n".into()).with_session(|r| format!("{r:?}\n")),
+        )
+        .unwrap();
+        let r = request_session(&old, &SessionReq::Pending).unwrap();
+        assert!(is_unknown_request(&r), "{r}");
+        assert_eq!(
+            request_session(&new, &SessionReq::Pending).unwrap(),
+            "Pending\n"
+        );
+        assert_eq!(request(&new, &CtlReq::Status).unwrap(), "ok\n");
+        drop((plain, host));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn suspended_sessions_cost_one_short_wait_and_none_once_told_to_stop() {
+        let d = sock_dir("mute");
+        let mutes: Vec<PathBuf> = (0..4).map(|i| d.join(format!("m{i}.sock"))).collect();
+        // bound and never accepting, as a process stopped by ctrl-z is
+        let _held: Vec<_> = mutes.iter().map(|p| ipc::bind(p).unwrap()).collect();
+        let live = d.join("a.sock");
+        let _srv = serve(&live, Handler::text(|_| "session role=guest\n".into())).unwrap();
+        let mut all = mutes.clone();
+        all.insert(2, live.clone());
+        let at = std::time::Instant::now();
+        let found = reports(&all, &crossbeam_channel::never());
+        assert_eq!(found, [(live, "session role=guest\n".to_owned())]);
+        assert!(at.elapsed() < REPORT_WAIT * 2, "{:?}", at.elapsed());
+
+        let (stop, stopped) = bounded::<()>(1);
+        drop(stop);
+        let at = std::time::Instant::now();
+        assert!(reports(&mutes, &stopped).is_empty());
+        assert!(at.elapsed() < REPORT_WAIT / 2, "{:?}", at.elapsed());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -1094,6 +1394,77 @@ mod tests {
         assert_eq!(request(&p, &CtlReq::GoOnline).unwrap(), "GoOnline\n");
         assert_eq!(request(&p, &CtlReq::GoOffline).unwrap(), "GoOffline\n");
         drop(srv);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_going_away_leaves_its_successor_its_socket() {
+        let d = sock_dir("succ");
+        let p = d.join("t.sock");
+        let old = serve(
+            &p,
+            Handler::text(|_| "old\n".into()).with_json(Arc::new(Echo)),
+        )
+        .unwrap();
+        // an open stream keeps the old server saying goodbye
+        let call_old = call(&p, &serde_json::json!({"op": "slow", "ms": 2_000})).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let ending = thread::spawn(move || drop(old));
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while ipc::connect(&p).is_ok() && p.exists() {
+            assert!(std::time::Instant::now() < until, "the old server stays");
+            thread::sleep(Duration::from_millis(2));
+        }
+        let new = serve(&p, Handler::text(|_| "new\n".into())).unwrap();
+        ending.join().unwrap();
+        assert_eq!(request(&p, &CtlReq::Status).unwrap(), "new\n");
+        drop((call_old, new));
+
+        // a socket put at the path by someone who takes no claim is left alone
+        let held = serve(&p, Handler::text(|_| "ok\n".into())).unwrap();
+        fs::remove_file(&p).unwrap();
+        let other = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        drop(held);
+        assert!(p.exists(), "another's socket was removed");
+        drop(other);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_starting_over_a_stale_socket_leave_one_and_an_older_proj_is_still_seen() {
+        let d = sock_dir("race");
+        let p = d.join("t.sock");
+        for round in 0..10 {
+            drop(std::os::unix::net::UnixListener::bind(&p).unwrap());
+            // a child another test forks can briefly hold the dropped listener open
+            while ipc::connect(&p).is_ok() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let go = Arc::new(std::sync::Barrier::new(2));
+            let started: Vec<_> = (0..2)
+                .map(|_| {
+                    let (p, go) = (p.clone(), go.clone());
+                    thread::spawn(move || {
+                        go.wait();
+                        serve(&p, Handler::text(|_| "ok\n".into()))
+                    })
+                })
+                .collect();
+            let both: Vec<_> = started.into_iter().map(|t| t.join()).collect();
+            let won = both.iter().filter(|r| matches!(r, Ok(Ok(_)))).count();
+            assert_eq!(won, 1, "round {round}");
+            assert_eq!(request(&p, &CtlReq::Status).unwrap(), "ok\n");
+            drop(both);
+            assert!(!p.exists() && !p.with_extension("lock").exists());
+        }
+        let older = std::os::unix::net::UnixListener::bind(&p).unwrap();
+        assert!(matches!(
+            serve(&p, Handler::text(|_| String::new())).map(|_| ()),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse
+        ));
+        drop(older);
         let _ = fs::remove_dir_all(&d);
     }
 

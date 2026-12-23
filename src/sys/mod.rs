@@ -16,6 +16,7 @@ use std::{
 };
 
 pub mod capacity;
+pub mod detach;
 pub mod errno;
 pub mod fd;
 pub mod fs;
@@ -606,6 +607,78 @@ pub fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
+// whether another filesystem starts at `at`
+#[cfg(unix)]
+pub fn is_mount_point(at: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let own = std::fs::metadata(at)?.dev();
+    match at.parent() {
+        Some(up) => Ok(std::fs::metadata(up)?.dev() != own),
+        None => Ok(true),
+    }
+}
+
+// sends what the kernel still holds dirty under a mount to the filesystem serving it, and returns once that
+// is written. a path that is no mount has nothing to flush; winfsp has no such call
+pub fn flush_mount(mount: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        if !is_mount_point(mount)? {
+            return Ok(());
+        }
+        sync_volume(mount)
+    }
+    #[cfg(windows)]
+    {
+        let _ = mount;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_volume(mount: &Path) -> io::Result<()> {
+    Ok(rustix::fs::syncfs(std::fs::File::open(mount)?)?)
+}
+
+// sync(2) flushes every disk of the machine and does not wait; this covers the one volume and does
+#[cfg(target_os = "macos")]
+fn sync_volume(mount: &Path) -> io::Result<()> {
+    const SYNC_VOLUME_WAIT: libc::c_int = 0x02;
+    unsafe extern "C" {
+        fn sync_volume_np(path: *const libc::c_char, flags: libc::c_int) -> libc::c_int;
+    }
+    let c = std::ffi::CString::new(mount.as_os_str().as_encoded_bytes())
+        .map_err(|_| invalid("a path with a nul byte"))?;
+    // safety: c is a valid nul-terminated path for the duration of the call.
+    if unsafe { sync_volume_np(c.as_ptr(), SYNC_VOLUME_WAIT) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn sync_volume(_: &Path) -> io::Result<()> {
+    rustix::fs::sync();
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod mount_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_mount_is_flushed() {
+        let plain = std::env::temp_dir().join(format!("proj-flush-{}", std::process::id()));
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(!is_mount_point(&plain).unwrap());
+        assert!(is_mount_point(Path::new("/dev")).unwrap());
+        flush_mount(&plain).unwrap();
+        let _ = std::fs::remove_dir(&plain);
+        let gone = flush_mount(&plain).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+    }
+}
+
 // a symlink for tests; windows makes a directory link when the target is a directory now
 #[cfg(test)]
 pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
@@ -671,10 +744,27 @@ pub fn reopen_read(fd: BorrowedFd<'_>) -> io::Result<OwnedFd> {
 
 // an exclusive lock on a directory, held for as long as the guard lives
 pub struct DirLock {
-    #[cfg(windows)]
-    _file: OwnedFd,
-    #[cfg(unix)]
+    // the directory itself on unix, the lock file in it on windows
     held: OwnedFd,
+}
+
+impl DirLock {
+    // whether `dir` still names what this lock is on: a lock on a directory removed meanwhile holds nothing
+    pub fn is_at(&self, dir: &Path) -> bool {
+        #[cfg(unix)]
+        let at = stat_key_path(dir, false);
+        #[cfg(windows)]
+        let at = stat_key_path(&dir.join(DIR_LOCK_FILE), false);
+        match (stat_key(self.held.as_fd()), at) {
+            (Ok(a), Ok(b)) => (a.dev, a.ino) == (b.dev, b.ino),
+            _ => false,
+        }
+    }
+}
+
+// a lock that another holder has, as `lock_dir` reports it on either system
+pub fn is_locked(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock || fs::Errno::from_io_error(e) == Some(fs::Errno::AGAIN)
 }
 
 // a child forked while the lock is held keeps its own copy of the open description until it execs, so closing
@@ -708,7 +798,7 @@ pub fn lock_dir(dir: BorrowedFd<'_>) -> io::Result<DirLock> {
             fs::Mode::from_bits_truncate(0o600),
         )?;
         fs::flock(f.as_fd(), fs::FlockOperation::NonBlockingLockExclusive)?;
-        Ok(DirLock { _file: f })
+        Ok(DirLock { held: f })
     }
 }
 

@@ -21,7 +21,6 @@ const PROJECT_AGE: Duration = Duration::from_secs(90 * 86_400);
 const LINK_AGE_S: u64 = 30 * 86_400;
 const SCRATCH_AGE: Duration = Duration::from_secs(86_400);
 const SOCKET_AGE: Duration = Duration::from_secs(3_600);
-const FPR_HEX: usize = 16;
 const PROBE_PREFIX: &str = ".doctor-";
 const UPDATE_PREFIX: &str = "proj-update-";
 const TRASH_PREFIX: &str = ".trash-";
@@ -115,18 +114,18 @@ fn real_dirs(root: &Path, name_ok: impl Fn(&str) -> bool) -> Vec<(String, PathBu
         .collect()
 }
 
-fn is_fpr(name: &str) -> bool {
-    name.len() == FPR_HEX && name.bytes().all(|b| b.is_ascii_hexdigit())
+fn is_slot(name: &str) -> bool {
+    wipe::slot_host(name).is_some()
 }
 
-// the blob cache goes first: its directory lock refuses the removal while any proj process has it open
+// the lock on the blob cache refuses the removal while any proj process has it open
 fn stale_hosts(dirs: &Dirs, age: Duration) -> usize {
     let (cache_root, state_root) = (dirs.cache.clone(), dirs.host_state_root());
-    let mut names: Vec<String> = real_dirs(&cache_root, is_fpr)
+    let mut names: Vec<String> = real_dirs(&cache_root, is_slot)
         .into_iter()
         .map(|(n, _)| n)
         .collect();
-    for (n, _) in real_dirs(&state_root, is_fpr) {
+    for (n, _) in real_dirs(&state_root, is_slot) {
         if !names.contains(&n) {
             names.push(n);
         }
@@ -138,10 +137,10 @@ fn stale_hosts(dirs: &Dirs, age: Duration) -> usize {
         if fresh(&cache) || fresh(&state) {
             continue;
         }
-        let gone = wipe::wipe_host_dir(&cache_root, &name, &cache).and_then(|c| {
-            wipe::wipe_host_dir(&state_root, &name, &state).map(|s| c.removed + s.removed)
-        });
-        if gone.is_ok_and(|n| n > 0) {
+        if wipe::HostPaths::named(dirs, &name)
+            .wipe()
+            .is_ok_and(|sum| sum.removed > 0)
+        {
             removed += 1;
         }
     }
@@ -344,6 +343,33 @@ mod tests {
         assert!(dirs.cache.join(fresh).exists() && state.join(fresh).exists());
         assert!(dirs.cache.join(held).exists(), "a locked cache is in use");
         assert!(dirs.cache.join("not-a-host").exists());
+        drop(lock);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn slots_are_swept_like_the_plain_folders_and_a_live_one_stays() {
+        let base = scratch("slots");
+        let dirs = dirs_under(&base);
+        let fpr = "0011223344556677";
+        let state = dirs.host_state_root();
+        let (dead, live, odd) = (format!("{fpr}-2"), format!("{fpr}-3"), format!("{fpr}-17"));
+        for n in [&dead, &live, &odd] {
+            host_dir(&dirs.cache, n, 40);
+            host_dir(&state, n, 40);
+        }
+        let lock = fs::File::open(dirs.cache.join(&live)).unwrap();
+        crate::sys::fs::flock(
+            &lock,
+            crate::sys::fs::FlockOperation::NonBlockingLockExclusive,
+        )
+        .unwrap();
+        assert_eq!(stale_hosts(&dirs, HOST_AGE), 1);
+        assert!(!dirs.cache.join(&dead).exists() && !state.join(&dead).exists());
+        for n in [&live, &odd] {
+            assert!(dirs.cache.join(n).join("blob").exists(), "{n}");
+            assert!(state.join(n).join("blob").exists(), "{n}");
+        }
         drop(lock);
         fs::remove_dir_all(&base).unwrap();
     }

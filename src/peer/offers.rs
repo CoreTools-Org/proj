@@ -50,6 +50,7 @@ const TEMP_CAP: u64 = 8 << 30;
 // a pull written to this recently may still be running and is never taken for the cap
 const TEMP_BUSY: Duration = Duration::from_secs(10 * 60);
 const PART_SUFFIX: &str = ".part";
+const ROOM_PREFIX: &str = "room-";
 const COPY_BUF: usize = 256 << 10;
 const UNIQUE_TRIES: u32 = 1000;
 // what a project's store belongs to and when a node last used it
@@ -250,6 +251,39 @@ pub fn claim_store(state: &Path, project: &str, transport: Transport) -> io::Res
     Ok(())
 }
 
+// the stores of the sessions that take part in one lan project here, which differ by mount: each is an empty file
+// named like the store. a project is told as its stores always were, by its host and name
+fn room_dir(state: &Path, room: &str) -> io::Result<PathBuf> {
+    let id = hex(&blake3::hash(room.as_bytes()).as_bytes()[..8]);
+    private_dirs(state, &[SHARED_DIR, &format!("{ROOM_PREFIX}{id}")])
+}
+
+pub fn enter_room(state: &Path, room: &str, project: &str) -> io::Result<()> {
+    let store = project_component(project);
+    if !state.join(SHARED_DIR).join(&store).is_dir() {
+        return Ok(());
+    }
+    write_private(&room_dir(state, room)?, &store, b"")
+}
+
+// a store that is gone is taken off
+pub fn room_stores(state: &Path, room: &str) -> Vec<String> {
+    let Ok(dir) = room_dir(state, room) else {
+        return Vec::new();
+    };
+    let names = fs::read_dir(&dir).into_iter().flatten().flatten();
+    names
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| {
+            let there = state.join(SHARED_DIR).join(n).is_dir();
+            if !there {
+                let _ = fs::remove_file(dir.join(n));
+            }
+            there
+        })
+        .collect()
+}
+
 // keeps a store's use time current when its node ends
 fn touch_store(dir: &Path) {
     let Some((t, _)) = store_state(dir) else {
@@ -366,6 +400,8 @@ impl Served {
 pub struct Offers {
     dir: PathBuf,
     temp: NodeDir,
+    // the stores of other sessions this node offers from as well, each held as its own is
+    joined: Mutex<Vec<(PathBuf, NodeDir)>>,
     publisher: KeyIdB,
     held: Mutex<HashMap<ObjId, Held>>,
     pulls: Arc<Mutex<HashMap<KeyIdB, usize>>>,
@@ -384,13 +420,39 @@ impl Offers {
         let o = Self {
             dir,
             temp,
+            joined: Mutex::default(),
             publisher,
             held: Mutex::new(HashMap::new()),
             pulls: Arc::new(Mutex::new(HashMap::new())),
             closed: AtomicBool::new(false),
         };
-        o.load(alone);
+        o.load(&o.dir, alone);
         Ok(o)
+    }
+
+    pub fn join(&self, stores: &[String]) {
+        let Some(root) = self.dir.parent() else {
+            return;
+        };
+        let mut joined = lock(&self.joined);
+        for name in stores {
+            let dir = root.join(name);
+            let known = dir == self.dir || joined.iter().any(|(d, _)| *d == dir);
+            if known || !matches!(store_state(&dir), Some((Transport::Lan, _))) {
+                continue;
+            }
+            let held = private_dirs(root, &[name, TEMP_DIR]).and_then(|temp| {
+                sweep(&temp);
+                let node = NodeDir::create(&temp)?;
+                let alone = !other_nodes(&temp, node.id());
+                Ok((node, alone))
+            });
+            if let Ok((node, alone)) = held {
+                touch_store(&dir);
+                self.load(&dir, alone);
+                joined.push((dir, node));
+            }
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -437,8 +499,8 @@ impl Offers {
     // anything that does not load cleanly is a leftover of a crash or an edit, and goes. a publish writes its
     // meta before its copy takes the final name, so a copy without a meta is always stray; a staged copy or a
     // meta without its copy may be another node's publish in flight, and goes only when no other node runs
-    fn load(&self, alone: bool) {
-        let Ok(rd) = fs::read_dir(&self.dir) else {
+    fn load(&self, dir: &Path, alone: bool) {
+        let Ok(rd) = fs::read_dir(dir) else {
             return;
         };
         let mut found = Vec::new();
@@ -449,7 +511,7 @@ impl Offers {
             };
             if name.starts_with(PUB_PREFIX) {
                 if alone {
-                    stray.push(self.dir.join(&name));
+                    stray.push(dir.join(&name));
                 }
                 continue;
             }
@@ -459,13 +521,13 @@ impl Offers {
                 Some(_) => {}
                 None => continue,
             }
-            stray.push(self.dir.join(&name));
+            stray.push(dir.join(&name));
         }
         let mut held = lock(&self.held);
         // another identity's offers under the same state dir are left alone, never served
         let mut kept = Vec::new();
         for id in found {
-            let data = self.dir.join(id.to_hex());
+            let data = dir.join(id.to_hex());
             match self.load_one(id, &data) {
                 Stored::Held(h) => {
                     held.insert(id, h);
@@ -674,6 +736,10 @@ impl Offers {
         self.closed.store(true, Ordering::Release);
         lock(&self.held).retain(|_, h| h.offer.scope == Scope::Project);
         touch_store(&self.dir);
+        for (dir, node) in lock(&self.joined).drain(..) {
+            touch_store(&dir);
+            let _ = node.wipe();
+        }
         self.temp.wipe()
     }
 }

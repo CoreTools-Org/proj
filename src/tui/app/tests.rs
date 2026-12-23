@@ -581,6 +581,40 @@ fn quitting_a_session_stops_it_first_and_a_second_press_forces() {
 }
 
 #[test]
+fn quitting_a_joined_session_with_local_outputs_asks_first() {
+    let t0 = Instant::now();
+    let store = tmp("outputs");
+    std::fs::create_dir_all(store.join("target")).unwrap();
+    for i in 0..1_001 {
+        std::fs::write(store.join(format!("target/{i}")), b"x").unwrap();
+    }
+    let mut app = make(
+        Opts {
+            session: true,
+            start: Route::Sync,
+            root: Some(tmp("asks")),
+            ..Opts::default()
+        },
+        t0,
+    );
+    let mut snap = host_snap(false);
+    snap.role = Role::Guest;
+    snap.local_store = Some(store);
+    seed(&mut app, snap, t0);
+    app.begin(t0);
+    drain(&mut app);
+    app.key(key('q'), t0);
+    assert!(app.modals.open(), "a card asks");
+    assert!(drain(&mut app).is_empty());
+    app.key(key('y'), t0);
+    assert!(
+        drain(&mut app)
+            .iter()
+            .any(|c| matches!(c, Cmd::Ui(UiCmd::Quit)))
+    );
+}
+
+#[test]
 fn a_console_with_its_own_session_asks_before_quitting() {
     let t0 = Instant::now();
     let mut app = make(

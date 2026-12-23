@@ -5,7 +5,7 @@ use crate::index::tree::StatKey;
 use crate::net::conn::{Out, Prio, chunk_buf, reply_prio};
 use crate::proto::{
     BATCH_MAX, Body, Bytes, CHUNK_MAX, ChunkSig, DELTA_MIN, FRAME_MAX, Hash32, INLINE_MAX, IndexId,
-    Kind, Meta, Msg, Op, RelPath, Reply, ReqId, Seq, VerKey, Want, WireErr,
+    Kind, Meta, Msg, Op, RelPath, Reply, ReqId, Seq, VerKey, Version, Want, WireErr,
 };
 use crate::sys;
 use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -279,9 +279,10 @@ fn stream_parts<'a>(
     g: &Guest,
     id: ReqId,
     parts: impl Iterator<Item = &'a [u8]>,
+    start: u64,
     total: u64,
 ) {
-    let mut off = 0u64;
+    let mut off = start;
     for part in parts {
         for piece in part.chunks(CHUNK_MAX) {
             if g.cancelled(id) {
@@ -295,7 +296,7 @@ fn stream_parts<'a>(
                 .send_out(Out::Chunk {
                     id,
                     off: at,
-                    last: off == total,
+                    last: off == start + total,
                     data,
                 })
                 .is_err()
@@ -467,6 +468,11 @@ fn fetch(
     have: Option<&[ChunkSig]>,
     range: Option<(u64, u32)>,
 ) -> Result<(), WireErr> {
+    if let Some((off, len)) = range
+        && fetch_cold_range(core, g, id, path, want, off, len)?
+    {
+        return Ok(());
+    }
     // a range cannot be hashed on its own, so its source has the whole file's hash first
     let src = if range.is_some() {
         source(core, path, want)?
@@ -513,6 +519,73 @@ fn fetch(
         return Err(gone(core, path));
     }
     send_blob(g, id, meta, Body::Stream { len: size })
+}
+
+// answers a range of a file that is not on disk from the range source. Ok(false) when it has to be read the usual
+// way, which also reports whatever is wrong with the request
+fn fetch_cold_range(
+    core: &Core,
+    g: &Guest,
+    id: ReqId,
+    path: &RelPath,
+    want: Option<Want>,
+    off: u64,
+    len: u32,
+) -> Result<bool, WireErr> {
+    let Some(content) = &core.content else {
+        return Ok(false);
+    };
+    let Some(ranges) = content.range_source() else {
+        return Ok(false);
+    };
+    let Ok(live) = readable(core, path) else {
+        return Ok(false);
+    };
+    let Some(hash) = live.meta.hash else {
+        return Ok(false);
+    };
+    let wanted = match want {
+        Some(Want::Hash(h)) => h == hash,
+        Some(Want::Ver(k)) => at_ver(&live, &k).is_ok(),
+        None => true,
+    };
+    // a file its owner cannot read is refused once it is on disk, so it is not served from elsewhere either
+    if live.stat.mode != 0 || !wanted || live.meta.perm & 0o400 == 0 {
+        return Ok(false);
+    }
+    let size = live.meta.size;
+    if off > size {
+        return Err(WireErr::Invalid);
+    }
+    let n = u64::from(len).min(size - off);
+    if n > super::content::RANGE_MAX {
+        return Ok(false);
+    }
+    let read = if n == 0 {
+        Ok(Some(Vec::new()))
+    } else {
+        ranges(Version { hash, size }, off, n as u32)
+    };
+    // the entry must still name the version that was read; filling it meanwhile changes neither
+    let same = readable(core, path).is_ok_and(|now| {
+        now.index == live.index && now.seq == live.seq && now.meta.hash == Some(hash)
+    });
+    if !same {
+        return Err(WireErr::Gone);
+    }
+    let buf = match read {
+        Ok(Some(buf)) if buf.len() as u64 == n => buf,
+        Ok(None) => return Ok(false),
+        Ok(Some(_)) | Err(_) => return Err(WireErr::Io),
+    };
+    stream_parts(core, g, id, std::iter::once(&buf[..]), off, n);
+    if g.cancelled(id) {
+        return Err(WireErr::Gone);
+    }
+    g.tx.fetch_add(n, Ordering::Relaxed);
+    content.note_range(path, live.seq, n, size);
+    send_blob(g, id, live.meta, Body::Stream { len: n })?;
+    Ok(true)
 }
 
 // one read serves the bytes and yields the hash the index learns, with the stat key checked before and after it
@@ -577,11 +650,18 @@ fn send_bytes(
                 data_len: enc.data_len,
             },
         )?;
-        stream_parts(core, g, id, delta::literals(&buf, &enc.ops), enc.data_len);
+        stream_parts(
+            core,
+            g,
+            id,
+            delta::literals(&buf, &enc.ops),
+            0,
+            enc.data_len,
+        );
         return Ok(());
     }
     send_blob(g, id, meta, Body::Stream { len: size })?;
-    stream_parts(core, g, id, std::iter::once(&buf[..]), size);
+    stream_parts(core, g, id, std::iter::once(&buf[..]), 0, size);
     Ok(())
 }
 

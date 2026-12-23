@@ -19,6 +19,7 @@ use crate::output::remote::{
 use crate::peer::{
     JobOut, LiveNode, Node, PeerClient, PeerError, Transport, live,
     offers::{PullDest, PullSource, downloads_dir},
+    seat,
     services::{self, Services},
 };
 use crate::proto::{
@@ -61,7 +62,8 @@ pub struct Ctx<'a> {
     pub transport: Transport,
 }
 
-// the json side of a session's control socket; it finds its own node by the session's root or mount
+// the json side of a session's control socket; it finds its own node by the session's root or mount, and passes ops
+// on when another session of the project runs the node
 pub struct SessionOps {
     bus: Arc<UiBus>,
 }
@@ -83,12 +85,22 @@ impl JsonOps for SessionOps {
             .into_iter()
             .find(|h| roots.iter().any(|r| r == h.root()))
         else {
+            if !seat::is_passed(&req)
+                && let Some(sock) = seat::runner(&roots)
+            {
+                return seat::pass(&sock, req, io);
+            }
             io.emit(&Event::error(
                 "offline",
                 "this session runs no peer node (yet); exec, jobs and shared files need one",
             ));
             return;
         };
+        // another session's console shows what this one's node sees
+        if s(&req, "op") == Some("fleet") {
+            let _ = done(io, &snap.fleet);
+            return;
+        }
         let mut ctx = node_ctx(&h);
         ctx.project_name = snap.project.as_ref().map(|p| p.as_str().to_owned());
         dispatch(&ctx, &req, io);

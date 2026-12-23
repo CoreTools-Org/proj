@@ -130,6 +130,7 @@ fn fail(code: u8, msg: impl Into<String>) -> Coded {
     Coded {
         code,
         msg: msg.into(),
+        tag: None,
     }
 }
 
@@ -599,7 +600,9 @@ fn run_bounded(cmd: &mut Command, limit: Duration, cap: u64) -> io::Result<Run> 
 fn tool_error(tool: &str, e: io::Error) -> Coded {
     match e.kind() {
         io::ErrorKind::NotFound => fail(EXIT_ENV, format!("{tool} is required for proj update")),
-        io::ErrorKind::TimedOut => fail(EXIT_FAIL, format!("{tool} timed out")),
+        io::ErrorKind::TimedOut => {
+            fail(EXIT_FAIL, format!("{tool} timed out")).tagged("network", true)
+        }
         _ => fail(EXIT_FAIL, format!("cannot run {tool}: {e}")),
     }
 }
@@ -647,7 +650,8 @@ fn fetch(url: &str, dest: &Path, limit: Duration) -> Result<(), Coded> {
         Err(fail(
             EXIT_FAIL,
             format!("download of {url} failed: {}", run.stderr.trim()),
-        ))
+        )
+        .tagged("network", true))
     }
 }
 
@@ -679,7 +683,8 @@ fn latest_release() -> Result<Release, Coded> {
         return Err(fail(
             EXIT_FAIL,
             format!("cannot look up the latest release: {}", run.stderr.trim()),
-        ));
+        )
+        .tagged("network", true));
     }
     let url = String::from_utf8_lossy(&run.stdout).into_owned();
     release_from_url(&url).ok_or_else(|| {

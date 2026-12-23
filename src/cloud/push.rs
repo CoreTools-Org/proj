@@ -8,7 +8,7 @@ use crate::net::conn::{Out, Session};
 use crate::net::rpc::{Rpc, RpcError};
 use crate::proto::{
     Body, Bytes, CHUNK_MAX, Expect, FILE_MAX, Hash32, Hello, INLINE_MAX, Kind, Meta, Mk, Msg, Name,
-    Op, PROTO, Push, RelPath, Reply, Version, WireErr,
+    Notice, NoticeKind, Op, PROTO, Push, RelPath, Reply, Version, WireErr,
 };
 use crate::sys;
 use crate::sys::fd::{AsFd, BorrowedFd};
@@ -31,6 +31,7 @@ const WORKERS: usize = 8;
 const UPLOAD_BYTES: u64 = 64 << 20;
 const INLINE_RESERVE: u64 = WORKERS as u64 * INLINE_MAX as u64;
 const REPLY_WAIT: Duration = Duration::from_secs(60);
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(250);
 const NOTES_MAX: usize = 20;
 // a busy host had its queues full and refused nothing, so the same entry is tried again
@@ -63,6 +64,25 @@ pub struct Plan {
     pub bytes: u64,
     // git's inert hook samples, left out because a project never takes hooks
     pub hook_samples: u64,
+    // git remotes whose url carries a credential: uploaded all the same, and reported
+    pub warnings: Vec<String>,
+}
+
+fn credential_warning(config: &str, text: &[u8]) -> Option<String> {
+    let names = gitguard::remotes_with_secrets(&String::from_utf8_lossy(text));
+    (!names.is_empty()).then(|| {
+        format!(
+            "{config}: remote {} holds a password or token in its url, which everyone with the project can read",
+            names.join(", ")
+        )
+    })
+}
+
+// the warning for the config of the repository at root, None without a repository or a credential
+pub fn secret_remote_warning(root: &Path) -> Option<String> {
+    let config = repo::inspect(root, &RelPath::root()).common?.join("config");
+    let text = repo::read_bounded(&config, gitguard::CONTENT_MAX).ok()??;
+    credential_warning(".git/config", &text)
 }
 
 // a project refuses everything under hooks and a *.sample never runs, so neither is sent; real hooks are sent and refused
@@ -125,6 +145,16 @@ pub fn plan(root: &Path) -> io::Result<Plan> {
             }
         }
     });
+    for j in &plan.files {
+        if j.git
+            && gitguard::guard(&j.path) == Guard::Config
+            && let Ok(Some(text)) =
+                repo::read_bounded(&root.join(j.path.as_str()), gitguard::CONTENT_MAX)
+            && let Some(w) = credential_warning(j.path.as_str(), &text)
+        {
+            plan.warnings.push(w);
+        }
+    }
     Ok(plan)
 }
 
@@ -346,6 +376,24 @@ impl Uploader {
 
     fn call(&self, op: Op) -> Result<Reply, RpcError> {
         self.rpc.call(op, Instant::now() + REPLY_WAIT)
+    }
+
+    // gives the git claim back, or git on every machine would stay refused until the claim lapses. the host reads in
+    // order, so any answer to the request behind the notice means it was heard before this session goes
+    fn release_git(&self) {
+        let freed = Notice {
+            kind: NoticeKind::GitRelease,
+            path: RelPath::root(),
+        };
+        if self.rpc.link().send(Msg::Push(Push::Notice(freed))).is_ok() {
+            let heard = Op::Fetch {
+                path: RelPath::root(),
+                want: None,
+                have: None,
+                range: Some((0, 0)),
+            };
+            let _ = self.rpc.call(heard, Instant::now() + RELEASE_WAIT);
+        }
     }
 
     fn mkdir(&self, j: &Job) -> Outcome {
@@ -633,6 +681,7 @@ fn upload_within(
     // the upload space is given back before each pause, so waiting holds none of the host's queue
     let file_work = |j: &Job| guarded(j, &mut || up.file(root_b, j));
     // parents before children: directories one at a time in walk order, then everything else in parallel
+    let touched_git = !(git_dirs.is_empty() && git_links.is_empty() && git_files.is_empty());
     for (d, l, f) in [(dirs, links, files), (git_dirs, git_links, git_files)] {
         for j in &d {
             if st.abort.load(Ordering::Relaxed) {
@@ -644,6 +693,9 @@ fn upload_within(
         }
         run_jobs(&l, &st, totals, progress, &link_work);
         run_jobs(&f, &st, totals, progress, &file_work);
+    }
+    if touched_git {
+        up.release_git();
     }
     if stall.tripped.load(Ordering::Relaxed) {
         return Err(io::Error::new(
@@ -660,7 +712,8 @@ fn upload_within(
             "the connection to the project closed during the upload",
         ));
     }
-    let notes = st.notes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut notes = plan.warnings;
+    notes.extend_from_slice(&st.notes.lock().unwrap_or_else(|e| e.into_inner()));
     let mut refused = std::mem::take(&mut *st.refused.lock().unwrap_or_else(|e| e.into_inner()));
     refused.sort();
     Ok(Report {
@@ -779,6 +832,33 @@ mod tests {
         let deep = dirs.iter().position(|d| *d == "src/deep").unwrap();
         assert!(src < deep);
         assert_eq!(p.bytes, p.files.iter().map(|j| j.meta.size).sum::<u64>());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_credential_in_a_remote_url_is_warned_about_without_being_shown() {
+        let root = tmp();
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let config = root.join(".git/config");
+        fs::write(
+            &config,
+            "[remote \"origin\"]\n\turl = https://user:hunter2@example.com/r.git\n",
+        )
+        .unwrap();
+        let p = plan(&root).unwrap();
+        assert_eq!(p.warnings.len(), 1, "{:?}", p.warnings);
+        assert!(p.warnings[0].contains(".git/config: remote origin"));
+        assert!(!p.warnings[0].contains("hunter2"));
+        assert_eq!(secret_remote_warning(&root).as_ref(), p.warnings.first());
+        assert!(p.files.iter().any(|j| j.path.as_str() == ".git/config"));
+        fs::write(
+            &config,
+            "[remote \"origin\"]\n\turl = https://example.com/r.git\n",
+        )
+        .unwrap();
+        assert!(plan(&root).unwrap().warnings.is_empty());
+        assert_eq!(secret_remote_warning(&root), None);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1279,10 +1359,8 @@ mod tests {
                 git(&dst, &["rev-parse", "--abbrev-ref", "feat@{upstream}"]),
                 "origin/feat\n"
             );
-            // a member joining afterwards edits the pushed config through the same guard
-            if let Some(id) = e.git_claim_holder() {
-                e.release_git_claim(id);
-            }
+            // a member joining right afterwards edits the pushed config through the same guard
+            assert_eq!(e.git_claim_holder(), None, "the push kept the claim");
             let member = LocalClient::connect(
                 &e,
                 Attach {

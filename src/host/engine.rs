@@ -32,7 +32,7 @@ use std::{
 };
 
 pub type GuestId = u64;
-pub use super::content::ContentSource;
+pub use super::content::{ContentSource, RangeSource};
 
 const SCAN_REPORT_EVERY: Duration = Duration::from_millis(100);
 // how long a start waits for the state dir lock while a sweep or a stopping engine still holds it
@@ -283,6 +283,8 @@ pub struct Engine {
     fetch_hs: Vec<JoinHandle<()>>,
     light_hs: Vec<JoinHandle<()>>,
     hasher: hasher::Hasher,
+    // fetches whole the cold files that ranged reads keep asking for
+    fill_h: Option<JoinHandle<()>>,
     spool: PathBuf,
     lock: OwnedFd,
 }
@@ -530,6 +532,15 @@ impl Engine {
             spawn("proj-sweep", move || sweep_temps(&c, started))?;
         }
         let hasher = hasher::start(core.clone(), pools.hash);
+        let fill_h = match &core.content {
+            Some(content) => {
+                let (queue, weak) = (content.fill_queue(), Arc::downgrade(&core));
+                Some(spawn("proj-fill", move || {
+                    content::Content::fill_behind(&weak, &queue)
+                })?)
+            }
+            None => None,
+        };
 
         Ok(Engine {
             core,
@@ -546,9 +557,17 @@ impl Engine {
             fetch_hs,
             light_hs,
             hasher,
+            fill_h,
             spool: cfg.state_dir,
             lock,
         })
+    }
+
+    // lets a ranged read of a file not yet on disk be answered without fetching it whole; only a lazy engine uses it
+    pub fn serve_ranges(&self, ranges: RangeSource) {
+        if let Some(content) = &self.core.content {
+            content.serve_ranges(ranges);
+        }
     }
 
     pub(crate) fn core(&self) -> &Arc<Core> {
@@ -841,6 +860,7 @@ impl Engine {
             fetch_hs,
             light_hs,
             hasher,
+            fill_h,
             lock,
             ..
         } = self;
@@ -856,6 +876,12 @@ impl Engine {
         drop(fetch);
         drop(light);
         for h in fetch_hs.into_iter().chain(light_hs) {
+            let _ = h.join();
+        }
+        if let Some(content) = &core.content {
+            content.stop_filling();
+        }
+        if let Some(h) = fill_h {
             let _ = h.join();
         }
         hasher.stop();
@@ -1076,6 +1102,183 @@ pub(crate) mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(!t.0.join("root/second").exists());
         drop(c);
+        e.stop().unwrap();
+    }
+
+    // collects the chunks of a ranged read, checking they start where it asked
+    struct Sink(u64, Arc<Mutex<Vec<u8>>>);
+
+    impl crate::net::rpc::ChunkSink for Sink {
+        fn chunk(&mut self, off: u64, data: &[u8], _: bool) -> io::Result<()> {
+            let mut got = lock(&self.1);
+            assert_eq!(off, self.0 + got.len() as u64);
+            got.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    // the bytes of one ranged read
+    fn ranged(client: &LocalClient, path: &str, off: u64, len: u32) -> Result<Vec<u8>, RpcError> {
+        let chunks = Arc::new(Mutex::new(Vec::new()));
+        let reply = client.call_stream(
+            Op::Fetch {
+                path: rp(path),
+                want: None,
+                have: None,
+                range: Some((off, len)),
+            },
+            Box::new(Sink(off, chunks.clone())),
+        )?;
+        let got = std::mem::take(&mut *lock(&chunks));
+        assert!(
+            matches!(reply, Reply::Blob { body: Body::Stream { len }, .. } if len == got.len() as u64),
+            "{reply:?}"
+        );
+        Ok(got)
+    }
+
+    fn ranges_of(body: Vec<u8>, asked: &Arc<Mutex<Vec<(u64, u32)>>>) -> super::RangeSource {
+        let asked = asked.clone();
+        Arc::new(move |v, off, len| {
+            assert_eq!(v, version_of(&body));
+            lock(&asked).push((off, len));
+            Ok(Some(
+                body[off as usize..off as usize + len as usize].to_vec(),
+            ))
+        })
+    }
+
+    #[test]
+    fn a_ranged_read_of_a_cold_file_is_answered_without_fetching_it_whole() {
+        use std::sync::atomic::AtomicUsize;
+        let t = tmp();
+        let body: Vec<u8> = (0..1_000_000u32).map(|i| (i % 251) as u8).collect();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let e = Engine::start_lazy(
+            lazy_cfg(&t),
+            Lazy::Seed(vec![lazy_file("big", &body)]),
+            lazy_source(&[("big", &body)], &calls),
+        )
+        .unwrap();
+        e.serve_ranges(ranges_of(body.clone(), &asked));
+        let c = e.local().unwrap();
+        assert_eq!(ranged(&c, "big", 0, 100).unwrap(), body[..100]);
+        assert_eq!(
+            ranged(&c, "big", 70_000, 100_000).unwrap(),
+            body[70_000..170_000]
+        );
+        assert_eq!(ranged(&c, "big", 999_990, 100).unwrap(), body[999_990..]);
+        assert!(ranged(&c, "big", 1_000_000, 100).unwrap().is_empty());
+        assert!(matches!(
+            ranged(&c, "big", 1_000_001, 1),
+            Err(RpcError::Wire(WireErr::Invalid))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!t.0.join("root/big").exists());
+        assert_eq!(
+            *lock(&asked),
+            vec![(0, 100), (70_000, 100_000), (999_990, 10)]
+        );
+
+        // past a quarter of the file the whole of it is fetched behind the reads
+        assert_eq!(ranged(&c, "big", 0, 200_000).unwrap(), body[..200_000]);
+        let at = t.0.join("root/big");
+        wait_until("the file to be filled", || at.exists());
+        wait_until("the fill to be indexed", || e.with_local_bytes(|n| n) > 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let before = lock(&asked).len();
+        assert_eq!(ranged(&c, "big", 5, 10).unwrap(), body[5..15]);
+        assert_eq!(lock(&asked).len(), before, "read from disk now");
+        drop(c);
+        e.stop().unwrap();
+    }
+
+    #[test]
+    fn a_file_whose_ranges_cannot_be_served_is_fetched_whole() {
+        use std::sync::atomic::AtomicUsize;
+        let t = tmp();
+        let body = vec![5u8; 300_000];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let e = Engine::start_lazy(
+            lazy_cfg(&t),
+            Lazy::Seed(vec![lazy_file("whole", &body)]),
+            lazy_source(&[("whole", &body)], &calls),
+        )
+        .unwrap();
+        e.serve_ranges(Arc::new(|_, _, _| Ok(None)));
+        let c = e.local().unwrap();
+        assert_eq!(ranged(&c, "whole", 10, 100).unwrap(), body[10..110]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(t.0.join("root/whole").exists());
+        drop(c);
+        e.stop().unwrap();
+    }
+
+    #[test]
+    fn a_range_source_that_fails_or_answers_short_gives_an_error_and_no_bytes() {
+        use std::sync::atomic::AtomicUsize;
+        let t = tmp();
+        let body = vec![5u8; 300_000];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let e = Engine::start_lazy(
+            lazy_cfg(&t),
+            Lazy::Seed(vec![lazy_file("file", &body)]),
+            lazy_source(&[("file", &body)], &calls),
+        )
+        .unwrap();
+        e.serve_ranges(Arc::new(|_, off, _| match off {
+            0 => Err(io::ErrorKind::NotFound.into()),
+            _ => Ok(Some(vec![5])),
+        }));
+        let c = e.local().unwrap();
+        for off in [0, 1] {
+            assert!(matches!(
+                ranged(&c, "file", off, 100),
+                Err(RpcError::Wire(WireErr::Io))
+            ));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(c);
+        e.stop().unwrap();
+    }
+
+    #[test]
+    fn a_ranged_read_of_an_entry_that_changed_while_it_was_read_is_an_error() {
+        use std::sync::atomic::AtomicUsize;
+        let t = tmp();
+        let body = vec![5u8; 300_000];
+        let calls = Arc::new(AtomicUsize::new(0));
+        let e = Engine::start_lazy(
+            lazy_cfg(&t),
+            Lazy::Seed(vec![lazy_file("file", &body)]),
+            lazy_source(&[("file", &body)], &calls),
+        )
+        .unwrap();
+        let (entered, started) = bounded(1);
+        let (release, gate) = bounded::<()>(1);
+        e.serve_ranges(Arc::new(move |_, _, len| {
+            entered.send(()).map_err(io::Error::other)?;
+            gate.recv_timeout(Duration::from_secs(10))
+                .map_err(io::Error::other)?;
+            Ok(Some(vec![5; len as usize]))
+        }));
+        let c = e.local().unwrap();
+        let writer = e.local().unwrap();
+        std::thread::scope(|s| {
+            let read = s.spawn(|| ranged(&c, "file", 0, 100));
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(matches!(
+                writer.call(commit_op("file", Expect::Any, b"new", false)),
+                Ok(Reply::Done { .. })
+            ));
+            release.send(()).unwrap();
+            assert!(matches!(
+                read.join().unwrap(),
+                Err(RpcError::Wire(WireErr::Gone))
+            ));
+        });
+        drop((c, writer));
         e.stop().unwrap();
     }
 

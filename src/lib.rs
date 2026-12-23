@@ -6,10 +6,12 @@ pub mod cloud;
 pub mod config;
 pub mod ctl;
 pub mod delta;
+pub mod detach;
 pub mod doctor;
 pub mod exec;
 pub mod git;
 pub mod links;
+pub mod loops;
 pub mod merge;
 pub mod output;
 pub mod peer;
@@ -19,6 +21,7 @@ pub mod release_sig;
 pub mod remote;
 pub mod run;
 pub mod settings;
+pub mod settle;
 pub mod skills;
 
 pub mod crypto {

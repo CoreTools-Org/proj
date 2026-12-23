@@ -7,6 +7,10 @@ use crate::tui::view::clean;
 use serde_json::json;
 
 pub fn line(out: &Out, m: Mark, text: &str) -> String {
+    // the command prints one object of its own instead
+    if out.json() {
+        return String::new();
+    }
     if !out.styled() {
         return format!("{text}\n");
     }
@@ -14,6 +18,9 @@ pub fn line(out: &Out, m: Mark, text: &str) -> String {
 }
 
 pub fn line_with_hint(out: &Out, m: Mark, text: &str, hint: &str) -> String {
+    if out.json() {
+        return String::new();
+    }
     if !out.styled() {
         return format!("{text}\n{hint}\n");
     }

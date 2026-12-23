@@ -42,7 +42,7 @@ Commands that run and exit (`login`, `whoami`, `machines`, `projects`, `cloud`, 
 
 - **Styled**, for a person: when stdout is a terminal and none of `--no-tui`, `--json`, a non-empty `NO_COLOR` or `TERM=dumb` applies. Results appear as framed cards, aligned tables, bars and a one-line status with a glyph (`✓` done, `▲` warning, `✗` failure, `●` note). The palette follows `ui.theme` (`auto` reads `COLORFGBG`) and the colour depth follows `COLORTERM` and `TERM`, as in the terminal interface. Columns are sized to their content and shortened with an ellipsis to the terminal width, dropping the least important columns on narrow terminals; text wraps between words only. A terminal whose locale (`LC_ALL`, `LC_CTYPE`, `LANG`) is not UTF-8 gets an ASCII set of the same marks.
 - **Plain**, for scripts and pipes: exactly the lines described in this document, unchanged. Errors are `proj: MESSAGE` on stderr.
-- **JSON**, with the global `--json` flag: the data and nothing else on stdout. Supported by `whoami`, `machines` (also `machines live` and `machines show`), `projects`, `cache token` (the list), `config list`, `links`, `sandbox ls`, `sandbox options`, `doctor`, `status`, `bench`, `update`, `exec` (also `exec policy`), `jobs` and `shared`; any other command exits with code 2. `whoami` prints an object (`name`, `email`, `server`, `plan`, `usage`); `machines`, `projects` and `cache token` print arrays of the objects the server returns, with `current` added for machines. `exec` and the streaming forms of `jobs` print one JSON object per line instead of one document, see [remote machines](#remote-machines-jobs-and-shared-files). `--json` may come before or after the command.
+- **JSON**, with the global `--json` flag: the data and nothing else on stdout. Supported by `whoami`, `machines` (also `machines live` and `machines show`), `projects`, `cache token` (the list), `config list`, `links`, `sandbox ls`, `sandbox options`, `sandbox up`, `down`, `rm`, `key set` and `key rm`, `share`, `cloud push`, `login`, `sync`, `host --detach`, `pending`, `accept` and `reject` (`{"id","project","answer"}`, with `role`, `remember` or `forever` when given), `stop` (`{"project","root","pid","kept","stopped"}`; `kept` is true when a relay project was kept, `stopped` false while the host is still shutting down), `doctor`, `status`, `bench`, `update`, `exec` (also `exec policy`), `jobs` and `shared`; any other command exits with code 2. A command that fails prints one object, `{"error":{"code","message","retryable"}}`, on stdout and keeps its exit code; this includes a command line that is refused. `code` is the server's error code when the server gave one, else `usage`, `environment`, `refused`, `no_session`, `not_found`, `not_signed_in`, `plan_required`, `conflict`, `network`, `timeout`, `protocol`, `interrupted` or `failed`; `retryable` is true for network failures, timeouts, 429 and 5xx. `exec` and the streams of `jobs` and `shared` report their own failures as `{"t":"error"}` lines. With `--json` nothing is asked: a command that would prompt behaves as without a terminal. `login --json` prints two lines, `{"url","code","expires_in"}` as soon as the code exists and then the result or the error object, and opens no browser. `whoami` prints an object (`name`, `email`, `server`, `plan`, `usage`); `machines`, `projects` and `cache token` print arrays of the objects the server returns, with `current` added for machines. `exec` and the streaming forms of `jobs` print one JSON object per line instead of one document, see [remote machines](#remote-machines-jobs-and-shared-files). `--json` may come before or after the command.
 
 While a command waits (signing in, creating or deleting a project, scanning and uploading a tree, looking up a release, running the checks of `doctor`), a spinner or a progress bar redraws one line of stderr in place, and only when stderr is a terminal. `cloud push` shows a bar with entries, bytes, rate and time left. Ctrl-C wipes the line, restores the cursor and exits with the usual code (130 for SIGINT). `ui.motion = "reduced"` slows the spinner; `ui.motion = "off"` prints one static `working...` style line instead of animating.
 
@@ -60,8 +60,19 @@ Serves the project at `PATH` (default: the current directory) to guests. Runs on
 | `--all-interfaces` | off | Advertise on VPN and point-to-point interfaces too |
 | `--cloud [NAME]` | off | Host as a proj Cloud relay project instead of on the LAN; see [cloud commands](#cloud-commands). Cannot be combined with the four flags above |
 | `--upgrade [NAME]`, `--offline [NAME]` | off | Act on a LAN host that is already running instead of starting one: take it online as a relay project, or take only that front down again. Cannot be combined with each other or with the flags above; see [cloud commands](#cloud-commands) |
+| `--detach` | off | Return once the host is up and leave it running on its own; see below. Works with and without `--cloud`, not with `--upgrade` or `--offline` |
 
-The host checks that the listen address is free before it scans the project. The project name shown to guests is the root directory's name.
+The host checks that the listen address is free before it scans the project. The project name shown to guests is the root directory's name. A directory has one host at a time: a second `proj host` of it is refused before anything is bound or registered.
+
+`proj host --detach` checks the flags, the sign-in and whether the directory is hosted already in the calling process, then starts the same host in a session and process group of its own (on Windows with a console that has no window, and outside the caller's job where the job allows it), with stdin closed and output in `host.log` in the project's state directory (mode 0600, kept to about 4 MiB). It returns when the host is up, printing the `session` record with `detached=true`, `pid` and `log` (`--json` for an object), or with the host's error and exit code when it could not start. If the directory is hosted already it waits for that host to be up, prints its session and exits 0, saying so when that host is one that ends with its own command; it fails if that host ends before it is up. A detached host that gets a signal releases its relay project instead of deleting it; `proj stop` deletes it unless `--keep` is given.
+
+### `proj stop [PROJECT] [--keep]`, `proj logs [PROJECT] [-f]`
+
+`PROJECT` is a project name or root directory; without it the host for the current directory is meant, else the only one running. `stop` quits a running host, detached or not, exactly as quitting it does, which deletes a relay project and its shares. `--keep` releases the project instead, and hosting it again within 24 hours takes back the same id and shares. A relay project that was taken back this way is released again, not deleted, when that hosting fails. A host that cannot reach the server deletes nothing, and the server removes the project 24 hours after it disconnected. `logs` prints a detached host's log, also after it ended (name it by project or directory), and `-f` follows it until the host ends.
+
+### `proj pending [--json]`, `proj accept ID [viewer|editor]`, `proj reject ID`
+
+`pending` lists the open pairing, code compare and exec requests of every host running on this machine, each with an `id`. `accept` and `reject` answer one; `accept ID --remember` also lets an exec caller run the same command again, and `reject ID --forever` denies a relay guest or an exec caller from now on. An `id` belongs to one request: once it is gone, using it exits 6. With no host running, `pending` exits 5, and with `--json` prints the error object.
 
 ### `proj join [MOUNTPOINT | --into DIR]`
 
@@ -149,7 +160,32 @@ Exits with 3 if any check fails.
 
 ### `proj status [--json]`
 
-Shows every proj session running on this machine under the same user and `PROJ_HOME`, by asking each one over its control socket. `--json` prints an array with one object per session. Exits with 5 when no session is running.
+Shows every proj session running on this machine under the same user and `PROJ_HOME`, by asking each one over its control socket. `--json` prints an array with one object per session. Each session shows its version, whether it is detached and, if so, its log. A session older than the installed proj, or one too old to say its version, is named with the advice to restart it (`outdated` and `installed` in JSON). Exits with 5 when no session is running.
+
+### `proj sync [PROJECT] [--timeout SECONDS] [--json]`
+
+Returns once every edit made on this machine before the call has reached the host of a joined project (LAN or cloud): writes, deletes and renames, files still open included. `--timeout` is 60 by default and 0 checks once. Exits 0 when delivered, 1 when edits still wait at the timeout (the message counts them; a disconnected session with queued edits is never settled) or the host refused some, 5 when no session runs. A session that runs an older proj must be restarted first. Not covered: files kept only on this machine (`target/`, `node_modules/` and the like), and what the host passes on to other guests. A hosting session's files are the project itself, so it has nothing to deliver. Writes still in the kernel are flushed first: completely on Linux and macOS, and on Windows a file's writes count once it is closed or flushed.
+
+With several joined sessions of the name PROJECT, `proj sync` waits for all of them and the counts in its message are their sum; a mount path means that one session. A name never means a host while the project is also joined here. JSON has the number of sessions waited for as `sessions`.
+
+### `proj completions SHELL`
+
+Prints a completion script for `bash`, `zsh`, `fish`, `powershell` or `elvish`; `proj completions --help` shows where each shell expects it.
+
+### Several sessions on one device
+
+A project can be joined more than once on a device, and on the device that hosts it. Each session has a mount, a control socket, an overlay for ignored paths and a cache folder of its own.
+
+- **Cache.** The sessions with one host share the `--cache-size` limit in equal parts. A file that another of them holds is taken from its folder (as a link or a clone where the file system can, a copy otherwise) and checked against its hash like a download.
+- **Limits.** A device can have 16 sessions with one host key. proj Cloud admits 4 sessions of one machine per cloud project; one more ends with `too_many_sessions`.
+- **Your own project.** When the host proves the same keys as this machine, neither side asks for a code and nothing is written to `peers`, `approved` or the cloud pins. Through the relay this holds only while a host session of that very project runs on this device. A first join waits up to 5 seconds for one that is just starting, then the code is compared as with any other host; a session that was already joined keeps retrying until its host is back. The mount has editor rights, or viewer rights where the relay's roster, a `read-only` plan or an earlier approval of this machine as viewer (`accept viewer`) says so. A host that still runs v0.4.4 asks for the code as before. `proj trust add` refuses this machine's own key, because none is needed.
+- **Loops.** `proj join` refuses a mount point that is the folder this device hosts the project from, lies in it or contains it, and `proj host` refuses a folder in a mount of the same project (exit code 2). Links are resolved first.
+- **Peer node.** One session of a project runs the node that answers other machines, and the others pass their commands on to it. Jobs run in the folder of the session that runs the node, and requests for approval show there. While the project's host runs on this device, that is always the host. Without it a mount runs the node, and when that one ends, its jobs end and another takes over within a second or two. A host that starts again takes the node back from the mount: jobs that run in the mount are ended with the reason `node-quit`, and the mount prints an alert that names them, so start them again. A LAN host of v0.4.4 listens to one session of a machine only; the session that runs the node then reconnects after another one joined. The `room` field of `proj status` is the same for the sessions that share a node.
+- **Commands for hosts.** `stop`, `logs`, `pending`, `accept` and `reject` look at hosts only.
+
+### Quitting a joined session
+
+The files kept only on this machine are deleted when the session ends. When they are over 50 MB or 1,000 files, the console asks before quitting and says how much there is; the line protocol prints a `notice` with `kind=local_outputs` and quits.
 
 ### `proj update [--check] [--version VERSION] [--json]`
 
@@ -502,8 +538,8 @@ An unknown key prints a warning once per run and is kept when proj rewrites the 
 | 2 | Usage: bad arguments, project root not a directory, `--connect` without `MOUNTPOINT`, several trusted hosts without `--host`, an invalid config file or value |
 | 3 | Environment: FUSE or mount point problems (on macOS, no usable file system module: neither proj's own nor a working macFUSE), `join` on a system other than Linux, macOS or Windows, an unreadable or insecure identity or trust file, a proj Cloud or instabox server that cannot be reached (`join --cloud` without a console first waits about two minutes), a failed `doctor` check |
 | 4 | Trust or pairing refused (host key mismatch, pairing declined or timed out, guest revoked), or another permission error, such as a plan that is required, a `machines`, `shared` or `jobs` request that the target or the project's roles refuse (`denied`, `viewer`), `shared rm` of another machine's file, or `exec policy test` for a command the policy refuses |
-| 5 | `status` found no running session; or `machines live`, `machines show`, `jobs` or `shared` found no session for the project on this machine, or the target machine is offline, or this machine still waits for the project key of a cloud project |
-| 6 | `forget`, `trust list`, `trust allow`, `unlink` or `links` matched nothing; or `machines live`, `machines show`, `jobs` or `shared` found no project, machine, job or file to match |
+| 5 | `status` found no running session, or `stop`, `logs`, `pending`, `accept` or `reject` no running host; or `machines live`, `machines show`, `jobs` or `shared` found no session for the project on this machine, or the target machine is offline, or this machine still waits for the project key of a cloud project |
+| 6 | `accept` or `reject` named a request that is gone, or `logs` a host that is not detached; `forget`, `trust list`, `trust allow`, `unlink` or `links` matched nothing; or `machines live`, `machines show`, `jobs` or `shared` found no project, machine, job or file to match |
 | 10 | `update --check` found a newer release |
 | 124 | `proj jobs wait --timeout` passed before the job ended |
 | 130 | Interrupted by SIGINT, or stopped by a second signal before a clean shutdown finished |
@@ -571,7 +607,7 @@ Records printed as the state changes:
 
 | Kind | Fields |
 |---|---|
-| `session` | `role`, `pid`, `project`; on a host `root`, `listen`, `host` (the label guests join by, while it serves through proj Cloud) and `online` (`true` or `false`: whether it serves through proj Cloud, alone or beside its LAN front); on a guest `host` (address), `mount` and `mounted`, and `backend` and `inval` once its mount is up |
+| `session` | `role`, `pid`, `project`; on a host `root`, `listen`, `host` (the label guests join by, while it serves through proj Cloud) and `online` (`true` or `false`: whether it serves through proj Cloud, alone or beside its LAN front); on a guest `host` (address), `mount` and `mounted`, and `backend` and `inval` once its mount is up; `room` once the session has a place at its project's peer node, and `serves` (server and project id) on a host while it serves through proj Cloud |
 | `mounted`, `unmounted` | `path` |
 | `peer` | `id`, `name`, `fpr`, `state`, and per state: `sas` (pairing), `done` and `total` (syncing), `since_ms` (disconnected). `peer id=N state=gone` when a peer leaves |
 | `pairing` | `peer`, `name`, `sas`, `expires_ms`, `reply` (`accept\|reject` on a LAN host, `accept [viewer\|editor]\|reject\|deny` on a relay host, `confirm yes\|no` on a guest). A relay host adds `fpr`, `ask` and `role`. `pairing state=closed` when the request ends. With `ask=peer` it is a code compare with another machine of the project: `peer` (an id from 2^40 up), `name`, `sas`, `expires_ms`, `fpr`, `role` (`viewer` when the other machine opened the session, else `editor`), `dir` (`in` or `out`) and `reply` (`accept N [viewer\|editor]\|reject N\|confirm yes\|no`); `pairing peer=N ask=peer state=closed` ends it |
@@ -610,6 +646,8 @@ One command per line, at most 4,096 bytes.
 
 ### Status report
 
+A `session` record carries `version`, `detached` and, for a detached host, `log`. A `host` or `join` that ends with its command (every one but `host --detach`) prints a `lifetime` record (`ends=command`, `text`) after the first `session` record. A session whose stdout is closed stops printing and keeps running.
+
 The `status` command and `proj status` print a full report: `session`, then one `peer` per peer (with `rtt_us`, and `tx`, `rx` and `pending` where known), `pairing`, one `host` per discovered host (same fields as `found`), `stats`, a `guest` record on guests (`hits`, `misses`, `inflight`, `prefetch_done`, `prefetch_total`, `passthrough`, `ram_cap`, `ram_bytes`, `ram_hits`, `ram_misses`, `ram_evictions`), a `gitclaim` record on a guest of a host with a git claim, one `exec_request` per open exec prompt, one `verify` record per open `ask=peer` prompt (the fields of the `pairing` record above), a `remote` record when any of its counts is not zero, the last 20 `notice` records and every `hint`.
 
 `proj status --json` turns each report into one object: `session`, `stats`, `guest`, `pairing` and `remote` become objects, and the repeated kinds become arrays named `peers`, `hosts`, `notices`, `hints`, `exec_requests` and `verifys`. Counters and `true`/`false` fields are JSON numbers and booleans.
@@ -642,6 +680,8 @@ Every directory proj creates has mode 0700, and private files have mode 0600. pr
 | `state/shared-spool/` | both | Encrypted copies of uploads read from a stream rather than a file, waiting to upload to a cloud project; each is dropped with its upload. `proj shared put` seals a file as its parts are sent and never copies it here |
 | `state/projects/<id>/index.rkyv` | host | Saved index for one project root and, on macOS, the FSEvents resume token. `<id>` is 12 hex digits derived from the canonical root path. Files whose hash the host has not computed yet are saved as pending and stay so until the hasher reaches them |
 | `state/projects/<id>/index.rkyv.clean` | host | Written after a clean shutdown and consumed on the next start |
+| `state/hosts/<fpr>-N/`, `cache/<fpr>-N/` | guest | The same as `<fpr>/` below for a second and further session with that host at the same time, N from 2 to 16 |
+| `state/run/node-<id>.sock` | both | Control socket of the session that runs a project's peer node; the other sessions of the project send their commands there |
 | `state/hosts/<fpr>/session.live` | guest | Marker written when a session starts and removed only by the wipe at its end. Finding it at the next start means the earlier session did not end cleanly |
 | `state/hosts/<fpr>/overlay/` | guest | Guest-only files for paths the host ignores, for the length of one session |
 | `cache/<fpr>/blobs/<xx>/<hash>` | guest | Cached file contents, named by BLAKE3 hash, sharded by its first byte; for one session |

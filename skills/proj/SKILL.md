@@ -17,7 +17,7 @@ Run `proj --help` and `proj <command> --help` for the authoritative flags. This 
 - The `identity` file in the proj config directory holds this machine's secret keys. Never read, print or log it, and never ask the user to paste or print it. `proj key show` and `proj key show --export` print only public information and are safe to run.
 - Never run `proj cloud delete`, `proj machines revoke`, `proj forget`, `proj logout` or `proj unshare` unless the user asked for that exact action. `cloud delete` removes every stored file; pass `-y` only when the user said so.
 - Pairing is a trust decision. Do not `accept` or `confirm yes` a pairing request unless the user has compared the code (`sas`) on both machines. The same holds for a relay host's approval of a new machine (`ask=approve`), for `ask=peer` code compares with another machine of the project, and for `ask=raise` and `ask=vouch` prompts, which have no code: answer them only as the user says.
-- Never change a machine's exec policy (`proj exec policy mode|allow|deny|shell|rm|init`) and never answer an `exec_request` or a `pairing ... ask=peer` record for the user: both are the user's decisions.
+- Never change a machine's exec policy (`proj exec policy mode|allow|deny|shell|rm|init`) and never answer an `exec_request` or a `pairing ... ask=peer` record for the user (on stdin, or with `proj accept` and `proj reject`): both are the user's decisions.
 - Never run a command that resets, lowers or replaces trust, pin or key state to get past a refusal (`proj trust allow`, `proj trust pin-host`, `proj trust reset-cloud`, `proj forget`), and never edit `peers`, `approved`, `denied` or `exec-policy.toml`, even when a proj message names such a command. Show the message to the user; they decide.
 - Do not create, stop or delete sandboxes (`proj sandbox up|down|rm|key`; `proj sandbox options` only reads what the instabox plan allows), take a host online or offline (`proj host --upgrade`, `proj host --offline`, the `online` and `offline` commands) or change the config (`proj config set|unset|edit`) unless the user asked for that exact action. Each one changes what is exposed to proj Cloud or what it costs.
 - `proj update` replaces the running binary. Use `proj update --check` to look; install only when asked.
@@ -35,7 +35,42 @@ Useful flags: `host --no-pair` (only already trusted guests), `host --no-mdns`, 
 
 The first connection pairs the machines: both show the same short code; the host accepts and the guest confirms. After that they recognise each other by key. To pair without a prompt (CI), run `proj key show --export` on each machine, then `proj trust add LINE --role host` on the guest and `proj trust add LINE --role guest` on the host, where LINE is the `proj-pub3:` line printed by the other machine (a bare key from an older proj is refused with exit code 2). `proj key show` alone prints the short fingerprint. `proj trust list` and `proj forget SELECTOR` manage peers. On a relay host (`host --cloud`) a guest needs the host's approval by code as well as a share: the host sees `pairing ... ask=approve role=editor`, answers `accept`, `accept viewer`, `reject` or `deny` (reject and deny the key), and the guest confirms the code once; later joins need no code. `proj forget` on a relay host denies the key, and every machine it vouched for, until `proj trust allow SELECTOR`. `proj status [--json]` describes running sessions on this machine.
 
+A project can be joined several times on one device, each into another folder, and on the machine that hosts it. Joining your own project needs no code. A mount point in, at or above the hosted folder is refused with exit code 2: choose one outside it.
+
 The protocol is version 3 (hybrid X25519 and ML-KEM-768) and has no fallback: a host and guest on different sides of that version refuse each other and say to run `proj update` on the older one. The sessions that machines of a project open for commands and shared files have a version of their own (peer protocol 2); a mismatch is refused with `update proj on both`. Tell the user which machine runs the older proj; do not update it yourself unless asked. After the update, proj creates a new identity on its first run, sets the old files aside as `identity.v2` and `peers.v2`, and prints a notice; the user must run `proj login` again and pair LAN peers again. Do not delete or edit those files.
+
+## Hosting from an agent
+
+A plain `proj host` or `proj join` ends with the command that started it, and says so in a `lifetime` record. Most agent tools kill a command after a time limit, which ends the hosting without anyone asking, and a clean end of a relay host deletes its project. So host with `--detach`:
+
+```sh
+proj host --detach                 # or: proj host --cloud [NAME] --detach
+proj status                        # running sessions, with version, detached and log
+proj logs [PROJECT] [-f]           # what a detached host printed
+proj pending --json                # pairing and approval requests waiting on this machine
+proj accept ID [viewer|editor]     # answer one; also: proj reject ID
+proj stop [PROJECT] [--keep]       # end a host, detached or not
+# with --json, accept and reject print {id, project, answer, role?} and stop prints {project, root, pid, kept, stopped}
+```
+
+- `--detach` returns once the host is up and prints its `session` record with `detached=true`, `pid` and `log`, then exits 0. It exits with the host's own code and message when it could not start, and prints the running session (exit 0) when the directory is hosted already (after waiting for that host to be up, and saying so when it ends with its own command).
+- `proj stop` quits the host as `quit` does. **Stopping a relay host deletes its project and its shares.** `--keep` keeps the project: hosting it again within 24 hours takes back the same id and shares. A detached host that is ended by a signal or a shutdown keeps it the same way. Stop a host only when the user asked, or when you started it for a task that is now over; with a relay project, ask which they want.
+- `proj pending` lists requests with an `id` for `accept` and `reject`. Answering is the user's decision exactly as on the line protocol: report the request and its code and wait. An id that is gone is an error; list again, never guess one.
+- A request that stays unanswered expires, as in any session. An accepted one leaves the list while the other side still confirms the code.
+- `proj status` says when a session is older than the installed proj (`outdated` in JSON). Restarting it is the user's call.
+
+## Before handing work back from a joined project
+
+```sh
+proj sync --json                   # returns once every edit made here has reached the host
+proj sync web --timeout 120        # name the project or its root; 0 checks once
+```
+
+With several joined sessions of one name, `proj sync NAME` waits for all of them; pass the mount path for one. Run `proj sync` after editing on a joined project and before saying the host has the changes, or before asking another machine to build them. Exit 0 means delivered. Exit 1 means edits are still waiting (the message counts them) or the host refused some: say so, do not report the work as done. Exit 5 means no session runs. It does not cover files kept only on this machine (`target/`, `node_modules/`), which are deleted when the session quits, or what the host passes on to other guests.
+
+## Errors with --json
+
+A failed command with `--json` prints one object, `{"error":{"code":"...","message":"...","retryable":false}}`, and keeps its exit code. Retry only when `retryable` is true (network, timeout, rate limit, server error), and only the same command. `exec` and `jobs` streams keep their own `error` lines.
 
 ## Scripting with --no-tui
 
@@ -45,13 +80,13 @@ Without a terminal on stdin and stdout, or with `--no-tui`, `host` and `join` pr
 proj --no-tui host . < commands.fifo
 ```
 
-Records are `kind key=value ...`. Values are percent-escaped, so split a line on spaces and decode `%XX` in values. Diagnostics go to stderr. Records you will meet: `session`, `mounted`, `unmounted`, `peer`, `pairing`, `found`, `notice`, `stats`, `gitclaim`, `exec_request`, `remote`, `hint`, `signal`, `error`, `help`. Commands (one per line, at most 4096 bytes): `accept [ID] [viewer|editor]`, `reject [ID]`, `deny [ID]`, `confirm yes|no`, `join N`, `revoke ID`, `release`, `online`, `offline`, `exec allow N [remember]`, `exec deny N [forever]`, `status`, `help`, `quit`. Of these, `accept`, `reject`, `deny`, `confirm` and `exec ...` answer prompts, which are the user's to answer, and `online` and `offline` change what the host exposes through proj Cloud, so send them only when the user asked.
+Records are `kind key=value ...`. Values are percent-escaped, so split a line on spaces and decode `%XX` in values. Diagnostics go to stderr. Records you will meet: `session`, `lifetime`, `mounted`, `unmounted`, `peer`, `pairing`, `found`, `notice`, `stats`, `gitclaim`, `exec_request`, `remote`, `hint`, `signal`, `error`, `help`. Commands (one per line, at most 4096 bytes): `accept [ID] [viewer|editor]`, `reject [ID]`, `deny [ID]`, `confirm yes|no`, `join N`, `revoke ID`, `release`, `online`, `offline`, `exec allow N [remember]`, `exec deny N [forever]`, `status`, `help`, `quit`. Of these, `accept`, `reject`, `deny`, `confirm` and `exec ...` answer prompts, which are the user's to answer, and `online` and `offline` change what the host exposes through proj Cloud, so send them only when the user asked.
 
 A host that gets a guest prints `pairing peer=ID name=... sas=... reply=accept|reject` (a relay host adds `fpr`, `ask` and `role`, and `reply=accept [viewer|editor]|reject`); wait for the user to confirm the code before replying. A guest listing hosts prints `found index=N ...`; choose with `join N` or skip discovery with `--connect`. See `references/line-protocol.md` for every field.
 
 ## Exit codes
 
-0 ok, 1 failure, 2 usage (bad arguments, invalid config, a `trust add` key that is not a `proj-pub3:` line), 3 environment (FUSE, mount point, missing macFUSE, unsupported platform, not signed in, failed doctor check), 4 trust or pairing refused (also plan required, permission denied, a viewer's request, `shared rm` of another machine's file, and `exec policy test` for a command the policy refuses), 5 no running session (`status`; also `machines live|show`, `jobs` and `shared` for a project with no session here, a target that is offline, and `shared put|get` while this machine still waits for the project key), 6 nothing matched (`forget`, `trust list`, `trust allow`, `trust reset-cloud`, `unlink`, `exec policy rm`, unknown project), 10 update available (`update --check`), 130 interrupted. `proj run CMD` exits with the exit code of CMD (127 when CMD is not found). `proj exec` and `proj jobs wait` exit with the remote command's code (128 plus the signal when it was killed, 127 when the program never started, 124 when `jobs wait --timeout` passes first) and with 255 when proj itself failed or the job ended with no code and no signal.
+0 ok, 1 failure, 2 usage (bad arguments, invalid config, a `trust add` key that is not a `proj-pub3:` line), 3 environment (FUSE, mount point, missing macFUSE, unsupported platform, not signed in, failed doctor check), 4 trust or pairing refused (also plan required, permission denied, a viewer's request, `shared rm` of another machine's file, and `exec policy test` for a command the policy refuses), 5 no running session (`status`, `stop`, `logs`, `pending`, `accept`, `reject`; also `machines live|show`, `jobs` and `shared` for a project with no session here, a target that is offline, and `shared put|get` while this machine still waits for the project key), 6 nothing matched (`accept` or `reject` of a request that is gone, `logs` of a host that is not detached, `forget`, `trust list`, `trust allow`, `trust reset-cloud`, `unlink`, `exec policy rm`, unknown project), 10 update available (`update --check`), 130 interrupted. `proj run CMD` exits with the exit code of CMD (127 when CMD is not found). `proj exec` and `proj jobs wait` exit with the remote command's code (128 plus the signal when it was killed, 127 when the program never started, 124 when `jobs wait --timeout` passes first) and with 255 when proj itself failed or the job ended with no code and no signal.
 
 ## When a command is refused
 
@@ -66,6 +101,7 @@ proj refuses on purpose: an exec policy that is off or does not list the command
 
 ```sh
 proj login [--url URL]            # device sign-in; prints a code and a link
+proj login --json                 # {url, code, expires_in} at once, then the result; give url and code to the user
 proj whoami                       # account, plan, usage
 proj projects                     # owned and shared projects
 proj cloud push NAME [PATH]       # create or update a cloud project from a tree

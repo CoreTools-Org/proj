@@ -48,11 +48,18 @@ fn coded(code: u8, msg: impl Into<String>) -> Coded {
     Coded {
         code,
         msg: msg.into(),
+        tag: None,
     }
 }
 
+// a session's own error code, carried into the `--json` error object
+fn session_coded(code: &str, message: impl Into<String>) -> Coded {
+    let retryable = matches!(code, "offline" | "timeout" | "busy");
+    coded(error_exit(code), message).tagged(code, retryable)
+}
+
 fn op_coded(e: OpErr) -> Coded {
-    coded(error_exit(e.code), e.message)
+    session_coded(e.code, e.message)
 }
 
 fn context(project: Option<&str>) -> Result<(Dirs, ProjectCtx), Coded> {
@@ -101,8 +108,8 @@ fn result(out: &Out, mut call: JsonCall) -> Result<Value, Coded> {
 
 fn event_coded(v: &Value) -> Coded {
     let code = v["code"].as_str().unwrap_or("protocol");
-    coded(
-        error_exit(code),
+    session_coded(
+        code,
         v["message"].as_str().unwrap_or("proj failed").to_owned(),
     )
 }
@@ -332,7 +339,7 @@ impl Printer {
                 reason,
                 ..
             }) => Seen::Exit(exit_code(code, signal, &reason)),
-            Some(Event::Error { code, message }) => Seen::Error(coded(error_exit(&code), message)),
+            Some(Event::Error { code, message }) => Seen::Error(session_coded(&code, message)),
             None => {
                 if l.kind() == "note" && !self.json {
                     eprintln!(

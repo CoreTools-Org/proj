@@ -6,7 +6,8 @@
 
 | Kind | Fields |
 |---|---|
-| `session` | `role` (host or guest), `pid`; `project`, `root`, `listen`, `host` (the label guests join by, only while it serves through proj Cloud) and `online` (`true` or `false`: whether it serves through proj Cloud, alone or beside its LAN front) on a host; `host` (address), `mount`, `mounted` on a guest; `backend` and `inval` once a guest mount is up |
+| `lifetime` | `ends=command` and `text`: printed once, right after the first `session` record, by a session that ends with the command that started it (every one but a `host --detach`) |
+| `session` | `role` (host or guest), `pid`, `version`, `detached` (`true` or `false`), `log` (the log of a detached host); `project`, `root`, `listen`, `host` (the label guests join by, only while it serves through proj Cloud) and `online` (`true` or `false`: whether it serves through proj Cloud, alone or beside its LAN front) on a host; `host` (address), `mount`, `mounted` on a guest; `backend` and `inval` once a guest mount is up; `room` once the session has a place at its project's peer node, and `serves` (server and project id) on a host while it serves through proj Cloud |
 | `mounted`, `unmounted` | `path` |
 | `peer` | `id`, `name`, `fpr`, `state`, then `sas` (pairing), `done` and `total` (syncing), `since_ms` and optional `reason` (disconnected). `peer id=N state=gone` when a peer leaves |
 | `pairing` | `peer`, `name`, `sas` (absent when no code is compared), `expires_ms`, `reply` (`accept|reject` on a LAN host, `accept [viewer|editor]|reject|deny` on a relay host, `confirm yes|no` on a guest). A relay host adds `fpr`, `ask` (`approve`: a new machine, compare `sas`; `raise`: the roster grants more than the approved ceiling, with `from`; `vouch`: an editor guest vouched for it, with `by`) and `role` (what `accept` approves). `pairing state=closed` ends it. `ask=peer` is a different prompt: another machine of the project opened an end-to-end session and the two users compare the code. Its fields are `peer` (an id that starts at 2^40, so it never clashes with a sync peer), `name`, `sas`, `expires_ms`, `fpr`, `ask=peer`, `role` (what `accept` approves: `viewer` when the other machine opened the session, else `editor`), `dir` (`in` when the other machine opened it, `out` when this one did) and `reply` (`accept N [viewer\|editor]\|reject N\|confirm yes\|no`); it ends with `pairing peer=N ask=peer state=closed` |
@@ -23,7 +24,7 @@
 
 Peer `state` values: `waiting`, `discovering`, `handshaking`, `pairing`, `syncing`, `live`, `disconnected`.
 
-Notice `kind` values: `refused`, `merged`, `promoted`, `discarded`, `resynced`, `rules`, `git busy`, `git held`, `git free`, `git claim`, `git release` (the spaces arrive as `%20`).
+Notice `kind` values: `refused`, `merged`, `promoted`, `discarded`, `resynced`, `rules`, `git busy`, `git held`, `git free`, `git claim`, `git release` (the spaces arrive as `%20`), and `local_outputs`: printed once when a joined session is told to quit and the files it keeps only on this machine (`target/`, `node_modules/`), which are deleted with it, are over 50 MB or 1,000 files. That record adds `text` with the count and size; `path` is the mount. The session quits as before.
 
 ## Commands on stdin
 
@@ -43,10 +44,16 @@ Notice `kind` values: `refused`, `merged`, `promoted`, `discarded`, `resynced`, 
 | `help` | print the command list |
 | `quit`, `exit` | shut down cleanly |
 
-A command that cannot run prints an `error` record, for example `exec allow 7` when no request 7 is waiting. EOF on stdin does not stop the session; send `quit` or a signal. While no console is attached and stdin is closed, a request that the exec policy would put to the user is refused instead of waiting.
+A command that cannot run prints an `error` record, for example `exec allow 7` when no request 7 is waiting. EOF on stdin does not stop the session; send `quit` or a signal. A session whose stdout is closed stops printing and keeps running, and a signal still ends it. While no console is attached and stdin is closed, a request that the exec policy would put to the user is refused instead of waiting.
 
 Prompts expire: `expires_ms` of an `exec_request` is the Unix time in milliseconds at which it is refused if nobody answered (the policy's `prompt_timeout`, 120 seconds by default). Answering a prompt is the user's decision; an agent that reads these records reports them and does not reply. SIGINT, SIGTERM and SIGHUP ask for a clean shutdown; a second signal exits at once (exit code 130).
 
 ## Outside a session
 
-`proj status` asks every running session on this machine for its report; `proj status --json` turns each report into one object (`session`, `stats`, `guest`, `pairing` as objects; `peers`, `hosts`, `notices`, `hints` as arrays). Exit code 5 means no session is running.
+`proj status` asks every running session on this machine for its report; `proj status --json` turns each report into one object (`session`, `stats`, `guest`, `pairing` as objects; `peers`, `hosts`, `notices`, `hints` as arrays). Exit code 5 means no session is running. A session older than the installed proj adds `outdated` (true) and `installed` to its `session` object; the text form says so on stderr.
+
+`proj sync [PROJECT] [--timeout SECONDS]` (default 60, 0 checks once) asks a joined session to deliver every edit made so far and waits: exit 0 when the host has them, 1 when some still wait or were refused, 5 when no session runs. `--json` prints `{"synced":true,"project","role"}` or the error object.
+
+`proj pending` prints one `pending` record for each open request of every host on this machine (`--json`: an array of objects): `id`, `kind` (`pairing`, `peer` for an `ask=peer` code compare, or `exec`), the fields of the matching `pairing` or `exec_request` record, `project`, `root` and `reply`. `proj accept ID [viewer|editor]`, `proj accept ID --remember` (exec only), `proj reject ID` and `proj reject ID --forever` (a relay pairing or an exec request) answer it. An `id` stays the same while its request is open and is never reused; one that is gone exits 6. A guest's own `confirm yes|no` is answered on its stdin only.
+
+`proj host --detach` prints the `session` record of the host it started and exits. That host prints the records above to its log (`proj logs [PROJECT] [-f]`), which keeps its first `session` record and the newest output once it is large. A request the exec policy puts to the user waits in a detached host for `proj accept`. `proj stop [PROJECT] [--keep]` ends a host. A host started by an older proj answers these with an error saying to restart it.

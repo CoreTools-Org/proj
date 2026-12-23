@@ -1,4 +1,5 @@
-// git runs hooks and config-named commands on every member's machine: no guest hooks, config only if every key is allowlisted, redirects only into a .git tree
+// git runs hooks and config-named commands on every member's machine: no guest hooks, config only if every key is allowlisted,
+// redirects only into a .git tree, and the state files git runs programs from only with known safe content
 use crate::ignore::rules;
 use crate::proto::RelPath;
 
@@ -14,6 +15,16 @@ pub(crate) enum Guard {
     Config,
     // a gitlink (.git file) or commondir: content must pass redirect_safe
     Redirect,
+    // a rebase todo list: `git rebase --continue` runs its exec lines
+    Todo,
+    // rebase-merge/strategy: git runs git-merge-<strategy>, which a slash turns into a path in the work tree
+    Strategy,
+    // sequencer/opts, which names a strategy too
+    Sequencer,
+    // objects/info/alternates: git runs for-each-ref in the repository it names, reading its config
+    Alternates,
+    // a remotes/ or branches/ file, git's older way to name a remote url
+    Remote,
 }
 
 // the name a folding volume resolves c to, so no other spelling slips past a name check
@@ -35,17 +46,324 @@ pub(crate) fn guard(p: &RelPath) -> Guard {
     if rest.iter().any(|c| fold(c) == "hooks") {
         return Guard::Hooks;
     }
+    if remote_name(rest).is_some() {
+        return Guard::Remote;
+    }
     let Some(last) = comps.last() else {
         return Guard::Free;
     };
     let last = fold(last);
     let last = last.strip_suffix(".lock").unwrap_or(&last);
+    let up = |n: usize| {
+        rest.len()
+            .checked_sub(n + 1)
+            .map_or_else(String::new, |i| fold(rest[i]))
+    };
     match last {
         ".git" => Guard::Redirect,
         "commondir" if !rest.is_empty() => Guard::Redirect,
         "config" | "config.worktree" if !rest.is_empty() => Guard::Config,
+        "git-rebase-todo" | "git-rebase-todo.backup" if up(1) == "rebase-merge" => Guard::Todo,
+        "strategy" if up(1) == "rebase-merge" => Guard::Strategy,
+        "opts" if up(1) == "sequencer" => Guard::Sequencer,
+        "alternates" if up(1) == "info" && up(2) == "objects" => Guard::Alternates,
         _ => Guard::Free,
     }
+}
+
+// what git keeps in a git dir itself, so a submodule whose name ends in remotes or branches is not taken for a remote
+const GIT_DIR_FILES: [&str; 21] = [
+    "head",
+    "index",
+    "config",
+    "config.worktree",
+    "commondir",
+    "gitdir",
+    "packed-refs",
+    "description",
+    "shallow",
+    "orig_head",
+    "fetch_head",
+    "merge_head",
+    "merge_msg",
+    "merge_mode",
+    "merge_rr",
+    "auto_merge",
+    "squash_msg",
+    "commit_editmsg",
+    "cherry_pick_head",
+    "revert_head",
+    "rebase_head",
+];
+
+// below refs/ these hold branches, tags and the like, whose names may contain remotes/ or branches/
+const REF_KINDS: [&str; 4] = ["heads", "tags", "remotes", "notes"];
+
+fn unlocked(name: &str) -> &str {
+    name.strip_suffix(".lock").unwrap_or(name)
+}
+
+// whether a folded path inside a git dir is in its own ref store or that store's logs
+fn in_own_refs(names: &[String]) -> bool {
+    let first = |i: usize, c: &str| names.get(i).is_some_and(|n| n == c);
+    first(0, "refs") || (first(0, "logs") && first(1, "refs"))
+}
+
+// whether a folded path leads below refs/heads and its like, wherever that is
+fn below_ref_kind(names: &[String]) -> bool {
+    names
+        .windows(2)
+        .any(|w| w[0] == "refs" && REF_KINDS.contains(&w[1].as_str()))
+}
+
+// where the last remotes or branches directory stands in a folded path, if anything is below it
+fn remote_dir(names: &[String]) -> Option<usize> {
+    let at = names
+        .iter()
+        .rposition(|c| c == "remotes" || c == "branches")?;
+    (at + 1 < names.len()).then_some(at)
+}
+
+// the remote a legacy remotes/ or branches/ file defines, `rest` being its path inside the git dir. git reads one from
+// any git dir, and which directories below .git are git dirs is for in_git_tree to say
+fn remote_name(rest: &[&str]) -> Option<String> {
+    let names: Vec<String> = rest.iter().map(|c| fold(c)).collect();
+    let at = remote_dir(&names)?;
+    if in_own_refs(&names) || below_ref_kind(&names[..at]) {
+        return None;
+    }
+    if at > 0 && matches!(names[0].as_str(), "modules" | "worktrees") {
+        let file = (at + 2 == names.len()).then(|| unlocked(&names[at + 1]));
+        // .git/modules and .git/worktrees are no git dirs, so directly below them this is a name
+        if at == 1 || file.is_none_or(|f| GIT_DIR_FILES.contains(&f)) {
+            return None;
+        }
+    }
+    let name = rest[at + 1..].join("/");
+    Some(unlocked(&name).to_owned())
+}
+
+// whether content written to file may stand under its guard
+pub(crate) fn content_safe(guard: Guard, file: &RelPath, text: &[u8]) -> bool {
+    match guard {
+        Guard::Free => true,
+        Guard::Hooks => false,
+        Guard::Config => config_safe(Some(file), text),
+        Guard::Redirect => redirect_safe(file, text),
+        Guard::Todo => todo_safe(text),
+        Guard::Strategy => strategy_file_safe(text),
+        Guard::Sequencer => sequencer_safe(text),
+        Guard::Alternates => alternates_safe(file, text),
+        Guard::Remote => remote_file_safe(file, text),
+    }
+}
+
+// every instruction but exec, long and short
+const TODO_COMMANDS: [&str; 23] = [
+    "pick",
+    "p",
+    "reword",
+    "r",
+    "edit",
+    "e",
+    "squash",
+    "s",
+    "fixup",
+    "f",
+    "drop",
+    "d",
+    "label",
+    "l",
+    "reset",
+    "t",
+    "merge",
+    "m",
+    "update-ref",
+    "u",
+    "noop",
+    "break",
+    "b",
+];
+
+// git reads the list line by line and a nul ends a line early, so one is refused
+fn todo_safe(text: &[u8]) -> bool {
+    !text.contains(&0)
+        && text.split(|&b| b == b'\n').all(|line| {
+            let start = line.iter().position(|&b| !matches!(b, b' ' | b'\t'));
+            let line = &line[start.unwrap_or(line.len())..];
+            // every instruction starts with a letter; the rest are comments, in whatever character is configured
+            if !line.first().is_some_and(u8::is_ascii_alphabetic) {
+                return true;
+            }
+            let word = line
+                .split(|&b| matches!(b, b' ' | b'\t' | b'\r'))
+                .next()
+                .unwrap_or_default();
+            TODO_COMMANDS.iter().any(|c| c.as_bytes() == word)
+        })
+}
+
+// the strategies git ships; any other name is run as git-merge-<name>
+const STRATEGIES: [&str; 6] = ["ort", "recursive", "resolve", "octopus", "ours", "subtree"];
+
+fn strategy_file_safe(text: &[u8]) -> bool {
+    plain_text(text).is_some_and(|s| {
+        let name = s.trim_end_matches(['\n', '\r']);
+        name.is_empty() || STRATEGIES.contains(&name)
+    })
+}
+
+const SEQUENCER_KEYS: [&str; 15] = [
+    "no-commit",
+    "edit",
+    "allow-empty",
+    "allow-empty-message",
+    "drop-redundant-commits",
+    "keep-redundant-commits",
+    "signoff",
+    "record-origin",
+    "allow-ff",
+    "mainline",
+    "strategy",
+    "gpg-sign",
+    "strategy-option",
+    "allow-rerere-auto",
+    "default-msg-cleanup",
+];
+
+fn sequencer_safe(text: &[u8]) -> bool {
+    let Some(text) = plain_text(text) else {
+        return false;
+    };
+    let mut ok = true;
+    let parsed = parse(text, |base, key, value| {
+        ok &= base == "options" && SEQUENCER_KEYS.contains(&key);
+        if key == "strategy" {
+            ok &= value.is_some_and(|v| STRATEGIES.contains(&v));
+        }
+    });
+    parsed.is_some() && ok
+}
+
+// each entry is relative to the objects dir and names the objects dir of a repository inside a .git tree
+fn alternates_safe(file: &RelPath, text: &[u8]) -> bool {
+    let Some(text) = plain_text(text) else {
+        return false;
+    };
+    let comps: Vec<&str> = file.components().collect();
+    let Some(objects) = comps.len().checked_sub(2) else {
+        return false;
+    };
+    text.split('\n').all(|line| {
+        if line.is_empty() || line.starts_with('#') {
+            return true;
+        }
+        if line.starts_with(['/', '"']) || line.contains(['\\', '\r']) {
+            return false;
+        }
+        resolve(comps[..objects].to_vec(), line).is_some_and(|parts| {
+            parts
+                .split_last()
+                .is_some_and(|(last, repo)| fold(last) == "objects" && in_git_tree(repo))
+        })
+    })
+}
+
+// git reads the URL:, Push: and Pull: lines of a remotes file and skips the rest, so what a ref holds may stand there;
+// a branches file is one url with an optional #head. push lines are refused for the same reason a remote's push key is
+fn remote_file_safe(file: &RelPath, text: &[u8]) -> bool {
+    let Some(text) = plain_text(text) else {
+        return false;
+    };
+    let comps: Vec<&str> = file.components().collect();
+    let Some(at) = comps.iter().position(|c| is_dotgit(c)) else {
+        return false;
+    };
+    let rest = &comps[at + 1..];
+    let Some(name) = remote_name(rest) else {
+        return false;
+    };
+    if name.starts_with('-') {
+        return false;
+    }
+    let names: Vec<String> = rest.iter().map(|c| fold(c)).collect();
+    if remote_dir(&names).is_some_and(|at| names[at] == "branches") {
+        let line = text.lines().next().unwrap_or_default().trim();
+        let url = line.split_once('#').map_or(line, |(url, _)| url);
+        return line.is_empty() || url_safe(url);
+    }
+    text.lines().all(|line| {
+        if let Some(url) = line.strip_prefix("URL:") {
+            url_safe(url.trim())
+        } else if let Some(spec) = line.strip_prefix("Pull:") {
+            fetch_safe(&name, Some(spec.trim()))
+        } else {
+            line.trim().is_empty() || line.starts_with('#') || ref_line(line)
+        }
+    })
+}
+
+// a ref file's line, or one of its log
+fn ref_line(line: &str) -> bool {
+    let id = line.split(' ').next().unwrap_or_default();
+    line.starts_with("ref: refs/") || (id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+const TOKEN_PREFIXES: [&str; 10] = [
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+    "gldt-",
+    "atbb",
+    "atctt",
+];
+
+// a user name no person picks: a known token prefix, or long with both letters and digits
+fn token_like(user: &str) -> bool {
+    let lower = user.to_ascii_lowercase();
+    TOKEN_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || (user.len() >= 20
+            && user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            && user.chars().any(|c| c.is_ascii_digit())
+            && user.chars().any(|c| c.is_ascii_alphabetic()))
+}
+
+fn url_holds_secret(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+    let auth = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((user, _)) = auth.rsplit_once('@') else {
+        return false;
+    };
+    match user.split_once(':') {
+        Some((user, password)) => !password.is_empty() || (web && token_like(user)),
+        None => web && token_like(user),
+    }
+}
+
+// the remotes of a config whose url or pushurl carries a password or token
+pub(crate) fn remotes_with_secrets(config_text: &str) -> Vec<String> {
+    let text = config_text.strip_prefix('\u{feff}').unwrap_or(config_text);
+    let mut names: Vec<String> = Vec::new();
+    // what git would refuse further down does not hide what was read before it
+    let _ = parse(text, |base, key, value| {
+        if let Some(name) = base.strip_prefix("remote.")
+            && matches!(key, "url" | "pushurl")
+            && value.is_some_and(url_holds_secret)
+            && !names.iter().any(|n| n == name)
+        {
+            names.push(name.to_owned());
+        }
+    });
+    names
 }
 
 fn plain_text(text: &[u8]) -> Option<&str> {
@@ -60,18 +378,64 @@ fn key_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-'
 }
 
-// core.worktree is checked on its own: only a submodule's git dir may name one, and only inside the project
-const CORE_DENY: [&str; 10] = [
-    "fsmonitor",
-    "hookspath",
-    "sshcommand",
-    "pager",
-    "editor",
-    "askpass",
-    "gitproxy",
-    "alternaterefscommand",
-    "excludesfile",
-    "attributesfile",
+// storage and text handling only, nothing that names a program or a file elsewhere. core.worktree is checked on its
+// own: only a submodule's git dir may name one, and only inside the project
+const CORE_KEYS: [&str; 55] = [
+    "abbrev",
+    "alternaterefsprefixes",
+    "autocrlf",
+    "bare",
+    "bigfilethreshold",
+    "checkroundtripencoding",
+    "checkstat",
+    "commentchar",
+    "commentstring",
+    "commitgraph",
+    "compression",
+    "createobject",
+    "deltabasecachelimit",
+    "eol",
+    "filemode",
+    "filesreflocktimeout",
+    "fscache",
+    "fsmonitorhookversion",
+    "fsync",
+    "fsyncmethod",
+    "fsyncobjectfiles",
+    "hidedotfiles",
+    "ignorecase",
+    "ignorestat",
+    "lockfilepid",
+    "logallrefupdates",
+    "longpaths",
+    "loosecompression",
+    "maxtreedepth",
+    "multipackindex",
+    "notesref",
+    "packedgitlimit",
+    "packedgitwindowsize",
+    "packedrefstimeout",
+    "precomposeunicode",
+    "prefersymlinkrefs",
+    "preloadindex",
+    "protecthfs",
+    "protectntfs",
+    "quotepath",
+    "repositoryformatversion",
+    "restrictinheritedhandles",
+    "safecrlf",
+    "sharedrepository",
+    "sparsecheckout",
+    "sparsecheckoutcone",
+    "splitindex",
+    "symlinks",
+    "trustctime",
+    "unsetenvvars",
+    "untrackedcache",
+    "usereplacerefs",
+    "warnambiguousrefs",
+    "whitespace",
+    "worktree",
 ];
 
 // push, mirror and refspecs outside refs/remotes/<name>/ let a guest choose what a push deletes; promisor settings make reads fetch
@@ -149,7 +513,7 @@ const DIFF_KEYS: [&str; 10] = [
 
 fn allowed(section: &str, sub: bool, key: &str) -> bool {
     match (section, sub) {
-        ("core", false) => !CORE_DENY.contains(&key),
+        ("core", false) => CORE_KEYS.contains(&key),
         ("branch", true) => BRANCH_KEYS.contains(&key),
         ("branch", false) => BRANCH_DEFAULTS.contains(&key),
         ("color", _) => true,
@@ -167,6 +531,12 @@ fn allowed(section: &str, sub: bool, key: &str) -> bool {
         ("submodule", false) => key == "active",
         _ => false,
     }
+}
+
+// where a branch pulls from or pushes to: this repository, a server or a remote of the same file. git takes any other
+// name for a path, and a push to a repository in the work tree runs that repository's hooks
+fn destination_safe(v: &str, remotes: &[String]) -> bool {
+    v == "." || url_safe(v) || remotes.iter().any(|r| r == v)
 }
 
 // a boolean or merges; interactive opens the sequence editor
@@ -202,6 +572,11 @@ fn fetch_safe(remote: &str, v: Option<&str>) -> bool {
                 .split('/')
                 .any(|c| c.is_empty() || c == "." || c == "..")
     })
+}
+
+// git's true values; the hfs and ntfs protections keep other spellings of .git out of a checkout
+fn switched_on(v: Option<&str>) -> bool {
+    v.is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1"))
 }
 
 // a remote or branch name that git would read as an option where proj passes it on a command line
@@ -462,6 +837,7 @@ pub(crate) fn config_safe(file: Option<&RelPath>, text: &[u8]) -> bool {
         return false;
     };
     let mut ok = true;
+    let (mut remotes, mut destinations) = (Vec::new(), Vec::new());
     let parsed = parse(text, |base, key, value| {
         let (section, sub) = match base.split_once('.') {
             Some((s, sub)) => (s, Some(sub)),
@@ -470,17 +846,28 @@ pub(crate) fn config_safe(file: Option<&RelPath>, text: &[u8]) -> bool {
         ok &= allowed(section, sub.is_some(), key);
         ok &= sub.is_none_or(|sub| subsection_safe(section, sub));
         match (section, sub, key) {
-            ("remote", Some(_), "url" | "pushurl") | ("submodule", Some(_), "url") => {
+            ("remote", Some(name), "url") => {
+                ok &= value.is_some_and(url_safe);
+                remotes.push(name.to_owned());
+            }
+            ("remote", Some(_), "pushurl") | ("submodule", Some(_), "url") => {
                 ok &= value.is_some_and(url_safe)
+            }
+            ("branch", Some(_), "remote" | "pushremote") | ("remote", None, "pushdefault") => {
+                match value {
+                    Some(v) => destinations.push(v.to_owned()),
+                    None => ok = false,
+                }
             }
             ("submodule", Some(_), "update") => ok &= update_safe(value),
             ("core", None, "worktree") => ok &= worktree_safe(file, value),
+            ("core", None, "protecthfs" | "protectntfs") => ok &= switched_on(value),
             ("remote", Some(name), "fetch") => ok &= fetch_safe(name, value),
             ("branch", Some(_), "rebase") | ("pull", None, "rebase") => ok &= rebase_safe(value),
             _ => {}
         }
     });
-    parsed.is_some() && ok
+    parsed.is_some() && ok && destinations.iter().all(|d| destination_safe(d, &remotes))
 }
 
 // the path must be relative, stay inside the project and lead into a .git tree, where config and hooks are guarded
@@ -506,22 +893,34 @@ pub(crate) fn redirect_safe(file: &RelPath, text: &[u8]) -> bool {
     if target.is_empty() || target.starts_with('/') || target.contains('\\') {
         return false;
     }
-    let mut parts: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
+    let dir = dir.split('/').filter(|c| !c.is_empty()).collect();
+    resolve(dir, target).is_some_and(|parts| in_git_tree(&parts))
+}
+
+// None when target climbs out of the project
+fn resolve<'a>(mut parts: Vec<&'a str>, target: &'a str) -> Option<Vec<&'a str>> {
     for c in target.split('/') {
         match c {
             "" | "." => {}
             ".." => {
-                if parts.pop().is_none() {
-                    return false;
-                }
+                parts.pop()?;
             }
             c => parts.push(c),
         }
     }
+    Some(parts)
+}
+
+// a git dir may not be where remote_name takes a remotes or branches entry for something else
+fn in_git_tree(parts: &[&str]) -> bool {
     let Some(at) = parts.iter().position(|c| is_dotgit(c)) else {
         return false;
     };
-    !parts[at + 1..].iter().any(|c| fold(c) == "hooks")
+    let inside: Vec<String> = parts[at + 1..].iter().map(|c| fold(c)).collect();
+    !inside.iter().any(|c| c == "hooks")
+        && !matches!(inside.as_slice(), [only] if only == "modules" || only == "worktrees")
+        && !in_own_refs(&inside)
+        && !below_ref_kind(&inside)
 }
 
 #[cfg(test)]
@@ -554,6 +953,309 @@ mod tests {
         assert_eq!(guard(&rp(".git/index.lock")), Guard::Free);
     }
 
+    fn safe(path: &str, text: &[u8]) -> bool {
+        let p = rp(path);
+        content_safe(guard(&p), &p, text)
+    }
+
+    #[test]
+    fn the_state_files_git_runs_programs_from_are_recognised() {
+        for p in [
+            ".git/rebase-merge/git-rebase-todo",
+            ".git/rebase-merge/git-rebase-todo.backup",
+            ".git/rebase-merge/git-rebase-todo.lock",
+            ".git/Rebase-Merge/GIT-REBASE-TODO",
+            ".git/worktrees/w/rebase-merge/git-rebase-todo",
+            "sub/.git/modules/m/rebase-merge/git-rebase-todo",
+        ] {
+            assert_eq!(guard(&rp(p)), Guard::Todo, "{p}");
+        }
+        assert_eq!(guard(&rp(".git/rebase-merge/strategy")), Guard::Strategy);
+        assert_eq!(guard(&rp(".git/sequencer/opts")), Guard::Sequencer);
+        assert_eq!(
+            guard(&rp(".git/objects/info/alternates")),
+            Guard::Alternates
+        );
+        for p in [
+            ".git/remotes/origin",
+            ".git/remotes/a/b",
+            ".git/branches/origin",
+            ".git/remotes/config",
+            ".git/modules/m/remotes/origin",
+            // a submodule may be called remotes or refs, and then its own old-style remotes are these
+            ".git/modules/remotes/remotes/origin",
+            ".git/modules/refs/remotes/origin",
+            ".git/modules/m/refs/remotes/origin",
+            ".git/worktrees/w/remotes/origin",
+            ".git/elsewhere/branches/origin.lock",
+        ] {
+            assert_eq!(guard(&rp(p)), Guard::Remote, "{p}");
+        }
+        for p in [
+            ".git/refs/remotes/origin/main",
+            ".git/logs/refs/remotes/origin/main",
+            ".git/refs/heads/feature/branches/x",
+            ".git/modules/m/refs/remotes/origin/HEAD",
+            ".git/modules/remotes/HEAD",
+            ".git/modules/vendor/branches/lib/index",
+            ".git/modules/branches/index.lock",
+            ".git/modules/branches/COMMIT_EDITMSG",
+            ".git/modules/src/remotes/MERGE_HEAD",
+            ".git/modules/m/refs/heads/feature/branches/x",
+            ".git/modules/m/logs/refs/heads/branches/x",
+            ".git/worktrees/branches/HEAD",
+            ".git/worktrees/remotes/index.lock",
+            ".git/refs/remotes/trunk",
+            ".git/logs/refs/remotes/trunk",
+            ".git/remotes",
+            ".git/rebase-merge/done",
+            ".git/sequencer/todo",
+            ".git/info/attributes",
+            "rebase-merge/git-rebase-todo",
+        ] {
+            assert_eq!(guard(&rp(p)), Guard::Free, "{p}");
+        }
+    }
+
+    #[test]
+    fn a_rebase_todo_may_hold_every_instruction_but_exec() {
+        let todo = ".git/rebase-merge/git-rebase-todo";
+        for good in [
+            &b"pick 1a2b3c4 one\np 1a2b3c4\nreword 1a2b3c4 two\nr 1a2b3c4\n"[..],
+            b"edit 1a2b3c4\ne 1a2b3c4\nsquash 1a2b3c4\ns 1a2b3c4\n",
+            b"fixup 1a2b3c4\nf 1a2b3c4\nfixup -C 1a2b3c4\nfixup -c 1a2b3c4 msg\n",
+            b"drop 1a2b3c4\nd 1a2b3c4\nlabel onto\nl onto\nreset onto\nt onto\n",
+            b"merge -C 1a2b3c4 side # merge\nm side\nupdate-ref refs/heads/x\nu refs/heads/x\n",
+            b"noop\nbreak\nb\n\n   \n# exec rm -rf /\n  # comment\n",
+            b"\tpick\t1a2b3c4 caf\xe9\r\n\r\n",
+            b"pick 1a2b3c4 one\n\n; Rebase 1..2 onto 1 (1 command)\n;\n; x, exec <command>\n\rexec true\n",
+            b"",
+        ] {
+            assert!(safe(todo, good), "{}", String::from_utf8_lossy(good));
+        }
+        for bad in [
+            &b"exec touch /tmp/x\n"[..],
+            b"x touch /tmp/x\n",
+            b"pick 1a2b3c4\n  exec true\n",
+            b"\texec\ttrue\n",
+            b"exec\r\n",
+            b"pick 1a2b3c4 one\0exec true\n",
+            b"Exec true\n",
+            b"revert 1a2b3c4\n",
+            b"picks 1a2b3c4\n",
+            b"something new\n",
+        ] {
+            assert!(!safe(todo, bad), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn only_the_strategies_git_ships_may_be_named_in_its_state_files() {
+        let file = ".git/rebase-merge/strategy";
+        for good in ["ort\n", "recursive", "ours\r\n", ""] {
+            assert!(safe(file, good.as_bytes()), "{good:?}");
+        }
+        for bad in ["x/evil\n", "theirs", " ort", "ort\nx", "../x"] {
+            assert!(!safe(file, bad.as_bytes()), "{bad:?}");
+        }
+        let opts = ".git/sequencer/opts";
+        assert!(safe(
+            opts,
+            b"[options]\n\tsignoff = true\n\tmainline = 1\n\tstrategy = ort\n\tstrategy-option = theirs\n\
+              \tgpg-sign = ABCD\n"
+        ));
+        for bad in [
+            &b"[options]\n\tstrategy = x/evil\n"[..],
+            b"[options]\n\tstrategy\n",
+            b"[options]\n\tunknown = 1\n",
+            b"[core]\n\tfsmonitor = x\n",
+            b"[options \"x\"]\n\tedit = true\n",
+        ] {
+            assert!(!safe(opts, bad), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn alternates_may_only_name_object_stores_inside_a_git_tree() {
+        let file = ".git/objects/info/alternates";
+        for good in [
+            "",
+            "# none\n",
+            "../modules/m/objects\n",
+            "../../lib/.git/objects\n",
+        ] {
+            assert!(safe(file, good.as_bytes()), "{good:?}");
+        }
+        for bad in [
+            "/home/u/other/.git/objects\n",
+            "../../evil/objects\n",
+            "../../.git\n",
+            "../../../outside/.git/objects\n",
+            "\"../modules/m/objects\"\n",
+            "../modules/m/objects\r\n",
+            "../hooks/objects\n",
+        ] {
+            assert!(!safe(file, bad.as_bytes()), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_remote_files_must_reach_a_server() {
+        let remotes = ".git/remotes/origin";
+        assert!(safe(
+            remotes,
+            b"URL: https://example.com/r.git\nPull: refs/heads/main:refs/remotes/origin/main\n\n"
+        ));
+        for bad in [
+            &b"URL: ./evil.git\n"[..],
+            b"URL: ext::sh -c x\n",
+            b"URL: https://example.com/r.git\nPush: :refs/heads/main\n",
+            b"Pull: refs/heads/main:refs/heads/main\n",
+            b"[core]\n\tbare = true\n",
+        ] {
+            assert!(!safe(remotes, bad), "{}", String::from_utf8_lossy(bad));
+        }
+        let branches = ".git/branches/origin";
+        assert!(safe(branches, b"git@example.com:o/r.git#main\n"));
+        assert!(safe(branches, b""));
+        assert!(!safe(branches, b"../evil.git\n"));
+    }
+
+    #[test]
+    fn a_ref_that_could_pass_for_a_legacy_remote_file_may_hold_only_what_refs_hold() {
+        let id = "0123456789abcdef0123456789abcdef01234567";
+        let p = ".git/modules/m/refs/remotes/trunk";
+        for good in [
+            format!("{id}\n"),
+            "ref: refs/remotes/origin/main\n".into(),
+            format!("{id} {id} a <a@b> 1 +0000\tfetch\n"),
+        ] {
+            assert!(safe(p, good.as_bytes()), "{good}");
+        }
+        assert!(!safe(p, format!("{id}\nURL: ./evil.git\n").as_bytes()));
+        // a branches file would take the id for a path
+        assert!(!safe(".git/modules/m/branches/trunk", id.as_bytes()));
+    }
+
+    #[test]
+    fn a_gitlink_may_not_name_a_place_that_holds_refs_or_other_git_dirs() {
+        let link = |to: &str| safe("sub/.git", format!("gitdir: ../.git/{to}\n").as_bytes());
+        for good in [
+            "modules/m",
+            "modules/docs/refs",
+            "modules/refs",
+            "worktrees/w",
+        ] {
+            assert!(link(good), "{good}");
+        }
+        for bad in [
+            "modules",
+            "modules/",
+            "Worktrees/.",
+            "refs",
+            "refs/heads/x",
+            "logs/refs",
+            "modules/m/refs/heads/feature",
+            "modules/m/logs/refs/remotes",
+            "modules/m/hooks",
+        ] {
+            assert!(!link(bad), "{bad}");
+        }
+    }
+
+    // git takes a name that is no configured remote for a path, and runs the hooks of the repository it finds there
+    #[test]
+    fn a_branch_or_push_default_may_only_name_a_server_or_a_remote_of_the_same_config() {
+        let fork = "[remote \"fork\"]\n\turl = https://example.com/me/r.git\n";
+        for at in [
+            "[branch \"main\"]\n\tremote",
+            "[branch \"main\"]\n\tpushRemote",
+            "[remote]\n\tpushDefault",
+        ] {
+            for good in [
+                "fork",
+                ".",
+                "https://github.com/o/r.git",
+                "git@github.com:o/r.git",
+            ] {
+                for text in [
+                    format!("{fork}{at} = {good}\n"),
+                    format!("{at} = {good}\n{fork}"),
+                ] {
+                    assert!(config_safe(None, text.as_bytes()), "{text}");
+                }
+            }
+            for bad in [
+                "./evil.git",
+                "evil",
+                "evil.git",
+                "/tmp/evil",
+                "../x",
+                "Fork",
+                "",
+            ] {
+                let text = format!("{fork}{at} = {bad}\n");
+                assert!(!config_safe(None, text.as_bytes()), "{text}");
+            }
+            assert!(!config_safe(None, format!("{fork}{at}\n").as_bytes()));
+        }
+        // without a url git falls back to the name, as a path
+        assert!(!config_safe(
+            None,
+            b"[remote \"evil\"]\n\ttagOpt = --no-tags\n[branch \"main\"]\n\tremote = evil\n"
+        ));
+    }
+
+    #[test]
+    fn only_listed_core_keys_are_accepted_and_protections_stay_on() {
+        assert!(config_safe(
+            None,
+            b"[core]\n\tautocrlf = input\n\teol = lf\n\tsafecrlf = warn\n\tabbrev = 12\n\tfscache = true\n\tfsmonitorHookVersion = 2\n\tquotePath = false\n\
+              \tuntrackedCache = true\n\tcompression = 9\n\tbigFileThreshold = 1g\n\tsparseCheckout = true\n\
+              \tsparseCheckoutCone = true\n\tprotectHFS = true\n\tprotectNTFS\n"
+        ));
+        for bad in [
+            &b"[core]\n\tfsmonitor = true\n"[..],
+            b"[core]\n\tprotectHFS = false\n",
+            b"[core]\n\tprotectNTFS = 0\n",
+            b"[core]\n\tprotectNTFS =\n",
+            b"[core]\n\tsomethingNew = 1\n",
+            b"[core]\n\tvirtualFilesystem = x\n",
+        ] {
+            assert!(!config_safe(None, bad), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn remote_urls_holding_a_password_or_token_are_named() {
+        for secret in [
+            "https://user:pass@example.com/r.git",
+            "https://x-access-token:ghs_abc@github.com/o/r.git",
+            "https://oauth2:abc@gitlab.com/o/r.git",
+            "https://ghp_0123456789abcdefghij0123456789abcdef@github.com/o/r.git",
+            "HTTPS://0123456789abcdef0123456789abcdef01234567@host/r",
+            "http://u:p@host/r",
+            "ssh://git:hunter2@host/r.git",
+        ] {
+            let text = format!("[remote \"origin\"]\n\turl = {secret}\n");
+            assert_eq!(remotes_with_secrets(&text), ["origin"], "{secret}");
+        }
+        for plain in [
+            "https://example.com/r.git",
+            "https://git@example.com/r.git",
+            "https://alice@bitbucket.org/o/r.git",
+            "ssh://git@github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "https://example.com/a@b:c",
+        ] {
+            let text = format!("[remote \"origin\"]\n\turl = {plain}\n");
+            assert!(remotes_with_secrets(&text).is_empty(), "{plain}");
+        }
+        let text = "[remote \"a\"]\n\turl = https://h/r\n\tpushurl = https://u:p@h/r\n\
+            [remote \"b\"]\n\turl = https://u:p@h/r\n\turl = https://u:q@h/r\n";
+        assert_eq!(remotes_with_secrets(text), ["a", "b"]);
+    }
+
     #[test]
     fn config_from_everyday_git_commands_is_accepted() {
         let init = b"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\
@@ -564,7 +1266,10 @@ mod tests {
             \tmerge = refs/heads/main\n[user]\n\tname = A \"B\" ; c\n[pull]\n\trebase\n\
             [extensions]\n\tobjectformat = sha256\n[color \"diff\"]\n\tmeta = yellow\n";
         assert!(config_safe(None, remote));
-        assert!(config_safe(None, b"[branch.main]\n\tremote = origin\n"));
+        assert!(config_safe(
+            None,
+            b"[branch.main]\n\tremote = origin\n[remote \"origin\"]\n\turl = https://example.com/r.git\n"
+        ));
         assert!(config_safe(
             None,
             b"\xef\xbb\xbf[core]\r\n\tbare = false\r\n"
@@ -888,7 +1593,8 @@ mod tests {
             assert!(!config_safe(None, bad), "{}", String::from_utf8_lossy(bad));
         }
         assert!(config_safe(None,
-            b"[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n\trebase = merges\n\
+            b"[remote \"origin\"]\n\turl = https://example.com/r.git\n[remote \"fork\"]\n\turl = git@example.com:me/r.git\n\
+              [branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n\trebase = merges\n\
               \tpushRemote = fork\n\tdescription = the trunk\n[branch \"b\"]\n\trebase\n\trebase = FALSE\n\
               [branch]\n\tautoSetupMerge = always\n\tsort = -committerdate\n[pull]\n\trebase = true\n\tff = only\n"
         ));
@@ -1456,6 +2162,7 @@ mod tests {
             b"gitdir: ../.git/modules/x\nmore\n"
         ));
         assert!(!redirect_safe(&rp("sub/.git"), b"../.git/modules/sub\n"));
+        assert!(!redirect_safe(&rp("sub/.git"), b"gitdir: ../.git/refs/x\n"));
         assert!(!redirect_safe(
             &rp(".git/worktrees/w/commondir"),
             b"../../../evil\n"

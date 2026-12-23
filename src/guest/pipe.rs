@@ -4,28 +4,40 @@ use super::tree::NodeId;
 use crate::delta;
 use crate::net::rpc::RpcError;
 use crate::proto::{
-    Body, CHUNK_MAX, DeltaOp, Expect, Kind, Meta, Op, RelPath, Reply, ReqId, Version, WireErr,
+    Body, CHUNK_MAX, DeltaOp, Expect, Kind, Meta, Mk, Op, RelPath, Reply, ReqId, Version, WireErr,
 };
 use crate::sys::fd::{AsFd, OwnedFd};
 use crossbeam_channel::Sender;
 use rustc_hash::FxHashMap;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub type Ticket = u64;
+// hears the answer and when it came in, which may be well before anyone gets to it
+pub type Told = Box<dyn FnOnce(Result<Reply, RpcError>, Instant) + Send>;
 
 // the host refuses an upload past its own cap without queueing the request, so the pipe stays below it
 pub const STREAMS: usize = 32;
-// ops queued or in flight; the rest of the per-guest request budget is left to fetches
+// ops in flight, and ops with a waiter queued; the rest of the per-guest request budget is left to fetches
 pub const WINDOW: usize = 96;
+const WAITING_MAX: usize = 2048;
+// what a caller may wait on top of its own limit while the guest catches up or a backlog goes out before
+// its op; well short of the kernel's patience with a mount
+const STALL_MAX: Duration = Duration::from_secs(240);
+#[cfg(unix)]
+const OPEN_WANTED: u64 = 8192 + 128;
+// stands for no deadline while the sender waits for a link with only durable ops queued
+const IDLE: Duration = Duration::from_secs(3600);
 const BUSY_MIN: Duration = Duration::from_millis(1);
 const BUSY_MAX: Duration = Duration::from_millis(50);
 const SUBMIT_RETRY: Duration = Duration::from_millis(5);
 // how often a sender waiting for the link looks at close
 const POLL: Duration = Duration::from_millis(50);
+// an op sent on a link that is gone is back in the queue well within this
+const BACK_WAIT: Duration = Duration::from_millis(500);
 // an op is sent again once after the link drops under it, as a direct call was
 const REPLAYS: u32 = 1;
 // staging reads for a streamed body, split into wire chunks
@@ -67,11 +79,53 @@ enum Sink {
     Wait,
     Land(Tag),
     Call(Done),
+    Told(Told),
 }
 
 enum Fire {
     Land(Landed),
     Call(Done, Result<Reply, RpcError>),
+    Told(Told, Result<Reply, RpcError>, Instant),
+}
+
+// how long a caller waits: its own limit, counted again from when what held the op up let go of it
+#[derive(Clone, Copy)]
+struct Patience {
+    asked: Instant,
+    limit: Duration,
+    stalled: bool,
+    fresh: Option<Instant>,
+}
+
+impl Patience {
+    fn new(asked: Instant, deadline: Instant) -> Self {
+        Self {
+            asked,
+            limit: deadline.saturating_duration_since(asked),
+            stalled: false,
+            fresh: None,
+        }
+    }
+
+    fn end(&self, asked: Instant, limit: Duration, patient: Option<Instant>) -> Instant {
+        let last = asked + limit + STALL_MAX;
+        let from = match (self.stalled, patient) {
+            (true, None) => return last,
+            (true, Some(p)) => p.max(asked),
+            (false, _) => self.fresh.map_or(asked, |f| f.max(asked)),
+        };
+        (from + limit).min(last)
+    }
+
+    fn moved(&self) -> bool {
+        self.stalled || self.fresh.is_some()
+    }
+
+    fn go_on(&mut self, now: Instant) {
+        if std::mem::take(&mut self.stalled) {
+            self.fresh = Some(now);
+        }
+    }
 }
 
 struct Item {
@@ -79,8 +133,12 @@ struct Item {
     op: Op,
     payload: Arc<Payload>,
     sink: Sink,
+    // nobody waits on it and its program was told it worked: only an answer from the host ends it
+    durable: bool,
+    // the creation this changes the mode or times of
+    after: Option<Ticket>,
     queued: Instant,
-    deadline: Instant,
+    time: Patience,
     streamed: bool,
     replays: u32,
     backoff: Duration,
@@ -100,34 +158,181 @@ struct Back {
     ticket: Ticket,
     epoch: u64,
     res: Result<Reply, RpcError>,
+    at: Instant,
 }
+
+type Answer = Result<Reply, RpcError>;
 
 struct State {
     next: Ticket,
     epoch: u64,
+    // the guest is still catching up with the host on a new link, so nothing is sent on it yet
+    paused: bool,
+    // the last op queued when the guest had caught up: until it and those before it are answered, what
+    // comes later waits for a backlog and not for a slow host
+    backlog: Ticket,
+    // when the host last answered something, or had the backlog put before it
+    progress: Instant,
+    stalls: bool,
     queue: VecDeque<Item>,
     flight: BTreeMap<Ticket, Flight>,
     replies: VecDeque<Back>,
-    results: FxHashMap<Ticket, Result<Reply, RpcError>>,
+    // with whether a send of the op that was not answered may have landed
+    results: FxHashMap<Ticket, (Answer, bool)>,
     streams: usize,
+    waiters: BTreeSet<Ticket>,
+    durables: usize,
     closed: bool,
 }
 
+impl Item {
+    fn rebase(&mut self, from: &RelPath, to: &RelPath) {
+        if below(&self.op, from) || on_dir(&self.op) {
+            rebase(&mut self.op, from, to);
+        }
+    }
+
+    fn unsent(&self) -> bool {
+        self.durable && self.replays == 0 && self.not_before.is_none()
+    }
+
+    fn follows(&self, t: Ticket) -> bool {
+        self.ticket == t || self.after == Some(t)
+    }
+}
+
 impl State {
+    // a replay sends what was in flight again in order, so what a rename moves or replaces is answered
+    // for before it goes, or its replay would find that made anew. a file it moves by version may still
+    // be on the wire: the writer tells that case by the content
+    fn held_up(&self) -> bool {
+        let Some(front) = self.queue.front() else {
+            return false;
+        };
+        let mut sent = self.flight.values().map(|f| &f.item.op);
+        if let Op::Rename {
+            from,
+            to,
+            from_expect,
+            ..
+        } = &front.op
+        {
+            let by_version = matches!(from_expect, Expect::Is(_) | Expect::Absent);
+            return sent.any(|op| touches(op, to) || !by_version && touches(op, from));
+        }
+        // it would take whatever is there, should the link it follows be refused
+        if let Op::Remove {
+            path,
+            expect: Expect::Any,
+        } = &front.op
+        {
+            return sent.any(|op| match op {
+                Op::Mk { path: p, what } => p == path && matches!(what, Mk::Symlink { .. }),
+                _ => false,
+            });
+        }
+        let content = matches!(front.op, Op::Commit { .. });
+        sent.any(|op| match op {
+            Op::Rename {
+                from,
+                from_expect: Expect::Dir,
+                ..
+            } => touches(&front.op, from),
+            // sent again after newer content, a mode for the old would look refused
+            Op::SetAttr { path, .. } => content && names(&front.op, path),
+            _ => false,
+        })
+    }
+
+    fn find(&self, t: Ticket) -> Option<usize> {
+        self.queue.binary_search_by_key(&t, |i| i.ticket).ok()
+    }
+
+    fn item(&self, t: Ticket) -> Option<&Item> {
+        let sent = self.flight.get(&t).map(|f| &f.item);
+        sent.or_else(|| self.queue.get(self.find(t)?))
+    }
+
     fn pending(&self, t: Ticket) -> bool {
-        self.flight.contains_key(&t) || self.queue.iter().any(|i| i.ticket == t)
+        self.item(t).is_some()
+    }
+
+    fn draining(&self) -> bool {
+        let queued = self.queue.front().map(|i| i.ticket);
+        let sent = self.flight.keys().next().copied();
+        queued.into_iter().chain(sent).any(|t| t <= self.backlog)
+    }
+
+    fn stall_queue(&mut self) {
+        self.queue.iter_mut().for_each(|i| i.time.stalled = true);
+        self.stalls = !self.queue.is_empty();
+    }
+
+    // with no link everyone waits for one as ever
+    fn unstall_queue(&mut self, now: Instant) {
+        if std::mem::take(&mut self.stalls) {
+            self.queue.iter_mut().for_each(|i| i.time.go_on(now));
+        }
+    }
+
+    // a backlog is worth waiting for while the host answers, or could still be taking what is on the
+    // wire; how long it takes to catch up is not the host's to say
+    fn patient(&self) -> Option<Instant> {
+        let bytes = self
+            .flight
+            .values()
+            .map(|f| weight(&f.item.op))
+            .sum::<u64>();
+        (!self.paused).then(|| self.progress + Duration::from_millis(bytes >> 12))
+    }
+
+    fn due(&self, time: &Patience) -> Instant {
+        time.end(time.asked, time.limit, self.patient())
+    }
+
+    fn soonest(&self) -> Option<Instant> {
+        let patient = self.patient();
+        let waiting = self.waiters.iter().filter_map(|&t| self.item(t));
+        let due = |i: &Item| i.time.end(i.time.asked, i.time.limit, patient);
+        waiting.map(due).min()
+    }
+
+    // the name a creation that never went out has, as long as nothing that follows it did either
+    fn own_path(&self, t: Ticket) -> Option<RelPath> {
+        let out = |i: &Item| i.follows(t) && !i.unsent();
+        if self.flight.values().any(|f| f.item.follows(t)) || self.queue.iter().any(out) {
+            return None;
+        }
+        let it = self.queue.get(self.find(t)?)?;
+        match &it.op {
+            Op::Mk { path, .. }
+            | Op::Commit {
+                path,
+                base: Expect::Absent,
+                ..
+            } => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    fn held(&self, durable: bool) -> usize {
+        if durable {
+            self.durables
+        } else {
+            self.waiters.len()
+        }
     }
 
     fn next_event(&self, now: Instant) -> Option<Instant> {
-        let flights = self.flight.values().map(|f| f.item.deadline);
-        let queued = self.queue.iter().map(|i| i.deadline);
+        let look = (self.paused && !self.queue.is_empty()).then(|| now + POLL);
         let retry = self
             .queue
             .front()
             .and_then(|i| i.not_before)
             .filter(|t| *t > now);
         let linger = self.linger_end().filter(|t| *t > now);
-        flights.chain(queued).chain(retry).chain(linger).min()
+        let due = self.soonest().into_iter();
+        due.chain(look).chain(retry).chain(linger).min()
     }
 
     // only a first send of a new file's async commit with nothing queued behind it waits at all
@@ -139,6 +344,40 @@ impl State {
             && lingers(&front.op))
         .then(|| front.queued + LINGER)
     }
+}
+
+fn names(op: &Op, path: &RelPath) -> bool {
+    match op {
+        Op::Commit { path: p, .. }
+        | Op::Mk { path: p, .. }
+        | Op::Remove { path: p, .. }
+        | Op::SetAttr { path: p, .. } => p == path,
+        Op::Rename { from, to, .. } => from == path || to == path,
+        Op::Fetch { .. } | Op::FetchMany { .. } | Op::Resolve { .. } | Op::Hashes { .. } => false,
+    }
+}
+
+// how many creations may wait for the host; each can hold a staging copy, its content and a stream's descriptor
+#[cfg(unix)]
+fn waiting_room() -> usize {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let lim = getrlimit(Resource::Nofile);
+    let want = lim.maximum.map_or(OPEN_WANTED, |m| m.min(OPEN_WANTED));
+    if lim.current.is_some_and(|c| c < want) {
+        let raised = Rlimit {
+            current: Some(want),
+            maximum: lim.maximum,
+        };
+        // the smaller limit then stands, and the room below follows it
+        let _ = setrlimit(Resource::Nofile, raised);
+    }
+    let have = getrlimit(Resource::Nofile).current.unwrap_or(OPEN_WANTED);
+    (have.saturating_sub(128) / 4).clamp(WINDOW as u64, WAITING_MAX as u64) as usize
+}
+
+#[cfg(windows)]
+fn waiting_room() -> usize {
+    WAITING_MAX
 }
 
 fn lingers(op: &Op) -> bool {
@@ -165,6 +404,51 @@ fn below(op: &Op, dir: &RelPath) -> bool {
     }
 }
 
+fn touches(op: &Op, path: &RelPath) -> bool {
+    names(op, path) || below(op, path)
+}
+
+fn on_dir(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::SetAttr {
+            expect: Expect::Dir,
+            ..
+        } | Op::Remove {
+            expect: Expect::Dir,
+            ..
+        }
+    )
+}
+
+fn moved(p: &RelPath, from: &RelPath, to: &RelPath) -> Option<RelPath> {
+    if !p.starts_with(from) {
+        return None;
+    }
+    let rest = p.as_str().get(from.as_str().len()..)?;
+    RelPath::new(&format!("{}{rest}", to.as_str())).ok()
+}
+
+// the op as it reads once the host has what was at from at to
+fn rebase(op: &mut Op, from: &RelPath, to: &RelPath) {
+    let shift = |p: &mut RelPath| {
+        if let Some(q) = moved(p, from, to) {
+            *p = q;
+        }
+    };
+    match op {
+        Op::Commit { path, .. }
+        | Op::Mk { path, .. }
+        | Op::Remove { path, .. }
+        | Op::SetAttr { path, .. } => shift(path),
+        Op::Rename { from: a, to: b, .. } => {
+            shift(a);
+            shift(b);
+        }
+        Op::Fetch { .. } | Op::FetchMany { .. } | Op::Resolve { .. } | Op::Hashes { .. } => {}
+    }
+}
+
 struct Shared {
     remote: Arc<RemoteSlot>,
     landed: Sender<Landed>,
@@ -173,6 +457,7 @@ struct Shared {
     wake: Condvar,
     // callers: a result, room in the window
     done: Condvar,
+    room: usize,
 }
 
 pub struct Pipe {
@@ -194,19 +479,23 @@ fn idle<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
     }
 }
 
-fn uploads(op: &Op) -> bool {
-    let up = |b: &Body| match b {
-        Body::Stream { len } => *len > 0,
-        Body::Delta { data_len, .. } => *data_len > 0,
-        Body::Empty | Body::Inline(_) => false,
-    };
+fn weight(op: &Op) -> u64 {
     match op {
-        Op::Commit { body, .. } => up(body),
-        Op::Rename {
-            body: Some((_, b)), ..
-        } => up(b),
-        _ => false,
+        Op::Commit { body, .. }
+        | Op::Rename {
+            body: Some((_, body)),
+            ..
+        } => match body {
+            Body::Stream { len } => *len,
+            Body::Delta { data_len, .. } => *data_len,
+            Body::Empty | Body::Inline(_) => 0,
+        },
+        _ => 0,
     }
+}
+
+fn uploads(op: &Op) -> bool {
+    weight(op) > 0
 }
 
 // turns a delta into the whole file it makes; false when the item sends none
@@ -266,19 +555,73 @@ fn leave(g: &mut State, t: Ticket) -> Option<Flight> {
     Some(f)
 }
 
-fn complete(
+fn complete(g: &mut State, fires: &mut Vec<Fire>, ticket: Ticket, sink: Sink, res: Answer) {
+    complete_sent(g, fires, ticket, sink, res, (false, Instant::now()));
+}
+
+fn complete_sent(
     g: &mut State,
     fires: &mut Vec<Fire>,
     ticket: Ticket,
     sink: Sink,
-    res: Result<Reply, RpcError>,
+    res: Answer,
+    (resent, at): (bool, Instant),
 ) {
     match sink {
+        Sink::Wait => drop(g.waiters.remove(&ticket)),
+        _ => g.durables = g.durables.saturating_sub(1),
+    }
+    match sink {
         Sink::Wait => {
-            g.results.insert(ticket, res);
+            g.results.insert(ticket, (res, resent));
         }
         Sink::Land(tag) => fires.push(Fire::Land(Landed { ticket, tag, res })),
         Sink::Call(d) => fires.push(Fire::Call(d, res)),
+        Sink::Told(d) => fires.push(Fire::Told(d, res, at)),
+    }
+}
+
+// takes a creation, or one refused, out of the queue with what follows it; their callbacks hear done
+fn drop_with(g: &mut State, fires: &mut Vec<Fire>, t: Ticket, whole: bool) {
+    let mut i = 0;
+    while i < g.queue.len() {
+        let hit = g.queue[i].after == Some(t) || whole && g.queue[i].ticket == t;
+        if hit && let Some(it) = g.queue.remove(i) {
+            let res = Ok(Reply::Done {
+                meta: removed(Expect::Any),
+            });
+            complete(g, fires, it.ticket, it.sink, res);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+// what waits to move, replace or delete an entry the host would not make: without a version to go by it would
+// take whatever someone else has there
+fn fail_unmade(g: &mut State, fires: &mut Vec<Fire>, path: &RelPath) {
+    let blind = |op: &Op| match op {
+        Op::Rename {
+            from,
+            to,
+            from_expect,
+            to_expect,
+            ..
+        } => {
+            from == path && !matches!(from_expect, Expect::Is(_))
+                || to == path && *to_expect == Expect::Any
+        }
+        Op::Remove {
+            path: p,
+            expect: Expect::Any,
+        } => p == path,
+        _ => false,
+    };
+    while let Some(i) = g.queue.iter().position(|i| blind(&i.op))
+        && let Some(it) = g.queue.remove(i)
+    {
+        let gone = Err(RpcError::Wire(WireErr::NotFound));
+        complete(g, fires, it.ticket, it.sink, gone);
     }
 }
 
@@ -292,9 +635,12 @@ fn on_reply(g: &mut State, b: Back, now: Instant, fires: &mut Vec<Fire>) -> Opti
         return Some(f.slot_gen);
     }
     let mut f = leave(g, b.ticket)?;
+    g.progress = g.progress.max(b.at);
     match b.res {
         // busy means the host changed nothing: the op goes again from its own place in the order
-        Err(RpcError::Wire(WireErr::Busy)) if now + f.item.backoff < f.item.deadline => {
+        Err(RpcError::Wire(WireErr::Busy))
+            if f.item.durable || now + f.item.backoff < g.due(&f.item.time) =>
+        {
             f.item.not_before = Some(now + f.item.backoff);
             f.item.backoff = (f.item.backoff * 2).min(BUSY_MAX);
             requeue(&mut g.queue, f.item);
@@ -303,17 +649,47 @@ fn on_reply(g: &mut State, b: Back, now: Instant, fires: &mut Vec<Fire>) -> Opti
         Err(RpcError::Wire(WireErr::Invalid)) if send_whole(&mut f.item) => {
             requeue(&mut g.queue, f.item);
         }
+        // sent right behind a creation the host was too busy for: it goes again behind it
+        ref res
+            if !matches!(res, Ok(Reply::Done { .. }))
+                && f.item.after.is_some_and(|t| g.pending(t)) =>
+        {
+            requeue(&mut g.queue, f.item);
+        }
         res => {
-            let replayed_gone = f.item.replays > 0
-                && matches!(res, Err(RpcError::Wire(WireErr::NotFound)))
-                && matches!(f.item.op, Op::Remove { .. });
+            let done = matches!(res, Ok(Reply::Done { .. }));
+            // what was queued below a directory meanwhile goes where the directory went
+            if done
+                && let Op::Rename {
+                    from,
+                    to,
+                    from_expect: Expect::Dir,
+                    ..
+                } = &f.item.op
+            {
+                g.queue.iter_mut().for_each(|i| i.rebase(from, to));
+            }
+            // a creation the host refused takes its queued mode and times with it
+            if !done && f.item.durable {
+                drop_with(g, fires, b.ticket, false);
+                if let Op::Mk { path, .. } = &f.item.op {
+                    fail_unmade(g, fires, path);
+                }
+            }
+            // it landed the first time, or what it changes went away behind it
+            let replayed_gone =
+                f.item.replays > 0 && matches!(res, Err(RpcError::Wire(WireErr::NotFound)));
             let res = match (&f.item.op, replayed_gone) {
                 (Op::Remove { expect, .. }, true) => Ok(Reply::Done {
                     meta: removed(*expect),
                 }),
+                (Op::SetAttr { .. }, true) if f.item.durable => Ok(Reply::Done {
+                    meta: removed(Expect::Any),
+                }),
                 _ => res,
             };
-            complete(g, fires, b.ticket, f.item.sink, res);
+            let resent = f.item.replays > 0;
+            complete_sent(g, fires, b.ticket, f.item.sink, res, (resent, b.at));
         }
     }
     None
@@ -335,32 +711,24 @@ fn expire(
     cancels: &mut Vec<(Arc<dyn Remote>, ReqId)>,
 ) -> bool {
     let mut any = false;
-    let late: Vec<Ticket> = g
-        .flight
-        .iter()
-        .filter(|(_, f)| f.item.deadline <= now)
-        .map(|(t, _)| *t)
-        .collect();
+    if g.soonest().is_none_or(|t| t > now) {
+        return false;
+    }
+    let past = |t: &Ticket| g.item(*t).is_some_and(|i| g.due(&i.time) <= now);
+    let late: Vec<Ticket> = g.waiters.iter().copied().filter(past).collect();
     for t in late {
         if let Some(f) = leave(g, t) {
             if let Some(id) = f.id {
                 cancels.push((f.remote, id));
             }
             let err = expiry_error(&f.item);
-            complete(g, fires, t, f.item.sink, Err(err));
+            complete_sent(g, fires, t, f.item.sink, Err(err), (true, now));
             any = true;
-        }
-    }
-    let mut i = 0;
-    while i < g.queue.len() {
-        if g.queue[i].deadline <= now
-            && let Some(it) = g.queue.remove(i)
-        {
+        } else if let Some(it) = g.find(t).and_then(|i| g.queue.remove(i)) {
             let err = expiry_error(&it);
-            complete(g, fires, it.ticket, it.sink, Err(err));
+            let sent = (it.replays > 0, now);
+            complete_sent(g, fires, t, it.sink, Err(err), sent);
             any = true;
-        } else {
-            i += 1;
         }
     }
     any
@@ -422,6 +790,10 @@ fn send_chunks(remote: &dyn Remote, id: ReqId, payload: &Payload) -> Result<(), 
 }
 
 impl Shared {
+    fn linked(&self) -> bool {
+        self.remote.current().is_some()
+    }
+
     fn is_closed(&self) -> bool {
         lock(&self.st).closed
     }
@@ -453,36 +825,74 @@ impl Shared {
                     let _ = self.landed.send(l);
                 }
                 Fire::Call(d, r) => d(r),
+                Fire::Told(d, r, at) => d(r, at),
             }
         }
         self.done.notify_all();
     }
 
-    fn push(&self, op: Op, payload: Payload, sink: Sink, deadline: Instant) -> Result<Ticket, i32> {
+    fn push(
+        &self,
+        op: Op,
+        payload: Payload,
+        sink: Sink,
+        deadline: Instant,
+        after: Option<Ticket>,
+        made: &[Ticket],
+    ) -> Result<Ticket, i32> {
         let streamed = uploads(&op);
+        let durable = !matches!(sink, Sink::Wait);
+        let mut time = Patience::new(Instant::now(), deadline);
         let mut g = lock(&self.st);
         loop {
             if g.closed {
                 return Err(libc::EIO);
             }
-            if g.queue.len() + g.flight.len() < WINDOW {
+            let now = Instant::now();
+            let up = self.linked();
+            if up && g.paused && !g.stalls {
+                g.stall_queue();
+            }
+            if up && (g.paused || g.draining()) {
+                time.stalled = true;
+            } else {
+                time.go_on(now);
+            }
+            // only an absent host leaves more waiting than a slow one may
+            let room = if durable && (!up || g.paused) {
+                self.room
+            } else {
+                WINDOW
+            };
+            if g.held(durable) < room {
                 break;
             }
-            let now = Instant::now();
-            if now >= deadline {
+            let left = g.due(&time).saturating_duration_since(now);
+            if left.is_zero() {
                 return Err(libc::EIO);
             }
-            g = park(&self.done, g, deadline - now);
+            g = park(&self.done, g, left.min(POLL));
+        }
+        if made.iter().any(|&t| !g.pending(t)) {
+            return Err(libc::EAGAIN);
         }
         let ticket = g.next;
         g.next += 1;
+        g.stalls |= time.stalled;
+        if durable {
+            g.durables += 1;
+        } else {
+            g.waiters.insert(ticket);
+        }
         g.queue.push_back(Item {
             ticket,
             op,
             payload: Arc::new(payload),
             sink,
+            durable,
+            after,
             queued: Instant::now(),
-            deadline,
+            time,
             streamed,
             replays: 0,
             backoff: BUSY_MIN,
@@ -499,13 +909,14 @@ impl Shared {
         let mut wire = None;
         {
             let mut g = lock(&self.st);
-            if let Some(pos) = g.queue.iter().position(|i| i.ticket == t)
-                && let Some(it) = g.queue.remove(pos)
-            {
-                complete(&mut g, &mut fires, t, it.sink, Err(RpcError::Timeout));
+            if let Some(it) = g.find(t).and_then(|i| g.queue.remove(i)) {
+                let (late, sent) = (Err(RpcError::Timeout), (it.replays > 0, Instant::now()));
+                complete_sent(&mut g, &mut fires, t, it.sink, late, sent);
             } else if let Some(f) = leave(&mut g, t) {
                 wire = f.id.map(|id| (f.remote, id));
-                complete(&mut g, &mut fires, t, f.item.sink, Err(RpcError::Timeout));
+                let late = Err(RpcError::Timeout);
+                let sent = (true, Instant::now());
+                complete_sent(&mut g, &mut fires, t, f.item.sink, late, sent);
             }
         }
         if let Some((r, id)) = wire {
@@ -554,6 +965,11 @@ impl Worker {
                 break Act::Stop;
             }
             let now = Instant::now();
+            if !self.sh.linked() {
+                g.unstall_queue(now);
+            } else if g.paused && !g.stalls {
+                g.stall_queue();
+            }
             let mut lost = None;
             let mut touched = false;
             while let Some(b) = g.replies.pop_front() {
@@ -571,9 +987,12 @@ impl Worker {
                 break Act::Again;
             }
             if let Some(front) = g.queue.front()
+                && !g.paused
+                && g.flight.len() < WINDOW
                 && front.not_before.is_none_or(|t| t <= now)
                 && (!front.streamed || g.streams < STREAMS)
                 && g.linger_end().is_none_or(|t| t <= now)
+                && !g.held_up()
             {
                 break Act::Send;
             }
@@ -594,7 +1013,14 @@ impl Worker {
         let sh = Arc::downgrade(&self.sh);
         Box::new(move |res| {
             if let Some(sh) = Weak::upgrade(&sh) {
-                lock(&sh.st).replies.push_back(Back { ticket, epoch, res });
+                let at = Instant::now();
+                let back = Back {
+                    ticket,
+                    epoch,
+                    res,
+                    at,
+                };
+                lock(&sh.st).replies.push_back(back);
                 sh.wake.notify_all();
             }
         })
@@ -604,9 +1030,7 @@ impl Worker {
         let mut fires = Vec::new();
         {
             let mut g = lock(&self.sh.st);
-            if let Some(pos) = g.queue.iter().position(|i| i.ticket == ticket)
-                && let Some(it) = g.queue.remove(pos)
-            {
+            if let Some(it) = g.find(ticket).and_then(|i| g.queue.remove(i)) {
                 complete(&mut g, &mut fires, ticket, it.sink, Err(e));
             }
         }
@@ -628,10 +1052,15 @@ impl Worker {
 
     // sends the front op and its chunks; the generation of the link when it turned out to be dead
     fn send(&mut self) -> Option<u64> {
-        let (ticket, deadline) = {
+        let (ticket, durable, deadline) = {
             let g = lock(&self.sh.st);
             let i = g.queue.front()?;
-            (i.ticket, i.deadline)
+            let deadline = if i.durable {
+                g.soonest().unwrap_or_else(|| Instant::now() + IDLE)
+            } else {
+                g.due(&i.time)
+            };
+            (i.ticket, i.durable, deadline)
         };
         let known = self.conn.clone();
         let (slot_gen, remote) = match known {
@@ -642,17 +1071,21 @@ impl Worker {
                     c
                 }
                 None => {
-                    self.fail_queued(ticket, RpcError::Closed);
+                    if !durable || self.sh.remote.is_closed() {
+                        self.fail_queued(ticket, RpcError::Closed);
+                    }
                     return None;
                 }
             },
         };
         let (epoch, op, payload) = {
             let mut g = lock(&self.sh.st);
-            if g.closed || g.queue.front().is_none_or(|i| i.ticket != ticket) {
+            // the link may have come with a pause while it was waited for
+            if g.closed || g.paused || g.queue.front().is_none_or(|i| i.ticket != ticket) {
                 return None;
             }
-            let item = g.queue.pop_front()?;
+            let mut item = g.queue.pop_front()?;
+            item.time.go_on(Instant::now());
             g.epoch += 1;
             let epoch = g.epoch;
             if item.streamed {
@@ -675,7 +1108,9 @@ impl Worker {
             match remote.submit(op.clone(), self.callback(ticket, epoch)) {
                 Ok(id) => break id,
                 Err(RpcError::Closed) => return Some(slot_gen),
-                Err(RpcError::Busy) if Instant::now() < deadline && !self.sh.is_closed() => {
+                Err(RpcError::Busy)
+                    if (durable || Instant::now() < deadline) && !self.sh.is_closed() =>
+                {
                     std::thread::sleep(SUBMIT_RETRY)
                 }
                 Err(e) => {
@@ -724,23 +1159,34 @@ impl Worker {
                 let Some(mut f) = leave(&mut g, t) else {
                     continue;
                 };
-                f.item.replays += 1;
-                if f.item.replays > REPLAYS {
-                    complete(&mut g, &mut fires, t, f.item.sink, Err(RpcError::Closed));
+                // one the link would not take was never heard of
+                f.item.replays += u32::from(f.id.is_some());
+                if f.item.replays > REPLAYS && !f.item.durable {
+                    let lost = Err(RpcError::Closed);
+                    complete_sent(&mut g, &mut fires, t, f.item.sink, lost, (true, now));
                 } else {
                     f.item.not_before = None;
                     requeue(&mut g.queue, f.item);
                 }
             }
+            if g.paused {
+                g.stall_queue();
+            }
         }
         self.sh.fire(fires);
         loop {
             let soonest = {
-                let g = lock(&self.sh.st);
+                let mut g = lock(&self.sh.st);
                 if g.closed {
                     return;
                 }
-                g.queue.iter().map(|i| i.deadline).min()
+                if !self.sh.linked() {
+                    g.unstall_queue(Instant::now());
+                }
+                (!g.queue.is_empty()).then(|| {
+                    let due = g.soonest();
+                    due.unwrap_or_else(|| Instant::now() + IDLE)
+                })
             };
             let Some(soonest) = soonest else { return };
             if let Some(c) = self.sh.link(Some(slot_gen), soonest) {
@@ -780,15 +1226,22 @@ impl Pipe {
             st: Mutex::new(State {
                 next: 1,
                 epoch: 0,
+                paused: false,
+                backlog: 0,
+                progress: Instant::now(),
+                stalls: false,
                 queue: VecDeque::new(),
                 flight: BTreeMap::new(),
                 replies: VecDeque::new(),
                 results: FxHashMap::default(),
                 streams: 0,
+                waiters: BTreeSet::new(),
+                durables: 0,
                 closed: false,
             }),
             wake: Condvar::new(),
             done: Condvar::new(),
+            room: waiting_room(),
         });
         let worker = Worker {
             sh: sh.clone(),
@@ -815,7 +1268,7 @@ impl Pipe {
             Tag::Sync => Sink::Wait,
             other => Sink::Land(other),
         };
-        self.sh.push(op, payload, sink, deadline)
+        self.sh.push(op, payload, sink, deadline, None, &[])
     }
 
     // like push, but the answer is handed to `done` on the sender thread instead of a waiter or the channel
@@ -826,19 +1279,93 @@ impl Pipe {
         deadline: Instant,
         done: Done,
     ) -> Result<Ticket, i32> {
-        self.sh.push(op, payload, Sink::Call(done), deadline)
+        self.sh
+            .push(op, payload, Sink::Call(done), deadline, None, &[])
+    }
+
+    // like push_with; a change to what `after` creates goes, moves and is dropped with it
+    pub fn push_told(
+        &self,
+        op: Op,
+        payload: Payload,
+        deadline: Instant,
+        done: Told,
+        after: Option<Ticket>,
+    ) -> Result<Ticket, i32> {
+        self.sh
+            .push(op, payload, Sink::Told(done), deadline, after, &[])
+    }
+
+    // like push with Tag::Sync, for an op that takes whatever these creations left at its names: should
+    // one be refused it fails, and with an answer to one in already it is not taken and the error is EAGAIN
+    pub fn push_behind(
+        &self,
+        op: Op,
+        payload: Payload,
+        deadline: Instant,
+        made: &[Ticket],
+    ) -> Result<Ticket, i32> {
+        self.sh.push(op, payload, Sink::Wait, deadline, None, made)
+    }
+
+    pub fn is_pending(&self, t: Ticket) -> bool {
+        lock(&self.sh.st).pending(t)
+    }
+
+    // the host turned out to have what was at from at to
+    pub fn rebase(&self, from: &RelPath, to: &RelPath) {
+        let mut g = lock(&self.sh.st);
+        g.queue.iter_mut().for_each(|i| i.rebase(from, to));
+    }
+
+    // what the host sends first on a new link describes it before anything sent on that link, so
+    // nothing goes out until the guest has taken that in
+    pub fn pause(&self) {
+        let mut g = lock(&self.sh.st);
+        g.paused = true;
+        g.stall_queue();
+    }
+
+    pub fn resume(&self) {
+        {
+            let mut g = lock(&self.sh.st);
+            if std::mem::take(&mut g.paused) && !g.queue.is_empty() {
+                g.backlog = g.next - 1;
+                g.progress = Instant::now();
+            }
+        }
+        self.sh.wake.notify_all();
+        self.sh.done.notify_all();
+    }
+
+    // when a caller that began to wait for the ticket at `asked` gives up
+    pub fn due(&self, t: Ticket, asked: Instant, limit: Duration) -> Instant {
+        let g = lock(&self.sh.st);
+        let time = g.item(t).map(|i| i.time);
+        time.map_or(asked + limit, |t| t.end(asked, limit, g.patient()))
     }
 
     // for a Tag::Sync ticket; past the deadline the op is cancelled and its timeout is the answer
     pub fn wait(&self, t: Ticket, deadline: Instant) -> Result<Reply, RpcError> {
+        self.wait_sent(t, deadline).0
+    }
+
+    // also tells whether a send of it that was not answered may have landed
+    pub fn wait_sent(&self, t: Ticket, deadline: Instant) -> (Result<Reply, RpcError>, bool) {
         let mut g = lock(&self.sh.st);
         loop {
             if let Some(r) = g.results.remove(&t) {
                 return r;
             }
-            if !g.pending(t) {
-                return Err(RpcError::Closed);
-            }
+            let Some(time) = g.item(t).map(|i| i.time) else {
+                return (Err(RpcError::Closed), false);
+            };
+            // what held the op up is not held against the host
+            let deadline = if time.moved() {
+                deadline.max(g.due(&time))
+            } else {
+                deadline
+            };
             let now = Instant::now();
             if now >= deadline {
                 drop(g);
@@ -846,7 +1373,7 @@ impl Pipe {
                 return lock(&self.sh.st)
                     .results
                     .remove(&t)
-                    .unwrap_or(Err(RpcError::Timeout));
+                    .unwrap_or((Err(RpcError::Timeout), false));
             }
             g = park(&self.sh.done, g, deadline - now);
         }
@@ -895,6 +1422,98 @@ impl Pipe {
             }
         }
         false
+    }
+
+    // waits for an op sent on a link that is gone to be back in the queue; false when it is not there
+    pub fn regained(&self, t: Ticket) -> bool {
+        let end = Instant::now() + BACK_WAIT;
+        loop {
+            {
+                let g = lock(&self.sh.st);
+                if g.find(t).is_some() {
+                    return true;
+                }
+                if !g.pending(t) || Instant::now() >= end {
+                    return false;
+                }
+            }
+            std::thread::sleep(BUSY_MIN);
+        }
+    }
+
+    // puts new content in the place of a queued creation, whose queued mode and times the new op
+    // carries; None when it is on the wire or gone, else whether an earlier send may have landed
+    pub fn replace(&self, t: Ticket, op: Op, payload: Payload) -> Option<bool> {
+        let mut fires = Vec::new();
+        let sent = {
+            let mut g = lock(&self.sh.st);
+            let it = g.queue.iter_mut().find(|i| i.ticket == t && i.durable)?;
+            it.streamed = uploads(&op);
+            it.op = op;
+            it.payload = Arc::new(payload);
+            let sent = !it.unsent();
+            drop_with(&mut g, &mut fires, t, false);
+            sent
+        };
+        self.sh.fire(fires);
+        Some(sent)
+    }
+
+    // drops a creation that never went out with what follows it. false, and nothing dropped, when the
+    // host may have heard of it or something else queued needs it
+    pub fn withdraw(&self, t: Ticket) -> bool {
+        let mut fires = Vec::new();
+        {
+            let mut g = lock(&self.sh.st);
+            let Some(path) = g.own_path(t) else {
+                return false;
+            };
+            let tied = |i: &Item| !i.follows(t) && i.ticket > t && touches(&i.op, &path);
+            if g.queue.iter().any(tied) {
+                return false;
+            }
+            drop_with(&mut g, &mut fires, t, true);
+        }
+        self.sh.fire(fires);
+        self.sh.wake.notify_all();
+        true
+    }
+
+    // gives a creation that never went out, and what follows it, another name. it goes behind all that
+    // is queued, as the directory it moves to may be; its new ticket, or None with nothing changed
+    pub fn retarget(&self, t: Ticket, to: &RelPath) -> Option<Ticket> {
+        let ticket = {
+            let mut g = lock(&self.sh.st);
+            let path = g.own_path(t)?;
+            let tied = |i: &Item| {
+                let across = match &i.op {
+                    Op::Rename { from, to: onto, .. } => [from, onto]
+                        .iter()
+                        .any(|p| path.starts_with(p) || to.starts_with(p)),
+                    _ => false,
+                };
+                !i.follows(t)
+                    && (across || touches(&i.op, &path) || !i.durable && touches(&i.op, to))
+            };
+            if g.queue.iter().any(tied) {
+                return None;
+            }
+            let (own, rest): (VecDeque<Item>, _) = std::mem::take(&mut g.queue)
+                .into_iter()
+                .partition(|i| i.follows(t));
+            g.queue = rest;
+            let first = g.next;
+            for mut it in own {
+                rebase(&mut it.op, &path, to);
+                it.ticket = g.next;
+                it.after = it.after.map(|_| first);
+                g.next += 1;
+                g.queue.push_back(it);
+            }
+            first
+        };
+        self.sh.wake.notify_all();
+        Some(ticket)
     }
 
     // ops already on the wire fail on their own
@@ -1220,6 +1839,408 @@ mod tests {
         }
         assert_eq!(first.names(), ["a", "b", "c"]);
         assert_eq!(second.names(), ["b", "c", "d"]);
+    }
+
+    fn told(p: &Pipe, op: Op) -> (Ticket, Receiver<Result<Reply, RpcError>>) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let done = Box::new(move |r| {
+            let _ = tx.send(r);
+        });
+        let soon = Instant::now() + Duration::from_millis(50);
+        (p.push_with(op, Payload::None, soon, done).unwrap(), rx)
+    }
+
+    #[test]
+    fn an_op_nobody_waits_on_outlasts_its_deadline_and_any_number_of_links() {
+        let first = Fake::scripted(Vec::new());
+        let (slot, pipe, _rx) = rig(&first);
+        let (_, answer) = told(&pipe, rm("a"));
+        until("the send", || first.held() == 1);
+        slot.set(None);
+        first.drop_link();
+        thread::sleep(Duration::from_millis(150));
+        assert!(answer.try_recv().is_err(), "given up for its deadline");
+        let second = Fake::scripted(Vec::new());
+        slot.set(Some(second.clone() as Arc<dyn Remote>));
+        until("the replay", || second.held() == 1);
+        slot.set(None);
+        second.drop_link();
+        let third = Fake::scripted(vec![busy(), done()]);
+        slot.set(Some(third.clone() as Arc<dyn Remote>));
+        assert!(is_done(
+            answer.recv_timeout(Duration::from_secs(5)).unwrap()
+        ));
+        assert_eq!(third.names(), ["a", "a"]);
+    }
+
+    fn mkdir(name: &str) -> Op {
+        Op::Mk {
+            path: RelPath::new(name).unwrap(),
+            what: Mk::Dir { perm: 0o755 },
+        }
+    }
+
+    // a chmod of what `made` creates
+    fn chmod(p: &Pipe, name: &str, made: Ticket) -> Receiver<Result<Reply, RpcError>> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let op = Op::SetAttr {
+            path: RelPath::new(name).unwrap(),
+            expect: Expect::Dir,
+            perm: Some(0o700),
+            mtime_ns: None,
+        };
+        let done = Box::new(move |r, _| {
+            let _ = tx.send(r);
+        });
+        p.push_told(op, Payload::None, later(), done, Some(made))
+            .unwrap();
+        rx
+    }
+
+    fn mv(from: &str, to: &str, from_expect: Expect) -> Op {
+        Op::Rename {
+            from: RelPath::new(from).unwrap(),
+            to: RelPath::new(to).unwrap(),
+            from_expect,
+            to_expect: Expect::Absent,
+            body: None,
+        }
+    }
+
+    fn paths(fake: &Fake) -> Vec<String> {
+        let log = lock(&fake.log);
+        log.iter()
+            .map(|o| match o {
+                Op::Rename { from, to, .. } => format!("{}>{}", from.as_str(), to.as_str()),
+                Op::Mk { path, .. } | Op::Commit { path, .. } | Op::Remove { path, .. } => {
+                    path.as_str().to_string()
+                }
+                Op::SetAttr { path, .. } => format!("attr {}", path.as_str()),
+                o => panic!("unexpected {o:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_creation_that_never_went_out_is_withdrawn_with_what_followed_it() {
+        let fake = Fake::scripted(Vec::new());
+        let (slot, pipe, _rx) = rig(&fake);
+        slot.set(None);
+        let (other, _kept) = told(&pipe, mkdir("e"));
+        let (d, made) = told(&pipe, mkdir("d"));
+        let set = chmod(&pipe, "d", d);
+        assert!(!pipe.withdraw(d + 100));
+        assert!(pipe.withdraw(d));
+        for r in [made, set] {
+            assert!(is_done(r.recv_timeout(Duration::from_secs(5)).unwrap()));
+        }
+        assert_eq!(fake.sent(), 0);
+        slot.set(Some(fake.clone() as Arc<dyn Remote>));
+        until("the one that was kept", || fake.sent() == 1);
+        assert_eq!(paths(&fake), ["e"]);
+        assert!(!pipe.withdraw(other), "on the wire");
+    }
+
+    #[test]
+    fn withdrawing_goes_by_the_creation_not_by_its_name() {
+        let fake = Fake::scripted(Vec::new());
+        let (slot, pipe, _rx) = rig(&fake);
+        slot.set(None);
+        let (first, _a) = told(&pipe, mkdir("x"));
+        let (second, _b) = told(&pipe, mkdir("x"));
+        assert!(!pipe.withdraw(first), "a later op at the name needs it");
+        assert!(pipe.withdraw(second));
+        assert!(pipe.withdraw(first));
+    }
+
+    #[test]
+    fn a_creation_renamed_before_it_went_out_goes_behind_the_directory_it_moved_to() {
+        let fake = Fake::scripted(Vec::new());
+        let (slot, pipe, _rx) = rig(&fake);
+        slot.set(None);
+        let (l, _l) = told(&pipe, mkdir("l"));
+        let _set = chmod(&pipe, "l", l);
+        let (_, _d) = told(&pipe, mkdir("d"));
+        let to = RelPath::new("d/m").unwrap();
+        let moved = pipe.retarget(l, &to).unwrap();
+        assert!(pipe.retarget(l, &to).is_none(), "it has another ticket now");
+        slot.set(Some(fake.clone() as Arc<dyn Remote>));
+        until("three sends", || fake.sent() == 3);
+        assert_eq!(paths(&fake), ["d", "d/m", "attr d/m"]);
+        assert!(pipe.retarget(moved, &to).is_none(), "on the wire");
+    }
+
+    #[test]
+    fn a_creation_that_may_have_landed_is_neither_withdrawn_nor_renamed() {
+        let first = Fake::scripted(Vec::new());
+        let (slot, pipe, _rx) = rig(&first);
+        let (t, _made) = told(&pipe, mkdir("d"));
+        until("the send", || first.held() == 1);
+        slot.set(None);
+        first.drop_link();
+        assert!(pipe.regained(t));
+        assert!(!pipe.withdraw(t));
+        assert!(pipe.retarget(t, &RelPath::new("e").unwrap()).is_none());
+    }
+
+    #[test]
+    fn nothing_is_sent_while_the_guest_catches_up() {
+        let fake = Fake::scripted(vec![done()]);
+        let (_slot, pipe, _rx) = rig(&fake);
+        pipe.pause();
+        let t = push(&pipe, "a");
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(fake.sent(), 0);
+        pipe.resume();
+        assert!(is_done(pipe.wait(t, later())));
+    }
+
+    fn pending(p: &Pipe) -> (usize, usize) {
+        let g = lock(&p.sh.st);
+        (g.held(true), g.held(false))
+    }
+
+    #[test]
+    fn creations_queue_no_deeper_than_the_window_while_the_host_is_there() {
+        let fake = Fake::scripted(Vec::new());
+        let (slot, pipe, _rx) = rig(&fake);
+        let new = |i: usize, limit| {
+            let by = Instant::now() + Duration::from_millis(limit);
+            let done = Box::new(|_, _| {});
+            pipe.push_told(mkdir(&format!("d{i}")), Payload::None, by, done, None)
+        };
+        for i in 0..WINDOW {
+            new(i, 5000).unwrap();
+        }
+        assert_eq!(new(WINDOW, 60), Err(libc::EIO));
+        assert_eq!(pending(&pipe), (WINDOW, 0));
+        push(&pipe, "waited for");
+        assert_eq!(pending(&pipe), (WINDOW, 1));
+        slot.set(None);
+        for i in WINDOW..WINDOW * 3 {
+            new(i, 5000).unwrap();
+        }
+        assert_eq!(pending(&pipe), (WINDOW * 3, 1));
+    }
+
+    // more creations than fit on the wire at once, made with no link, and a link that has them all unanswered
+    fn backlog(limit: Duration) -> (Arc<Fake>, Arc<Pipe>, Ticket, Instant) {
+        let slot = RemoteSlot::new();
+        let (tx, _rx) = unbounded();
+        let pipe = Pipe::new(slot.clone(), tx).unwrap();
+        for i in 0..WINDOW {
+            told(&pipe, mkdir(&format!("d{i}")));
+        }
+        pipe.pause();
+        let fake = Fake::scripted(Vec::new());
+        slot.set(Some(fake.clone() as Arc<dyn Remote>));
+        pipe.resume();
+        until("a full wire", || fake.held() == WINDOW);
+        let by = Instant::now() + limit;
+        let t = pipe.push(rm("f"), Payload::None, Tag::Sync, by).unwrap();
+        (fake, pipe, t, by)
+    }
+
+    #[test]
+    fn a_waiter_behind_a_backlog_gets_its_whole_time_once_it_is_sent() {
+        let limit = Duration::from_millis(150);
+        let (fake, pipe, t, by) = backlog(limit);
+        thread::scope(|s| {
+            let h = s.spawn(|| pipe.wait(t, by));
+            // a backlog that goes out one by one, for longer than the waiter has
+            for _ in 0..6 {
+                thread::sleep(limit / 2);
+                fake.answer(busy());
+            }
+            assert!(!h.is_finished(), "gave up behind the backlog");
+            // nor would an fsync that waits for one of the queued creations
+            assert!(pipe.due(t, by - limit, limit) > by);
+            until("all of it on the wire", || fake.held() == WINDOW);
+            for _ in 0..WINDOW {
+                fake.answer(done());
+            }
+            until("the waiter's op", || fake.held() == 1);
+            fake.answer(done());
+            assert!(is_done(h.join().unwrap()));
+        });
+        until("all answered", || pending(&pipe) == (0, 0));
+    }
+
+    #[test]
+    fn a_waiter_the_host_leaves_unanswered_gives_up_after_its_time_on_the_wire() {
+        let limit = Duration::from_millis(150);
+        let (fake, pipe, t, by) = backlog(limit);
+        for _ in 0..WINDOW {
+            fake.answer(done());
+        }
+        until("the waiter's op", || fake.held() == 1);
+        let began = Instant::now();
+        assert!(matches!(pipe.wait(t, by), Err(RpcError::Timeout)));
+        assert!(began.elapsed() < limit * 10);
+    }
+
+    #[test]
+    fn a_waiter_behind_a_backlog_the_host_is_silent_on_gives_up_as_ever() {
+        let limit = Duration::from_millis(150);
+        let (fake, pipe, t, by) = backlog(limit);
+        let began = Instant::now();
+        assert!(matches!(pipe.wait(t, by), Err(RpcError::Timeout)));
+        assert!(began.elapsed() < limit * 10);
+        assert_eq!(fake.held(), WINDOW);
+    }
+
+    #[test]
+    fn no_wait_is_put_off_for_ever() {
+        let (t0, limit) = (Instant::now(), Duration::from_secs(10));
+        let last = t0 + limit + STALL_MAX;
+        let mut p = Patience::new(t0, t0 + limit);
+        let due = |p: &Patience, patient| p.end(t0, limit, patient);
+        assert_eq!(due(&p, None), t0 + limit);
+        p.stalled = true;
+        assert_eq!(due(&p, None), last);
+        assert_eq!(due(&p, Some(t0 + limit)), t0 + limit * 2);
+        assert_eq!(due(&p, Some(t0 + STALL_MAX * 2)), last);
+        p.go_on(t0 + limit);
+        assert_eq!(due(&p, None), t0 + limit * 2);
+        p.stalled = true;
+        p.go_on(t0 + STALL_MAX * 2);
+        assert_eq!(due(&p, None), last);
+    }
+
+    #[test]
+    fn waiters_do_not_give_up_while_the_guest_catches_up() {
+        let (slot, limit) = (RemoteSlot::new(), Duration::from_millis(100));
+        let (tx, _rx) = unbounded();
+        let pipe = Pipe::new(slot.clone(), tx).unwrap();
+        let ask = |name| {
+            let by = Instant::now() + limit;
+            let t = pipe.push(rm(name), Payload::None, Tag::Sync, by).unwrap();
+            pipe.wait(t, by)
+        };
+        assert!(ask("no link").is_err());
+        thread::scope(|s| {
+            let early = s.spawn(|| ask("early"));
+            until("the push", || pending(&pipe).1 == 1);
+            pipe.pause();
+            let fake = Fake::scripted(vec![done(), done()]);
+            slot.set(Some(fake.clone() as Arc<dyn Remote>));
+            let late = s.spawn(|| ask("late"));
+            thread::sleep(limit * 4);
+            assert_eq!(fake.sent(), 0);
+            pipe.resume();
+            assert!(is_done(early.join().unwrap()));
+            assert!(is_done(late.join().unwrap()));
+        });
+        // a link lost before that is over holds nobody longer than having none
+        pipe.pause();
+        slot.set(None);
+        let began = Instant::now();
+        assert!(ask("lost").is_err());
+        assert!(began.elapsed() < limit * 20);
+    }
+
+    #[test]
+    fn an_op_that_waited_for_the_link_stays_until_the_guest_has_caught_up() {
+        let slot = RemoteSlot::new();
+        let (tx, _rx) = unbounded();
+        let pipe = Pipe::new(slot.clone(), tx).unwrap();
+        let (_, _hears) = told(&pipe, mkdir("a"));
+        thread::sleep(POLL * 2);
+        pipe.pause();
+        let fake = Fake::scripted(vec![done()]);
+        slot.set(Some(fake.clone() as Arc<dyn Remote>));
+        thread::sleep(POLL * 3);
+        assert_eq!(fake.sent(), 0);
+        pipe.resume();
+        until("the op", || fake.sent() == 1);
+    }
+
+    #[test]
+    fn an_op_a_dead_link_would_not_take_was_never_sent() {
+        let first = Fake::scripted(Vec::new());
+        first.drop_link();
+        let (_slot, pipe, _rx) = rig(&first);
+        let (t, _hears) = told(&pipe, mkdir("a"));
+        until("the creation to be free again", || pipe.withdraw(t));
+
+        let by = Instant::now() + Duration::from_millis(100);
+        let op = mv("d", "e", Expect::Dir);
+        let t = pipe.push(op, Payload::None, Tag::Sync, by).unwrap();
+        let (r, may_have_landed) = pipe.wait_sent(t, by);
+        assert!(r.is_err() && !may_have_landed);
+    }
+
+    #[test]
+    fn a_directory_rename_goes_once_what_was_made_in_it_is_answered_and_takes_the_rest_along() {
+        let fake = Fake::scripted(Vec::new());
+        let (_slot, pipe, _rx) = rig(&fake);
+        let (_, _d) = told(&pipe, mkdir("d"));
+        let (_, _e) = told(&pipe, mkdir("d/e"));
+        let op = mv("d", "z", Expect::Dir);
+        let t = pipe.push(op, Payload::None, Tag::Sync, later()).unwrap();
+        let (_, _late) = told(&pipe, mkdir("d/late"));
+        until("two sends", || fake.held() == 2);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(paths(&fake), ["d", "d/e"]);
+        fake.answer(done());
+        fake.answer(done());
+        until("the rename", || fake.held() == 1);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(paths(&fake), ["d", "d/e", "d>z"]);
+        fake.answer(done());
+        assert!(is_done(pipe.wait(t, later())));
+        until("the late one", || fake.held() == 1);
+        assert_eq!(paths(&fake), ["d", "d/e", "d>z", "z/late"]);
+    }
+
+    #[test]
+    fn a_file_renamed_by_its_version_follows_its_commit_without_waiting() {
+        let fake = Fake::scripted(Vec::new());
+        let (_slot, pipe, _rx) = rig(&fake);
+        let (op, payload) = upload("tmp");
+        let made = pipe.push(op, payload, Tag::Sync, later()).unwrap();
+        let op = mv("tmp", "f", Expect::Is(the_version()));
+        let t = pipe.push(op, Payload::None, Tag::Sync, later()).unwrap();
+        until("both on the wire", || fake.held() == 2);
+        answer_all(&fake, &pipe, vec![made, t]);
+    }
+
+    #[test]
+    fn a_mode_sent_behind_a_creation_the_host_was_busy_for_goes_again_behind_it() {
+        let fake = Fake::scripted(Vec::new());
+        let (_slot, pipe, _rx) = rig(&fake);
+        let (d, made) = told(&pipe, mkdir("d"));
+        let set = chmod(&pipe, "d", d);
+        until("both", || fake.held() == 2);
+        fake.answer(busy());
+        fake.answer(Err(RpcError::Wire(WireErr::NotFound)));
+        until("both again", || fake.sent() == 4);
+        assert_eq!(paths(&fake)[2..], ["d", "attr d"]);
+        fake.answer(done());
+        fake.answer(done());
+        for r in [made, set] {
+            assert!(is_done(r.recv_timeout(Duration::from_secs(5)).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_replayed_delete_stays_ahead_of_the_create_of_its_path() {
+        let first = Fake::scripted(Vec::new());
+        let (slot, pipe, _rx) = rig(&first);
+        let gone = push(&pipe, "p");
+        let (op, payload) = upload("p");
+        let made = pipe.push(op, payload, Tag::Sync, later()).unwrap();
+        until("both sends", || first.held() == 2);
+        first.drop_link();
+        let second = Fake::scripted(vec![Err(RpcError::Wire(WireErr::NotFound)), done()]);
+        slot.set(Some(second.clone() as Arc<dyn Remote>));
+        assert!(is_done(pipe.wait(gone, later())));
+        assert!(is_done(pipe.wait(made, later())));
+        let kinds: Vec<bool> = lock(&second.log)
+            .iter()
+            .map(|op| matches!(op, Op::Remove { .. }))
+            .collect();
+        assert_eq!(kinds, [true, false]);
     }
 
     #[test]
@@ -1685,8 +2706,10 @@ mod tests {
             op,
             payload: Arc::new(Payload::None),
             sink: Sink::Wait,
+            durable: false,
+            after: None,
             queued: at,
-            deadline: at,
+            time: Patience::new(at, at),
             streamed: false,
             replays: 0,
             backoff: BUSY_MIN,
@@ -1695,11 +2718,17 @@ mod tests {
         State {
             next: 2,
             epoch: 0,
+            paused: false,
+            backlog: 0,
+            progress: at,
+            stalls: false,
             queue: VecDeque::from([item]),
             flight: BTreeMap::new(),
             replies: VecDeque::new(),
             results: FxHashMap::default(),
             streams: 0,
+            waiters: BTreeSet::from([1]),
+            durables: 0,
             closed: false,
         }
     }

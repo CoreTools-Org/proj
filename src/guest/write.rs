@@ -1,9 +1,9 @@
 use super::cache::{
-    BlobCache, BlobRef, DELTA_CAP, Done, RemoteSlot, TmpBlob, WAIT, hash_fd, io_errno, lock,
-    pread_full, pwrite_all, read_len, rpc_errno, wire_errno,
+    BlobCache, BlobRef, DELTA_CAP, RemoteSlot, TmpBlob, WAIT, hash_fd, io_errno, lock, pread_full,
+    pwrite_all, read_len, rpc_errno, wire_errno,
 };
 use super::peek;
-use super::pipe::{Payload, Pipe, Tag, Ticket};
+use super::pipe::{Payload, Pipe, Ticket, Told};
 use super::tree::{GNode, NodeId, Vis};
 use crate::delta;
 use crate::index::tree::StatKey;
@@ -18,7 +18,9 @@ use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crate::tui::{feed::Entry, now_ms};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use rustc_hash::FxHashMap;
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MERGE_TRIES: u32 = 3;
@@ -27,6 +29,24 @@ const RACY_NS: i64 = 100_000_000;
 // a new file this large commits in place and waits for the host instead of pipelining a copy
 const BORROW_MIN: u64 = 1 << 20;
 const ASYNC_WAIT: Duration = Duration::from_secs(30);
+// deletes the host has not answered for; below the pipe's window so commits keep room beside them
+pub const DELETES_MAX: usize = 64;
+// refused deletes remembered; past this the oldest is forgotten
+const REFUSED_MAX: usize = 256;
+// a program that deletes a name and puts another file there does so at once; later writers know what is there
+const REFUSED_KEPT: Duration = Duration::from_secs(30);
+// how long a caller waits on deletes ahead of it before it gets an error; they stay queued
+const DELETE_WAIT: Duration = Duration::from_secs(90);
+const DELETE_POLL: Duration = Duration::from_millis(50);
+// answers to creations remembered until they are settled; past this what the host said meanwhile is asked again
+const HEARD_MAX: usize = 4096;
+// what the settler gives the host to say what a path holds, so one slow answer does not stall the rest
+const LOOK_WAIT: Duration = Duration::from_secs(5);
+// unanswered content remembered as this guest's own
+const UNHEARD_MAX: usize = 64;
+
+// what came back for an op, and whether a send of it that got no answer may have landed
+type Heard = (Result<Reply, i32>, bool);
 
 pub type NoticeFn = Arc<dyn Fn(Notice) + Send + Sync>;
 pub type FeedFn = Arc<dyn Fn(Entry) + Send + Sync>;
@@ -51,7 +71,127 @@ pub enum Job {
         mk: bool,
         what: Landing,
     },
+    Removed {
+        unlink: Unlink,
+        what: Removal,
+    },
+    // a link is back: names the host could not be asked about are looked at again
+    Recheck,
     Stop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unlink {
+    pub key: u64,
+    pub path: RelPath,
+    pub expect: Expect,
+    // other content of this guest's the host may hold there, from sends it never answered
+    pub ours: Vec<Version>,
+    pub stand: (NodeId, u64),
+    pub retried: bool,
+    // no program asked for it, so nobody is told when something else is there by now
+    pub quiet: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Removal {
+    Done,
+    NotEmpty,
+    Kept {
+        current: Option<Meta>,
+        inline: Option<Bytes>,
+    },
+}
+
+impl Removal {
+    fn of(r: Result<Reply, RpcError>) -> Self {
+        match r {
+            Ok(Reply::Done { .. } | Reply::Conflict { current: None, .. })
+            | Err(RpcError::Wire(WireErr::NotFound)) => Self::Done,
+            Ok(Reply::Conflict { current, inline }) => Self::Kept { current, inline },
+            Err(RpcError::Wire(WireErr::NotEmpty)) => Self::NotEmpty,
+            _ => Self::Kept {
+                current: None,
+                inline: None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Seen {
+    Gone,
+    Ignored,
+    File(Meta),
+    Dir,
+    Link,
+    Unknown,
+}
+
+type Gone = (u64, RelPath, Instant);
+
+#[derive(Default)]
+struct Deletes {
+    pending: Mutex<(u64, Vec<Gone>)>,
+    cv: Condvar,
+    refused: Mutex<Refused>,
+}
+
+fn oldest<'a>(gone: impl Iterator<Item = &'a Gone>) -> Option<Instant> {
+    gone.map(|(_, _, at)| *at).min()
+}
+
+// how long a caller waits for the host: for an answer, and for the deletes ahead of it
+#[derive(Clone, Copy)]
+struct Limits {
+    answer: Duration,
+    deletes: Duration,
+}
+
+// what a refused delete still has to stop: the next overwrite of the name and the next fsync of its directory
+#[derive(Default)]
+struct Refused {
+    names: VecDeque<(RelPath, Instant)>,
+    dirs: VecDeque<(RelPath, Instant)>,
+}
+
+fn remember(q: &mut VecDeque<(RelPath, Instant)>, path: RelPath, now: Instant) {
+    q.retain(|(p, at)| *p != path && now.duration_since(*at) < REFUSED_KEPT);
+    if q.len() >= REFUSED_MAX {
+        q.pop_front();
+    }
+    q.push_back((path, now));
+}
+
+fn take(q: &mut VecDeque<(RelPath, Instant)>, path: &RelPath, now: Instant) -> bool {
+    q.iter()
+        .position(|(p, _)| p == path)
+        .and_then(|i| q.remove(i))
+        .is_some_and(|(_, at)| now.duration_since(at) < REFUSED_KEPT)
+}
+
+// a place among the pending deletes, given back on drop unless the delete was sent
+pub struct DeleteSlot<'a> {
+    writer: &'a Writer,
+    key: u64,
+}
+
+impl DeleteSlot<'_> {
+    pub fn sent(self) -> u64 {
+        let key = self.key;
+        std::mem::forget(self);
+        key
+    }
+
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+}
+
+impl Drop for DeleteSlot<'_> {
+    fn drop(&mut self) {
+        self.writer.delete_done(self.key);
+    }
 }
 
 // what the host said to an op sent without waiting, as far as the settler cares
@@ -98,6 +238,19 @@ struct Parked {
     cv: Condvar,
 }
 
+impl Parked {
+    fn add(&self) {
+        *lock(&self.n) += 1;
+    }
+
+    fn done(&self) {
+        let mut n = lock(&self.n);
+        *n = n.saturating_sub(1);
+        drop(n);
+        self.cv.notify_all();
+    }
+}
+
 // refused: the edit lost a CAS race and was discarded; restore the node to `current` and invalidate it
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
@@ -134,6 +287,9 @@ pub struct RenameReq<'a> {
     pub local: Option<(BorrowedFd<'a>, u16)>,
     // the source is this guest's own save: a refused rename discards it on both sides, as a staged one does
     pub discard: bool,
+    // what the source is, for a rename that turns out to have landed and whose reply is lost
+    pub meta: Option<&'a Meta>,
+    pub made: &'a [Ticket],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,10 +350,6 @@ fn stamped(st: &Staged, stat: &StatKey) -> Option<i64> {
         .filter(|m| sys::stored_mtime(*m) == stat.mtime_ns)
 }
 
-fn commit_deadline(size: u64) -> Instant {
-    Instant::now() + WAIT * 2 + Duration::from_millis(size >> 12)
-}
-
 fn fetch_deadline(size: u64) -> Instant {
     Instant::now() + WAIT + Duration::from_millis(size >> 12)
 }
@@ -239,11 +391,29 @@ impl Cell {
         true
     }
 
+    // the host answered; a link that can never carry the request again is not an answer
+    fn has_answer(&self) -> bool {
+        matches!(*lock(&self.r), Some(Ok(_) | Err(RpcError::Wire(_))))
+    }
+
+    fn fired(&self) -> bool {
+        let _g = lock(&self.r);
+        self.fired.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn failed(&self) -> bool {
+        matches!(*lock(&self.r), Some(Err(RpcError::Wire(_))))
+    }
+
     fn wait(&self, deadline: Instant) -> Option<Result<Reply, RpcError>> {
         let mut g = lock(&self.r);
         loop {
             if let Some(r) = g.take() {
                 return Some(r);
+            }
+            // an answer already taken will not come again
+            if self.fired.load(std::sync::atomic::Ordering::Acquire) {
+                return None;
             }
             let now = Instant::now();
             if now >= deadline {
@@ -277,11 +447,29 @@ struct Pending {
     ver: Version,
     stat: Mark,
     cell: Arc<Cell>,
+    // the expectation the queued commit was sent with
+    base: Expect,
+    maybe: Vec<Version>,
+    // it holds the host's changes too, after this many conflicts
+    merged: bool,
+    conflicts: u32,
+}
+
+impl Pending {
+    fn unanswered(&self) -> bool {
+        !self.cell.has_answer()
+    }
+}
+
+// where a staging copy belongs. apart from the entry, which a whole upload holds
+struct Place {
+    path: RelPath,
+    node: Option<NodeId>,
 }
 
 struct Staged {
     id: u32,
-    path: RelPath,
+    at: Arc<Mutex<Place>>,
     fd: Arc<OwnedFd>,
     base: Option<Version>,
     base_ref: Option<BlobRef>,
@@ -300,14 +488,32 @@ struct Staged {
     unlinked: bool,
     // the last handle closed with the first commit unanswered: the settler finishes the close, for this node
     orphan: Option<NodeId>,
+    // a commit went out that nothing pending stands for, so the host may hold the file
+    sent: bool,
     // what attr_new was asked to set on a new file; a commit carries them, and the commit's reply shows them
     want_perm: Option<u16>,
     want_mtime: Option<i64>,
 }
 
+impl Staged {
+    fn path(&self) -> RelPath {
+        lock(&self.at).path.clone()
+    }
+
+    fn node(&self) -> Option<NodeId> {
+        lock(&self.at).node
+    }
+
+    fn go(&self, path: RelPath) {
+        lock(&self.at).path = path;
+    }
+}
+
+type Placed = (Arc<Mutex<Staged>>, Arc<Mutex<Place>>);
+
 #[derive(Default)]
 struct Table {
-    map: FxHashMap<u32, Arc<Mutex<Staged>>>,
+    map: FxHashMap<u32, Placed>,
     next: u32,
 }
 
@@ -321,6 +527,7 @@ enum Target<'a> {
     Rename {
         from: &'a RelPath,
         from_expect: Expect,
+        made: &'a [Ticket],
     },
     Commit {
         perm: Option<u16>,
@@ -377,7 +584,39 @@ pub struct Writer {
     table: Mutex<Table>,
     jobs: Sender<Job>,
     jobs_rx: Receiver<Job>,
-    parked: Parked,
+    parked: Arc<Parked>,
+    deletes: Deletes,
+    limits: Mutex<Limits>,
+    // when the host answered for a node's creation, to tell what it said of the name before from what it said since
+    heard: Arc<Mutex<FxHashMap<NodeId, Instant>>>,
+    // names whose state the host could not be asked about, for when it can
+    unsure: Mutex<Vec<RelPath>>,
+    // see take_left
+    left: Mutex<Vec<(RelPath, Version)>>,
+    // renames that failed here and may have landed: from and to
+    doubts: Mutex<Vec<(RelPath, RelPath)>>,
+    // content sent and not answered for, the latest last: found on the host, it is this guest's own
+    unheard: Mutex<VecDeque<Version>>,
+    read_only: bool,
+    // edits that failed after their program was told they were done; only ever rises
+    lost: AtomicU64,
+}
+
+fn note_heard(heard: &Mutex<FxHashMap<NodeId, Instant>>, node: NodeId, at: Instant) {
+    let mut h = lock(heard);
+    if h.len() >= HEARD_MAX {
+        h.clear();
+    }
+    h.insert(node, at);
+}
+
+// keeps the queue above zero for work that nothing else counts
+pub struct Queued<'a>(&'a Writer);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.parked_done();
+    }
 }
 
 impl Writer {
@@ -393,8 +632,125 @@ impl Writer {
             table: Mutex::new(Table::default()),
             jobs,
             jobs_rx,
-            parked: Parked::default(),
+            parked: Arc::default(),
+            deletes: Deletes::default(),
+            limits: Mutex::new(Limits {
+                answer: WAIT * 2,
+                deletes: DELETE_WAIT,
+            }),
+            heard: Arc::default(),
+            unsure: Mutex::default(),
+            doubts: Mutex::default(),
+            unheard: Mutex::default(),
+            left: Mutex::default(),
+            read_only: false,
+            lost: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub fn limit(&self, answer: Duration, deletes: Duration) {
+        *lock(&self.limits) = Limits { answer, deletes };
+    }
+
+    fn commit_deadline(&self, size: u64) -> Instant {
+        Instant::now() + lock(&self.limits).answer + Duration::from_millis(size >> 12)
+    }
+
+    // a new link: the host's view of the tree comes first and what is queued goes out after it
+    pub fn pause(&self) {
+        self.pipe.pause();
+    }
+
+    pub fn resume(&self) {
+        self.pipe.resume();
+        if !lock(&self.unsure).is_empty() {
+            self.parked.add();
+            let _ = self.jobs.send(Job::Recheck);
+        }
+    }
+
+    pub fn ask_later(&self, path: RelPath) {
+        let mut u = lock(&self.unsure);
+        if !u.contains(&path) {
+            u.push(path);
+        }
+    }
+
+    // the renames that may have put something at path on the host, or taken the directory it is in away.
+    // what is made there meanwhile could be refused after its program was told it exists
+    pub fn doubts(&self, path: &RelPath) -> Vec<(RelPath, RelPath)> {
+        let d = lock(&self.doubts);
+        d.iter()
+            .filter(|(from, to)| path.starts_with(to) || path != from && path.starts_with(from))
+            .cloned()
+            .collect()
+    }
+
+    pub fn doubts_in(&self, dir: &RelPath) -> Vec<(RelPath, RelPath)> {
+        let d = lock(&self.doubts);
+        let into = d.iter().filter(|(_, to)| to.starts_with(dir));
+        into.cloned().collect()
+    }
+
+    pub fn take_doubts(&self) -> Vec<(RelPath, RelPath)> {
+        std::mem::take(&mut lock(&self.doubts))
+    }
+
+    // new files `inside` the directory go where it went, and so does what is queued for them
+    pub fn followed(&self, from: &RelPath, to: &RelPath, inside: &dyn Fn(NodeId) -> bool) {
+        self.pipe.rebase(from, to);
+        self.moved(from, to, inside);
+    }
+
+    // whether the host may have this content from a write that failed here
+    pub fn may_be_ours(&self, v: Version) -> bool {
+        lock(&self.unheard).contains(&v)
+    }
+
+    fn note_unheard(&self, v: Version) {
+        let mut q = lock(&self.unheard);
+        if !q.contains(&v) {
+            if q.len() >= UNHEARD_MAX {
+                q.pop_front();
+            }
+            q.push_back(v);
+        }
+    }
+
+    pub fn settled_doubt(&self, d: &(RelPath, RelPath)) {
+        lock(&self.doubts).retain(|x| x != d);
+    }
+
+    pub fn take_unsure(&self) -> Vec<RelPath> {
+        std::mem::take(&mut lock(&self.unsure))
+    }
+
+    pub fn take_heard(&self, node: NodeId) -> Option<Instant> {
+        lock(&self.heard).remove(&node)
+    }
+
+    pub fn lose(&self) {
+        self.lost.fetch_add(1, SeqCst);
+    }
+
+    pub fn lost(&self) -> u64 {
+        self.lost.load(SeqCst)
+    }
+
+    pub fn hold_queue(&self) -> Queued<'_> {
+        self.parked.add();
+        Queued(self)
+    }
+
+    // a viewer: a change that would be answered before the host saw it is refused here instead
+    pub fn with_read_only(mut self, on: bool) -> Self {
+        self.read_only = on;
+        self
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.read_only
     }
 
     // where the activity feed hears of this guest's own writes; without it they are not reported
@@ -412,7 +768,7 @@ impl Writer {
         let _ = self.jobs.send(Job::Stop);
     }
 
-    // waits until no close is left to the settler; false when the deadline came first
+    // waits until no close or delete is left to the settler; false when the deadline came first
     pub fn drain(&self, deadline: Instant) -> bool {
         let mut n = lock(&self.parked.n);
         while *n > 0 {
@@ -428,16 +784,31 @@ impl Writer {
         true
     }
 
-    fn parked_done(&self) {
+    // waits while a creation was answered for and its entry does not show what came of it
+    pub fn await_settled(&self, made: impl Fn() -> Option<Ticket>) -> Result<(), i32> {
+        let end = Instant::now() + lock(&self.limits).answer;
         let mut n = lock(&self.parked.n);
-        *n = n.saturating_sub(1);
-        drop(n);
-        self.parked.cv.notify_all();
+        while made().is_some_and(|t| !self.pipe.is_pending(t)) {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.pipe.is_closed() {
+                return Err(libc::EIO);
+            }
+            n = match self.parked.cv.wait_timeout(n, left.min(DELETE_POLL)) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        Ok(())
+    }
+
+    fn parked_done(&self) {
+        self.parked.done();
     }
 
     // no other handle can change the staging file, so it is hashed and sent in place, not copied
     fn snap_staged(&self, st: &Staged, size: u64, sync: bool) -> Result<(TmpBlob, Version), i32> {
-        let waits = st.base.is_some() || sync || size >= BORROW_MIN;
+        // with no link a large new file is copied and queued, not held at its close for a host that is away
+        let waits = st.base.is_some() || sync || (size >= BORROW_MIN && self.linked());
         if size > INLINE_MAX as u64 && st.handles <= 1 && waits && self.cache.room_for(size) {
             let v = Version {
                 hash: hash_fd(st.fd.as_fd(), size)?,
@@ -460,7 +831,137 @@ impl Writer {
     }
 
     fn entry(&self, id: u32) -> Option<Arc<Mutex<Staged>>> {
-        lock(&self.table).map.get(&id).cloned()
+        lock(&self.table).map.get(&id).map(|(e, _)| e.clone())
+    }
+
+    pub fn linked(&self) -> bool {
+        self.remote.get(Instant::now()).is_ok()
+    }
+
+    pub fn bind(&self, id: u32, node: NodeId) {
+        let at = lock(&self.table).map.get(&id).map(|(_, at)| at.clone());
+        if let Some(at) = at {
+            lock(&at).node = Some(node);
+        }
+    }
+
+    // every staging copy a node is known for, but for those someone is busy with
+    pub fn copies(&self) -> Vec<(NodeId, u32)> {
+        let entries: Vec<_> = {
+            let t = lock(&self.table);
+            t.map.values().map(|(e, _)| e.clone()).collect()
+        };
+        let of =
+            |e: &Arc<Mutex<Staged>>| e.try_lock().ok().and_then(|st| Some((st.node()?, st.id)));
+        entries.iter().filter_map(of).collect()
+    }
+
+    // a copy with nothing on its way is committed where its node is now, as when the host moved the file
+    pub fn place(&self, id: u32, path: RelPath) {
+        if let Some(e) = self.entry(id) {
+            let st = lock(&e);
+            if st.pending.is_none() {
+                st.go(path);
+            }
+        }
+    }
+
+    // staging copies of nodes `inside` a directory that was moved stand for the same place below `to`
+    pub fn moved(&self, from: &RelPath, to: &RelPath, inside: &dyn Fn(NodeId) -> bool) {
+        let places: Vec<_> = {
+            let t = lock(&self.table);
+            t.map.values().map(|(_, at)| at.clone()).collect()
+        };
+        for at in places {
+            let node = Some(lock(&at))
+                .filter(|p| p.path.starts_with(from))
+                .and_then(|p| p.node);
+            if !node.is_some_and(inside) {
+                continue;
+            }
+            let mut p = lock(&at);
+            let Some(rest) = p.path.as_str().get(from.as_str().len()..) else {
+                continue;
+            };
+            if p.path.starts_with(from)
+                && let Ok(new) = RelPath::new(&format!("{}{rest}", to.as_str()))
+            {
+                p.path = new;
+            }
+        }
+    }
+
+    // with no link, a new file the host cannot have heard of takes another name on this side alone
+    pub fn rename_unsent(&self, id: u32, to: &RelPath) -> bool {
+        let Some(e) = self.entry(id) else {
+            return false;
+        };
+        let mut st = lock(&e);
+        if self.linked() || st.base.is_some() || st.refused || st.unlinked || st.sent {
+            return false;
+        }
+        if let Some(p) = &mut st.pending {
+            if !p.maybe.is_empty() || !p.unanswered() {
+                return false;
+            }
+            match self.pipe.retarget(p.ticket, to) {
+                Some(t) => p.ticket = t,
+                None => return false,
+            }
+        }
+        st.go(to.clone());
+        true
+    }
+
+    // the same for a symlink, by the ticket of its creation
+    pub fn rename_unsent_mk(&self, made: Ticket, to: &RelPath) -> Option<Ticket> {
+        if self.linked() {
+            return None;
+        }
+        self.pipe.retarget(made, to)
+    }
+
+    // a deleted new file the host cannot have heard of: nothing of it is sent any more
+    pub fn forget_unsent(&self, id: u32) -> bool {
+        let Some(e) = self.entry(id) else {
+            return false;
+        };
+        let mut st = lock(&e);
+        if st.base.is_some() || st.refused || st.sent {
+            return false;
+        }
+        let gone = st
+            .pending
+            .as_ref()
+            .is_none_or(|p| p.maybe.is_empty() && p.unanswered() && self.pipe.withdraw(p.ticket));
+        st.unlinked |= gone;
+        gone
+    }
+
+    pub fn forget_unsent_mk(&self, made: Ticket) -> bool {
+        self.pipe.withdraw(made)
+    }
+
+    // the content the host may hold of a new file it has not answered for, the latest first
+    pub fn unanswered_versions(&self, id: u32) -> Vec<Version> {
+        let Some(e) = self.entry(id) else {
+            return Vec::new();
+        };
+        let st = lock(&e);
+        let p = st.pending.as_ref().filter(|_| st.base.is_none());
+        p.map_or_else(Vec::new, |p| {
+            std::iter::once(p.ver)
+                .chain(p.maybe.iter().rev().copied())
+                .collect()
+        })
+    }
+
+    // while an earlier send of other content may have landed, a rename cannot name what it moves
+    pub fn settle_doubt(&self, id: u32) -> Option<Result<Flushed, Refusal>> {
+        let e = self.entry(id)?;
+        let mut st = lock(&e);
+        st.pending.as_ref().filter(|p| !p.maybe.is_empty())?;
+        Some(self.settle(&mut st).map(|o| o.unwrap_or(Flushed::Clean)))
     }
 
     fn say(&self, kind: NoticeKind, path: &RelPath) {
@@ -524,9 +1025,13 @@ impl Writer {
         {
             synced = Some(mark(sys::stat_key(fd.as_fd()).map_err(|e| io_errno(&e))?));
         }
+        let at = Arc::new(Mutex::new(Place {
+            path: o.path.clone(),
+            node: None,
+        }));
         let mut st = Staged {
             id: 0,
-            path: o.path.clone(),
+            at: at.clone(),
             fd: fd.clone(),
             base: o.base,
             base_ref,
@@ -540,6 +1045,7 @@ impl Writer {
             unlinked: false,
             unpublished: None,
             orphan: None,
+            sent: false,
             want_perm: None,
             want_mtime: None,
         };
@@ -551,7 +1057,7 @@ impl Writer {
             }
         };
         st.id = id;
-        t.map.insert(id, Arc::new(Mutex::new(st)));
+        t.map.insert(id, (Arc::new(Mutex::new(st)), at));
         Ok((id, fd))
     }
 
@@ -596,16 +1102,29 @@ impl Writer {
             if st.handles > 0 {
                 return None;
             }
-            if let Some(node) = park
+            // with no link nothing is waited for: the last content goes into the queue and the close parks
+            let away = st.base.is_none()
+                && st.pending.as_ref().is_some_and(Pending::unanswered)
+                && !self.linked();
+            let mut latest = None;
+            if away {
+                let was = st.pending.as_ref().map(|p| p.ver);
+                latest = match self.flush_locked(&mut st, false) {
+                    Ok(Flushed::Sent(v)) if was != Some(v) => Some(Ok(Flushed::Sent(v))),
+                    _ => None,
+                };
+            }
+            if let Some(node) = park.or(st.node().filter(|_| away))
                 && self.park(&mut st, node, false)
             {
-                return None;
+                return latest;
             }
-            st.pending.as_ref().map(|p| (p.cell.clone(), p.ver.size))
+            let of = |p: &Pending| (p.cell.clone(), p.ticket, p.ver.size);
+            st.pending.as_ref().map(of)
         };
         // a concurrent rename may still use the entry, so wait for the host without holding it
-        if let Some((c, size)) = cell {
-            c.ready(commit_deadline(size));
+        if let Some((c, ticket, size)) = cell {
+            self.ready(&c, ticket, size);
         }
         self.release_tail(id, &e, park)
     }
@@ -620,7 +1139,7 @@ impl Writer {
             return false;
         }
         st.orphan = Some(node);
-        *lock(&self.parked.n) += 1;
+        self.parked.add();
         true
     }
 
@@ -639,15 +1158,49 @@ impl Writer {
         lock(&e).orphan
     }
 
+    // parked closes, creations and attribute changes queued, and deletes the host has not answered
+    pub fn unanswered(&self) -> usize {
+        *lock(&self.parked.n)
+    }
+
+    // whether the host lacks what this staging copy holds; a parked close is among the unanswered instead
+    pub fn is_dirty(&self, id: u32) -> bool {
+        let Some(e) = self.entry(id) else {
+            return false;
+        };
+        // whoever holds the entry is writing or sending it
+        let Ok(st) = e.try_lock() else { return true };
+        if st.unlinked || st.orphan.is_some() {
+            return false;
+        }
+        if st.refused || st.pending.is_some() {
+            return true;
+        }
+        let (Some(base), Ok(stat)) = (st.base, sys::stat_key(st.fd.as_fd())) else {
+            return true;
+        };
+        !(trusted(st.synced.as_ref(), &stat)
+            || (stat.size == base.size
+                && hash_fd(st.fd.as_fd(), stat.size).is_ok_and(|h| h == base.hash)))
+    }
+
     // runs off the fuse workers; None when the entry was reopened meanwhile or there is nothing to report
     pub fn settle_parked(&self, id: u32) -> Option<Result<Flushed, Refusal>> {
         let e = self.entry(id)?;
-        lock(&e).orphan.take()?;
+        let node = {
+            let mut st = lock(&e);
+            // the answer was to content since replaced, or there is none: the close stays parked
+            if !self.pipe.is_closed() && st.pending.as_ref().is_some_and(Pending::unanswered) {
+                return None;
+            }
+            st.orphan.take()?
+        };
         // shutdown fails the commits still queued; nothing further can reach the host
         let out = if self.pipe.is_closed() {
             None
         } else {
-            self.release_tail(id, &e, None)
+            // a commit that has to be sent again parks the close once more, never holding the settler
+            self.release_tail(id, &e, Some(node))
         };
         self.parked_done();
         out
@@ -665,18 +1218,32 @@ impl Writer {
         let out = if st.refused || st.handles > 0 {
             None
         } else {
-            let r = match self.flush_locked(&mut st, false) {
-                Ok(Flushed::Sent(v)) => {
-                    if let Some(node) = park
-                        && self.park(&mut st, node, true)
-                    {
-                        return Some(Ok(Flushed::Sent(v)));
-                    }
-                    self.settle(&mut st).map(|o| o.unwrap_or(Flushed::Clean))
+            let mut r = self.flush_locked(&mut st, false);
+            while let Ok(Flushed::Sent(v)) = r {
+                if let Some(node) = park
+                    && self.park(&mut st, node, true)
+                {
+                    return Some(Ok(Flushed::Sent(v)));
                 }
-                r => r,
-            };
-            // nobody is left to retry a new file the host never took: the guest copy follows the host
+                r = self.settle(&mut st).map(|o| o.unwrap_or(Flushed::Clean));
+            }
+            // only the host ends a commit: unanswered, the entry stays and the settler hears of it later
+            if let Some(node) = park.or(st.node())
+                && let Some(cell) = st
+                    .pending
+                    .as_ref()
+                    .filter(|p| p.unanswered())
+                    .map(|p| p.cell.clone())
+            {
+                st.orphan = Some(node);
+                self.parked.add();
+                // answered in between: nobody else will wake the settler
+                if !cell.park() && cell.has_answer() {
+                    let _ = self.jobs.send(Job::Settle(id));
+                }
+                return None;
+            }
+            // the host answered with a failure: nobody is left to retry, so the guest copy follows the host
             let r = match r {
                 Err(e) if !e.refused && st.base.is_none() => self.give_up(&mut st, e),
                 r => r,
@@ -686,10 +1253,17 @@ impl Writer {
         };
         let keep = st.handles > 0;
         st.closed = !keep;
+        // the staging copy goes with the entry, so what the host did not take is gone
+        if !keep && let Some(Err(e)) = &out {
+            self.lose();
+            if !e.refused {
+                self.say(NoticeKind::Refused, &st.path());
+            }
+        }
         let unpublished = if keep { None } else { st.unpublished.take() };
         // the last flush proved the staging file holds exactly the committed version
         if let Some(v) = unpublished.filter(|v| settled && st.base == Some(*v)) {
-            let _ = self.cache.adopt(st.fd.as_fd(), v, Some(&st.path));
+            let _ = self.cache.adopt(st.fd.as_fd(), v, Some(&st.path()));
         }
         drop(st);
         if !keep {
@@ -746,9 +1320,16 @@ impl Writer {
         sys::stat_key(st.fd.as_fd()).ok()
     }
 
-    fn landing(&self, node: NodeId, born: u64, mk: bool) -> Done {
-        let jobs = self.jobs.clone();
-        Box::new(move |r| {
+    fn landing(&self, node: NodeId, born: u64, mk: bool) -> Told {
+        let (jobs, heard) = (self.jobs.clone(), self.heard.clone());
+        Box::new(move |r, at| {
+            // no answer can come any more: it stays among the unanswered
+            if matches!(r, Err(RpcError::Closed | RpcError::Timeout)) {
+                return;
+            }
+            if mk {
+                note_heard(&heard, node, at);
+            }
             let _ = jobs.send(Job::Landed {
                 node,
                 born,
@@ -759,14 +1340,21 @@ impl Writer {
     }
 
     // outlasts a down link: giving up would roll back an entry the application was told exists
-    fn queue_async(&self, op: Op, at: (NodeId, u64), mk: bool) -> Result<Ticket, i32> {
-        *lock(&self.parked.n) += 1;
+    fn queue_async(
+        &self,
+        op: Op,
+        at: (NodeId, u64),
+        mk: bool,
+        after: Option<Ticket>,
+    ) -> Result<Ticket, i32> {
+        self.parked.add();
         self.pipe
-            .push_with(
+            .push_told(
                 op,
                 Payload::None,
                 Instant::now() + ASYNC_WAIT,
                 self.landing(at.0, at.1, mk),
+                after,
             )
             .inspect_err(|_| self.parked_done())
     }
@@ -777,9 +1365,10 @@ impl Writer {
             path: path.clone(),
             what,
         };
-        self.queue_async(op, at, true)
+        self.queue_async(op, at, true, None)
     }
 
+    // `after` is the ticket of the creation it is queued behind
     pub fn attr_async(
         &self,
         path: &RelPath,
@@ -787,6 +1376,7 @@ impl Writer {
         perm: Option<u16>,
         mtime_ns: Option<i64>,
         at: (NodeId, u64),
+        after: Option<Ticket>,
     ) -> Result<Ticket, i32> {
         let op = Op::SetAttr {
             path: path.clone(),
@@ -794,12 +1384,169 @@ impl Writer {
             perm,
             mtime_ns,
         };
-        self.queue_async(op, at, false)
+        self.queue_async(op, at, false, after)
+    }
+
+    // names a rename left something of this guest's at on the host, for the caller to take off again
+    pub fn take_left(&self) -> Vec<(RelPath, Version)> {
+        std::mem::take(&mut lock(&self.left))
+    }
+
+    fn leave(&self, path: &RelPath, v: Version) {
+        lock(&self.left).push((path.clone(), v));
     }
 
     // the settler has dealt with the answer to a queue_async op
     pub fn landed_done(&self) {
         self.parked_done();
+    }
+
+    // waits for the unanswered deletes in the way, the oldest of which `ahead` dates. on a link a caller
+    // waits its own time; with none the time runs from that delete, so a long rm -r fails at once, not file by file
+    fn outlast(
+        &self,
+        ahead: impl Fn(&[Gone]) -> Option<Instant>,
+    ) -> Result<MutexGuard<'_, (u64, Vec<Gone>)>, i32> {
+        let (began, limit) = (Instant::now(), lock(&self.limits).deletes);
+        let mut g = lock(&self.deletes.pending);
+        while let Some(oldest) = ahead(&g.1) {
+            let from = if self.linked() { began } else { oldest };
+            let left = (from + limit).saturating_duration_since(Instant::now());
+            if left.is_zero() || self.remote.is_closed() {
+                return Err(libc::EIO);
+            }
+            g = match self.deletes.cv.wait_timeout(g, left.min(DELETE_POLL)) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        Ok(g)
+    }
+
+    pub fn reserve_delete(&self, path: &RelPath) -> Result<DeleteSlot<'_>, i32> {
+        let full = |g: &[Gone]| oldest(g.iter()).filter(|_| g.len() >= DELETES_MAX);
+        Ok(self.new_delete(self.outlast(full)?, path))
+    }
+
+    pub fn extra_delete(&self, path: &RelPath) -> DeleteSlot<'_> {
+        self.new_delete(lock(&self.deletes.pending), path)
+    }
+
+    fn new_delete(
+        &self,
+        mut g: MutexGuard<'_, (u64, Vec<Gone>)>,
+        path: &RelPath,
+    ) -> DeleteSlot<'_> {
+        g.0 += 1;
+        let key = g.0;
+        g.1.push((key, path.clone(), Instant::now()));
+        self.parked.add();
+        DeleteSlot { writer: self, key }
+    }
+
+    pub fn delete_done(&self, key: u64) {
+        let mut g = lock(&self.deletes.pending);
+        let Some(i) = g.1.iter().position(|(k, ..)| *k == key) else {
+            return;
+        };
+        g.1.swap_remove(i);
+        drop(g);
+        self.deletes.cv.notify_all();
+        self.parked_done();
+    }
+
+    pub fn deleting(&self) -> bool {
+        !lock(&self.deletes.pending).1.is_empty()
+    }
+
+    pub fn delete_pending(&self, path: &RelPath) -> bool {
+        lock(&self.deletes.pending)
+            .1
+            .iter()
+            .any(|(_, p, _)| p == path)
+    }
+
+    pub fn delete_pending_below(&self, dir: &RelPath) -> bool {
+        let g = lock(&self.deletes.pending);
+        g.1.iter().any(|(_, p, _)| p != dir && p.starts_with(dir))
+    }
+
+    pub fn await_deletes(&self, path: &RelPath) -> Result<(), i32> {
+        let below = |g: &[Gone]| oldest(g.iter().filter(|(_, p, _)| p.starts_with(path)));
+        self.outlast(below).map(|_| ())
+    }
+
+    // queued in order behind whatever was sent for the path; the settler hears the answer
+    pub fn remove_async(&self, unlink: Unlink) -> Result<(), i32> {
+        let op = Op::Remove {
+            path: unlink.path.clone(),
+            expect: unlink.expect,
+        };
+        let jobs = self.jobs.clone();
+        let done = Box::new(move |r| {
+            if matches!(r, Err(RpcError::Closed | RpcError::Timeout)) {
+                return;
+            }
+            let _ = jobs.send(Job::Removed {
+                unlink,
+                what: Removal::of(r),
+            });
+        });
+        self.pipe
+            .push_with(op, Payload::None, Instant::now() + ASYNC_WAIT, done)
+            .map(|_| ())
+    }
+
+    // the host took a delete: it reaches the feed as one that was waited for does
+    pub fn removed(&self, path: &RelPath, expect: Expect) {
+        self.log(peek::remove_row(path, expect, now_ms()));
+    }
+
+    // the host kept what a delete named: the user is told as for any refused change
+    pub fn kept(&self, path: &RelPath, current: Option<Meta>, inline: Option<Bytes>) {
+        {
+            let mut r = lock(&self.deletes.refused);
+            let now = Instant::now();
+            remember(&mut r.names, path.clone(), now);
+            if let Some(dir) = path.parent() {
+                remember(&mut r.dirs, dir, now);
+            }
+        }
+        self.refuse_path(path, current, inline);
+    }
+
+    // true once after a delete of path was refused; reading or deleting it again also clears it
+    pub fn take_refused_name(&self, path: &RelPath) -> bool {
+        take(&mut lock(&self.deletes.refused).names, path, Instant::now())
+    }
+
+    pub fn take_refused_dir(&self, dir: &RelPath) -> bool {
+        take(&mut lock(&self.deletes.refused).dirs, dir, Instant::now())
+    }
+
+    pub fn look_now(&self, path: &RelPath) -> Seen {
+        let now = Instant::now();
+        self.look(path, now, now + LOOK_WAIT)
+    }
+
+    fn look(&self, path: &RelPath, link_by: Instant, deadline: Instant) -> Seen {
+        let Ok((_, remote)) = self.remote.get(link_by) else {
+            return Seen::Unknown;
+        };
+        let op = Op::Fetch {
+            path: path.clone(),
+            want: None,
+            have: None,
+            range: Some((0, 0)),
+        };
+        match remote.call(op, deadline) {
+            Ok(Reply::Blob { meta, .. }) => Seen::File(meta),
+            Err(RpcError::Wire(WireErr::NotFound)) => Seen::Gone,
+            Err(RpcError::Wire(WireErr::Ignored)) => Seen::Ignored,
+            Err(RpcError::Wire(WireErr::IsDir)) => Seen::Dir,
+            Err(RpcError::Wire(WireErr::Invalid)) => Seen::Link,
+            _ => Seen::Unknown,
+        }
     }
 
     pub fn closed(&self) -> bool {
@@ -825,8 +1572,8 @@ impl Writer {
         if st.base.is_some() || st.refused || st.unlinked || st.closed {
             return Attr::Sync;
         }
-        let ver = match &st.pending {
-            Some(p) if st.orphan.is_some() || self.unchanged(&st, p) => Some(p.ver),
+        let queued = match &st.pending {
+            Some(p) if st.orphan.is_some() || self.unchanged(&st, p) => Some((p.ver, p.ticket)),
             Some(_) => return Attr::Sync,
             None => None,
         };
@@ -837,19 +1584,19 @@ impl Writer {
         if mtime_ns.is_some() {
             st.want_mtime = mtime_ns;
         }
-        let Some(ver) = ver else {
+        let Some((ver, ticket)) = queued else {
             return Attr::Folded;
         };
-        if self.pipe.amend(&st.path, ver, perm, mtime_ns) {
+        if self.pipe.amend(&st.path(), ver, perm, mtime_ns) {
             return Attr::Folded;
         }
         let op = Op::SetAttr {
-            path: st.path.clone(),
+            path: st.path(),
             expect: Expect::Is(ver),
             perm,
             mtime_ns,
         };
-        match self.queue_async(op, at, false) {
+        match self.queue_async(op, at, false, Some(ticket)) {
             Ok(_) => Attr::Queued,
             Err(_) => Attr::Sync,
         }
@@ -882,7 +1629,22 @@ impl Writer {
             st.pending = None;
             return Ok(Flushed::Clean);
         }
-        let settled = self.settle(st)?;
+        // a new file waiting for the link takes what was written now without waiting for the host
+        if !sync
+            && st.pending.as_ref().is_some_and(Pending::unanswered)
+            && !self.linked()
+            && let Some(sent) = self.supersede(st)?
+        {
+            return Ok(sent);
+        }
+        let mut settled = self.settle(st)?;
+        // settling may have had to send it again, which an fsync sees through
+        while sync && st.pending.is_some() {
+            settled = self.settle(st)?;
+        }
+        if let Some(p) = &st.pending {
+            return Ok(Flushed::Sent(p.ver));
+        }
         let stat = sys::stat_key(st.fd.as_fd()).map_err(|e| Refusal::err(io_errno(&e)))?;
         if trusted(st.synced.as_ref(), &stat) {
             return Ok(settled.unwrap_or(Flushed::Clean));
@@ -895,19 +1657,78 @@ impl Writer {
             return Ok(settled.unwrap_or(Flushed::Clean));
         }
         if st.base.is_none() && !sync && !tmp.is_borrowed() {
-            self.send_async(st, tmp, ver, mark(stat))?;
+            self.send_async(st, tmp, ver, mark(stat), Expect::Absent)?;
             return Ok(Flushed::Sent(ver));
         }
         let borrowed = tmp.is_borrowed();
-        match self.commit(st, tmp, ver, mark(stat), sync, None) {
+        match self.commit(st, tmp, ver, mark(stat), sync, false, None) {
             // the staging file changed while it was sent: commit a stable copy instead
             Err(e) if borrowed && !e.refused && e.errno == libc::EINVAL => {
                 let stat = sys::stat_key(st.fd.as_fd()).map_err(|e| Refusal::err(io_errno(&e)))?;
                 let (tmp, ver) = self.cache.snapshot(st.fd.as_fd()).map_err(Refusal::err)?;
-                self.commit(st, tmp, ver, mark(stat), sync, None)
+                self.commit(st, tmp, ver, mark(stat), sync, false, None)
             }
             r => r,
         }
+    }
+
+    fn async_commit(
+        &self,
+        st: &Staged,
+        tmp: &TmpBlob,
+        ver: Version,
+        stat: &StatKey,
+        base: Expect,
+    ) -> Result<(Op, Payload), Refusal> {
+        let (body, payload) = body_for(tmp.fd(), ver.size, None).map_err(Refusal::err)?;
+        let op = Op::Commit {
+            path: st.path(),
+            base,
+            new: ver,
+            // over content the host has, only a mode that was asked for since
+            perm: if base == Expect::Absent {
+                Some(st.perm)
+            } else {
+                st.want_perm
+            },
+            body,
+            sync: false,
+            mtime_ns: stamped(st, stat),
+        };
+        Ok((op, payload))
+    }
+
+    // what was written since takes the queued commit's place, so that only the latest content is sent;
+    // None when that commit is on the wire and has to be waited for
+    fn supersede(&self, st: &mut Staged) -> Result<Option<Flushed>, Refusal> {
+        let stat = sys::stat_key(st.fd.as_fd()).map_err(|e| Refusal::err(io_errno(&e)))?;
+        let Some(p) = &st.pending else {
+            return Ok(None);
+        };
+        let (ticket, base, old) = (p.ticket, p.base, p.ver);
+        let (tmp, ver) = self.snap(st.fd.as_fd(), stat.size).map_err(Refusal::err)?;
+        if ver == old {
+            return Ok(Some(Flushed::Sent(ver)));
+        }
+        if !self.pipe.regained(ticket) {
+            return Ok(None);
+        }
+        let (op, payload) = self.async_commit(st, &tmp, ver, &stat, base)?;
+        let Some(sent) = self.pipe.replace(ticket, op, payload) else {
+            return Ok(None);
+        };
+        let path = st.path();
+        if let Some(p) = st.pending.as_mut() {
+            let replaced = std::mem::replace(&mut p.tmp, tmp);
+            if sent {
+                p.maybe.push(old);
+                // the base of a merge, should the host turn out to hold it
+                let _ = self.cache.publish(replaced, Some(&path));
+            }
+            p.ver = ver;
+            p.stat = mark(stat);
+        }
+        Ok(Some(Flushed::Sent(ver)))
     }
 
     // a new file's first commit does not wait; the ordered stream lets a following rename rely on it
@@ -917,105 +1738,152 @@ impl Writer {
         tmp: TmpBlob,
         ver: Version,
         stat: Mark,
+        base: Expect,
     ) -> Result<(), Refusal> {
-        let deadline = commit_deadline(ver.size);
-        let (body, payload) = body_for(tmp.fd(), ver.size, None).map_err(Refusal::err)?;
-        let op = Op::Commit {
-            path: st.path.clone(),
-            base: Expect::Absent,
-            new: ver,
-            perm: Some(st.perm),
-            body,
-            sync: false,
-            mtime_ns: stamped(st, &stat.0),
-        };
+        let deadline = self.commit_deadline(ver.size);
+        let (op, payload) = self.async_commit(st, &tmp, ver, &stat.0, base)?;
         let cell = Arc::new(Cell::default());
         let (c, jobs, id) = (cell.clone(), self.jobs.clone(), st.id);
-        let wake = move |r| {
+        let (heard, node) = (self.heard.clone(), st.node());
+        let wake = move |r, at| {
+            if let Some(n) = node {
+                note_heard(&heard, n, at);
+            }
             if c.put(r) {
                 let _ = jobs.send(Job::Settle(id));
             }
         };
         let ticket = self
             .pipe
-            .push_with(op, payload, deadline, Box::new(wake))
+            .push_told(op, payload, deadline, Box::new(wake), None)
             .map_err(Refusal::err)?;
+        // the close this commit goes on for is still the settler's to finish
+        if st.orphan.is_some() && !cell.park() {
+            let _ = self.jobs.send(Job::Settle(id));
+        }
         st.pending = Some(Pending {
             ticket,
             tmp,
             ver,
             stat,
             cell,
+            base,
+            maybe: Vec::new(),
+            merged: false,
+            conflicts: 0,
         });
         Ok(())
     }
 
+    // waits for a queued commit's answer for as long as any op of its size gets, not counting the time
+    // the queue is held up for
+    fn ready(&self, cell: &Cell, ticket: Ticket, size: u64) {
+        let asked = Instant::now();
+        let limit = self.commit_deadline(size).saturating_duration_since(asked);
+        while !cell.fired() {
+            let (end, now) = (self.pipe.due(ticket, asked, limit), Instant::now());
+            if now >= end {
+                return;
+            }
+            cell.ready(end.min(now + DELETE_POLL));
+        }
+    }
+
+    // waits for the queued commit's answer; with none in time it stays queued and the caller gets the error
     fn settle(&self, st: &mut Staged) -> Result<Option<Flushed>, Refusal> {
         let Some(p) = st.pending.take() else {
             return Ok(None);
         };
-        let r = match p.cell.wait(commit_deadline(p.ver.size)) {
-            Some(r) => r,
-            None => {
-                self.pipe.cancel(p.ticket);
-                Err(RpcError::Timeout)
-            }
-        };
+        self.ready(&p.cell, p.ticket, p.ver.size);
+        let r = p
+            .cell
+            .wait(Instant::now())
+            .unwrap_or(Err(RpcError::Timeout));
         match r {
-            Ok(reply @ (Reply::Done { .. } | Reply::Conflict { .. })) => self
-                .commit(st, p.tmp, p.ver, p.stat, false, Some(reply))
-                .map(Some),
+            Ok(Reply::Conflict { current, inline }) => {
+                self.requeue(st, p, current, inline).map(Some)
+            }
+            Ok(reply @ Reply::Done { .. }) => {
+                if let Expect::Is(v) = p.base {
+                    st.base = Some(v);
+                    st.base_ref = self.cache.get(&v.hash);
+                }
+                self.commit(st, p.tmp, p.ver, p.stat, false, p.merged, Some(reply))
+                    .map(Some)
+            }
             Ok(_) => Err(Refusal::err(libc::EIO)),
             // nothing landed, so it is sent again with the backoff every other busy commit gets
-            Err(RpcError::Wire(WireErr::Busy)) => {
-                self.commit(st, p.tmp, p.ver, p.stat, false, None).map(Some)
-            }
+            Err(RpcError::Wire(WireErr::Busy)) => self
+                .commit(st, p.tmp, p.ver, p.stat, false, p.merged, None)
+                .map(Some),
             Err(RpcError::Wire(w)) => Err(Refusal::err(wire_errno(w))),
-            // the link dropped under the pipelined create: replay it, the host answers Done if it already landed
-            Err(_) => match self.commit(st, p.tmp, p.ver, p.stat, false, None) {
-                Err(e) if !e.refused => self.give_up(st, e),
-                r => r.map(Some),
-            },
+            // no answer: the pipe keeps the commit and sends it when the link is back
+            Err(e) => {
+                st.pending = Some(p);
+                Err(Refusal::err(rpc_errno(&e)))
+            }
+        }
+    }
+
+    // the program may already think the file saved, so what is made of a conflict goes back into the
+    // queue, where a lost link cannot take it
+    fn requeue(
+        &self,
+        st: &mut Staged,
+        mut p: Pending,
+        current: Option<Meta>,
+        inline: Option<Bytes>,
+    ) -> Result<Flushed, Refusal> {
+        let landed = current.as_ref().and_then(Meta::version);
+        if let Some(v) = landed.filter(|v| p.maybe.contains(v)) {
+            // an earlier send landed and its answer was lost: the latest goes on top of it
+            self.send_async(st, p.tmp, p.ver, p.stat, Expect::Is(v))?;
+            return Ok(Flushed::Sent(p.ver));
+        }
+        if !self.unchanged(st, &p) {
+            let stat = sys::stat_key(st.fd.as_fd()).map_err(|e| Refusal::err(io_errno(&e)))?;
+            (p.tmp, p.ver) = self.snap(st.fd.as_fd(), stat.size).map_err(Refusal::err)?;
+        }
+        let next = self.merge_next(
+            &st.path(),
+            p.base,
+            None,
+            &p.tmp,
+            p.ver.size,
+            current,
+            inline,
+            &mut p.conflicts,
+        );
+        match next {
+            Next::Merged(m, theirs) => {
+                overwrite(st.fd.as_fd(), &m).map_err(Refusal::err)?;
+                let (tmp, ver) = self.cache.tmp_from_bytes(&m).map_err(Refusal::err)?;
+                let stat = sys::stat_key(st.fd.as_fd()).map_err(|e| Refusal::err(io_errno(&e)))?;
+                self.send_async(st, tmp, ver, mark(stat), Expect::Is(theirs))?;
+                if let Some(q) = &mut st.pending {
+                    (q.merged, q.conflicts) = (true, p.conflicts);
+                }
+                Ok(Flushed::Sent(ver))
+            }
+            Next::Refuse(current, theirs) => Err(self.refuse(st, current, theirs)),
         }
     }
 
     // the host's current entry at path: Some(None) when it has nothing there, None when it cannot be asked
     fn host_meta(&self, path: &RelPath) -> Option<Option<Meta>> {
-        let deadline = commit_deadline(0);
-        let (_, remote) = self.remote.get(deadline).ok()?;
-        let op = Op::Fetch {
-            path: path.clone(),
-            want: None,
-            have: None,
-            range: Some((0, 0)),
-        };
-        match remote.call(op, deadline) {
-            Ok(Reply::Blob { meta, .. }) => Some(Some(meta)),
-            Err(RpcError::Wire(WireErr::NotFound | WireErr::Ignored)) => Some(None),
-            _ => None,
+        let deadline = self.commit_deadline(0);
+        match self.look(path, deadline, deadline) {
+            Seen::File(meta) => Some(Some(meta)),
+            Seen::Gone | Seen::Ignored => Some(None),
+            Seen::Dir | Seen::Link | Seen::Unknown => None,
         }
     }
 
     // a new file the host never took: the guest copy is set to whatever the host holds, or kept when that is unknown
     fn give_up<T>(&self, st: &mut Staged, e: Refusal) -> Result<T, Refusal> {
-        match self.host_meta(&st.path) {
+        match self.host_meta(&st.path()) {
             Some(current) => Err(self.refuse(st, current, None)),
             None => Err(e),
-        }
-    }
-
-    // after a rename the pipelined create is only needed to publish its blob; true when it never reached the host
-    fn drain_pending(&self, st: &mut Staged, path: &RelPath) -> bool {
-        let Some(p) = st.pending.take() else {
-            return false;
-        };
-        match p.cell.wait(commit_deadline(p.ver.size)) {
-            Some(Ok(Reply::Done { .. })) => {
-                let _ = self.cache.publish(p.tmp, Some(path));
-                false
-            }
-            Some(Ok(_)) => false,
-            Some(Err(_)) | None => true,
         }
     }
 
@@ -1025,6 +1893,16 @@ impl Writer {
         content: Option<(BorrowedFd<'_>, u64, Option<&BlobRef>)>,
         deadline: Instant,
     ) -> Result<Reply, i32> {
+        self.send_told(mk, content, deadline, &[])?.0
+    }
+
+    fn send_told(
+        &self,
+        mk: &dyn Fn(Option<Body>) -> Option<Op>,
+        content: Option<(BorrowedFd<'_>, u64, Option<&BlobRef>)>,
+        deadline: Instant,
+        made: &[Ticket],
+    ) -> Result<Heard, i32> {
         let (body, payload) = match content {
             Some((fd, size, base)) => {
                 let (b, p) = body_for(fd, size, base)?;
@@ -1036,10 +1914,12 @@ impl Writer {
         let _busy = self.cache.gate().enter();
         let op = mk(body).ok_or(libc::EINVAL)?;
         // the pipe resends after a reconnect and on busy, in place
-        let ticket = self.pipe.push(op, payload, Tag::Sync, deadline)?;
-        self.pipe.wait(ticket, deadline).map_err(|e| rpc_errno(&e))
+        let ticket = self.pipe.push_behind(op, payload, deadline, made)?;
+        let (r, resent) = self.pipe.wait_sent(ticket, deadline);
+        Ok((r.map_err(|e| rpc_errno(&e)), resent))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit(
         &self,
         st: &mut Staged,
@@ -1047,16 +1927,16 @@ impl Writer {
         mut ver: Version,
         mut stat: Mark,
         sync: bool,
+        mut merged: bool,
         mut first: Option<Reply>,
     ) -> Result<Flushed, Refusal> {
-        let mut merged = false;
         let mut conflicts = 0;
         loop {
             let reply = match first.take() {
                 Some(r) => r,
                 None => {
                     let (path, base, perm) = (
-                        st.path.clone(),
+                        st.path(),
                         st.base.map_or(Expect::Absent, Expect::Is),
                         st.base.is_none().then_some(st.perm),
                     );
@@ -1076,12 +1956,17 @@ impl Writer {
                             mtime_ns,
                         })
                     };
-                    self.send(
-                        &mk,
-                        Some((tmp.fd(), ver.size, st.base_ref.as_ref())),
-                        commit_deadline(ver.size),
-                    )
-                    .map_err(Refusal::err)?
+                    st.sent = true;
+                    let src = Some((tmp.fd(), ver.size, st.base_ref.as_ref()));
+                    let limit = self.commit_deadline(ver.size);
+                    let sent = self.send_told(&mk, src, limit, &[]);
+                    let (r, resent) = sent.map_err(Refusal::err)?;
+                    if r.is_err() && resent {
+                        self.note_unheard(ver);
+                        // it may land after all, and a host does not tell a guest of its own changes
+                        self.ask_later(st.path());
+                    }
+                    r.map_err(Refusal::err)?
                 }
             };
             match reply {
@@ -1102,21 +1987,21 @@ impl Writer {
                         stat = mark(stat.0);
                     }
                     st.unpublished = tmp.is_borrowed().then_some(ver);
-                    let _ = self.cache.publish(tmp, Some(&st.path));
+                    let _ = self.cache.publish(tmp, Some(&st.path()));
                     let old = st.base;
                     st.base = Some(ver);
                     st.base_ref = self.cache.get(&ver.hash);
                     st.synced = Some(stat);
                     if merged {
-                        self.say(NoticeKind::Merged, &st.path);
+                        self.say(NoticeKind::Merged, &st.path());
                     }
-                    self.log(peek::commit_row(&st.path, old, ver, merged, now_ms()));
+                    self.log(peek::commit_row(&st.path(), old, ver, merged, now_ms()));
                     return Ok(Flushed::Committed { meta, merged });
                 }
                 Reply::Conflict { current, inline } => {
                     let base = st.base.map_or(Expect::Absent, Expect::Is);
                     match self.merge_next(
-                        &st.path,
+                        &st.path(),
                         base,
                         st.base_ref.as_ref(),
                         &tmp,
@@ -1238,7 +2123,7 @@ impl Writer {
         st.synced = None;
         let restored = match &theirs {
             Some((v, b)) => {
-                let _ = self.cache.insert_bytes(&v.hash, b, Some(&st.path));
+                let _ = self.cache.insert_bytes(&v.hash, b, Some(&st.path()));
                 overwrite(st.fd.as_fd(), b).is_ok()
             }
             None => false,
@@ -1246,7 +2131,7 @@ impl Writer {
         if !restored {
             let _ = crate::sys::fs::ftruncate(&*st.fd, 0);
         }
-        self.say(NoticeKind::Refused, &st.path);
+        self.say(NoticeKind::Refused, &st.path());
         Refusal {
             errno: REFUSED,
             refused: true,
@@ -1280,6 +2165,27 @@ impl Writer {
         self.cache.tmp_from_bytes(&b.read_all(MERGE_MAX).ok()?).ok()
     }
 
+    // what a rename that landed on a lost link left at `to`; None when that is not what the host has there
+    fn moved_before(
+        &self,
+        to: &RelPath,
+        target: Target<'_>,
+        to_expect: Expect,
+        ours: Option<Version>,
+        was: Option<&Meta>,
+    ) -> Option<Meta> {
+        let Target::Rename { .. } = target else {
+            return None;
+        };
+        match (self.look_now(to), was.map(|m| m.kind)) {
+            (Seen::File(m), _) => (ours.is_some() && m.version() == ours).then_some(m),
+            (Seen::Dir, Some(Kind::Dir)) | (Seen::Link, Some(Kind::Symlink)) => {
+                was.filter(|_| to_expect == Expect::Absent).cloned()
+            }
+            _ => None,
+        }
+    }
+
     // writes `content` (or moves `from`) onto `to` under CAS, merging into the host's version on conflict
     fn cas_write(
         &self,
@@ -1288,14 +2194,21 @@ impl Writer {
         ours_ver: Option<Version>,
         mut to_expect: Expect,
         mut content: Option<(TmpBlob, Version)>,
+        was: Option<&Meta>,
     ) -> Result<Written, Refusal> {
         let mut conflicts = 0;
         let mut merged = None;
+        let mut made = match target {
+            Target::Rename { made, .. } => made,
+            Target::Commit { .. } => &[],
+        };
         loop {
             let ver = content.as_ref().map(|c| c.1);
             let te = to_expect;
             let mk = move |b: Option<Body>| match target {
-                Target::Rename { from, from_expect } => Some(Op::Rename {
+                Target::Rename {
+                    from, from_expect, ..
+                } => Some(Op::Rename {
                     from: from.clone(),
                     to: to.clone(),
                     from_expect,
@@ -1316,9 +2229,24 @@ impl Writer {
                 }
             };
             let src = content.as_ref().map(|(t, v)| (t.fd(), v.size, None));
-            let reply = self
-                .send(&mk, src, commit_deadline(ver.map_or(0, |v| v.size)))
-                .map_err(Refusal::err)?;
+            let limit = self.commit_deadline(ver.map_or(0, |v| v.size));
+            let sent = self.send_told(&mk, src, limit, std::mem::take(&mut made));
+            let (reply, resent) = sent.map_err(Refusal::err)?;
+            if let (Err(libc::EIO), true, Target::Rename { from, .. }) = (&reply, resent, target) {
+                lock(&self.doubts).push((from.clone(), to.clone()));
+                ver.into_iter().for_each(|v| self.note_unheard(v));
+                self.ask_later(from.clone());
+                self.ask_later(to.clone());
+            }
+            let reply = match reply {
+                Err(libc::ENOENT) if resent && content.is_none() => {
+                    match self.moved_before(to, target, te, ours_ver, was) {
+                        Some(meta) => Reply::Done { meta },
+                        None => return Err(Refusal::err(libc::ENOENT)),
+                    }
+                }
+                r => r.map_err(Refusal::err)?,
+            };
             match reply {
                 Reply::Done { meta } => {
                     let ver = match content {
@@ -1334,6 +2262,21 @@ impl Writer {
                     return Ok(Written { meta, ver, merged });
                 }
                 Reply::Conflict { current, inline } => {
+                    // the host has this very content there, as after a send that landed and was answered
+                    // on a lost link: only the source its replay made anew is left to clear
+                    if content.is_none()
+                        && ours_ver.is_some()
+                        && let Some(meta) = current.as_ref().filter(|m| m.version() == ours_ver)
+                    {
+                        if let (Target::Rename { from, .. }, Some(v)) = (target, ours_ver) {
+                            self.leave(from, v);
+                        }
+                        return Ok(Written {
+                            meta: meta.clone(),
+                            ver: ours_ver,
+                            merged,
+                        });
+                    }
                     if content.is_none() {
                         let from = match target {
                             Target::Rename { from, .. } => from,
@@ -1408,6 +2351,7 @@ impl Writer {
                     None,
                     r.to_expect,
                     Some((t, v)),
+                    None,
                 )
                 .map(|w| w.meta);
         }
@@ -1420,22 +2364,17 @@ impl Writer {
             Target::Rename {
                 from: r.from,
                 from_expect: r.from_expect,
+                made: r.made,
             },
             ours,
             r.to_expect,
             None,
+            r.meta,
         );
         if let (Err(e), true, Some(v)) = (&out, r.discard, ours)
             && e.refused
         {
-            let from = r.from.clone();
-            let rm = move |_: Option<Body>| {
-                Some(Op::Remove {
-                    path: from.clone(),
-                    expect: Expect::Is(v),
-                })
-            };
-            let _ = self.send(&rm, None, commit_deadline(0));
+            self.leave(r.from, v);
         }
         out.map(|w| w.meta)
     }
@@ -1445,10 +2384,6 @@ impl Writer {
             return Err(Refusal::err(REFUSED));
         }
         let stat = sys::stat_key(st.fd.as_fd()).map_err(|e| Refusal::err(io_errno(&e)))?;
-        // a chmod or utimes recorded for a commit that was never made travels in no op of its own
-        let owes = st.base.is_none()
-            && st.pending.is_none()
-            && (st.want_perm.is_some() || st.want_mtime.is_some());
         let (mut host_ver, clean) = match &st.pending {
             Some(p) => (Some(p.ver), trusted(Some(&p.stat), &stat)),
             None => (st.base, trusted(st.synced.as_ref(), &stat)),
@@ -1463,6 +2398,11 @@ impl Writer {
                 content = Some((t, v));
             }
         }
+        // a chmod or utimes of a new file is in the commit of its first content, or in none yet: what
+        // goes inside the rename arrives without
+        let owes = st.base.is_none()
+            && (st.pending.is_none() || content.is_some())
+            && (st.want_perm.is_some() || st.want_mtime.is_some());
         let mut sent = content.as_ref().map(|c| c.1);
         let mut in_place = content.as_ref().is_some_and(|c| c.0.is_borrowed());
         let from_expect = host_ver.map_or(Expect::Absent, Expect::Is);
@@ -1471,13 +2411,16 @@ impl Writer {
             Target::Rename {
                 from: r.from,
                 from_expect,
+                made: r.made,
             },
             host_ver,
             r.to_expect,
             content,
+            r.meta,
         );
-        // the pipelined create this rename relied on was lost with the link: send the content inside the rename
-        if self.drain_pending(st, r.from) && out.is_err() {
+        // the host refused the create this rename relied on: send the content inside the rename
+        if out.is_err() && st.pending.as_ref().is_some_and(|p| p.cell.failed()) {
+            st.pending = None;
             let (t, v) = self.cache.snapshot(st.fd.as_fd()).map_err(Refusal::err)?;
             sent = Some(v);
             host_ver = None;
@@ -1487,15 +2430,26 @@ impl Writer {
                 Target::Rename {
                     from: r.from,
                     from_expect: Expect::Absent,
+                    made: r.made,
                 },
                 None,
                 r.to_expect,
                 Some((t, v)),
+                None,
             );
+        }
+        // answered by the host, so the create before it landed and must not be sent again; one that got
+        // no answer leaves the create waiting under its old name
+        let answered = out.as_ref().map_or_else(|e| e.refused, |_| true);
+        if answered && let Some(p) = st.pending.take() {
+            if p.unanswered() {
+                self.pipe.cancel(p.ticket);
+            }
+            let _ = self.cache.publish(p.tmp, Some(r.from));
         }
         match out {
             Ok(w) => {
-                st.path = r.to.clone();
+                st.go(r.to.clone());
                 if let Some(m) = &w.merged {
                     overwrite(st.fd.as_fd(), m).map_err(Refusal::err)?;
                 }
@@ -1511,22 +2465,16 @@ impl Writer {
                 } else {
                     Some(mark(stat))
                 };
-                if owes && let Some(v) = st.base {
-                    self.send_owed(st, r.to, v, &stat);
-                }
-                Ok(w.meta)
+                let set = match st.base {
+                    Some(v) if owes => self.send_owed(st, r.to, v, &stat),
+                    _ => None,
+                };
+                Ok(set.unwrap_or(w.meta))
             }
             Err(e) => {
                 if e.refused {
                     if let Some(v) = host_ver {
-                        let from = r.from.clone();
-                        let rm = move |_: Option<Body>| {
-                            Some(Op::Remove {
-                                path: from.clone(),
-                                expect: Expect::Is(v),
-                            })
-                        };
-                        let _ = self.send(&rm, None, commit_deadline(0));
+                        self.leave(r.from, v);
                     }
                     st.refused = true;
                     st.base_ref = None;
@@ -1539,10 +2487,10 @@ impl Writer {
     }
 
     // the rename is already answered, so a host refusing the mode and mtime leaves the file as it is
-    fn send_owed(&self, st: &Staged, to: &RelPath, ver: Version, stat: &StatKey) {
+    fn send_owed(&self, st: &Staged, to: &RelPath, ver: Version, stat: &StatKey) -> Option<Meta> {
         let (perm, mtime_ns) = (st.want_perm, stamped(st, stat));
         if perm.is_none() && mtime_ns.is_none() {
-            return;
+            return None;
         }
         let to = to.clone();
         let mk = move |_: Option<Body>| {
@@ -1553,15 +2501,24 @@ impl Writer {
                 mtime_ns,
             })
         };
-        let _ = self.send(&mk, None, commit_deadline(0));
+        match self.send(&mk, None, self.commit_deadline(0)) {
+            Ok(Reply::Done { meta }) => Some(meta),
+            _ => {
+                self.lose();
+                self.say(NoticeKind::Refused, &st.path());
+                None
+            }
+        }
     }
 
     fn simple(&self, path: &RelPath, op: Op) -> Result<Meta, Refusal> {
+        self.simple_behind(path, op, &[])
+    }
+
+    fn simple_behind(&self, path: &RelPath, op: Op, made: &[Ticket]) -> Result<Meta, Refusal> {
         let mk = move |_: Option<Body>| Some(op.clone());
-        match self
-            .send(&mk, None, commit_deadline(0))
-            .map_err(Refusal::err)?
-        {
+        let sent = self.send_told(&mk, None, self.commit_deadline(0), made);
+        match sent.and_then(|(r, _)| r).map_err(Refusal::err)? {
             Reply::Done { meta } => Ok(meta),
             Reply::Conflict { current, inline } => Err(self.refuse_path(path, current, inline)),
             Reply::Blob { .. } | Reply::Blobs { .. } | Reply::Hashes { .. } => {
@@ -1571,13 +2528,21 @@ impl Writer {
     }
 
     pub fn remove(&self, path: &RelPath, expect: Expect) -> Result<Meta, Refusal> {
-        let out = self.simple(
-            path,
-            Op::Remove {
-                path: path.clone(),
-                expect,
-            },
-        );
+        self.remove_made(path, expect, &[])
+    }
+
+    // `made`: the unanswered creation of the link it takes away
+    pub fn remove_made(
+        &self,
+        path: &RelPath,
+        expect: Expect,
+        made: &[Ticket],
+    ) -> Result<Meta, Refusal> {
+        let op = Op::Remove {
+            path: path.clone(),
+            expect,
+        };
+        let out = self.simple_behind(path, op, made);
         if out.is_ok() {
             self.log(peek::remove_row(path, expect, now_ms()));
         }
@@ -1818,6 +2783,25 @@ mod tests {
         assert_eq!(staged(&fd), base);
         overwrite(fd.as_fd(), ours).unwrap();
         (id, fd)
+    }
+
+    #[test]
+    fn a_refused_delete_is_remembered_once_and_not_for_long() {
+        let (mut q, now) = (VecDeque::new(), Instant::now());
+        let p = |i: usize| RelPath::new(&format!("f{i}")).unwrap();
+        remember(&mut q, p(0), now);
+        remember(&mut q, p(0), now);
+        assert!(take(&mut q, &p(0), now));
+        assert!(!take(&mut q, &p(0), now));
+        remember(&mut q, p(1), now);
+        assert!(!take(&mut q, &p(1), now + REFUSED_KEPT));
+        for i in 0..REFUSED_MAX + 5 {
+            remember(&mut q, p(i), now);
+        }
+        assert_eq!(q.len(), REFUSED_MAX);
+        assert!(!take(&mut q, &p(4), now) && take(&mut q, &p(5), now));
+        remember(&mut q, p(0), now + REFUSED_KEPT);
+        assert_eq!(q.len(), 1);
     }
 
     #[test]
@@ -2334,6 +3318,49 @@ mod tests {
     const JOB_WAIT: Duration = Duration::from_secs(5);
 
     #[test]
+    fn sync_counts_parked_closes_and_deletes_and_only_files_the_host_lacks() {
+        let r = held_rig("counts");
+        let p = RelPath::new("new.txt").unwrap();
+        let body = b"fresh\n";
+        let (id, _fd) = open_new(&r, &p, body);
+        let v = ver(body);
+        assert!(r.w.is_dirty(id));
+        assert_eq!(r.w.unanswered(), 0);
+        assert_eq!(r.w.flush(id, false), Ok(Flushed::Sent(v)));
+        until("the commit in the pipe", || sent(&r) == 1);
+        assert!(r.w.is_dirty(id), "the host has not answered");
+
+        assert_eq!(r.w.release_async(id, 7), None);
+        assert!(!r.w.is_dirty(id), "a parked close counts as unanswered");
+        let deletes = ["a", "b", "c"].map(|n| {
+            r.w.reserve_delete(&RelPath::new(n).unwrap())
+                .unwrap()
+                .sent()
+        });
+        assert_eq!(r.w.unanswered(), 4);
+        for key in deletes {
+            r.w.delete_done(key);
+        }
+        assert_eq!(r.w.unanswered(), 1);
+
+        let jobs = r.w.jobs();
+        r.script.answer(done_for(v));
+        assert_eq!(jobs.recv_timeout(JOB_WAIT), Ok(Job::Settle(id)));
+        assert_eq!(r.w.settle_parked(id), committed(v));
+        assert_eq!(r.w.unanswered(), 0);
+
+        let q = RelPath::new("open.txt").unwrap();
+        let (open, fd) = open_new(&r, &q, body);
+        assert_eq!(r.w.flush(open, false), Ok(Flushed::Sent(v)));
+        until("the second commit in the pipe", || sent(&r) == 2);
+        r.script.answer(done_for(v));
+        assert!(r.w.flush(open, false).is_ok());
+        assert!(!r.w.is_dirty(open), "a clean file that is still open");
+        overwrite(fd.as_fd(), b"changed\n").unwrap();
+        assert!(r.w.is_dirty(open));
+    }
+
+    #[test]
     fn closing_a_new_file_does_not_wait_for_the_host() {
         let r = held_rig("park");
         let p = RelPath::new("new.txt").unwrap();
@@ -2749,6 +3776,165 @@ mod tests {
         assert!(r.w.drain(Instant::now()));
     }
 
+    fn unlink_of(r: &Rig, p: &RelPath) -> Unlink {
+        Unlink {
+            key: r.w.reserve_delete(p).unwrap().sent(),
+            path: p.clone(),
+            expect: Expect::Any,
+            ours: Vec::new(),
+            stand: (9, 1),
+            retried: false,
+            quiet: false,
+        }
+    }
+
+    #[test]
+    fn a_delete_is_answered_to_the_settler_and_counts_until_it_is_done() {
+        let r = held_rig("rm-async");
+        let p = RelPath::new("d/f").unwrap();
+        let jobs = r.w.jobs();
+        let unlink = unlink_of(&r, &p);
+        r.w.remove_async(unlink.clone()).unwrap();
+        until("the remove", || sent(&r) == 1);
+        assert!(jobs.try_recv().is_err(), "nothing answered yet");
+        assert!(r.w.deleting());
+        assert!(!r.w.drain(Instant::now() + Duration::from_millis(20)));
+
+        let dir = RelPath::new("d").unwrap();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| r.w.await_deletes(&dir));
+            let other = RelPath::new("d2").unwrap();
+            assert_eq!(r.w.await_deletes(&other), Ok(()));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!h.is_finished());
+            r.script.answer(done_for(ver(b"")));
+            let want = Job::Removed {
+                unlink: unlink.clone(),
+                what: Removal::Done,
+            };
+            assert_eq!(jobs.recv_timeout(JOB_WAIT), Ok(want));
+            r.w.delete_done(unlink.key);
+            assert_eq!(h.join().unwrap(), Ok(()));
+        });
+        assert!(!r.w.deleting());
+        assert!(r.w.drain(Instant::now()));
+    }
+
+    #[test]
+    fn a_slot_given_back_unsent_frees_the_queue() {
+        let r = rig("rm-slots");
+        let p = RelPath::new("f").unwrap();
+        let mut held: Vec<_> = (0..DELETES_MAX)
+            .map(|_| r.w.reserve_delete(&p).unwrap())
+            .collect();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| r.w.reserve_delete(&p).map(|_| ()));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!h.is_finished(), "the queue was full");
+            drop(held.pop());
+            assert_eq!(h.join().unwrap(), Ok(()));
+        });
+        drop(held);
+        assert!(r.w.drain(Instant::now()));
+    }
+
+    #[test]
+    fn a_directory_is_renamed_while_a_save_in_it_is_still_going_out() {
+        let r = held_rig("move-upload");
+        let p = RelPath::new("d/f").unwrap();
+        let (id, _fd) = open_edit(&r, &p, b"old\n", b"new\n");
+        r.w.bind(id, 7);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| r.w.flush(id, false));
+            until("the save", || sent(&r) == 1);
+            let began = Instant::now();
+            let [d, e] = ["d", "e"].map(|p| RelPath::new(p).unwrap());
+            r.w.moved(&d, &e, &|node| node == 7);
+            assert!(began.elapsed() < JOB_WAIT / 2, "waited for the save");
+            assert!(!h.is_finished());
+            r.script.answer(done_for(ver(b"new\n")));
+            assert!(h.join().unwrap().is_ok());
+        });
+        let e = r.w.entry(id).unwrap();
+        assert_eq!(lock(&e).path().as_str(), "e/f");
+    }
+
+    #[test]
+    fn what_waits_for_deletes_stops_when_the_session_ends() {
+        let r = held_rig("rm-closed");
+        let p = RelPath::new("d/f").unwrap();
+        let patient = Duration::from_secs(60);
+        r.w.limit(patient, patient);
+        r.w.reserve_delete(&p).unwrap().sent();
+        let began = Instant::now();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| r.w.await_deletes(&RelPath::new("d").unwrap()));
+            std::thread::sleep(Duration::from_millis(50));
+            r.cache.remote().close();
+            assert_eq!(h.join().unwrap(), Err(libc::EIO));
+        });
+        assert!(began.elapsed() < patient / 4);
+    }
+
+    #[test]
+    fn with_no_link_the_wait_for_deletes_is_over_for_all_of_them_at_once() {
+        let r = held_rig("rm-away");
+        let limit = Duration::from_millis(300);
+        r.w.limit(limit, limit);
+        let names: Vec<RelPath> = (0..20)
+            .map(|i| RelPath::new(&format!("f{i}")).unwrap())
+            .collect();
+        for p in &names {
+            r.w.reserve_delete(p).unwrap().sent();
+        }
+        std::thread::sleep(limit);
+        r.cache.remote().set(None);
+        let began = Instant::now();
+        for p in &names {
+            assert_eq!(r.w.await_deletes(p), Err(libc::EIO));
+        }
+        assert!(began.elapsed() < limit * 3, "each of them waited");
+    }
+
+    #[test]
+    fn a_close_with_no_link_says_which_content_took_the_queued_ones_place() {
+        let r = held_rig("park-latest");
+        r.cache.remote().set(None);
+        let p = RelPath::new("new.txt").unwrap();
+        let (id, fd) = open_new(&r, &p, b"first");
+        assert_eq!(r.w.flush(id, false), Ok(Flushed::Sent(ver(b"first"))));
+        overwrite(fd.as_fd(), b"second").unwrap();
+        let v = ver(b"second");
+        assert_eq!(r.w.release_async(id, 7), Some(Ok(Flushed::Sent(v))));
+        assert_eq!(r.w.parked_node(id), Some(7));
+        assert_eq!(r.w.unanswered_versions(id), [v]);
+    }
+
+    #[test]
+    fn a_removal_says_what_the_host_said() {
+        let wire = |w| Removal::of(Err(RpcError::Wire(w)));
+        let kept = |current| Removal::Kept {
+            current,
+            inline: None,
+        };
+        let conflict = |current| {
+            Removal::of(Ok(Reply::Conflict {
+                current,
+                inline: None,
+            }))
+        };
+        assert_eq!(Removal::of(done_for(ver(b""))), Removal::Done);
+        assert_eq!(wire(WireErr::NotFound), Removal::Done);
+        assert_eq!(conflict(None), Removal::Done);
+        let m = meta(ver(b"theirs"));
+        assert_eq!(conflict(Some(m.clone())), kept(Some(m)));
+        assert_eq!(wire(WireErr::NotEmpty), Removal::NotEmpty);
+        assert_eq!(wire(WireErr::Denied), kept(None));
+        assert_eq!(wire(WireErr::GitClaimed), kept(None));
+        assert_eq!(Removal::of(Err(RpcError::Closed)), kept(None));
+        assert_eq!(Removal::of(Err(RpcError::Timeout)), kept(None));
+    }
+
     #[test]
     fn a_commit_of_an_edit_reaches_the_feed_with_both_versions() {
         let r = rig("feed-edit");
@@ -2861,6 +4047,8 @@ mod tests {
             staging: None,
             local: None,
             discard: false,
+            meta: None,
+            made: &[],
         })
         .unwrap();
         let rows = lock(&r.rows);

@@ -22,7 +22,7 @@ use live::{Look, Progress, Spinner};
 use problem::Problem;
 use std::{
     cell::Cell,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write as _},
     time::Duration,
 };
 use style::{Line, Seg, paint, seg};
@@ -252,13 +252,15 @@ impl Out {
         Progress::new(Some(Box::new(io::stderr())), look, label)
     }
 
+    // a host outlives whoever read its stderr, so a failed write is dropped rather than a panic
     fn report(&self, m: Mark, msg: &str, lead: bool) {
-        if self.styled && self.live {
+        let mut to = io::stderr();
+        let _ = if self.styled && self.live {
             let body = self.lines(&problem::lines(self, m, &Problem::parse(msg)));
-            eprint!("{}{body}", if lead { "\n" } else { "" });
+            write!(to, "{}{body}", if lead { "\n" } else { "" })
         } else {
-            eprintln!("proj: {}", style::safe_text(msg));
-        }
+            writeln!(to, "proj: {}", style::safe_text(msg))
+        };
     }
 
     pub fn error(&self, msg: &str) {

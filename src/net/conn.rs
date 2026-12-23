@@ -101,6 +101,8 @@ pub enum NetError {
     KeyMismatch,
     RateLimited,
     PairingLimited,
+    // the proj cloud server has no room for one more session of this machine or account
+    Full(&'static str),
 }
 
 #[derive(Debug)]
@@ -396,6 +398,8 @@ pub struct Session {
     pub inbox: Receiver<In>,
     pub hello: HsHello,
     pub sas: Option<[u8; 8]>,
+    // the other side proved every one of this machine's own keys: it is this machine
+    pub own: bool,
 }
 pub enum Dial {
     Pair,
@@ -403,6 +407,8 @@ pub enum Dial {
 }
 pub enum Incoming {
     Known(Session, TrustEntry),
+    // a guest of this very machine, by its own keys
+    Own(Session),
     Pairing(Session),
     // a session whose peer was already vouched for by whoever carried it in
     Admitted(Session, Attach),
@@ -427,6 +433,11 @@ pub trait Dialer: Send + Sync {
         false
     }
 
+    // true once after the host of this project started on this very device, so its guest need not wait any longer
+    fn host_came(&self) -> bool {
+        false
+    }
+
     // the last dial asked the host to show the code because no host key is pinned; the user must compare it
     fn verifying(&self) -> bool {
         false
@@ -442,13 +453,38 @@ pub trait Dialer: Send + Sync {
 pub struct TcpDialer(pub SocketAddr);
 
 impl Dialer for TcpDialer {
+    // a host on this machine may be this machine's own, which only a resume proves; any other one, and an older
+    // proj that refuses its own key, is paired with as before
     fn dial(&self, id: &Identity, how: Dial, me: &HsHello) -> Result<Session, NetError> {
-        dial(self.0, id, how, me)
+        let own = || dial(self.0, id, Dial::Resume(id.public.clone()), me);
+        if !matches!(how, Dial::Pair) {
+            return dial(self.0, id, how, me);
+        }
+        if on_this_machine(self.0)
+            && let Ok(s) = own()
+        {
+            return Ok(s);
+        }
+        let s = dial(self.0, id, how, me)?;
+        // behind a forwarded port only the pairing handshake shows whose host answered
+        if *s.link.peer_keys() == id.public
+            && let Ok(o) = own()
+        {
+            s.link.close(CloseReason::Local);
+            return Ok(o);
+        }
+        Ok(s)
     }
 
     fn label(&self) -> String {
         self.0.to_string()
     }
+}
+
+pub(crate) fn on_this_machine(addr: SocketAddr) -> bool {
+    let mut any = addr;
+    any.set_port(0);
+    std::net::UdpSocket::bind(any).is_ok()
 }
 
 // macos refuses socket options on a unix socket whose peer closed (EINVAL); the pending io completes at once, so no timeout is needed
@@ -590,6 +626,15 @@ fn new_socket(addr: &SocketAddr) -> io::Result<Socket> {
     Ok(s)
 }
 
+// a resume proves both of a peer's static keys, a pairing only one of them, so only a resume shows this machine
+fn start_seen(s: Sock, est: Established, hello: HsHello, id: &Identity) -> io::Result<Session> {
+    let own = est.mode == HsMode::Resume && est.remote_keys == id.public;
+    Ok(Session {
+        own,
+        ..start(s, est, hello)?
+    })
+}
+
 fn start(stream: impl Into<Sock>, est: Established, hello: HsHello) -> io::Result<Session> {
     let stream: Sock = stream.into();
     tune(&stream)?;
@@ -661,6 +706,7 @@ fn start(stream: impl Into<Sock>, est: Established, hello: HsHello) -> io::Resul
         inbox: in_rx,
         hello,
         sas,
+        own: false,
     })
 }
 
@@ -1294,7 +1340,7 @@ fn dial_sock(s: Sock, id: &Identity, how: Dial, me: &HsHello) -> Result<Session,
     if hello.role != Role::Host {
         return Err(NetError::Handshake("peer is not a proj host"));
     }
-    start(s, est, hello).map_err(NetError::Io)
+    start_seen(s, est, hello, id).map_err(NetError::Io)
 }
 
 // the host side of a socketpair: the gate decides who may connect, and the mode used is returned with the session
@@ -1308,7 +1354,7 @@ pub fn accept_stream(
     let mut io = Timed::new(&s, HS_TIMEOUT, None);
     let (est, hello) = noise::respond(&mut io, id, me, gate).map_err(hs_err)?;
     let mode = est.mode;
-    let sess = start(s, est, hello).map_err(NetError::Io)?;
+    let sess = start_seen(s, est, hello, id).map_err(NetError::Io)?;
     Ok((sess, mode))
 }
 
@@ -1526,6 +1572,8 @@ impl Gate for ListenGate<'_> {
                 self.entry = Some(e);
                 Ok(())
             }
+            // claimed so far: the session is taken as this machine's once its last message proves the keys
+            _ if *key == self.ctx.id.id() => Ok(()),
             _ => Err(Reject::UnknownPeer),
         }
     }
@@ -1604,8 +1652,9 @@ fn handshake_in(s: TcpStream, ip: IpAddr, ctx: &Ctx) -> Result<Incoming, NetErro
     }
     let mode = est.mode;
     let entry = gate.entry.take();
-    let sess = start(s, est, hello).map_err(NetError::Io)?;
+    let sess = start_seen(s, est, hello, &ctx.id).map_err(NetError::Io)?;
     match (mode, entry) {
+        _ if sess.own => Ok(Incoming::Own(sess)),
         (HsMode::Pair, _) => Ok(Incoming::Pairing(sess)),
         (HsMode::Resume, Some(e)) => Ok(Incoming::Known(sess, e)),
         (HsMode::Resume, None) => Err(NetError::UnknownPeer),
@@ -2469,6 +2518,83 @@ pub(crate) mod tests {
             _ => panic!("expected a known guest"),
         }
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn this_machines_own_keys_come_in_without_a_code_even_where_pairing_is_off() {
+        for pairing in [false, true] {
+            let (l, d) = test_listener(pairing, HS_TIMING);
+            let me = l.ctx.id.clone();
+            let dialer = TcpDialer(l.local_addr());
+            // a first join has no key to pin, so it asks to pair
+            let g = dialer.dial(&me, Dial::Pair, &hello(Role::Guest)).unwrap();
+            assert!(g.own);
+            assert_eq!(g.link.peer_keys(), &me.public);
+            match l.accept() {
+                Ok(Incoming::Own(h)) => assert!(h.own),
+                _ => panic!("the own key was not taken as this machine"),
+            }
+            assert!(l.ctx.trust.entries().is_empty(), "nothing is written");
+
+            // another machine that calls itself the same is a stranger
+            let other = Identity::generate().unwrap();
+            let r = dialer.dial(&other, Dial::Pair, &hello(Role::Guest));
+            loop {
+                match (pairing, l.accept()) {
+                    // the handshake this machine's own keys failed comes first
+                    (_, Err(NetError::Handshake(_) | NetError::Io(_))) => {}
+                    (true, Ok(Incoming::Pairing(h))) => {
+                        assert!(!h.own && !r.unwrap().own);
+                        break;
+                    }
+                    (false, Err(NetError::Rejected(Reject::PairingDisabled))) => {
+                        assert!(r.is_err());
+                        break;
+                    }
+                    (_, Err(e)) => panic!("{e:?}"),
+                    (_, Ok(_)) => panic!("a stranger came in"),
+                }
+            }
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    // a listener of a proj that knows its own key only as a stranger's
+    struct Older;
+    impl Gate for Older {
+        fn mode(&mut self, _: HsMode) -> Result<(), Reject> {
+            Ok(())
+        }
+        fn peer(&mut self, m: HsMode, _: &PeerKey, _: &HsHello) -> Result<(), Reject> {
+            match m {
+                HsMode::Pair => Ok(()),
+                HsMode::Resume => Err(Reject::UnknownPeer),
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_host_on_this_machine_is_paired_with_by_its_code() {
+        let me = Arc::new(Identity::generate().unwrap());
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let id = me.clone();
+        let host = thread::spawn(move || {
+            loop {
+                let s = Sock::Tcp(l.accept().unwrap().0);
+                let mut io = Timed::new(&s, HS_TIMEOUT, None);
+                if let Ok((est, h)) = noise::respond(&mut io, &id, &hello(Role::Host), &mut Older) {
+                    return start(s, est, h).unwrap();
+                }
+            }
+        });
+        let g = TcpDialer(at)
+            .dial(&me, Dial::Pair, &hello(Role::Guest))
+            .unwrap();
+        let h = host.join().unwrap();
+        assert!(!g.own, "only a resume proves every key");
+        assert_eq!(g.sas, h.sas);
+        assert!(g.sas.is_some());
     }
 
     // true once the host has dropped the connection

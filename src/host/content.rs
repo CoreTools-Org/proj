@@ -10,9 +10,10 @@ use crate::{
         persist, scan,
         tree::{Domain, Entry, Observed, StatKey, Tree},
     },
-    proto::{Kind, Meta, Op, RelPath, Version, WireErr},
+    proto::{Kind, Meta, Op, RelPath, Seq, Version, WireErr},
     sys,
 };
+use crossbeam_channel::{Receiver, Sender, bounded};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     fs::File,
@@ -32,6 +33,23 @@ const MOVE_FILE: &str = "index.move";
 // an error of kind NotFound says the content is gone for good, any other that it may still come
 pub type ContentSource =
     Arc<dyn Fn(Version, File) -> io::Result<Box<dyn FnOnce() + Send>> + Send + Sync>;
+
+// (version, offset, length) to exactly those bytes, verified by the source; None when ranges of this file cannot be
+// served. errors as for ContentSource
+pub type RangeSource = Arc<dyn Fn(Version, u64, u32) -> io::Result<Option<Vec<u8>>> + Send + Sync>;
+
+// a longer ranged read is answered by filling the file, so no reply holds more than this in memory
+pub(crate) const RANGE_MAX: u64 = 8 << 20;
+// once the ranged reads of a cold file add up to this fraction of it, the whole file is fetched behind them
+const RANGE_FILL_SHARE: u64 = 4;
+const FILL_QUEUE: usize = 64;
+
+// what ranged reads of one cold entry have asked for
+struct Ranged {
+    seq: Seq,
+    bytes: u64,
+    queued: bool,
+}
 
 struct Prepared {
     file: commit::Staged,
@@ -73,6 +91,11 @@ pub(crate) struct Content {
     unsynced: Mutex<FxHashSet<RelPath>>,
     // a move record whose rename reached the disk and not the tree: only a restart's replay may consume it
     stranded: AtomicBool,
+    ranges: OnceLock<RangeSource>,
+    ranged: Mutex<FxHashMap<RelPath, Ranged>>,
+    // cold files to fetch whole behind their ranged reads; taken when the engine stops
+    filler: Mutex<Option<Sender<RelPath>>>,
+    stopping: AtomicBool,
 }
 
 impl Content {
@@ -87,6 +110,62 @@ impl Content {
             promoted: AtomicBool::new(false),
             unsynced: Mutex::default(),
             stranded: AtomicBool::new(false),
+            ranges: OnceLock::new(),
+            ranged: Mutex::default(),
+            filler: Mutex::default(),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    // the queue `fill_behind` works through
+    pub(crate) fn fill_queue(&self) -> Receiver<RelPath> {
+        let (tx, rx) = bounded(FILL_QUEUE);
+        *lock(&self.filler) = Some(tx);
+        rx
+    }
+
+    // holds the core only while it fills, so an engine dropped without a stop still ends this
+    pub(crate) fn fill_behind(core: &Weak<Core>, queue: &Receiver<RelPath>) {
+        for path in queue.iter() {
+            let Some(core) = core.upgrade() else { break };
+            let Some(content) = &core.content else { break };
+            if content.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            // a failure is left for the reader's own ensure, and later ranged reads may queue it again
+            let _ = Self::ensure(&core, &path);
+            lock(&content.ranged).remove(&path);
+        }
+    }
+
+    pub(crate) fn stop_filling(&self) {
+        self.stopping.store(true, Ordering::Release);
+        lock(&self.filler).take();
+    }
+
+    pub(crate) fn serve_ranges(&self, ranges: RangeSource) {
+        let _ = self.ranges.set(ranges);
+    }
+
+    pub(crate) fn range_source(&self) -> Option<&RangeSource> {
+        self.ranges.get()
+    }
+
+    pub(crate) fn note_range(&self, path: &RelPath, seq: Seq, bytes: u64, size: u64) {
+        let mut ranged = lock(&self.ranged);
+        let r = ranged.entry(path.clone()).or_insert(Ranged {
+            seq,
+            bytes: 0,
+            queued: false,
+        });
+        if r.seq != seq {
+            (r.seq, r.bytes, r.queued) = (seq, 0, false);
+        }
+        r.bytes = r.bytes.saturating_add(bytes);
+        if !r.queued && r.bytes >= size.div_ceil(RANGE_FILL_SHARE) {
+            r.queued = lock(&self.filler)
+                .as_ref()
+                .is_some_and(|q| q.try_send(path.clone()).is_ok());
         }
     }
 

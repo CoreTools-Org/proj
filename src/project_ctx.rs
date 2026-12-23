@@ -1,9 +1,10 @@
 // which project a command run in a directory means: `--project`, then the running session whose root or mount
 // holds the directory (the deepest wins), then the directory's cloud link
 use crate::config::Dirs;
-use crate::ctl::{self, CtlReq};
+use crate::ctl;
 use crate::links::{self, LinkInfo};
 use crate::remote::OpErr;
+use crossbeam_channel::never;
 use std::path::{Path, PathBuf};
 
 // a running proj session on this machine, from its status report
@@ -14,6 +15,8 @@ pub struct Session {
     pub project: Option<String>,
     // the project root of a host, the mount of a guest, canonical where it exists
     pub root: PathBuf,
+    // sessions of one project on this device share it; None before the node is looked after and on an older proj
+    pub room: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +47,7 @@ pub fn parse_session(socket: &Path, report: &str) -> Option<Session> {
     let mut project = None;
     let mut root = None;
     let mut mount = None;
+    let mut room = None;
     for t in line.split(' ').skip(1) {
         let Some((k, v)) = t.split_once('=') else {
             continue;
@@ -54,6 +58,7 @@ pub fn parse_session(socket: &Path, report: &str) -> Option<Session> {
             "project" => project = Some(v),
             "root" => root = Some(v),
             "mount" => mount = Some(v),
+            "room" => room = Some(v),
             _ => {}
         }
     }
@@ -63,17 +68,15 @@ pub fn parse_session(socket: &Path, report: &str) -> Option<Session> {
         role,
         project,
         root: canonical(Path::new(&at)),
+        room,
     })
 }
 
 // every session that answers on one of the sockets
 pub fn sessions(sockets: &[PathBuf]) -> Vec<Session> {
-    sockets
+    ctl::reports(sockets, &never())
         .iter()
-        .filter_map(|p| {
-            let r = ctl::request(p, &CtlReq::Status).ok()?;
-            parse_session(p, &r)
-        })
+        .filter_map(|(p, r)| parse_session(p, r))
         .collect()
 }
 
@@ -84,7 +87,7 @@ pub fn deepest<'a>(cwd: &Path, all: &'a [Session]) -> Option<&'a Session> {
         .max_by_key(|s| s.root.components().count())
 }
 
-fn by_name<'a>(all: &'a [Session], spec: &str) -> Result<Option<&'a Session>, OpErr> {
+fn by_name<'a>(all: &'a [Session], spec: &str, cwd: &Path) -> Result<Option<&'a Session>, OpErr> {
     let as_path = canonical(Path::new(spec));
     let hits: Vec<&Session> = all
         .iter()
@@ -93,6 +96,11 @@ fn by_name<'a>(all: &'a [Session], spec: &str) -> Result<Option<&'a Session>, Op
     match hits.as_slice() {
         [] => Ok(None),
         [one] => Ok(Some(*one)),
+        // sessions of one project reach the same node, so the one around the directory or any other will do
+        [first, rest @ ..] if first.room.is_some() && rest.iter().all(|s| s.room == first.room) => {
+            let around = hits.iter().copied().find(|s| cwd.starts_with(&s.root));
+            Ok(Some(around.unwrap_or(first)))
+        }
         _ => Err(OpErr::new(
             "ambiguous",
             format!(
@@ -110,7 +118,7 @@ pub fn detect_in(
 ) -> Result<ProjectCtx, OpErr> {
     let cwd = canonical(cwd);
     if let Some(spec) = flag.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(s) = by_name(running, spec)? {
+        if let Some(s) = by_name(running, spec, &cwd)? {
             return Ok(ProjectCtx {
                 source: Source::Flag,
                 session: Some(s.clone()),
@@ -211,6 +219,7 @@ mod tests {
             role: "host".into(),
             project: Some(project.into()),
             root: canonical(root),
+            room: None,
         }
     }
 
@@ -337,6 +346,33 @@ mod tests {
                 .code,
             "ambiguous"
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sessions_of_one_project_are_no_ambiguity_as_they_reach_one_node() {
+        let base = scratch("room");
+        let dirs = Dirs::under(&base.join("home"));
+        let (a, b, away) = (base.join("a"), base.join("b"), base.join("away"));
+        for p in [&a, &b, &away] {
+            fs::create_dir_all(p).unwrap();
+        }
+        let in_room = |root: &Path, room: &str| Session {
+            room: Some(room.into()),
+            ..session(root, "web")
+        };
+        let all = vec![in_room(&a, "r1"), in_room(&b, "r1")];
+        let at = |cwd: &Path, all: &[Session]| {
+            detect_in(&dirs, cwd, Some("web"), all).map(|c| c.session.unwrap().root)
+        };
+        assert_eq!(at(&b, &all).unwrap(), b, "the one around the directory");
+        assert_eq!(at(&away, &all).unwrap(), a);
+        let other = vec![in_room(&a, "r1"), in_room(&b, "r2")];
+        assert_eq!(at(&b, &other).unwrap_err().code, "ambiguous");
+
+        let report = "session role=guest pid=8 project=web mount=/mnt/web mounted=true room=0a\n";
+        let s = parse_session(Path::new("/r/g.sock"), report).unwrap();
+        assert_eq!(s.room.as_deref(), Some("0a"));
         let _ = fs::remove_dir_all(&base);
     }
 

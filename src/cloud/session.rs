@@ -7,6 +7,7 @@ use super::{
 use crate::{config::Dirs, links};
 use serde_json::Value;
 use std::{
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
     time::Duration,
@@ -23,6 +24,8 @@ struct Owned {
     first: String,
     current: String,
     home: Option<(Dirs, PathBuf)>,
+    // it existed before this process, so its shares are not this run's to delete when something fails
+    taken_back: bool,
 }
 
 // only these are ever deleted by this process
@@ -37,8 +40,24 @@ fn claim(p: ProjectSummary) -> ProjectSummary {
         first: p.id.clone(),
         current: p.id.clone(),
         home: None,
+        taken_back: false,
     });
     p
+}
+
+fn take_back(p: ProjectSummary) -> ProjectSummary {
+    let p = claim(p);
+    if let Some(o) = owned().iter_mut().rev().find(|o| o.first == p.id) {
+        o.taken_back = true;
+    }
+    p
+}
+
+// whether this process took the project over instead of creating it
+pub fn taken_back(project_id: &str) -> bool {
+    owned()
+        .iter()
+        .any(|o| (o.first == project_id || o.current == project_id) && o.taken_back)
 }
 
 // the directory whose link names this project, kept right when the project is made again
@@ -123,7 +142,7 @@ pub fn register_relay_project(acct: &Account, name: &str) -> Result<ProjectSumma
             };
             api.update_project(&p.id, &patch)
                 .map_err(RegisterError::Api)?;
-            Ok(claim(p))
+            Ok(take_back(p))
         }
         Some(_) => Err(RegisterError::NotRelay(name.to_owned())),
         None => create(&api, name),
@@ -145,7 +164,7 @@ pub fn create_relay_project(acct: &Account, name: &str) -> Result<ProjectSummary
                 !h.online && h.machine_id.as_deref() == Some(acct.machine_id.as_str())
             });
             if left_by_us {
-                return Ok(claim(p));
+                return Ok(take_back(p));
             }
             Err(conflict(format!(
                 "a relay project named '{name}' already exists{}; going online never takes over a project another machine hosts or one with a host online, and the server removes a relay project within 24 hours of its host disconnecting",
@@ -188,6 +207,7 @@ pub fn renew_relay_project(
             first: p.id.clone(),
             current: p.id.clone(),
             home: None,
+            taken_back: false,
         });
     }
     drop(all);
@@ -196,6 +216,11 @@ pub fn renew_relay_project(
         let _ = links::record(&dirs, &root, &p.id, name, &acct.url);
     }
     Ok(p)
+}
+
+// names a project for good, whatever it is called: its server and its id there
+pub fn project_ref(url: &str, id: &str) -> String {
+    format!("{}/{id}", url_host(url))
 }
 
 // scheme and path stripped, for labels
@@ -270,12 +295,14 @@ pub fn release_relay_project(dirs: &Dirs, root: &Path, project_id: &str) {
     }
 }
 
-// ends the relay project when dropped, so every way out of a host session (error, signal, quit) cleans up
+// ends the relay project when dropped, so every way out of a host session (error, signal, quit) cleans up. one
+// that was taken back is only let go of when the way out is a failure
 pub struct EndGuard {
     dirs: Dirs,
     acct: Account,
     root: PathBuf,
     project_id: String,
+    release_on_drop: bool,
 }
 
 impl EndGuard {
@@ -286,6 +313,7 @@ impl EndGuard {
             acct: acct.clone(),
             root: root.to_path_buf(),
             project_id: project_id.to_owned(),
+            release_on_drop: taken_back(project_id),
         }
     }
 }
@@ -295,12 +323,26 @@ impl EndGuard {
     pub fn release(self) {
         release_relay_project(&self.dirs, &self.root, &self.project_id);
     }
+
+    // released when another host has it, when this one is to take it back later, or when the session failed
+    // over one that was taken back; ended otherwise
+    pub fn finish(mut self, release: bool, failed: bool) {
+        if release || (failed && self.release_on_drop) {
+            self.release();
+        } else {
+            self.release_on_drop = false;
+        }
+    }
 }
 
 impl Drop for EndGuard {
     fn drop(&mut self) {
+        if self.release_on_drop {
+            release_relay_project(&self.dirs, &self.root, &self.project_id);
+        }
         if let Err(why) = end_relay_project(&self.dirs, &self.acct, &self.root, &self.project_id) {
-            eprintln!("proj: {why}");
+            // whoever read stderr may be gone, which must not turn an exit into a panic
+            let _ = writeln!(std::io::stderr(), "proj: {why}");
         }
     }
 }
@@ -540,7 +582,7 @@ pub(crate) mod tests {
         assert_eq!(p.id, "ph2");
         let seen = t.join().unwrap();
         assert!(seen[1].starts_with("PATCH /v1/projects/ph2"), "{seen:?}");
-        assert!(is_owned("ph2"));
+        assert!(is_owned("ph2") && taken_back("ph2"));
         owned().retain(|o| o.first != "ph2");
     }
 
@@ -593,6 +635,50 @@ pub(crate) mod tests {
         assert!(m.contains("exists again"), "{m}");
         assert_eq!(t.join().unwrap().len(), 1, "nothing was created");
         owned().retain(|o| o.first != "pq1");
+    }
+
+    #[test]
+    fn a_finished_guard_releases_on_request_and_deletes_otherwise() {
+        let base = scratch("finish");
+        let dirs = Dirs::under(&base.join("home"));
+
+        claim(summary("pf1"));
+        links::record(&dirs, &base, "pf1", "web", "https://proj.sh").unwrap();
+        let (url, t) = stub(Vec::new());
+        EndGuard::new(&dirs, &account(&url), &base, "pf1").finish(true, false);
+        assert!(t.join().unwrap().is_empty(), "no delete was sent");
+        assert!(!is_owned("pf1"));
+        assert!(links::list(&dirs).unwrap().is_empty());
+
+        claim(summary("pf2"));
+        let (url, t) = stub(vec![(200, "{}".into())]);
+        EndGuard::new(&dirs, &account(&url), &base, "pf2").finish(false, true);
+        assert!(t.join().unwrap()[0].starts_with("DELETE /v1/projects/pf2"));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_project_taken_back_survives_a_failure_and_still_ends_with_a_clean_quit() {
+        let base = scratch("taken");
+        let dirs = Dirs::under(&base.join("home"));
+        // an early return drops the guard; a session that failed finishes it
+        for (id, drop_it) in [("pt1", true), ("pt2", false)] {
+            take_back(summary(id));
+            let (url, t) = stub(Vec::new());
+            let end = EndGuard::new(&dirs, &account(&url), &base, id);
+            if drop_it {
+                drop(end);
+            } else {
+                end.finish(false, true);
+            }
+            assert!(t.join().unwrap().is_empty(), "{id}: no delete was sent");
+            assert!(!is_owned(id));
+        }
+        take_back(summary("pt3"));
+        let (url, t) = stub(vec![(200, "{}".into())]);
+        EndGuard::new(&dirs, &account(&url), &base, "pt3").finish(false, false);
+        assert!(t.join().unwrap()[0].starts_with("DELETE /v1/projects/pt3"));
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

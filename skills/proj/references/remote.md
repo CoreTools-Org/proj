@@ -40,7 +40,7 @@ A target runs a command only for a machine it approved as an editor, under its o
 
 ## Jobs
 
-A job belongs to the machine it runs on. Interrupting `proj exec` or `proj jobs attach` only detaches; the job keeps running until it ends, is killed, hits its limit, its caller is revoked, or the target's `proj host` or `proj join` quits (reason `node-quit`). Use `-d` for anything long, then:
+A job belongs to the machine it runs on. Interrupting `proj exec` or `proj jobs attach` only detaches; the job keeps running until it ends, is killed, hits its limit, its caller is revoked, or the target's `proj host` or `proj join` quits (reason `node-quit`). A job in a mount also ends so when the project's host starts again on that same device, which then runs the jobs: run it again. Use `-d` for anything long, then:
 
 ```sh
 proj jobs [--on M | --all]          # jobs run on this machine; --on M: jobs this machine started on M

@@ -166,9 +166,35 @@ interface animates only while something is changing and stops all timers when th
 **Scripting.** Without a terminal, or with `--no-tui`, `host` and `join` print one record per line and take commands
 on stdin (`accept`, `confirm yes`, `join N`, `status`, `quit`), which is what scripts and agents use. `--json` makes
 `whoami`, `machines` (also `machines live` and `show`), `projects`, `cache token`, `config list`, `links`, `doctor`,
-`status`, `sandbox ls`, `sandbox options`, `exec`, `jobs`, `shared` and `bench` print JSON and nothing else. `proj skills install` teaches
+`status`, `sync`, `login`, `share`, `cloud push`, `pending`, `accept`, `reject`, `stop`, the `sandbox` commands, `exec`, `jobs`, `shared` and `bench` print JSON and
+nothing else, and a command that fails prints one `{"error":{"code","message","retryable"}}` object. `proj skills install` teaches
 Claude Code and Codex how to drive all of it. Exit codes are listed in
 [docs/configuration.md](docs/configuration.md#exit-codes).
+
+**Hosting in the background.** A `proj host` ends with the command that started it. `proj host --detach` (with or
+without `--cloud`) returns once the host is up and leaves it running on its own, which is what an agent needs when its
+tool kills commands after a time limit:
+
+```sh
+proj host --detach          # prints the session and where its log is
+proj logs -f                # follow it
+proj pending                # pairing and approval requests, answered with proj accept ID or proj reject ID
+proj stop                   # end it; on a relay host this deletes the project and its shares (--keep holds on)
+```
+
+**More than once on one device.** `proj join` can run several times for one project, each into a folder of its own, and
+also on the machine that hosts it. The machine recognises its own keys, so joining your own project needs no code. The
+mount point has to be outside the hosted folder.
+
+```sh
+proj join --cloud orbit ./one
+proj join --cloud orbit ./two       # in another terminal
+```
+
+**Knowing the host has it.** On a joined project `proj sync` returns once every edit made so far has reached the host.
+
+**Shell completions.** `proj completions bash|zsh|fish|powershell|elvish` prints the script for your shell.
+Save it where the shell looks, for example `proj completions zsh > "${fpath[1]}/_proj"` (see `proj completions --help`).
 
 ## proj Cloud
 
@@ -191,7 +217,8 @@ proj join --cloud orbit ./orbit         # mount it from any machine
   When the network allows, the pair upgrades to a direct QUIC path, authenticated with a P-384 certificate whose hash
   was exchanged over the signalling channel, and falls back to the relay without dropping the session. A relay project
   is a session: it exists while it is hosted, and proj Cloud deletes it, with its shares, when the host quits or
-  has been gone for 24 hours. A host that comes back after the project was deleted registers it again under the
+  has been gone for 24 hours. `proj stop --keep`, and a signal to a detached host, let it go without deleting it, so
+  hosting again within that time takes back the same project. A host that comes back after the project was deleted registers it again under the
   same name, so its approvals carry over. Share it again for the next session.
 - **Going online from a LAN host.** A plain `proj host` can also become a relay project while it runs, so a machine
   that only reaches the cloud, such as a sandbox, can join it: `proj host --upgrade` (the `o` key in the console, or
@@ -427,6 +454,8 @@ Report problems privately through GitHub security advisories.
 - Nothing is kept between guest sessions. Quitting deletes the blob cache and the ignored-path overlay (build
   outputs, `node_modules`, virtual environments), so the next join downloads the project again and rebuilds them. A
   guest that was killed or lost power is cleaned up the next time it joins that host.
+- Two mounts of one project on a device are two guests: ignored paths such as `node_modules` are separate in each, and a
+  device can have 16 sessions with one host, or 4 with one cloud project.
 - Cloud projects and relay hosting need an active paid plan, and the build cache and the shared files of cloud
   projects need the `cache` plan; without one, sign-in, `whoami` and machine management still work. Remote commands and
   shared files on LAN projects need no plan. Direct QUIC paths gather IPv4 candidates only.

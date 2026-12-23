@@ -8,6 +8,41 @@
   `--json` adds `proj_version` and `outdated`.
 * `proj sandbox rm` and `proj sandbox down` revoke the box's machine once the box is deleted, so a token copied from it
   stops working at once. A revocation that fails is reported with the command to run by hand.
+* `proj host --detach` (with or without `--cloud`) keeps hosting after the command returns, so a tool that kills its
+  commands after a time limit no longer ends the session. The host runs in a process of its own and writes to a log. A
+  signal or a shutdown releases its relay project, which hosting again within 24 hours takes back with its shares.
+* `proj stop [PROJECT]` ends a host from another command, detached or not. `--keep` releases its relay project instead
+  of deleting it.
+* `proj logs [PROJECT] [-f]` prints a detached host's log.
+* `proj pending`, `proj accept ID` and `proj reject ID` list and answer the pairing and approval requests of running
+  hosts from another command.
+* `proj status` and the `session` record show the version of a session, whether it is detached and where its log is.
+* `proj host` and `proj join` without a terminal print a `lifetime` record saying that the session ends with the command.
+* With `--json`, a command that fails prints one object, `{"error":{"code","message","retryable"}}`, and keeps its exit
+  code. A command line that is refused does the same.
+* `--json` for `proj cloud push`, `proj share`, `proj accept`, `proj reject`, `proj stop` and the sandbox commands that
+  change something (`up`, `down`, `rm`, `key set`, `key rm`).
+* `proj login --json` prints the link and code as soon as they exist, without opening a browser, then how the sign-in
+  ended.
+* `proj sync [PROJECT] [--timeout SECONDS]` returns once every edit made on this machine so far has reached the host.
+* `proj completions SHELL` prints a completion script for bash, zsh, fish, PowerShell or elvish.
+* Quitting a joined session warns when the files kept only on this machine, which go with it, are over 50 MB or 1,000
+  files: the console asks first, the line protocol prints a `notice`.
+* `proj status` says when a running session is older than the installed proj and needs a restart.
+* The same project can be joined more than once on one device, each time into another folder, and so can several projects
+  of one host. The sessions share one cache limit, and a file one of them has is not downloaded again by another. Up to 16
+  sessions with one host run at a time.
+* A project can be joined on the machine that hosts it, on the LAN, with `--no-pair` and through the relay. The machine
+  recognises its own keys, so there is no code to compare and nothing is added to the trust or approval files. A viewer
+  stays a viewer, also one approved as such. Through the relay this takes a running host session of that project on this
+  device. A host that still runs an older proj asks for the code as before.
+* A mount point inside, at or above the folder the project is hosted from on this device is refused, and so is hosting a
+  project from inside its own mount.
+* Sessions of one project on one device share one peer node, so `proj exec`, `jobs`, `shared` and `machines live` work from
+  each of them, and another session takes the node over when the one that ran it ends. The project's host runs the node
+  whenever it runs on that device; when it comes back, jobs that ran in a mount meanwhile end with `node-quit` and the
+  mount names them.
+* `proj sync NAME` waits for every joined session of that name.
 
 ### Changed
 
@@ -19,9 +54,40 @@
 * The choice between the relay and a direct connection is judged over several seconds, with a loaded connection's own
   queue taken into account, so a busy path no longer makes the session switch back and forth.
 * A dropped relay connection is reopened at once, then with the same backoff as before.
+* Deleting files on a mounted project no longer waits a round trip for each one, so `rm -rf` of many synced files is
+  limited by the connection and not by its latency. A delete the host refuses comes back in the mount with a notice.
+* A large file of a cloud project can be read from the middle before all of it has arrived.
+* Git on a mounted cloud project no longer waits for its own lock file: `git add` took 5 seconds and `git commit` 15,
+  whatever the size of the change, and now take a fraction of a second.
+* `proj cloud push` hands the git claim back when it is done, so git works on every machine at once. It used to answer
+  "busy" for half a minute.
+
+### Security
+
+* Guests can no longer write the git state files that make git run a command later: `exec` lines in a rebase todo, the
+  merge strategy of an interrupted rebase or cherry-pick, old-style remotes that point at a local path, and object
+  alternates outside a git tree. While a rebase with `exec` lines is under way, its todo file reads as missing on guests.
+* A branch's `remote` and `pushRemote` and `remote.pushDefault` in a shared `.git/config` may only name a server address
+  or a remote with an address in the same file. Git takes any other name for a folder, and a guest could make a folder
+  whose hook ran on the next plain `git push`, on the host or on another guest.
+* Only the `core` settings git and Git for Windows are known to write are accepted in a shared `.git/config`, and
+  `core.protectHFS` and `core.protectNTFS` cannot be switched off.
+* `proj cloud push`, `proj host` and `proj doctor` warn when a git remote's address holds a password or token, which
+  everyone with the project can read.
 
 ### Fixes
 
+* `proj pending` no longer lists a request that was accepted and waits for the other side, and accepting it again says so.
+* A session stopped with Ctrl-Z delays other commands by at most a second; it used to be 5 seconds for each look at it.
+* A join the server refuses with `too_many_sessions` ends with a message that says so. It used to retry without a word.
+* A file, folder or link made on a mounted project while the connection was down for more than about 30 seconds was lost,
+  although the program that made it had been told it was saved. It now stays on the guest and is sent when the
+  connection is back, and so do deletes. Quitting before that says how many edits never reached the host.
+* A relay project that hosting took back is let go of, not deleted, when that hosting fails.
+* Two hosts started at once for one directory can no longer both take over a stale control socket, and a host that is
+  quitting no longer removes the socket of the one started after it.
+* A second `proj host --cloud` of a directory that is already hosted no longer deletes the first host's relay project.
+* A host whose output was closed keeps running and still ends on a signal. It used to hang and ignore every signal.
 * A relay host whose machine slept for longer than the server keeps its project no longer quits on wake with "the project
   was deleted". It registers the project again, as it already did after a long absence while awake.
 * A control connection that has gone silent is noticed after 45 seconds and replaced. After a network change the host

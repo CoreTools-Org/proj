@@ -806,6 +806,8 @@ where
 pub enum WsError {
     // the upgrade was refused with this http status (401, 402, 421, ...)
     Status(u16),
+    // a 429 whose body says `too_many_sessions`; any other 429 is a rate limit, which passes
+    Full,
     Timeout,
     Other(String),
 }
@@ -814,6 +816,7 @@ impl fmt::Display for WsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WsError::Status(s) => write!(f, "server refused the connection (HTTP {s})"),
+            WsError::Full => f.write_str("the server has no room for one more session"),
             WsError::Timeout => write!(f, "connecting timed out"),
             WsError::Other(m) => f.write_str(m),
         }
@@ -821,6 +824,21 @@ impl fmt::Display for WsError {
 }
 
 impl std::error::Error for WsError {}
+
+fn refused(resp: &tungstenite::http::Response<Option<Vec<u8>>>) -> WsError {
+    let status = resp.status().as_u16();
+    let code = || {
+        let text = std::str::from_utf8(resp.body().as_deref()?).ok()?;
+        let json = text.get(text.find('{')?..=text.rfind('}')?)?;
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        Some(v.get("error")?.as_str()? == "too_many_sessions")
+    };
+    if status == 429 && code() == Some(true) {
+        WsError::Full
+    } else {
+        WsError::Status(status)
+    }
+}
 
 // url is ws:// or wss://; the machine token goes in the bearer header of the upgrade request
 pub async fn ws_connect(url: &str, bearer: &str) -> Result<WsPorts, WsError> {
@@ -833,7 +851,7 @@ pub async fn ws_connect(url: &str, bearer: &str) -> Result<WsPorts, WsError> {
     let connect = tokio_tungstenite::connect_async_with_config(req, None, true);
     match timeout(WS_CONNECT_TIMEOUT, connect).await {
         Err(_) => Err(WsError::Timeout),
-        Ok(Err(tungstenite::Error::Http(resp))) => Err(WsError::Status(resp.status().as_u16())),
+        Ok(Err(tungstenite::Error::Http(resp))) => Err(refused(&resp)),
         Ok(Err(e)) => Err(WsError::Other(e.to_string())),
         Ok(Ok((ws, _))) => Ok(ws_ports(ws)),
     }
@@ -846,6 +864,54 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     const WAIT: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn only_a_429_that_says_too_many_sessions_means_a_full_project() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/ws", l.local_addr().unwrap());
+        let ask = |status: u16, body: &str| {
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            std::thread::scope(|sc| {
+                sc.spawn(|| {
+                    let (mut s, _) = l.accept().unwrap();
+                    let mut req = Vec::new();
+                    let mut b = [0u8; 1024];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        let n = s.read(&mut b).unwrap();
+                        req.extend_from_slice(&b[..n]);
+                    }
+                    s.write_all(reply.as_bytes()).unwrap();
+                });
+                match crate::cloud::rt::block_on(ws_connect(&url, "t")).unwrap() {
+                    Err(e) => e,
+                    Ok(_) => panic!("the upgrade was refused"),
+                }
+            })
+        };
+        let full = r#"{"error":"too_many_sessions","message":"too many open sessions"}"#;
+        assert!(matches!(ask(429, full), WsError::Full));
+        for (status, body) in [
+            (
+                429,
+                r#"{"error":"rate_limited","message":"too_many_sessions"}"#,
+            ),
+            (
+                429,
+                "<html><body><h1>429 Too Many Requests</h1></body></html>",
+            ),
+            (429, ""),
+            (503, full),
+        ] {
+            assert!(
+                matches!(ask(status, body), WsError::Status(s) if s == status),
+                "{status} {body}"
+            );
+        }
+    }
 
     #[test]
     fn the_window_tracks_delivery_without_treating_queue_delay_as_distance() {

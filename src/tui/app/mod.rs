@@ -315,6 +315,7 @@ pub struct App {
     // the fingerprint and trust store name of each host key this machine has paired with
     trusted_hosts: Vec<([u8; 8], String)>,
     launch_session: bool,
+    quit_asked: bool,
     runs: RunManager,
     generation: u64,
     owners: VecDeque<(u64, Route)>,
@@ -387,6 +388,7 @@ impl App {
             presence_at: None,
             trusted_hosts: Vec::new(),
             launch_session: cfg.session,
+            quit_asked: false,
             runs,
             generation: 0,
             owners: VecDeque::new(),
@@ -749,9 +751,22 @@ impl App {
         if self.closing.is_some() {
             return;
         }
+        // asked once: a second press with the card still up goes ahead
+        let outputs = self
+            .sess
+            .own_snap()
+            .filter(|_| !self.views.sync.quitting() && !(self.quit_asked && self.modals.open()))
+            .and_then(crate::tui::quit_warning);
         if self.launch_session {
             if self.views.sync.quitting() {
                 self.cmds.push(Cmd::Force);
+            } else if let Some(body) = outputs {
+                self.quit_asked = true;
+                self.modals.push(Modal::Confirm {
+                    title: "Quit".into(),
+                    body,
+                    yes: Box::new(Effect::Ui(UiCmd::Quit)),
+                });
             } else {
                 self.views.sync.set_quitting();
                 self.cmds.push(Cmd::Ui(UiCmd::Quit));
@@ -764,9 +779,15 @@ impl App {
                 self.cmds.push(Cmd::Force);
                 return;
             }
+            let mut body = String::from(
+                "a session is running from this console. quitting stops it and unmounts or stops serving first.",
+            );
+            if let Some(more) = outputs {
+                body = format!("{body} {more}.");
+            }
             self.modals.push(Modal::Confirm {
                 title: "Quit".into(),
-                body: "a session is running from this console. quitting stops it and unmounts or stops serving first.".into(),
+                body,
                 yes: Box::new(Effect::Ui(UiCmd::Quit)),
             });
             return;

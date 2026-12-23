@@ -1467,6 +1467,20 @@ impl Services {
         self.offers.unpublish(&id);
     }
 
+    // also offers what other sessions of the project on this device keep in their stores
+    pub fn offer_from(&self, stores: &[String]) {
+        self.offers.join(stores);
+    }
+
+    // ends every job while whoever runs one can still be told, and names those that ran; none starts after it
+    pub fn end_jobs(&self) -> Vec<String> {
+        let running = self.table.jobs(job::Actor::Local, false);
+        let running = running.into_iter().filter(|j| !j.state.finished());
+        let names = running.map(|j| j.cmd).collect();
+        self.table.shutdown();
+        names
+    }
+
     pub fn offers(&self) -> Vec<Offer> {
         self.offers.list()
     }

@@ -2,19 +2,23 @@
 
 use crate::cloud::{
     Account,
-    api::{Api, ApiError},
+    api::{Api, ApiError, ConnectInfo},
     direct::{self, Params, Signals},
     driver::{self, PathHandle, WsError, WsPorts, ws_connect},
     path::{CarrierId, PathRole},
     rt,
+    session::project_ref,
 };
 use crate::config::Dirs;
 use crate::crypto::trust::{
     Identity, PublicKeys, check_private_dir, ensure_private_dir, hex, open_private, write_atomic,
 };
-use crate::net::conn::{Dial, Dialer, NetError, Session, dial_stream};
-use crate::proto::hs::HsHello;
+use crate::loops::Here;
+use crate::net::conn::{CloseReason, Dial, Dialer, NetError, Session, dial_stream};
+use crate::peer::seat::host_since;
+use crate::proto::{Name, hs::HsHello};
 use crate::sys::ipc::PairStream;
+use crate::tui::UiBus;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -22,11 +26,11 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -35,6 +39,14 @@ use tokio::{
 
 // how long a 421 (another api instance owns the project) is retried before the dial gives up
 const SHARD_WAIT: Duration = Duration::from_secs(20);
+const TOLD_FRESH: Duration = Duration::from_secs(10);
+// a host that just came online may not have said so in its record yet; within the host's wait for the handshake
+const OWN_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(1500)
+} else {
+    Duration::from_secs(5)
+};
+const OWN_LOOK: Duration = Duration::from_millis(100);
 const SHARD_MIN: Duration = Duration::from_millis(500);
 const SHARD_MAX: Duration = Duration::from_secs(5);
 const READY_WAIT: Duration = Duration::from_secs(10);
@@ -56,6 +68,10 @@ const MSG_NOT_SIGNED_IN: &str = "not signed in; run `proj login`";
 const MSG_PLAN: &str =
     "a paid plan is required for cloud projects; subscribe on the proj pricing page";
 const MSG_NO_PROJECT: &str = "no such cloud project, or it is not shared with this account";
+const MSG_FULL: &str = "the proj server refused one more session (too_many_sessions): this device or account has as many open as \
+     it admits; quit one of them (`proj status` lists the ones here)";
+const MSG_NOT_YET: &str = "no host session of this project was found on this device yet";
+const MSG_LED_ASTRAY: &str = "the server led this join to another project of this device";
 const MSG_HOST_KEY: &str = "the server sent an unusable host key";
 const MSG_KEY_CHANGED: &str = "the host key changed between the api and the connection";
 const MSG_NO_USER: &str = "the account has no user id; run `proj login` again";
@@ -134,6 +150,7 @@ pub(crate) fn ws_error(e: WsError) -> NetError {
         WsError::Status(401) => NetError::Ended(MSG_NOT_SIGNED_IN),
         WsError::Status(402) => NetError::Handshake(MSG_PLAN),
         WsError::Status(403 | 404) => NetError::Ended(MSG_NO_PROJECT),
+        WsError::Full => NetError::Full(MSG_FULL),
         WsError::Timeout => NetError::Io(io::ErrorKind::TimedOut.into()),
         e => NetError::Io(io::Error::other(e.to_string())),
     }
@@ -302,6 +319,26 @@ pub fn account_tag(server_url: &str, user_id: &str) -> String {
     let mut t = hex(h.finalize().as_bytes());
     t.truncate(ACCOUNT_TAG_LEN);
     t
+}
+
+// a relay host met for the first time is verified by a code, and this machine itself unless it hosts that very project
+fn needs_code(slot: &PinSlot, host: &PublicKeys, me: &PublicKeys, hosted: bool) -> bool {
+    if host == me {
+        !hosted
+    } else {
+        matches!(slot, PinSlot::Host { .. })
+    }
+}
+
+// how the host of a running path session is known
+struct Opened {
+    app: PairStream,
+    pin: PublicKeys,
+    slot: PinSlot,
+    // the code must be compared
+    verify: bool,
+    // this machine hosts the project itself, under this name
+    own: Option<Name>,
 }
 
 fn invalid(what: &str) -> io::Error {
@@ -531,6 +568,15 @@ pub struct CloudDialer {
     user: OnceLock<String>,
     // a relay host key seen on a dial that asked for the code; pinned only once both sides confirmed it
     tentative: Mutex<Option<(PinSlot, PublicKeys)>>,
+    // what `connect_info` was just told, so the dial right after it need not ask again
+    told: Mutex<Option<(Instant, ConnectInfo)>>,
+    // where a redial that finds no room on the server says so
+    bus: Option<Arc<UiBus>>,
+    // where the sessions of this device are found
+    dirs: Option<Dirs>,
+    // a session of this dialer was hosted by this machine itself, which no other host may stand in for
+    proven: AtomicBool,
+    host_seen: Mutex<Option<SystemTime>>,
 }
 
 impl CloudDialer {
@@ -546,7 +592,17 @@ impl CloudDialer {
             embedded_host: AtomicBool::new(false),
             user: OnceLock::new(),
             tentative: Mutex::new(None),
+            told: Mutex::new(None),
+            bus: None,
+            dirs: Dirs::discover().ok(),
+            proven: AtomicBool::new(false),
+            host_seen: Mutex::new(None),
         }
+    }
+
+    pub fn with_bus(mut self, bus: Arc<UiBus>) -> Self {
+        self.bus = Some(bus);
+        self
     }
 
     pub fn with_pins(mut self, pins: Pins) -> Self {
@@ -554,10 +610,33 @@ impl CloudDialer {
         self
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_dirs(mut self, dirs: Dirs) -> Self {
+        self.dirs = Some(dirs);
+        self
+    }
+
     // lets a front end watch which carrier each session runs on
     pub fn on_path(mut self, hook: PathHook) -> Self {
         self.paths = Some(hook);
         self
+    }
+
+    // the name this very project is hosted under by a session on this device. its keys prove the machine alone, and
+    // a server could lead a join of another project to one it hosts
+    fn own_host(&self) -> Option<Name> {
+        let project = project_ref(&self.account.url, &self.project);
+        let dirs = self.dirs.as_ref()?;
+        let until = Instant::now() + OWN_WAIT;
+        loop {
+            if let Some(name) = Here::look(dirs).serves(&project) {
+                return Some(name);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            thread::sleep(OWN_LOOK);
+        }
     }
 
     fn api(&self) -> Api {
@@ -653,13 +732,17 @@ impl CloudDialer {
         NetError::Io(io::Error::new(io::ErrorKind::PermissionDenied, m))
     }
 
-    fn fetch_info(&self) -> Result<crate::cloud::api::ConnectInfo, NetError> {
+    fn told(&self) -> std::sync::MutexGuard<'_, Option<(Instant, ConnectInfo)>> {
+        self.told.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn fetch_info(&self) -> Result<ConnectInfo, NetError> {
         check_id(&self.project)?;
         shard_retry(|| self.api().connect(&self.project)).map_err(api_error)
     }
 
     // the host key and role the server reports now; a key differing from the pinned one is refused
-    pub fn connect_info(&self) -> Result<crate::cloud::api::ConnectInfo, NetError> {
+    pub fn connect_info(&self) -> Result<ConnectInfo, NetError> {
         let info = self.fetch_info()?;
         let slot = self.checked_slot(info.host_machine.as_deref())?;
         if let Some(key) = PublicKeys::from_export(&info.host_key)
@@ -667,18 +750,29 @@ impl CloudDialer {
         {
             return Err(self.refusal(&slot, &pinned, &key));
         }
+        *self.told() = Some((Instant::now(), info.clone()));
         Ok(info)
     }
 
-    // the app end of a running path session, the host key, where it is pinned, and whether the code must be compared
-    fn open(&self) -> Result<(PairStream, PublicKeys, PinSlot, bool), NetError> {
-        let info = self.fetch_info()?;
+    fn open(&self, me: &PublicKeys) -> Result<Opened, NetError> {
+        // the relay names the host key and machine again below, which shows whether this went stale
+        let told = self
+            .told()
+            .take()
+            .filter(|(at, _)| at.elapsed() < TOLD_FRESH);
+        let remembered = told.is_some();
+        let info = match told {
+            Some((_, info)) => info,
+            None => self.fetch_info()?,
+        };
         let pin =
             PublicKeys::from_export(&info.host_key).ok_or(NetError::Handshake(MSG_HOST_KEY))?;
         let slot = self.checked_slot(info.host_machine.as_deref())?;
-        let verify = match self.verdict_at(&slot, &pin)? {
+        let proven = self.proven.load(Relaxed);
+        let new = match self.verdict_at(&slot, &pin)? {
             PinCheck::Mismatch(_) => return Err(NetError::KeyMismatch),
-            PinCheck::New => matches!(slot, PinSlot::Host { .. }),
+            _ if proven && pin != *me => return Err(NetError::KeyMismatch),
+            PinCheck::New => true,
             PinCheck::Match => false,
         };
         let url = self
@@ -691,7 +785,19 @@ impl CloudDialer {
         if PublicKeys::from_export(&ready.host_key).as_ref() != Some(&pin)
             || ready.host_machine != info.host_machine
         {
+            if remembered {
+                return self.open(me);
+            }
             return Err(NetError::Handshake(MSG_KEY_CHANGED));
+        }
+        // looked for only now: the server answers once the host is online, which may be long after the dial began
+        let own = (new && pin == *me).then(|| self.own_host()).flatten();
+        let verify = new && needs_code(&slot, &pin, me, own.is_some());
+        if verify && proven {
+            return Err(NetError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                MSG_NOT_YET,
+            )));
         }
         self.embedded_host.store(ready.mode == "cloud", Relaxed);
         let WsPorts {
@@ -740,32 +846,84 @@ impl CloudDialer {
             out_rx,
             out_tx,
         ));
-        Ok((app, pin, slot, verify))
+        Ok(Opened {
+            app,
+            pin,
+            slot,
+            verify,
+            own,
+        })
     }
 
     fn tentative(&self) -> std::sync::MutexGuard<'_, Option<(PinSlot, PublicKeys)>> {
         self.tentative.lock().unwrap_or_else(|e| e.into_inner())
     }
+
+    fn host_seen(&self) -> std::sync::MutexGuard<'_, Option<SystemTime>> {
+        self.host_seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn host_now(&self) -> Option<SystemTime> {
+        let dirs = self.dirs.as_ref()?;
+        host_since(dirs, &project_ref(&self.account.url, &self.project))
+    }
 }
 
 impl Dialer for CloudDialer {
     fn dial(&self, id: &Identity, _how: Dial, me: &HsHello) -> Result<Session, NetError> {
-        let (app, pin, slot, verify) = self.open()?;
+        let opened = self.open(&id.public);
+        if let Some(bus) = &self.bus {
+            let full = matches!(opened, Err(NetError::Full(_)));
+            bus.update(|s| {
+                s.hints.retain(|h| *h != MSG_FULL);
+                if full {
+                    s.hint(MSG_FULL);
+                }
+            });
+        }
+        let Opened {
+            app,
+            pin,
+            slot,
+            verify,
+            own,
+        } = opened?;
         let me = HsHello {
             verify,
             ..me.clone()
         };
-        let sess = dial_stream(app, id, Dial::Resume(pin.clone()), &me)?;
+        let mut sess = dial_stream(app, id, Dial::Resume(pin.clone()), &me)?;
+        sess.own &= !verify;
+        if let Some(name) = own {
+            if !sess.own || sess.hello.name != name {
+                sess.link.close(CloseReason::Local);
+                return Err(NetError::Handshake(MSG_LED_ASTRAY));
+            }
+            self.proven.store(true, Relaxed);
+            *self.host_seen() = self.host_now();
+        }
         if verify {
             *self.tentative() = Some((slot, pin));
         } else {
             *self.tentative() = None;
+            if sess.own {
+                return Ok(sess);
+            }
             match slot {
                 PinSlot::Project(_) => self.remember(&pin)?,
                 PinSlot::Host { .. } => self.bind(&slot)?,
             }
         }
         Ok(sess)
+    }
+
+    fn host_came(&self) -> bool {
+        if !self.proven.load(Relaxed) {
+            return false;
+        }
+        let now = self.host_now();
+        let seen = std::mem::replace(&mut *self.host_seen(), now);
+        now.is_some() && now != seen
     }
 
     fn verifying(&self) -> bool {
@@ -870,6 +1028,39 @@ mod tests {
         assert!(matches!(bye_error("deleted"), NetError::Ended(_)));
         assert!(matches!(bye_error("plan"), NetError::Handshake(_)));
         assert!(matches!(bye_error("shutdown"), NetError::Io(_)));
+    }
+
+    #[test]
+    fn a_full_project_is_refused_with_what_to_do_and_not_as_a_lost_connection() {
+        let NetError::Full(m) = ws_error(WsError::Full) else {
+            panic!("a full project is not told apart");
+        };
+        assert!(
+            m.contains("too_many_sessions") && m.contains("proj status"),
+            "{m}"
+        );
+    }
+
+    #[test]
+    fn only_this_machines_exact_keys_need_no_code_on_a_relay_host_met_first() {
+        let (me, other) = (test_keys(3), test_keys(4));
+        let slot = PinSlot::Host {
+            account: "0123456789abcdef".into(),
+            machine: "m1".into(),
+        };
+        assert!(!needs_code(&slot, &me, &me, true));
+        assert!(needs_code(&slot, &other, &me, true));
+        // the same x25519 key beside another kem key is another machine
+        let half = PublicKeys::new(me.x, &other.kem[..]).unwrap();
+        assert!(needs_code(&slot, &half, &me, true));
+        assert!(!needs_code(
+            &PinSlot::Project("p1".into()),
+            &other,
+            &me,
+            true
+        ));
+        assert!(needs_code(&slot, &me, &me, false));
+        assert!(needs_code(&PinSlot::Project("p1".into()), &me, &me, false));
     }
 
     #[test]

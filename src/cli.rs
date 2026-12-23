@@ -13,7 +13,7 @@ use crate::cloud::{
 use crate::config::{self, DEFAULT_PORT, Dirs, GuestCfg};
 use crate::crypto::approvals::{self, Approvals};
 use crate::crypto::trust::{self, Identity, PeerKey, PublicKeys, Trust, TrustEntry};
-use crate::ctl::{self, CtlReq};
+use crate::ctl::{self, Answer, CtlReq, SessionReq};
 use crate::guest::{
     hub::{self, JoinSpec},
     padded::{self, Place},
@@ -43,13 +43,19 @@ use crate::tui::{
     },
     view,
 };
-use crate::{bench, doctor, links, skills, update};
+use crate::{
+    bench, detach, doctor, links,
+    loops::{Here, Joining},
+    project_ctx, settle, skills, update,
+};
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
-use crossbeam_channel::{Receiver, Sender, bounded, select};
+use crossbeam_channel::{Receiver, Sender, bounded, never, select};
 #[cfg(unix)]
 use std::process::Stdio;
 use std::{
-    env, fmt, fs,
+    env,
+    ffi::OsString,
+    fmt, fs,
     io::{self, IsTerminal},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
@@ -81,6 +87,8 @@ Typical use:
 Without a terminal (or with --no-tui) proj prints one status record per line
 (`kind key=value ...`, values percent-escaped) and reads commands from stdin:
   accept [ID] | reject [ID] | confirm yes|no | join N | revoke ID | status | quit
+Such a session ends with its command; `proj host --detach` keeps a host running, and
+`proj pending`, `accept`, `reject`, `logs` and `stop` work it from other commands.
 
 Exit codes: 0 ok, 1 failure, 2 usage, 3 environment (FUSE, mount point, platform),
 4 trust or pairing refused, 5 no running session, 6 nothing matched, 10 update available
@@ -98,7 +106,7 @@ pub struct Cli {
     #[arg(
         long,
         global = true,
-        help = "Print the result as JSON and nothing else (whoami, machines, projects, cache token, config list, links, sandbox ls, sandbox options, doctor, status, bench, exec, jobs, shared; streams are one JSON object per line)"
+        help = "Print the result as JSON and nothing else (whoami, machines, projects, cache token, config list, links, sandbox, share, cloud push, login, sync, doctor, status, host --detach, pending, accept, reject, stop, bench, exec, jobs, shared; streams are one JSON object per line). A command that fails prints one {\"error\":{code,message,retryable}} object"
     )]
     pub json: bool,
     // no subcommand opens the console on a terminal; without one it is a usage error
@@ -157,6 +165,76 @@ pub enum Cmd {
             help = "Take a running host's cloud front down and delete its relay project; the lan host and its guests keep running [NAME or PATH picks the host as for --upgrade]"
         )]
         offline: Option<String>,
+        #[arg(
+            long,
+            conflicts_with_all = ["upgrade", "offline"],
+            help = "Keep hosting after this command returns: the session runs in a process of its own, writes to a log (`proj logs`) and ends with `proj stop`; a signal releases a relay project instead of deleting it"
+        )]
+        detach: bool,
+        // the two processes `--detach` starts; the value is the file the session reports through
+        #[arg(long, hide = true, value_name = "REPORT", conflicts_with = "detach")]
+        detach_launch: Option<PathBuf>,
+        #[arg(
+            long,
+            hide = true,
+            value_name = "REPORT",
+            conflicts_with_all = ["detach", "detach_launch"]
+        )]
+        detached: Option<PathBuf>,
+    },
+    #[command(
+        about = "Stop a host running on this machine, as quitting it does: a relay project and its shares are deleted"
+    )]
+    Stop {
+        #[arg(
+            value_name = "PROJECT",
+            help = "Project name or root [default: the host for this directory, else the only one running]"
+        )]
+        project: Option<String>,
+        #[arg(
+            long,
+            help = "Keep the relay project: hosting it again within 24 hours takes back the same id and its shares"
+        )]
+        keep: bool,
+    },
+    #[command(about = "Print the log of a detached host")]
+    Logs {
+        #[arg(
+            value_name = "PROJECT",
+            help = "Project name or root [default: the host for this directory, else the only one running]"
+        )]
+        project: Option<String>,
+        #[arg(short = 'f', long, help = "Keep printing until the host ends")]
+        follow: bool,
+    },
+    #[command(
+        about = "List the pairing and approval requests of the hosts running on this machine"
+    )]
+    Pending,
+    #[command(
+        about = "Accept a request listed by `proj pending`; the user decides this, after comparing the code"
+    )]
+    Accept {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(value_enum, help = "Access to give [default: what the request shows]")]
+        role: Option<ShareRole>,
+        #[arg(
+            long,
+            conflicts_with = "role",
+            help = "An exec request: let this caller run the same command again without asking"
+        )]
+        remember: bool,
+    },
+    #[command(about = "Reject a request listed by `proj pending`")]
+    Reject {
+        #[arg(value_name = "ID")]
+        id: String,
+        #[arg(
+            long,
+            help = "Also deny the machine (a relay pairing) or the caller (an exec request) from now on"
+        )]
+        forever: bool,
     },
     #[command(
         about = "Join a host and mount its project (Linux with FUSE, macOS with FSKit or macFUSE 5.5 or later, Windows with WinFsp)"
@@ -376,6 +454,32 @@ pub enum Cmd {
     Links,
     #[command(about = "Show the state of running proj sessions")]
     Status,
+    #[command(
+        about = "Wait until every edit made on this machine so far has reached the host",
+        after_help = "For a joined project (LAN or cloud) this covers writes, deletes and renames made before the call,\nincluding files still open. It does not cover files kept only on this machine (target/, node_modules/\nand the like) or what the host then passes on to other guests. A hosting session's files are the\nproject itself, so it has nothing to deliver. Writes still in the kernel are flushed first on\nLinux and macOS; on Windows a file's writes count once it is closed or flushed.\n\nExit codes: 0 delivered, 1 still waiting at the timeout or refused, 5 no running session."
+    )]
+    Sync {
+        #[arg(
+            value_name = "PROJECT",
+            help = "Project name or root [default: the session for this directory, else the only one running]"
+        )]
+        project: Option<String>,
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = 60,
+            help = "How long to wait; 0 checks once"
+        )]
+        timeout: u64,
+    },
+    #[command(
+        about = "Print a shell completion script",
+        after_help = "Install by saving the output where the shell looks for completions, for example:\n  proj completions bash > ~/.local/share/bash-completion/completions/proj\n  proj completions zsh > \"${fpath[1]}/_proj\"\n  proj completions fish > ~/.config/fish/completions/proj.fish\n  proj completions powershell >> $PROFILE\n  proj completions elvish >> ~/.config/elvish/rc.elv"
+    )]
+    Completions {
+        #[arg(value_enum, value_name = "SHELL")]
+        shell: clap_complete::Shell,
+    },
     #[command(
         about = "Run a command on another machine of the project; the command follows `--` (or use --shell)",
         args_conflicts_with_subcommands = true,
@@ -1121,6 +1225,37 @@ pub enum KeyCmd {
 pub struct Coded {
     pub code: u8,
     pub msg: String,
+    // the `--json` error code and whether to try again, when the exit code alone does not say
+    pub tag: Option<(String, bool)>,
+}
+
+impl Coded {
+    pub(crate) fn tagged(mut self, code: &str, retryable: bool) -> Self {
+        self.tag = Some((code.to_owned(), retryable));
+        self
+    }
+
+    // the one object a failed command prints with --json
+    fn object(&self) -> String {
+        let (code, retryable) = self.tag.clone().unwrap_or_else(|| {
+            let code = match self.code {
+                EXIT_USAGE => "usage",
+                EXIT_ENV => "environment",
+                EXIT_AUTH => "refused",
+                EXIT_NOT_RUNNING => "no_session",
+                EXIT_NO_MATCH => "not_found",
+                EXIT_INTERRUPTED => "interrupted",
+                _ => "failed",
+            };
+            (code.to_owned(), false)
+        });
+        crate::output::json_for_terminal(
+            &serde_json::json!({
+                "error": {"code": code, "message": self.msg, "retryable": retryable}
+            })
+            .to_string(),
+        )
+    }
 }
 
 impl fmt::Display for Coded {
@@ -1135,7 +1270,16 @@ fn coded(code: u8, msg: impl Into<String>) -> Coded {
     Coded {
         code,
         msg: msg.into(),
+        tag: None,
     }
+}
+
+fn failed(out: &Out, e: &Coded) -> ExitCode {
+    if out.json() {
+        println!("{}", e.object());
+    }
+    out.error(&e.msg);
+    ExitCode::from(e.code)
 }
 
 // carries an exit code through an io::Error returned from a worker thread
@@ -1146,7 +1290,9 @@ fn coded_io(code: u8, msg: impl Into<String>) -> io::Error {
 impl From<io::Error> for Coded {
     fn from(e: io::Error) -> Self {
         if let Some(c) = e.get_ref().and_then(|x| x.downcast_ref::<Coded>()) {
-            return coded(c.code, c.msg.clone());
+            let mut again = coded(c.code, c.msg.clone());
+            again.tag.clone_from(&c.tag);
+            return again;
         }
         let code = match e.kind() {
             io::ErrorKind::PermissionDenied => EXIT_AUTH,
@@ -1166,8 +1312,47 @@ fn ctx(what: &str) -> impl FnOnce(io::Error) -> Coded + '_ {
     }
 }
 
+// whether the caller asked for json, read without clap for when clap refused the line
+fn asked_json(args: impl IntoIterator<Item = OsString>) -> bool {
+    args.into_iter()
+        .take_while(|a| a != "--")
+        .any(|a| a.as_os_str() == "--json")
+}
+
+// the object for a command line clap refused; none for --help and --version
+fn usage_object(e: &clap::Error) -> Option<String> {
+    if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+        return None;
+    }
+    let text = e.render().to_string();
+    let said = text.split("\n\n").next().unwrap_or(&text);
+    let said = said.strip_prefix("error: ").unwrap_or(said).trim();
+    Some(coded(EXIT_USAGE, said).object())
+}
+
 pub fn run() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        if asked_json(env::args_os().skip(1))
+            && let Some(object) = usage_object(&e)
+        {
+            println!("{object}");
+        }
+        e.exit()
+    });
+    // the launcher of `host --detach` only starts the session, which does everything a command does
+    if let Some(Cmd::Host {
+        detach_launch: Some(report),
+        ..
+    }) = &cli.cmd
+    {
+        return match detach::launch(report) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                Out::plain(false).error(&e.to_string());
+                ExitCode::from(EXIT_FAIL)
+            }
+        };
+    }
     let headless = cli.no_tui || !io::stdout().is_terminal() || !io::stdin().is_terminal();
     let no_tui = cli.no_tui;
     let out = Out::detect(no_tui, cli.json);
@@ -1175,24 +1360,27 @@ pub fn run() -> ExitCode {
     let Some(cmd) = cli.cmd else {
         skills_notice(&out);
         if headless {
-            Cli::command()
-                .error(
-                    ErrorKind::MissingSubcommand,
-                    "'proj' requires a subcommand but one was not provided",
-                )
-                .exit();
+            let e = Cli::command().error(
+                ErrorKind::MissingSubcommand,
+                "'proj' requires a subcommand but one was not provided",
+            );
+            if cli.json
+                && let Some(object) = usage_object(&e)
+            {
+                println!("{object}");
+            }
+            e.exit();
         }
         return match cmd_console(Route::Overview) {
             Ok(code) => ExitCode::from(code),
-            Err(e) => {
-                out.error(&e.msg);
-                ExitCode::from(e.code)
-            }
+            Err(e) => failed(&out, &e),
         };
     };
     if cli.json && !supports_json(&cmd) {
-        out.error("--json is not supported by this command");
-        return ExitCode::from(EXIT_USAGE);
+        return failed(
+            &out,
+            &coded(EXIT_USAGE, "--json is not supported by this command"),
+        );
     }
     // commands that run another program, or that an agent drives, keep their stderr to themselves
     if !matches!(
@@ -1205,6 +1393,13 @@ pub fn run() -> ExitCode {
             | Cmd::Jobs { .. }
             | Cmd::Shared { .. }
             | Cmd::Skills { .. }
+            | Cmd::Stop { .. }
+            | Cmd::Logs { .. }
+            | Cmd::Pending
+            | Cmd::Accept { .. }
+            | Cmd::Reject { .. }
+            | Cmd::Sync { .. }
+            | Cmd::Completions { .. }
     ) {
         skills_notice(&out);
     }
@@ -1219,21 +1414,47 @@ pub fn run() -> ExitCode {
             cloud,
             upgrade,
             offline,
+            detach,
+            detach_launch: _,
+            detached,
         } => match (cloud, upgrade, offline) {
-            (Some(name), ..) => cmd_host_cloud(name, path, headless),
             (None, Some(sel), _) => cmd_host_lifecycle(out, true, host_selector(sel, path)),
             (None, None, Some(sel)) => cmd_host_lifecycle(out, false, host_selector(sel, path)),
-            (None, None, None) => cmd_host(
-                HostArgs {
+            (cloud, ..) => {
+                let a = HostArgs {
                     path,
                     no_pair,
                     listen,
                     no_mdns,
                     all_interfaces,
-                },
-                headless,
-            ),
+                };
+                if detach {
+                    cmd_host_detach(out, a, cloud)
+                } else {
+                    let report = detached.map(|p| Arc::new(detach::Report::new(p)));
+                    let r = match cloud {
+                        Some(name) => cmd_host_cloud(out, name, a.path, headless, report.as_ref()),
+                        None => cmd_host(out, a, headless, report.as_ref()),
+                    };
+                    // the caller of `--detach` is waiting to hear why the session did not come up
+                    if let (Err(e), Some(report)) = (&r, &report) {
+                        report.failed(e.code, &e.msg);
+                    }
+                    r
+                }
+            }
         },
+        Cmd::Stop { project, keep } => cmd_stop(out, project.as_deref(), keep),
+        Cmd::Logs { project, follow } => cmd_logs(project.as_deref(), follow),
+        Cmd::Pending => cmd_pending(out),
+        Cmd::Accept { id, role, remember } => {
+            let role = role.map(|r| match r {
+                ShareRole::Viewer => Ceiling::Viewer,
+                ShareRole::Editor => Ceiling::Editor,
+            });
+            cmd_answer(out, &id, Answer::Accept { role, remember })
+        }
+        Cmd::Reject { id, forever } => cmd_answer(out, &id, Answer::Reject { forever }),
         Cmd::Join {
             mountpoint,
             into,
@@ -1334,6 +1555,8 @@ pub fn run() -> ExitCode {
         Cmd::Unlink { path } => cmd_unlink(out, path),
         Cmd::Links => cmd_links(out),
         Cmd::Status => cmd_status(out),
+        Cmd::Sync { project, timeout } => cmd_sync(out, project.as_deref(), timeout),
+        Cmd::Completions { shell } => cmd_completions(shell),
         Cmd::Exec {
             cmd: Some(ExecCmd::Policy { cmd }),
             ..
@@ -1358,10 +1581,7 @@ pub fn run() -> ExitCode {
     };
     let code = match r {
         Ok(code) => ExitCode::from(code),
-        Err(e) => {
-            out.error(&e.msg);
-            ExitCode::from(e.code)
-        }
+        Err(e) => failed(out, &e),
     };
     out.finish();
     code
@@ -1382,10 +1602,28 @@ fn supports_json(cmd: &Cmd) -> bool {
             }
             | Cmd::Links
             | Cmd::Sandbox {
-                cmd: SandboxCmd::Ls | SandboxCmd::Options
+                cmd: SandboxCmd::Ls
+                    | SandboxCmd::Options
+                    | SandboxCmd::Up { .. }
+                    | SandboxCmd::Down { .. }
+                    | SandboxCmd::Rm { .. }
+                    | SandboxCmd::Key {
+                        cmd: SandboxKeyCmd::Set | SandboxKeyCmd::Rm
+                    }
             }
+            | Cmd::Login { .. }
+            | Cmd::Share { .. }
+            | Cmd::Cloud {
+                cmd: CloudCmd::Push { .. }
+            }
+            | Cmd::Sync { .. }
             | Cmd::Doctor { .. }
             | Cmd::Status
+            | Cmd::Host { detach: true, .. }
+            | Cmd::Pending
+            | Cmd::Accept { .. }
+            | Cmd::Reject { .. }
+            | Cmd::Stop { .. }
             | Cmd::Bench { .. }
             | Cmd::Update { .. }
             | Cmd::Machines {
@@ -1456,9 +1694,12 @@ pub(crate) fn ctl_handler(
     forget: ForgetFn,
     approve: Option<ApproveFn>,
     uplink: Option<Arc<Uplink>>,
+    // a host's command channel, which lets other processes stop it and answer its requests
+    cmds: Option<Sender<UiCmd>>,
 ) -> ctl::Handler {
     let ops = Arc::new(crate::remote::ops::SessionOps::new(bus.clone()));
     let up = uplink.clone();
+    let session = bus.clone();
     let handler = ctl::Handler::text(move |req| match req {
         CtlReq::Status => tui::report(&bus.read()),
         CtlReq::GoOnline | CtlReq::GoOffline => match &up {
@@ -1491,13 +1732,74 @@ pub(crate) fn ctl_handler(
             }
         }
     })
-    .with_json(ops);
+    .with_json(ops)
+    .with_session(move |req| match (req, &cmds) {
+        (SessionReq::Sync { pass }, _) => sync_reply(&session, pass),
+        (req, Some(cmds)) => session_reply(&session, cmds, req),
+        (_, None) => ctl::UNKNOWN_REQUEST.into(),
+    });
     match uplink {
         Some(up) => handler.with_lifecycle(Arc::new(move |req| lifecycle_reply(&up, req))),
         None => handler,
     }
 }
 
+// a session with nothing of its own to deliver, as a host, is settled at once
+fn sync_reply(bus: &UiBus, pass: Option<u64>) -> String {
+    bus.settler()
+        .map_or(
+            settle::Left {
+                done: true,
+                ..Default::default()
+            },
+            |s| s.ask(pass),
+        )
+        .record()
+}
+
+// what `proj stop`, `pending`, `accept` and `reject` ask of a running host
+fn session_reply(bus: &UiBus, cmds: &Sender<UiCmd>, req: SessionReq) -> String {
+    let send = |c: UiCmd, done: &str| match cmds.send_timeout(c, CMD_TIMEOUT) {
+        Ok(()) => done.to_owned(),
+        Err(_) => "error the session is not accepting commands\n".to_owned(),
+    };
+    match req {
+        SessionReq::Pending => tui::pending::list(&bus.read()),
+        SessionReq::Answer { id, answer } => match tui::pending::answer(&bus.read(), &id, answer) {
+            Ok(Some(c)) => {
+                let accepted = match &c {
+                    UiCmd::Accept(id, _) => Some(*id),
+                    _ => None,
+                };
+                let reply = send(c, "ok\n");
+                if reply == "ok\n" && accepted.is_some() {
+                    bus.update(|s| s.accepted = accepted);
+                }
+                reply
+            }
+            Ok(None) => "unknown\n".into(),
+            Err(why) => format!("error {why}\n"),
+        },
+        SessionReq::Stop { keep } => {
+            let was = bus.read().keep_relay;
+            bus.update(|s| s.keep_relay = keep);
+            let reply = send(UiCmd::Quit, "stopping\n");
+            if reply != "stopping\n" {
+                bus.update(|s| s.keep_relay = was);
+            }
+            reply
+        }
+        SessionReq::Up => if bus.read().starting {
+            "starting\n"
+        } else {
+            "up\n"
+        }
+        .into(),
+        SessionReq::Sync { pass } => sync_reply(bus, pass),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_ctl(
     dirs: &Dirs,
     role: &str,
@@ -1506,9 +1808,13 @@ fn start_ctl(
     forget: ForgetFn,
     approve: Option<ApproveFn>,
     uplink: Option<Arc<Uplink>>,
+    cmds: Option<Sender<UiCmd>>,
 ) -> io::Result<ctl::CtlServer> {
     let paths = dirs.ctl_socket_candidates(role, id)?;
-    ctl::serve_first(&paths, ctl_handler(bus.clone(), forget, approve, uplink))
+    ctl::serve_first(
+        &paths,
+        ctl_handler(bus.clone(), forget, approve, uplink, cmds),
+    )
 }
 
 fn host_call<T>(tx: &Sender<HostCtl>, msg: HostCtl, rx: Receiver<io::Result<T>>) -> io::Result<T> {
@@ -1779,6 +2085,7 @@ fn console_start() -> StartFn {
                     all_interfaces: false,
                 },
                 true,
+                None,
             ),
             StartReq::Join { mount } => prepare_join(
                 JoinArgs {
@@ -1837,6 +2144,10 @@ fn drive(
     match r {
         Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(Coded::from(e)),
         r => {
+            // a front end that gave up must not leave the session running behind a join that never returns
+            if r.is_err() {
+                let _ = cmds.send_timeout(UiCmd::Quit, CMD_TIMEOUT);
+            }
             let _ = worker.join();
             r.map_err(Coded::from)?;
             if ends.got_signal == Some(libc::SIGINT) {
@@ -1921,16 +2232,21 @@ fn cmd_host_lifecycle(out: &Out, online: bool, selector: Option<String>) -> Resu
     }
 }
 
-fn cmd_host(a: HostArgs, headless: bool) -> Result<u8, Coded> {
-    let p = prepare_host(a, false)?;
+fn cmd_host(
+    out: &Out,
+    a: HostArgs,
+    headless: bool,
+    detached: Option<&Arc<detach::Report>>,
+) -> Result<u8, Coded> {
+    warn_secret_remote(out, &host_root(a.path.as_deref())?);
+    let p = prepare_host(a, false, detached)?;
     drive(&p.bus, &p.wake, &p.cmds, headless, p.work)?;
     Ok(EXIT_OK)
 }
 
-// everything `proj host` does before the session runs; `quiet` keeps stderr clear for a screen that is up
-fn prepare_host(mut a: HostArgs, quiet: bool) -> Result<Prepared, Coded> {
-    let raw = a.path.unwrap_or_else(|| PathBuf::from("."));
-    let root = crate::sys::paths::canonicalize(&raw)
+fn host_root(path: Option<&Path>) -> Result<PathBuf, Coded> {
+    let raw = path.unwrap_or(Path::new("."));
+    let root = crate::sys::paths::canonicalize(raw)
         .map_err(|e| coded(EXIT_USAGE, format!("project root {}: {e}", raw.display())))?;
     if !root.is_dir() {
         return Err(coded(
@@ -1938,7 +2254,89 @@ fn prepare_host(mut a: HostArgs, quiet: bool) -> Result<Prepared, Coded> {
             format!("project root {} is not a directory", root.display()),
         ));
     }
+    Ok(root)
+}
+
+// a password or token in a remote url travels with the project's .git to every guest
+fn warn_secret_remote(out: &Out, root: &Path) {
+    if let Some(w) = push::secret_remote_warning(root) {
+        out.warn(&view::clean(&w, 200));
+    }
+}
+
+// asked before anything is registered or bound, so a second host of a root changes nothing
+fn refuse_second_host(dirs: &Dirs, root: &Path) -> Result<(), Coded> {
+    match detach::running_at(dirs, root).map_err(ctx("control socket"))? {
+        Some(_) => Err(coded(
+            EXIT_FAIL,
+            format!(
+                "another proj host is already running for {}; `proj status` shows it and `proj stop` ends it",
+                root.display()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+// marks a session as detached and reports to the waiting caller once its fronts are up. nobody is at its
+// stdin, yet `proj accept` can answer, so requests wait for that while the returned guard lives
+fn start_detached(
+    report: &Arc<detach::Report>,
+    bus: &Arc<UiBus>,
+    host: Sender<HostCtl>,
+    relay: Option<relay_host::RelayHost>,
+) -> Result<tui::FrontGuard, Coded> {
+    bus.update(|s| s.detached = Some(report.log()));
+    detach::watch_log(report.log()).map_err(ctx("cannot watch the log"))?;
+    watch_up(Some(report.clone()), bus, host, relay)?;
+    Ok(bus.front())
+}
+
+// ends `starting` once the host's fronts are up, then tells a waiting `--detach`
+fn watch_up(
+    report: Option<Arc<detach::Report>>,
+    bus: &Arc<UiBus>,
+    host: Sender<HostCtl>,
+    relay: Option<relay_host::RelayHost>,
+) -> Result<(), Coded> {
+    let b = bus.clone();
+    thread::Builder::new()
+        .name("proj-ready".into())
+        .spawn(move || {
+            // the host loop takes this only once it is up, and a host that serves the lan alone, or only
+            // through the cloud, refuses it without doing anything
+            let (reply, answered) = bounded(1);
+            if host.send(HostCtl::GoOffline { reply }).is_err() || answered.recv().is_err() {
+                return;
+            }
+            if let Some(relay) = relay {
+                while !relay.tried() {
+                    if relay.fatal().is_some() {
+                        return;
+                    }
+                    thread::sleep(READY_POLL);
+                }
+            }
+            b.update(|s| s.starting = false);
+            if let Some(report) = report
+                && let Some(record) = tui::report(&b.read()).lines().next()
+            {
+                report.ready(record);
+            }
+        })
+        .map_err(ctx("cannot start the session thread"))?;
+    Ok(())
+}
+
+// everything `proj host` does before the session runs; `quiet` keeps stderr clear for a screen that is up
+fn prepare_host(
+    mut a: HostArgs,
+    quiet: bool,
+    detached: Option<&Arc<detach::Report>>,
+) -> Result<Prepared, Coded> {
+    let root = host_root(a.path.as_deref())?;
     let dirs = setup_dirs()?;
+    refuse_second_host(&dirs, &root)?;
     let central = if quiet { central_quiet() } else { central()? };
     a.all_interfaces |= central.all_interfaces();
     if !quiet {
@@ -1948,6 +2346,9 @@ fn prepare_host(mut a: HostArgs, quiet: bool) -> Result<Prepared, Coded> {
     let approvals = Arc::new(load_approvals(&dirs)?);
     let machine = config::machine_name(None).map_err(|m| coded(EXIT_USAGE, m))?;
     let project = config::project_name(&root);
+    Here::look(&dirs)
+        .refuse_host(&root, project.as_str())
+        .map_err(|m| coded(EXIT_USAGE, m))?;
     let state_dir = dirs.project_dir(&root);
     config::ensure_private_dir(&state_dir).map_err(ctx("project state directory"))?;
     let listen = a.listen.unwrap_or(SocketAddr::new(
@@ -1964,6 +2365,7 @@ fn prepare_host(mut a: HostArgs, quiet: bool) -> Result<Prepared, Coded> {
         s.project = Some(project.clone());
         s.root = Some(root.clone());
         s.listen = Some(listen);
+        s.starting = true;
         if a.no_pair {
             s.hint("pairing is disabled (--no-pair): only trusted guests can connect");
         }
@@ -1986,10 +2388,18 @@ fn prepare_host(mut a: HostArgs, quiet: bool) -> Result<Prepared, Coded> {
         &config::path_id(&root),
         &bus,
         host_forget(hctl_tx.clone()),
-        Some(host_approve(hctl_tx)),
+        Some(host_approve(hctl_tx.clone())),
         Some(uplink.clone()),
+        Some(cmd_tx.clone()),
     )
     .map_err(ctx("control socket"))?;
+    let front = match detached {
+        Some(r) => Some(start_detached(r, &bus, hctl_tx, None)?),
+        None => {
+            watch_up(None, &bus, hctl_tx, None)?;
+            None
+        }
+    };
     let spec = node_spec(
         &dirs,
         &bus,
@@ -2016,6 +2426,7 @@ fn prepare_host(mut a: HostArgs, quiet: bool) -> Result<Prepared, Coded> {
         wake,
         cmds: cmd_tx,
         work: Box::new(move || {
+            let _front = front;
             let out = crate::host::run(cfg, b, cmd_rx);
             uplink.close();
             out
@@ -2530,6 +2941,17 @@ fn seat_of(place: Place) -> Result<Seat, Coded> {
     })
 }
 
+fn place_path(place: &Place) -> Option<&Path> {
+    match place {
+        Place::Own(p) | Place::Padded(p) => p.as_deref(),
+    }
+}
+
+fn check_loop(here: &Here, at: &Path, what: Joining<'_>) -> io::Result<()> {
+    here.refuse_join(at, what)
+        .map_err(|m| coded_io(EXIT_USAGE, m))
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 // the base directory as every terminal spells it: absolute, its parent canonical where it exists, a drive as "X:"
 fn resolve_base(p: &Path) -> io::Result<PathBuf> {
@@ -2783,6 +3205,7 @@ fn run_join(
         guest_forget(j.bus.clone(), j.trust.clone(), j.ctl_tx.clone()),
         None,
         None,
+        None,
     )
     .map_err(|e| match e.kind() {
         io::ErrorKind::AddrInUse if padded => coded_io(
@@ -2922,8 +3345,21 @@ fn prepare_join_in(
     if addr.is_some() && needs_path(&place) {
         return Err(coded(EXIT_USAGE, connect_needs_path()));
     }
-    let seat = seat_of(place)?;
     let dirs = setup_dirs()?;
+    let here = Here::look(&dirs);
+    // a mount point beside a hosted folder is not even made before it is known which project goes there
+    let late = match (addr, place_path(&place)) {
+        (Some(addr), Some(at)) => {
+            check_loop(&here, at, Joining::Lan(addr))?;
+            None
+        }
+        (None, Some(at)) if here.near(at) => Some(at.to_path_buf()),
+        _ => None,
+    };
+    let seat = match &late {
+        Some(at) if matches!(place, Place::Own(_)) => Seat::Own(Some(at.clone())),
+        _ => seat_of(place)?,
+    };
     let central = if quiet { central_quiet() } else { central()? };
     apply_join_defaults(&mut a, &central);
     if !quiet {
@@ -2954,6 +3390,8 @@ fn prepare_join_in(
     let approvals = Arc::new(load_approvals(&dirs)?);
     let key = match (a.host_key.take(), addr) {
         (Some(k), _) => Some(k),
+        // the one trusted host is only a guess, and this machine's own is never in the trust store
+        (None, Some(at)) if a.host.is_none() && here.hosted_at(at) => None,
         (None, Some(_)) => connect_key(&trust, a.host.as_deref(), a.repair)?,
         (None, None) => None,
     };
@@ -3008,9 +3446,14 @@ fn prepare_join_in(
             cmd_rx,
             ctl_tx,
         };
+        let joining = Joining::Lan(picked.addr);
+        if let Some(at) = &late {
+            check_loop(&here, at, joining)?;
+        }
         match seat {
             Seat::Own(mount) => {
                 let mount = match mount {
+                    Some(m) if late.is_some() => prepare_mount(&m)?,
                     Some(m) => m,
                     None => {
                         let project = picked
@@ -3018,6 +3461,7 @@ fn prepare_join_in(
                             .as_ref()
                             .ok_or_else(|| coded_io(EXIT_USAGE, "pass a MOUNTPOINT"))?;
                         let dir = mount_dir_name(project).map_err(|m| coded_io(EXIT_USAGE, m))?;
+                        check_loop(&here, Path::new(&dir), joining)?;
                         prepare_mount(Path::new(&dir))?
                     }
                 };
@@ -3033,6 +3477,7 @@ fn prepare_join_in(
                             coded_io(EXIT_USAGE, "pass a MOUNTPOINT or --into DIR")
                         })?;
                         let dir = mount_dir_name(project).map_err(|m| coded_io(EXIT_USAGE, m))?;
+                        check_loop(&here, Path::new(&dir), joining)?;
                         resolve_base(Path::new(&dir))?
                     }
                 };
@@ -3065,7 +3510,8 @@ pub(crate) fn api_coded(e: ApiError) -> Coded {
         ApiError::NotFound(_) => EXIT_NO_MATCH,
         _ => EXIT_FAIL,
     };
-    coded(code, e.to_string())
+    let (tag, retryable) = e.tag();
+    coded(code, e.to_string()).tagged(&tag, retryable)
 }
 
 fn register_coded(e: session::RegisterError) -> Coded {
@@ -3089,7 +3535,8 @@ fn net_coded(e: NetError) -> Coded {
             format!("{m}; run `proj login` again on the host"),
         ),
         NetError::Handshake(m) | NetError::Ended(m) => coded(EXIT_AUTH, m),
-        NetError::Io(e) => coded(EXIT_ENV, e.to_string()),
+        NetError::Full(m) => coded(EXIT_FAIL, m).tagged("too_many_sessions", true),
+        NetError::Io(e) => coded(EXIT_ENV, e.to_string()).tagged("network", true),
         NetError::KeyMismatch => coded(
             EXIT_AUTH,
             "the project host's key does not match; run `proj login` again on the host",
@@ -3104,10 +3551,9 @@ fn login_coded(e: LoginError) -> Coded {
         LoginError::Denied | LoginError::Expired | LoginError::Rejected(_) => {
             coded(EXIT_AUTH, e.to_string())
         }
-        LoginError::Network(m) => coded(EXIT_ENV, m),
-        LoginError::NoEndpoint { .. } | LoginError::Unreachable(_) => {
-            coded(EXIT_ENV, e.to_string())
-        }
+        LoginError::Network(m) => coded(EXIT_ENV, m).tagged("network", true),
+        LoginError::NoEndpoint { .. } => coded(EXIT_ENV, e.to_string()),
+        LoginError::Unreachable(_) => coded(EXIT_ENV, e.to_string()).tagged("network", true),
         LoginError::Local(m) => coded(EXIT_FAIL, m),
     }
 }
@@ -3168,13 +3614,39 @@ fn cmd_enroll(
             login::enroll(dirs, cfg, name, &token)
         })
         .map_err(|e| login_coded(login::with_origin(e, cfg, source)))?;
-    out.block(&acct_out::enrolled(
-        out,
-        &done.machine_name,
-        url_host(&cfg.url),
-        done.ephemeral,
-    ));
+    if out.json() {
+        print_line(&serde_json::json!({
+            "signed_in": true,
+            "server": cfg.url,
+            "machine": done.machine_name,
+            "ephemeral": done.ephemeral,
+        }));
+    } else {
+        out.block(&acct_out::enrolled(
+            out,
+            &done.machine_name,
+            url_host(&cfg.url),
+            done.ephemeral,
+        ));
+    }
     Ok(EXIT_OK)
+}
+
+// one object on one line, out at once so that a caller can act on it
+fn print_line(v: &serde_json::Value) {
+    use std::io::Write as _;
+    let mut to = io::stdout();
+    let _ = writeln!(to, "{}", crate::output::json_for_terminal(&v.to_string()));
+    let _ = to.flush();
+}
+
+// what `login --json` prints as soon as the code exists; the device code, which buys the token, stays here
+fn device_code_object(dc: &login::DeviceCode) -> serde_json::Value {
+    serde_json::json!({
+        "url": dc.open_url(),
+        "code": dc.user_code,
+        "expires_in": dc.expires_in,
+    })
 }
 
 // a token the server no longer takes, or a machine an older proj registered (426): sign in again instead of failing
@@ -3218,11 +3690,20 @@ fn cmd_login(
     {
         match out.working("checking the current sign-in", || a.api().me()) {
             Ok(me) => {
-                out.block(&acct_out::login_already(
-                    out,
-                    &me.user.email,
-                    url_host(&cfg.url),
-                ));
+                if out.json() {
+                    print_line(&serde_json::json!({
+                        "signed_in": true,
+                        "server": cfg.url,
+                        "email": me.user.email,
+                        "already": true,
+                    }));
+                } else {
+                    out.block(&acct_out::login_already(
+                        out,
+                        &me.user.email,
+                        url_host(&cfg.url),
+                    ));
+                }
                 return Ok(EXIT_OK);
             }
             Err(e) if stale_sign_in(&e) => {}
@@ -3231,6 +3712,11 @@ fn cmd_login(
     }
     let mut waiting = None;
     let signed = login::login(&dirs, &cfg, source, name.as_deref(), &mut |dc| {
+        // no browser: the caller passes the link to a person
+        if out.json() {
+            print_line(&device_code_object(dc));
+            return;
+        }
         out.block(&acct_out::login_card(out, dc));
         open_browser(dc.open_url());
         if out.styled() {
@@ -3241,7 +3727,15 @@ fn cmd_login(
     });
     drop(waiting);
     let acct = signed.map_err(login_coded)?;
-    out.block(&acct_out::login_done(out, &acct.email, url_host(&cfg.url)));
+    if out.json() {
+        print_line(&serde_json::json!({
+            "signed_in": true,
+            "server": cfg.url,
+            "email": acct.email,
+        }));
+    } else {
+        out.block(&acct_out::login_done(out, &acct.email, url_host(&cfg.url)));
+    }
     Ok(EXIT_OK)
 }
 
@@ -3414,6 +3908,7 @@ fn reset_epoch_coded(e: crate::cloud::shared::ResetError) -> Coded {
         ResetError::Failed(f) => {
             let o = crate::remote::cloud::err(f);
             coded(crate::output::remote::error_exit(o.code), o.message)
+                .tagged(o.code, o.code == "offline")
         }
     }
 }
@@ -3507,12 +4002,14 @@ fn cmd_cloud_push(out: &Out, name: &str, path: Option<PathBuf>) -> Result<u8, Co
     let plan = out
         .working("scanning the tree", || push::plan(&root))
         .map_err(ctx("scanning the tree"))?;
-    out.block(&acct_out::push_scan(
-        out,
-        plan.files.len(),
-        plan.dirs.len(),
-        plan.bytes,
-    ));
+    if !out.json() {
+        out.block(&acct_out::push_scan(
+            out,
+            plan.files.len(),
+            plan.dirs.len(),
+            plan.bytes,
+        ));
+    }
     let created = out.working("creating the project", || {
         api.create_project(name, ProjectMode::Cloud)
     });
@@ -3526,7 +4023,9 @@ fn cmd_cloud_push(out: &Out, name: &str, path: Option<PathBuf>) -> Result<u8, Co
                     format!("'{name}' exists and cannot be pushed to"),
                 ));
             }
-            out.block(&acct_out::push_exists(out, name));
+            if !out.json() {
+                out.block(&acct_out::push_exists(out, name));
+            }
             p
         }
         Err(e) => return Err(api_coded(e)),
@@ -3599,34 +4098,63 @@ fn cmd_cloud_push(out: &Out, name: &str, path: Option<PathBuf>) -> Result<u8, Co
         failed: report.failed - report.refused.len() as u64,
         elapsed: began.elapsed(),
     };
-    out.block(&acct_out::push_summary(out, &project.name, &stats));
     for n in &report.notes {
         out.warn(&view::clean(n, 200));
     }
+    let incomplete = (report.conflicts > 0 || report.failed > 0).then(|| {
+        format!(
+            "{} entries conflicted, {} were refused and {} failed",
+            stats.conflicts, stats.refused, stats.failed
+        )
+    });
+    if out.json() {
+        if let Some(why) = incomplete {
+            return Err(coded(EXIT_FAIL, why));
+        }
+        print_json(
+            out,
+            &serde_json::json!({
+                "project": project.name,
+                "project_id": project.id,
+                "server": acct.url,
+                "path": root,
+                "files": stats.files,
+                "bytes": stats.bytes,
+                "dirs": stats.dirs,
+                "links": stats.links,
+                "unchanged": stats.unchanged,
+                "hook_samples": stats.hook_samples,
+                "refused": report.refused,
+            }),
+        );
+        return Ok(EXIT_OK);
+    }
+    out.block(&acct_out::push_summary(out, &project.name, &stats));
     if !report.refused.is_empty() {
         out.block(&acct_out::push_refused(out, &report.refused));
     }
-    if report.conflicts > 0 || report.failed > 0 {
-        out.warn(&format!(
-            "{} entries conflicted, {} were refused and {} failed",
-            stats.conflicts, stats.refused, stats.failed
-        ));
+    if let Some(why) = incomplete {
+        out.warn(&why);
         return Ok(EXIT_FAIL);
     }
     Ok(EXIT_OK)
 }
 
-fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result<u8, Coded> {
-    let raw = path.unwrap_or_else(|| PathBuf::from("."));
-    let root = crate::sys::paths::canonicalize(&raw)
-        .map_err(|e| coded(EXIT_USAGE, format!("project root {}: {e}", raw.display())))?;
-    if !root.is_dir() {
-        return Err(coded(
-            EXIT_USAGE,
-            format!("project root {} is not a directory", root.display()),
-        ));
-    }
+fn print_json(out: &Out, v: &serde_json::Value) {
+    out.block(&format!("{}\n", crate::output::pretty(v)));
+}
+
+fn cmd_host_cloud(
+    out: &Out,
+    name: String,
+    path: Option<PathBuf>,
+    headless: bool,
+    detached: Option<&Arc<detach::Report>>,
+) -> Result<u8, Coded> {
+    let root = host_root(path.as_deref())?;
+    warn_secret_remote(out, &root);
     let dirs = setup_dirs()?;
+    refuse_second_host(&dirs, &root)?;
     let central = central()?;
     update_hint(&dirs, &central);
     let (identity, _) = load_keys(&dirs)?;
@@ -3640,24 +4168,45 @@ fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result
     } else {
         name
     };
+    Here::look(&dirs)
+        .refuse_host(&root, &pname)
+        .map_err(|m| coded(EXIT_USAGE, m))?;
+    let proj_name = Name::new(&pname).unwrap_or_else(|_| config::project_name(&root));
+    let (bus, wake) = UiBus::new(Role::Host);
+    bus.update(|s| {
+        s.project = Some(proj_name.clone());
+        s.root = Some(root.clone());
+        s.starting = true;
+    });
+    let (cmd_tx, cmd_rx) = bounded(CMD_QUEUE);
+    let (hctl_tx, hctl_rx) = bounded(4);
+    // the root's control socket is held before anything is registered: a second host of it fails here, so
+    // it never gets far enough to end the first one's project. declared first, it is let go of last
+    let _ctl = start_ctl(
+        &dirs,
+        "host",
+        &config::path_id(&root),
+        &bus,
+        host_forget(hctl_tx.clone()),
+        Some(host_approve(hctl_tx.clone())),
+        None,
+        Some(cmd_tx.clone()),
+    )
+    .map_err(ctx("control socket"))?;
     // hosting from here makes this machine the project's host
     let project = session::register_relay_project(&acct, &pname).map_err(register_coded)?;
     let label = format!("{}/{}", url_host(&acct.url), project.name);
+    bus.update(|s| {
+        s.host_addr = Some(label.clone());
+        s.serves = Some(session::project_ref(&acct.url, &project.id));
+    });
     // a relay project is a session: dropped on every way out, it deletes the project and its link
     let end = session::EndGuard::new(&dirs, &acct, &root, &project.id);
     record_link(&dirs, &root, &project.id, &project.name, &acct.url);
     let project_id = project.id.clone();
     let project_key = sandbox::project_key(&project);
-    let proj_name = Name::new(&pname).unwrap_or_else(|_| config::project_name(&root));
     let state_dir = dirs.project_dir(&root);
     config::ensure_private_dir(&state_dir).map_err(ctx("project state directory"))?;
-
-    let (bus, wake) = UiBus::new(Role::Host);
-    bus.update(|s| {
-        s.project = Some(proj_name.clone());
-        s.root = Some(root.clone());
-        s.host_addr = Some(label.clone());
-    });
     let machine = config::machine_name(None).map_err(|m| coded(EXIT_USAGE, m))?;
     let approvals = relay_host::host_approvals(&approvals, &acct, &pname);
     let spec = node_spec(
@@ -3671,7 +4220,6 @@ fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result
         Transport::Relay,
         Some(acct.clone()),
     );
-    let (cmd_tx, cmd_rx) = bounded(CMD_QUEUE);
     let (front, relay) = relay_host::start(RelayCfg {
         account: acct,
         project_id: project.id,
@@ -3683,17 +4231,13 @@ fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result
         quit: cmd_tx.clone(),
     })
     .map_err(ctx("cloud connection"))?;
-    let (hctl_tx, hctl_rx) = bounded(4);
-    let _ctl = start_ctl(
-        &dirs,
-        "host",
-        &config::path_id(&root),
-        &bus,
-        host_forget(hctl_tx.clone()),
-        Some(host_approve(hctl_tx)),
-        None,
-    )
-    .map_err(ctx("control socket"))?;
+    let answering = match detached {
+        Some(r) => Some(start_detached(r, &bus, hctl_tx, Some(relay.clone()))?),
+        None => {
+            watch_up(None, &bus, hctl_tx, Some(relay.clone()))?;
+            None
+        }
+    };
     let mut cfg = HostCfg::new(root, dirs.config.clone(), state_dir);
     cfg.project = Some(proj_name);
     cfg.front = front;
@@ -3701,16 +4245,17 @@ fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result
     cfg.peer = Some(spec);
     let (b, r) = (bus.clone(), relay.clone());
     let res = drive(&bus, &wake, &cmd_tx, headless, move || {
+        let _answering = answering;
         let out = crate::host::run(cfg, b, cmd_rx);
         r.stop();
         out
     });
     let fatal = relay.fatal();
-    if relay.deposed() {
-        end.release();
-    } else {
-        drop(end);
-    }
+    // kept for `proj stop --keep` and for a signal to a detached host, which nobody asked to end
+    end.finish(
+        relay.deposed() || bus.read().keep_relay,
+        res.is_err() || fatal.is_some(),
+    );
     sandbox::offer_after_host(
         &Out::detect(false, false),
         &dirs,
@@ -3791,9 +4336,16 @@ fn prepare_join_cloud(
     #[cfg(windows)]
     crate::sys::windows::fsp::probe().map_err(|e| coded(EXIT_ENV, e.to_string()))?;
     let name = config::machine_name(a.name.as_deref()).map_err(|m| coded(EXIT_USAGE, m))?;
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut seat = seat_of(place_of(&a)?)?;
+    let place = place_of(&a)?;
     let dirs = setup_dirs()?;
+    let here = Here::look(&dirs);
+    let late = place_path(&place)
+        .filter(|at| here.near(at))
+        .map(Path::to_path_buf);
+    let mut seat = match &late {
+        Some(at) if matches!(place, Place::Own(_)) => Seat::Own(Some(at.clone())),
+        _ => seat_of(place)?,
+    };
     let central = if quiet { central_quiet() } else { central()? };
     apply_join_defaults(&mut a, &central);
     if !quiet {
@@ -3837,6 +4389,17 @@ fn prepare_join_cloud(
         acct.api().resolve_project(spec)
     })
     .map_err(api_coded)?;
+    let label = format!("{}/{}", url_host(&acct.url), project.name);
+    if let Some(at) = &late {
+        let joining = Joining::Cloud {
+            id: &project.id,
+            label: &label,
+        };
+        check_loop(&here, at, joining)?;
+        if let Seat::Own(Some(m)) = &mut seat {
+            *m = prepare_mount(at)?;
+        }
+    }
     #[cfg(windows)]
     if let Seat::Padded(None) = seat {
         let dir = Name::new(&project.name).map_err(|_| {
@@ -3846,6 +4409,11 @@ fn prepare_join_cloud(
             )
         })?;
         let dir = mount_dir_name(&dir).map_err(|m| coded(EXIT_USAGE, m))?;
+        let joining = Joining::Cloud {
+            id: &project.id,
+            label: &label,
+        };
+        check_loop(&here, Path::new(&dir), joining)?;
         let at = resolve_base(Path::new(&dir)).map_err(Coded::from)?;
         if shared.is_none()
             && let Some(p) = owner_or_check(&dirs, &at, &handoff)?
@@ -3854,13 +4422,13 @@ fn prepare_join_cloud(
         }
         seat = Seat::Padded(Some(at));
     }
-    let label = format!("{}/{}", url_host(&acct.url), project.name);
     let acct_url = acct.url.clone();
     let project_id = project.id.clone();
     let transport = transport_of(&project.mode);
     let node_acct = acct.clone();
     let probe = acct.clone();
-    let dialer = CloudDialer::new(acct, project.id.clone(), label.clone());
+    let (bus, wake) = UiBus::new(Role::Guest);
+    let dialer = CloudDialer::new(acct, project.id.clone(), label.clone()).with_bus(bus.clone());
     // the dialer's error no longer tells an outage from a refusal, so the server is asked again
     let outage = |e: &NetError| {
         matches!(e, NetError::Io(_))
@@ -3878,7 +4446,6 @@ fn prepare_join_cloud(
         .then(|| pinned_relay_host(&dirs, &dialer, info.host_machine.as_deref(), &host_key))
         .flatten();
     let read_only = info.read_only || info.role == "viewer";
-    let (bus, wake) = UiBus::new(Role::Guest);
     bus.update(|s| {
         s.mount = seat.shown();
         s.host_addr = Some(label.clone());
@@ -3928,6 +4495,11 @@ fn prepare_join_cloud(
                         let dir = Name::new(&pname)
                             .map_err(|_| coded_io(EXIT_USAGE, "pass a MOUNTPOINT"))?;
                         let dir = mount_dir_name(&dir).map_err(|m| coded_io(EXIT_USAGE, m))?;
+                        let joining = Joining::Cloud {
+                            id: &host.project_id,
+                            label: &label,
+                        };
+                        check_loop(&here, Path::new(&dir), joining)?;
                         prepare_mount(Path::new(&dir))?
                     }
                 };
@@ -3953,7 +4525,8 @@ fn prepare_join_cloud(
 
 fn cmd_sandbox(out: &Out, cmd: SandboxCmd, headless: bool) -> Result<u8, Coded> {
     let dirs = setup_dirs()?;
-    let interactive = !headless;
+    // with --json nothing is asked, as without a terminal
+    let interactive = !headless && !out.json();
     let r = match cmd {
         SandboxCmd::Up {
             project,
@@ -4008,7 +4581,14 @@ fn cmd_sandbox(out: &Out, cmd: SandboxCmd, headless: bool) -> Result<u8, Coded> 
             SandboxKeyCmd::Status => sandbox::key_status(out, &dirs),
         },
     };
-    r.map_err(|f| coded(f.code(), f.into_msg()))
+    r.map_err(|f| {
+        let tag = f
+            .tag()
+            .map(|(code, retryable)| (code.to_owned(), retryable));
+        let mut c = coded(f.code(), f.into_msg());
+        c.tag = tag;
+        c
+    })
 }
 
 fn cmd_share(out: &Out, project: &str, email: Option<&str>, role: ShareRole) -> Result<u8, Coded> {
@@ -4022,7 +4602,31 @@ fn cmd_share(out: &Out, project: &str, email: Option<&str>, role: ShareRole) -> 
             let roster = out
                 .working("loading members", || api.roster(&p.id))
                 .map_err(api_coded)?;
-            out.block(&acct_out::members(out, &roster.members, &roster.invites));
+            if out.json() {
+                let members: Vec<_> = roster
+                    .members
+                    .iter()
+                    .map(|m| {
+                        serde_json::json!({"user_id": m.user_id, "email": m.email, "role": m.role})
+                    })
+                    .collect();
+                let invites: Vec<_> = roster
+                    .invites
+                    .iter()
+                    .map(|i| serde_json::json!({"id": i.id, "email": i.email, "role": i.role}))
+                    .collect();
+                print_json(
+                    out,
+                    &serde_json::json!({
+                        "project": p.name,
+                        "project_id": p.id,
+                        "members": members,
+                        "invites": invites,
+                    }),
+                );
+            } else {
+                out.block(&acct_out::members(out, &roster.members, &roster.invites));
+            }
         }
         Some(e) => {
             let roster = out
@@ -4042,10 +4646,25 @@ fn cmd_share(out: &Out, project: &str, email: Option<&str>, role: ShareRole) -> 
                 || api.add_member(&p.id, e, role.as_str()),
             )
             .map_err(api_coded)?;
-            out.block(&match was {
-                Some(was) => acct_out::role_set(out, e, &p.name, role.as_str(), was),
-                None => acct_out::shared(out, e, &p.name, role.as_str()),
-            });
+            if out.json() {
+                print_json(
+                    out,
+                    &serde_json::json!({
+                        "project": p.name,
+                        "project_id": p.id,
+                        "email": e,
+                        "role": role.as_str(),
+                        "previous_role": was,
+                        // a new invitee has access once they accept
+                        "invited": was.is_none(),
+                    }),
+                );
+            } else {
+                out.block(&match was {
+                    Some(was) => acct_out::role_set(out, e, &p.name, role.as_str(), was),
+                    None => acct_out::shared(out, e, &p.name, role.as_str()),
+                });
+            }
         }
     }
     Ok(EXIT_OK)
@@ -4294,7 +4913,7 @@ fn cmd_trust_add(out: &Out, key: &str, role: RoleArg, name: Option<&str>) -> Res
     if public == identity.public {
         return Err(coded(
             EXIT_USAGE,
-            "that is this machine's own key; run proj key show on the other machine",
+            "that is this machine's own key: joining a project it hosts itself needs no trust; to trust another machine, run proj key show on that one",
         ));
     }
     let name = match name {
@@ -4925,10 +5544,21 @@ pub fn human_status(report: &str) -> String {
                     format!("host {}", val(line, "host"))
                 };
                 out.push_str(&format!(
-                    "{role} {}  {place}  {addr}  pid {}\n",
+                    "{role} {}  {place}  {addr}  pid {}",
                     val(line, "project"),
                     val(line, "pid")
                 ));
+                let version = val(line, "version");
+                if !version.is_empty() {
+                    out.push_str(&format!("  proj {version}"));
+                }
+                out.push('\n');
+                if val(line, "detached") == "true" {
+                    let log = field(line, "log")
+                        .map(|v| view::clean(&tui::unescape(v), 4096))
+                        .unwrap_or_default();
+                    out.push_str(&format!("  detached, log {log}\n"));
+                }
             }
             "peer" => {
                 let rtt = u32::try_from(num(line, "rtt_us")).unwrap_or(u32::MAX);
@@ -4980,14 +5610,17 @@ pub fn human_status(report: &str) -> String {
 
 fn cmd_status(out: &Out) -> Result<u8, Coded> {
     let dirs = Dirs::discover().map_err(ctx("cannot locate the proj directories"))?;
-    let reports: Vec<String> = dirs
-        .ctl_sockets()
-        .iter()
-        .filter_map(|p| ctl::request(p, &CtlReq::Status).ok())
+    let reports: Vec<String> = ctl::reports(&dirs.ctl_sockets(), &never())
+        .into_iter()
+        .map(|(_, r)| r)
         .filter(|r| r.starts_with("session "))
         .collect();
+    let installed = env!("CARGO_PKG_VERSION");
     if out.json() {
-        let objs: Vec<String> = reports.iter().map(|r| tui::report_json(r)).collect();
+        let objs: Vec<String> = reports
+            .iter()
+            .map(|r| tui::report_json(&mark_outdated(r, installed)))
+            .collect();
         println!("[{}]", objs.join(","));
     } else if reports.is_empty() {
         out.note("no running proj session");
@@ -4997,10 +5630,649 @@ fn cmd_status(out: &Out) -> Result<u8, Coded> {
         let text: Vec<String> = reports.iter().map(|r| human_status(r)).collect();
         print!("{}", text.join("\n"));
     }
+    if !out.json() {
+        for note in reports.iter().filter_map(|r| outdated_note(r, installed)) {
+            out.note(&note);
+        }
+    }
     Ok(if reports.is_empty() {
         EXIT_NOT_RUNNING
     } else {
         EXIT_OK
+    })
+}
+
+// the session record of a report whose session runs an older proj than `installed`, with that version when it
+// says one: a record without a version is from before sessions said it
+fn older_session<'a>(report: &'a str, installed: &str) -> Option<(&'a str, Option<&'a str>)> {
+    let line = report.lines().find(|l| l.starts_with("session "))?;
+    let Some(v) = field(line, "version") else {
+        return Some((line, None));
+    };
+    let older = update::parse_version(v)? < update::parse_version(installed)?;
+    older.then_some((line, Some(v)))
+}
+
+fn mark_outdated(report: &str, installed: &str) -> String {
+    match older_session(report, installed) {
+        Some((line, _)) => report.replacen(
+            line,
+            &format!("{line} outdated=true installed={installed}"),
+            1,
+        ),
+        None => report.to_owned(),
+    }
+}
+
+fn outdated_note(report: &str, installed: &str) -> Option<String> {
+    let (line, version) = older_session(report, installed)?;
+    let name = field(line, "project").map_or_else(|| "a project".to_owned(), tui::unescape);
+    let runs = version.map_or_else(|| "an older proj".to_owned(), |v| format!("proj {v}"));
+    Some(format!(
+        "the session of {} runs {} and proj {installed} is installed; restart it to pick the new version up",
+        view::clean(&name, 64),
+        view::clean(&runs, 40),
+    ))
+}
+
+// one session's records as a host prints them, or the block of `status` for a person
+fn print_session(out: &Out, report: &str) {
+    let report = format!("{}\n", report.trim_end());
+    if out.json() {
+        println!("{}", tui::report_json(&report));
+    } else if out.styled() {
+        out.block(&status_out::status(out, &[report]));
+    } else {
+        out.block(&report);
+    }
+}
+
+// the command line of the launcher: the same host, with nothing left to resolve from this directory
+fn launch_args(a: &HostArgs, cloud: Option<&str>, root: &Path, report: &Path) -> Vec<OsString> {
+    let mut v: Vec<OsString> = vec!["--no-tui".into(), "host".into()];
+    if a.no_pair {
+        v.push("--no-pair".into());
+    }
+    if let Some(l) = a.listen {
+        v.push(format!("--listen={l}").into());
+    }
+    if a.no_mdns {
+        v.push("--no-mdns".into());
+    }
+    if a.all_interfaces {
+        v.push("--all-interfaces".into());
+    }
+    match cloud {
+        Some("") => v.push("--cloud".into()),
+        Some(name) => v.push(format!("--cloud={name}").into()),
+        None => {}
+    }
+    let mut launch = OsString::from(detach::LAUNCH_FLAG);
+    launch.push(report);
+    v.push(launch);
+    v.push("--".into());
+    v.push(root.into());
+    v
+}
+
+// an older host does not know the request and has nothing to say about starting
+fn wait_until_up(sock: &Path) -> Result<(), Coded> {
+    loop {
+        match ctl::request_session(sock, &SessionReq::Up) {
+            Ok(r) if r == "starting\n" => thread::sleep(FOLLOW_EVERY),
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                return Err(coded(
+                    EXIT_FAIL,
+                    format!(
+                        "the other host of this directory ended before it was up ({e}); run this again"
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+const ENDS_WITH_ITS_COMMAND: &str = "that host ends with the command that started it, which `--detach` here does not change; stop it and run this again for one that keeps running";
+
+// what the running host's own report leaves to be said to a `--detach` caller
+fn hosted_notes(sock: &Path, report: &str, cloud: bool) -> Vec<&'static str> {
+    let mut notes = Vec::new();
+    let detached = report.lines().next().and_then(|l| field(l, "detached")) == Some("true");
+    if !detached {
+        notes.push(ENDS_WITH_ITS_COMMAND);
+    }
+    if cloud && uplink::parse_host(sock.to_path_buf(), report).is_some_and(|h| h.online.is_none()) {
+        notes.push("it serves the lan only; `proj host --upgrade` takes it online");
+    }
+    notes
+}
+
+fn already_hosted(out: &Out, sock: &Path, cloud: bool) -> Result<u8, Coded> {
+    out.working("waiting for the running host", || wait_until_up(sock))?;
+    let report =
+        ctl::request(sock, &CtlReq::Status).map_err(ctx("the running host did not answer"))?;
+    print_session(out, &report);
+    for note in hosted_notes(sock, &report, cloud) {
+        out.note(note);
+    }
+    Ok(EXIT_OK)
+}
+
+// `host --detach`: checks what can be checked here, then leaves the session to a process of its own
+fn cmd_host_detach(out: &Out, a: HostArgs, cloud: Option<String>) -> Result<u8, Coded> {
+    let root = host_root(a.path.as_deref())?;
+    warn_secret_remote(out, &root);
+    let dirs = setup_dirs()?;
+    central()?;
+    let running = || detach::running_at(&dirs, &root).map_err(ctx("control socket"));
+    if let Some(sock) = running()? {
+        return already_hosted(out, &sock, cloud.is_some());
+    }
+    if cloud.is_some() {
+        account(&dirs)?;
+    }
+    let state_dir = dirs.project_dir(&root);
+    config::ensure_private_dir(&state_dir).map_err(ctx("project state directory"))?;
+    let mut tag = [0u8; 6];
+    getrandom::fill(&mut tag).map_err(|e| coded(EXIT_FAIL, e.to_string()))?;
+    let report = state_dir.join(format!("detach-{}.report", trust::hex(&tag)));
+    let args = launch_args(&a, cloud.as_deref(), &root, &report);
+    let sockets = dirs
+        .ctl_socket_candidates("host", &config::path_id(&root))
+        .map_err(ctx("control socket"))?;
+    let (outcome, warning) = detach::start(&report, &args, &sockets).map_err(Coded::from)?;
+    if let Some(w) = warning {
+        out.warn(&view::clean(&w, 400));
+    }
+    match outcome {
+        detach::Outcome::Ready(record) => {
+            print_session(out, &record);
+            Ok(EXIT_OK)
+        }
+        // another command may have hosted the root in the meantime
+        detach::Outcome::Failed { code, msg } => match running()? {
+            Some(sock) => already_hosted(out, &sock, cloud.is_some()),
+            None => Err(coded(code, msg)),
+        },
+    }
+}
+
+const OLD_HOST: &str = "runs an older proj that does not take this request; restart it (quit it, then `proj host` again)";
+const READY_POLL: Duration = Duration::from_millis(50);
+const STOP_WAIT: Duration = Duration::from_secs(30);
+const FOLLOW_EVERY: Duration = Duration::from_millis(250);
+
+fn stopped_text(project: &str, online: Option<&str>, keep: bool, gone: bool) -> String {
+    let head = if gone {
+        format!("stopped the host of {project}")
+    } else {
+        format!("asked the host of {project} to stop; it is still shutting down")
+    };
+    // what the host was asked for; whether the server heard it is not known here
+    match online {
+        Some(label) if keep => format!(
+            "{head}; it was asked to keep the relay project {label}: hosting it again within 24 hours takes back the same project and its shares, if it is still there"
+        ),
+        Some(label) => format!(
+            "{head}; it deletes the relay project {label} and its shares if it can reach the server and still hosts it, which `proj projects` shows"
+        ),
+        None => head,
+    }
+}
+
+// what `stop --json` prints; only a relay project can be kept
+fn stopped_object(
+    host: &uplink::RunningHost,
+    pid: Option<u32>,
+    keep: bool,
+    gone: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "project": host.project,
+        "root": host.root,
+        "pid": pid,
+        "kept": keep && host.online.is_some(),
+        // false while it is still shutting down
+        "stopped": gone,
+    })
+}
+
+// what `accept --json` and `reject --json` print
+fn answered_object(id: &str, answer: Answer, project: &str) -> serde_json::Value {
+    let mut v = serde_json::json!({"id": id, "project": project});
+    match answer {
+        Answer::Accept { role, remember } => {
+            v["answer"] = "accepted".into();
+            if let Some(role) = role {
+                v["role"] = approvals::ceiling_word(role).into();
+            }
+            if remember {
+                v["remember"] = true.into();
+            }
+        }
+        Answer::Reject { forever } => {
+            v["answer"] = "rejected".into();
+            if forever {
+                v["forever"] = true.into();
+            }
+        }
+    }
+    v
+}
+
+fn cmd_stop(out: &Out, project: Option<&str>, keep: bool) -> Result<u8, Coded> {
+    let dirs = Dirs::discover().map_err(ctx("cannot locate the proj directories"))?;
+    let hosts = uplink::running_hosts(&dirs);
+    let cwd = env::current_dir().ok();
+    let host = uplink::pick_host(&hosts, project, cwd.as_deref())
+        .map_err(|m| coded(EXIT_NOT_RUNNING, m))?;
+    // asked while it still answers
+    let pid = ctl::request(&host.sock, &CtlReq::Status)
+        .ok()
+        .and_then(|r| field(r.lines().next()?, "pid")?.parse().ok());
+    let reply = ctl::request_session(&host.sock, &SessionReq::Stop { keep })
+        .map_err(ctx("the host did not answer"))?;
+    if ctl::is_unknown_request(&reply) {
+        return Err(coded(
+            EXIT_FAIL,
+            format!("the host of {} {OLD_HOST}", host.project),
+        ));
+    }
+    if reply != "stopping\n" {
+        let why = reply.trim();
+        return Err(coded(
+            EXIT_FAIL,
+            why.strip_prefix("error ").unwrap_or(why).to_owned(),
+        ));
+    }
+    let gone = out.working("stopping the host", || {
+        let until = std::time::Instant::now() + STOP_WAIT;
+        while ctl::request(&host.sock, &CtlReq::Status).is_ok() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            thread::sleep(READY_POLL);
+        }
+        true
+    });
+    if out.json() {
+        print_json(out, &stopped_object(host, pid, keep, gone));
+    } else {
+        out.note(&stopped_text(
+            &host.project,
+            host.online.as_deref(),
+            keep,
+            gone,
+        ));
+    }
+    Ok(EXIT_OK)
+}
+
+// the log path a running host reports, None when it is not detached
+fn log_of(sock: &Path) -> Option<PathBuf> {
+    let report = ctl::request(sock, &CtlReq::Status).ok()?;
+    let line = report.lines().next()?;
+    field(line, "log").map(|v| PathBuf::from(tui::unescape(v)))
+}
+
+fn cmd_logs(project: Option<&str>, follow: bool) -> Result<u8, Coded> {
+    use std::io::Write as _;
+    let dirs = Dirs::discover().map_err(ctx("cannot locate the proj directories"))?;
+    let hosts = uplink::running_hosts(&dirs);
+    let cwd = env::current_dir().ok();
+    // a running host named or around this directory, then the log an ended one left, then the only one running
+    let picked = uplink::pick_host(&hosts, project, cwd.as_deref());
+    let around = |h: &&uplink::RunningHost| cwd.as_ref().is_some_and(|c| c.starts_with(&h.root));
+    let mut running = picked
+        .as_ref()
+        .ok()
+        .copied()
+        .filter(|h| project.is_some() || around(h));
+    let mut stopped = None;
+    if running.is_none() {
+        stopped = detach::stopped_log(&dirs, project, cwd.as_deref());
+        if stopped.is_none() {
+            running = picked.as_ref().ok().copied();
+        }
+    }
+    let (log, sock) = match (running, stopped) {
+        (Some(h), _) => {
+            let log = log_of(&h.sock).ok_or_else(|| {
+                coded(
+                    EXIT_NO_MATCH,
+                    format!(
+                        "the host of {} is not detached: its output is where it was started",
+                        h.project
+                    ),
+                )
+            })?;
+            (log, Some(&h.sock))
+        }
+        (None, Some(log)) => (log, None),
+        (None, None) => {
+            return Err(coded(
+                EXIT_NOT_RUNNING,
+                picked.err().unwrap_or_else(|| "no host log".to_owned()),
+            ));
+        }
+    };
+    let mut reader = detach::Follower::new(log);
+    let mut to = io::stdout();
+    let shown = to.is_terminal();
+    loop {
+        // asked before reading, so the last lines of a host that just ended are not missed
+        let more = follow && sock.is_some_and(|s| ctl::request(s, &CtlReq::Status).is_ok());
+        let chunk = reader.read(!more).map_err(ctx("cannot read the log"))?;
+        let wrote = if shown {
+            let text = crate::output::style::safe_text(&String::from_utf8_lossy(&chunk));
+            to.write_all(text.as_bytes())
+        } else {
+            to.write_all(&chunk)
+        };
+        // whoever read this went away
+        if wrote.and_then(|()| to.flush()).is_err() || !more {
+            return Ok(EXIT_OK);
+        }
+        thread::sleep(FOLLOW_EVERY);
+    }
+}
+
+// the sessions `sync` means: every joined one of that name, or the one at that path; else the one around this
+// directory, else the only one
+fn sync_sessions<'a>(
+    all: &'a [project_ctx::Session],
+    wanted: Option<&str>,
+    cwd: Option<&Path>,
+) -> Result<Vec<&'a project_ctx::Session>, Coded> {
+    let none = |why: String| coded(EXIT_NOT_RUNNING, why);
+    if let Some(spec) = wanted {
+        let at = crate::sys::paths::canonicalize(Path::new(spec)).ok();
+        let named = |s: &&project_ctx::Session| s.project.as_deref() == Some(spec);
+        // a host has nothing of its own to deliver, so the name means the mounts beside it
+        let joined: Vec<_> = all
+            .iter()
+            .filter(|s| named(s) && s.role != "host")
+            .collect();
+        if !joined.is_empty() {
+            return Ok(joined);
+        }
+        let hits: Vec<_> = all
+            .iter()
+            .filter(|s| named(s) || at.as_ref() == Some(&s.root))
+            .collect();
+        return match hits.as_slice() {
+            [_] => Ok(hits),
+            [] => Err(none(format!("no running proj session is called '{spec}'"))),
+            _ => Err(coded(
+                EXIT_USAGE,
+                format!(
+                    "several running sessions are called '{spec}'; give the root or mount instead"
+                ),
+            )),
+        };
+    }
+    if let Some(s) = cwd.and_then(|c| project_ctx::deepest(c, all)) {
+        return Ok(vec![s]);
+    }
+    match all {
+        [one] => Ok(vec![one]),
+        [] => Err(none("no running proj session".to_owned())),
+        _ => Err(coded(
+            EXIT_USAGE,
+            "several sessions are running; name one, or run this inside its directory",
+        )),
+    }
+}
+
+// longest wait for the kernel to hand over what it holds, when the timeout is shorter
+const FLUSH_WAIT: Duration = Duration::from_secs(5);
+
+fn flush_kernel(mount: &Path, wait: Duration) -> Result<(), Coded> {
+    let (tx, rx) = bounded(1);
+    let at = mount.to_path_buf();
+    thread::spawn(move || {
+        let _ = tx.send(crate::sys::flush_mount(&at));
+    });
+    match rx.recv_timeout(wait) {
+        Ok(Ok(())) => Ok(()),
+        // nothing is mounted there yet, so the kernel holds nothing for it
+        Ok(Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(Err(e)) => Err(coded(
+            EXIT_FAIL,
+            format!("cannot flush {}: {e}", mount.display()),
+        )),
+        Err(_) => Err(coded(
+            EXIT_FAIL,
+            "the kernel is still writing to the mount; edits are waiting",
+        )
+        .tagged("timeout", true)),
+    }
+}
+
+fn sync_end(s: &project_ctx::Session, timeout: Duration) -> Result<settle::End, Coded> {
+    let name = s.project.as_deref().unwrap_or("this project");
+    let started = std::time::Instant::now();
+    if s.role != "host" {
+        flush_kernel(&s.root, timeout.max(FLUSH_WAIT))?;
+    }
+    settle::wait(timeout.saturating_sub(started.elapsed()), |pass| {
+        let reply = ctl::request_session(&s.socket, &SessionReq::Sync { pass })?;
+        if ctl::is_unknown_request(&reply) {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "older session"));
+        }
+        settle::Left::parse(&reply)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed answer"))
+    })
+    .map_err(|e| match e.kind() {
+        io::ErrorKind::Unsupported => coded(
+            EXIT_FAIL,
+            format!(
+                "the session of {name} runs an older proj that does not take this request; restart it (quit it, then join or host again)"
+            ),
+        ),
+        _ => coded(
+            EXIT_NOT_RUNNING,
+            format!("the session of {name} did not answer: {e}"),
+        ),
+    })
+}
+
+// waits for all of them at once; what is left is the sum, and a refusal says more than a wait
+fn sync_with(sessions: &[&project_ctx::Session], timeout: Duration) -> Result<(), Coded> {
+    let ends: Vec<_> = thread::scope(|sc| {
+        let asked: Vec<_> = sessions
+            .iter()
+            .map(|s| sc.spawn(|| sync_end(s, timeout)))
+            .collect();
+        asked
+            .into_iter()
+            .map(|t| t.join().expect("a sync wait does not panic"))
+            .collect()
+    });
+    let (mut waiting, mut refused) = (0, 0);
+    for end in ends {
+        match end? {
+            settle::End::Settled => {}
+            settle::End::Waiting(n) => waiting += n,
+            settle::End::Refused(n) => refused += n,
+        }
+    }
+    match (refused, waiting) {
+        (0, 0) => Ok(()),
+        (0, n) => Err(coded(
+            EXIT_FAIL,
+            format!("edits still waiting to reach the host: {n}"),
+        )
+        .tagged("timeout", true)),
+        (n, _) => Err(coded(
+            EXIT_FAIL,
+            format!(
+                "edits that did not reach the host: {n}; it refused them or they failed, `proj status` names them"
+            ),
+        )
+        .tagged("refused", false)),
+    }
+}
+
+fn cmd_sync(out: &Out, project: Option<&str>, timeout: u64) -> Result<u8, Coded> {
+    let dirs = Dirs::discover().map_err(ctx("cannot locate the proj directories"))?;
+    let sessions = project_ctx::sessions(&dirs.ctl_sockets());
+    let cwd = env::current_dir()
+        .ok()
+        .map(|c| crate::sys::paths::canonicalize(&c).unwrap_or(c));
+    let picked = sync_sessions(&sessions, project, cwd.as_deref())?;
+    out.working("waiting for the host", || {
+        sync_with(&picked, Duration::from_secs(timeout))
+    })?;
+    let Some(s) = picked.first() else {
+        return Ok(EXIT_OK);
+    };
+    if out.json() {
+        print_json(
+            out,
+            &serde_json::json!({
+                "synced": true, "project": s.project, "role": s.role, "sessions": picked.len(),
+            }),
+        );
+    } else if s.role == "host" {
+        out.note("this machine hosts the project: its files are the project, so nothing is queued");
+    } else if picked.len() > 1 {
+        out.note(&format!(
+            "every edit made in the {} mounts has reached the host",
+            picked.len()
+        ));
+    } else {
+        out.note("every edit made here has reached the host");
+    }
+    Ok(EXIT_OK)
+}
+
+// the command line without what is hidden: the shell generators list hidden commands and flags too
+fn visible(c: &clap::Command) -> clap::Command {
+    // names have to be static, and one script is written per run
+    let name: &'static str = Box::leak(c.get_name().to_owned().into_boxed_str());
+    let mut shown =
+        clap::Command::new(name).args(c.get_arguments().filter(|a| !a.is_hide_set()).cloned());
+    if let Some(about) = c.get_about() {
+        shown = shown.about(about.clone());
+    }
+    for sub in c.get_subcommands().filter(|s| !s.is_hide_set()) {
+        shown = shown.subcommand(visible(sub));
+    }
+    shown
+}
+
+fn completion_script(shell: clap_complete::Shell) -> Vec<u8> {
+    let mut cmd = visible(&Cli::command()).version(env!("CARGO_PKG_VERSION"));
+    let mut script = Vec::new();
+    clap_complete::generate(shell, &mut cmd, "proj", &mut script);
+    script
+}
+
+fn cmd_completions(shell: clap_complete::Shell) -> Result<u8, Coded> {
+    use std::io::Write as _;
+    // whoever read this may have gone away
+    let _ = io::stdout().write_all(&completion_script(shell));
+    Ok(EXIT_OK)
+}
+
+fn cmd_pending(out: &Out) -> Result<u8, Coded> {
+    let dirs = Dirs::discover().map_err(ctx("cannot locate the proj directories"))?;
+    let hosts = uplink::running_hosts(&dirs);
+    let mut records = String::new();
+    for h in &hosts {
+        match ctl::request_session(&h.sock, &SessionReq::Pending) {
+            Ok(r) if ctl::is_unknown_request(&r) => {
+                out.warn(&format!("the host of {} {OLD_HOST}", h.project));
+            }
+            Ok(r) => records.push_str(&r),
+            Err(e) => out.warn(&format!("the host of {} did not answer: {e}", h.project)),
+        }
+    }
+    if out.json() {
+        if hosts.is_empty() {
+            return Err(coded(
+                EXIT_NOT_RUNNING,
+                "no host is running on this machine",
+            ));
+        }
+        println!("{}", tui::records_json(&records));
+    } else if hosts.is_empty() {
+        out.note("no host is running on this machine");
+    } else if records.is_empty() {
+        out.note("no request is waiting");
+    } else if out.styled() {
+        out.block(&status_out::pending(out, &records));
+    } else {
+        out.block(&records);
+    }
+    Ok(if hosts.is_empty() {
+        EXIT_NOT_RUNNING
+    } else {
+        EXIT_OK
+    })
+}
+
+fn cmd_answer(out: &Out, id: &str, answer: Answer) -> Result<u8, Coded> {
+    let dirs = Dirs::discover().map_err(ctx("cannot locate the proj directories"))?;
+    let hosts = uplink::running_hosts(&dirs);
+    if hosts.is_empty() {
+        return Err(coded(
+            EXIT_NOT_RUNNING,
+            "no host is running on this machine",
+        ));
+    }
+    let gone = || {
+        coded(
+            EXIT_NO_MATCH,
+            format!(
+                "no request '{}' is waiting; `proj pending` lists the open ones",
+                view::clean(id, 64)
+            ),
+        )
+    };
+    if !ctl::request_id_ok(id) {
+        return Err(gone());
+    }
+    let req = SessionReq::Answer {
+        id: id.to_owned(),
+        answer,
+    };
+    let mut old = None;
+    for h in &hosts {
+        let Ok(reply) = ctl::request_session(&h.sock, &req) else {
+            continue;
+        };
+        if ctl::is_unknown_request(&reply) {
+            old = Some(h);
+            continue;
+        }
+        match reply.trim() {
+            "ok" => {
+                if out.json() {
+                    print_json(out, &answered_object(id, answer, &h.project));
+                } else {
+                    let done = match answer {
+                        Answer::Accept { .. } => "accepted",
+                        Answer::Reject { .. } => "rejected",
+                    };
+                    out.note(&format!("{done} {id} on the host of {}", h.project));
+                }
+                return Ok(EXIT_OK);
+            }
+            "unknown" => {}
+            why => {
+                return Err(coded(
+                    EXIT_USAGE,
+                    why.strip_prefix("error ").unwrap_or(why).to_owned(),
+                ));
+            }
+        }
+    }
+    Err(match old {
+        Some(h) => coded(EXIT_FAIL, format!("the host of {} {OLD_HOST}", h.project)),
+        None => gone(),
     })
 }
 
@@ -5430,6 +6702,360 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_object_names_the_cause_and_whether_to_try_again() {
+        let object = |c: Coded| serde_json::from_str::<serde_json::Value>(&c.object()).unwrap();
+        let limited = object(api_coded(ApiError::Status {
+            status: 429,
+            code: "rate_limited".into(),
+            message: "slow down".into(),
+        }));
+        assert_eq!(limited["error"]["code"], "rate_limited");
+        assert_eq!(limited["error"]["retryable"], true);
+        for (e, code, retryable) in [
+            (ApiError::NotSignedIn, "not_signed_in", false),
+            (ApiError::Transport("down".into()), "network", true),
+            (ApiError::NotFound("x".into()), "not_found", false),
+        ] {
+            let v = object(api_coded(e));
+            assert_eq!(v["error"]["code"], code);
+            assert_eq!(v["error"]["retryable"], retryable);
+        }
+        let v = object(coded(EXIT_NOT_RUNNING, "nothing runs"));
+        assert_eq!(v["error"]["code"], "no_session");
+        assert_eq!(v["error"]["message"], "nothing runs");
+        // the tag survives the trip through a worker thread's io::Error
+        let back = Coded::from(io::Error::other(
+            coded(EXIT_ENV, "x").tagged("network", true),
+        ));
+        assert_eq!(back.tag, Some(("network".to_owned(), true)));
+    }
+
+    #[test]
+    fn a_line_clap_refuses_gets_an_object_only_where_json_was_asked() {
+        let e = Cli::try_parse_from(["proj", "stop", "--bogus"]).unwrap_err();
+        let v: serde_json::Value = serde_json::from_str(&usage_object(&e).unwrap()).unwrap();
+        assert_eq!(v["error"]["code"], "usage");
+        assert!(v["error"]["message"].as_str().unwrap().contains("--bogus"));
+        let help = Cli::try_parse_from(["proj", "--help"]).unwrap_err();
+        assert_eq!(usage_object(&help), None);
+        let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(asked_json(args(&["status", "--json"])));
+        assert!(!asked_json(args(&["exec", "--", "ls", "--json"])));
+    }
+
+    #[test]
+    fn stop_and_answers_each_say_what_they_did_in_one_object() {
+        for args in [
+            &["stop"][..],
+            &["accept", "pair-1-ab"],
+            &["reject", "exec-1-ab"],
+        ] {
+            assert!(supports_json(&parse(args)), "{args:?}");
+        }
+        let mut host = uplink::RunningHost {
+            sock: "s.sock".into(),
+            project: "web".into(),
+            root: "/src/web".into(),
+            lan: true,
+            online: None,
+        };
+        assert_eq!(
+            stopped_object(&host, Some(42), true, true),
+            serde_json::json!({
+                "project": "web", "root": "/src/web", "pid": 42, "kept": false, "stopped": true,
+            })
+        );
+        host.online = Some("proj.sh/web".into());
+        assert_eq!(stopped_object(&host, None, true, false)["kept"], true);
+        assert_eq!(stopped_object(&host, None, false, true)["kept"], false);
+
+        let accept = |role, remember| Answer::Accept { role, remember };
+        assert_eq!(
+            answered_object("pair-1-ab", accept(Some(Ceiling::Viewer), false), "web"),
+            serde_json::json!({
+                "id": "pair-1-ab", "project": "web", "answer": "accepted", "role": "viewer",
+            })
+        );
+        assert_eq!(
+            answered_object("exec-1-ab", accept(None, true), "web"),
+            serde_json::json!({
+                "id": "exec-1-ab", "project": "web", "answer": "accepted", "remember": true,
+            })
+        );
+        assert_eq!(
+            answered_object("exec-1-ab", Answer::Reject { forever: false }, "web"),
+            serde_json::json!({"id": "exec-1-ab", "project": "web", "answer": "rejected"})
+        );
+    }
+
+    #[test]
+    fn the_device_code_object_holds_the_link_and_never_the_device_code() {
+        let v = device_code_object(&login::DeviceCode {
+            device_code: "secret".into(),
+            user_code: "WXYZ".into(),
+            verification_uri: "https://proj.sh/device".into(),
+            verification_uri_complete: Some("https://proj.sh/device?user_code=WXYZ".into()),
+            expires_in: 900,
+            interval: 5,
+        });
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "url": "https://proj.sh/device?user_code=WXYZ",
+                "code": "WXYZ",
+                "expires_in": 900,
+            })
+        );
+    }
+
+    #[test]
+    fn completions_cover_every_shell_and_leave_out_what_is_hidden() {
+        use clap_complete::Shell;
+        for shell in [
+            Shell::Bash,
+            Shell::Zsh,
+            Shell::Fish,
+            Shell::PowerShell,
+            Shell::Elvish,
+        ] {
+            let script = String::from_utf8(completion_script(shell)).unwrap();
+            assert!(
+                script.contains("sync") && script.contains("detach"),
+                "{shell}"
+            );
+            for hidden in ["detach-launch", "detached", "gocache"] {
+                assert!(!script.contains(&format!("--{hidden}")), "{shell} {hidden}");
+            }
+            assert!(!script.contains("gocache"), "{shell}");
+        }
+    }
+
+    #[test]
+    fn a_session_older_than_the_installed_proj_is_named() {
+        let report = |v: &str| format!("session role=host project=my%20web{v} pid=1\n");
+        let old = report(" version=0.4.3");
+        let note = outdated_note(&old, "0.4.4").unwrap();
+        assert!(
+            note.contains("my web") && note.contains("proj 0.4.3"),
+            "{note}"
+        );
+        assert!(note.contains("restart"), "{note}");
+        assert!(tui::report_json(&mark_outdated(&old, "0.4.4")).contains("\"outdated\":true"));
+        // a record with no version is from before sessions said it
+        assert!(outdated_note(&report(""), "0.4.4").is_some());
+        for current in [" version=0.4.4", " version=0.5.0"] {
+            let r = report(current);
+            assert_eq!(outdated_note(&r, "0.4.4"), None);
+            assert_eq!(mark_outdated(&r, "0.4.4"), r);
+        }
+    }
+
+    // a session on a control socket whose one open file is acknowledged when let through
+    struct OneWrite(
+        std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        std::sync::atomic::AtomicBool,
+    );
+
+    impl settle::Outbox for OneWrite {
+        fn open(&self) -> Vec<u64> {
+            if self.1.load(std::sync::atomic::Ordering::Acquire) {
+                Vec::new()
+            } else {
+                vec![1]
+            }
+        }
+        fn deliver(&self, _: u64) -> settle::Sent {
+            let held = self.0.lock().unwrap().take();
+            match held.map(|rx| rx.recv()) {
+                Some(Ok(())) => {
+                    self.1.store(true, std::sync::atomic::Ordering::Release);
+                    settle::Sent::Done
+                }
+                _ => settle::Sent::Waiting,
+            }
+        }
+        fn queued(&self) -> u64 {
+            0
+        }
+        fn lost(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn sync_waits_for_the_session_and_says_when_it_has_to_be_restarted() {
+        let mut r = [0u8; 4];
+        getrandom::fill(&mut r).unwrap();
+        let d = std::env::temp_dir().join(format!("proj-sy-{}", trust::hex(&r)));
+        crate::sys::private::create_dir(&d).unwrap();
+        let session = |name: &str| project_ctx::Session {
+            socket: d.join(name),
+            role: "guest".into(),
+            project: Some("web".into()),
+            root: d.clone(),
+            room: None,
+        };
+
+        let (bus, _wake) = UiBus::new(Role::Guest);
+        let (let_through, held) = std::sync::mpsc::channel();
+        bus.set_outbox(Arc::new(OneWrite(
+            std::sync::Mutex::new(Some(held)),
+            std::sync::atomic::AtomicBool::new(false),
+        )));
+        let new = session("n.sock");
+        let srv = ctl::serve(
+            &new.socket,
+            ctl_handler(bus, guest_free(), None, None, None),
+        )
+        .unwrap();
+        let waiting = sync_with(&[&new], Duration::ZERO).unwrap_err();
+        assert_eq!(waiting.code, EXIT_FAIL);
+        assert!(waiting.msg.ends_with(": 1"), "{}", waiting.msg);
+        let release = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            let_through.send(()).unwrap();
+        });
+        sync_with(&[&new], Duration::from_secs(20)).unwrap();
+        release.join().unwrap();
+
+        let old = session("o.sock");
+        let older = ctl::serve(&old.socket, ctl::Handler::text(|_| "ok\n".into())).unwrap();
+        let e = sync_with(&[&old], Duration::ZERO).unwrap_err();
+        assert!(e.msg.contains("restart it"), "{}", e.msg);
+        drop((srv, older));
+        let gone = sync_with(&[&old], Duration::ZERO).unwrap_err();
+        assert_eq!(gone.code, EXIT_NOT_RUNNING);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn named_session(role: &str, project: &str, root: &str) -> project_ctx::Session {
+        project_ctx::Session {
+            socket: PathBuf::from(root).join("s.sock"),
+            role: role.into(),
+            project: Some(project.into()),
+            root: root.into(),
+            room: None,
+        }
+    }
+
+    #[test]
+    fn sync_by_name_means_every_mount_of_it_and_never_the_host_beside_them() {
+        let tmp = crate::cloud::relay_host::tests::TmpDir::new();
+        let dir = crate::sys::paths::canonicalize(&tmp.0).unwrap();
+        let there = dir.to_str().unwrap();
+        let all = [
+            named_session("host", "web", "/srv/web"),
+            named_session("guest", "web", "/mnt/one"),
+            named_session("guest", "web", there),
+            named_session("guest", "api", "/mnt/api"),
+        ];
+        let roots = |wanted: Option<&str>, cwd: Option<&Path>| {
+            sync_sessions(&all, wanted, cwd)
+                .map(|v| v.iter().map(|s| s.root.clone()).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            roots(Some("web"), None).unwrap(),
+            [PathBuf::from("/mnt/one"), dir.clone()]
+        );
+        let only = std::slice::from_ref(&dir);
+        assert_eq!(roots(Some(there), None).unwrap(), only);
+        assert_eq!(roots(None, Some(&dir.join("src"))).unwrap(), only);
+        assert_eq!(roots(None, None).unwrap_err().code, EXIT_USAGE);
+        assert_eq!(roots(Some("no"), None).unwrap_err().code, EXIT_NOT_RUNNING);
+
+        let hosts = [
+            named_session("host", "web", "/a/web"),
+            named_session("host", "web", "/b/web"),
+        ];
+        let e = sync_sessions(&hosts, Some("web"), None).unwrap_err();
+        assert!(e.msg.contains("several running sessions"), "{}", e.msg);
+        assert_eq!(
+            sync_sessions(&hosts[..1], Some("web"), None).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn sync_of_several_mounts_reports_what_waits_in_all_of_them() {
+        let d = crate::cloud::relay_host::tests::TmpDir::new();
+        let serve = |n: &str, reply: &'static str| {
+            let sock = d.0.join(n);
+            let h = ctl::Handler::text(|_| "ok\n".into()).with_session(move |_| reply.to_owned());
+            let srv = ctl::serve(&sock, h).unwrap();
+            let s = project_ctx::Session {
+                socket: sock,
+                ..named_session("guest", "web", d.0.to_str().unwrap())
+            };
+            (s, srv)
+        };
+        let left = |waiting, refused, done| {
+            settle::Left {
+                waiting,
+                refused,
+                done,
+                ..Default::default()
+            }
+            .record()
+        };
+        let texts: Vec<&'static str> = [left(2, 0, true), left(3, 0, true), left(0, 4, true)]
+            .into_iter()
+            .chain([left(0, 0, true)])
+            .map(|t| &*Box::leak(t.into_boxed_str()))
+            .collect();
+        let (a, _sa) = serve("a.sock", texts[0]);
+        let (b, _sb) = serve("b.sock", texts[1]);
+        let (c, _sc) = serve("c.sock", texts[2]);
+        let (e, _se) = serve("e.sock", texts[3]);
+        let waits = sync_with(&[&a, &b, &e], Duration::ZERO).unwrap_err();
+        assert!(waits.msg.ends_with(": 5"), "{}", waits.msg);
+        let refused = sync_with(&[&a, &c, &e], Duration::ZERO).unwrap_err();
+        assert!(refused.msg.contains("host: 4;"), "{}", refused.msg);
+        sync_with(&[&e, &e], Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn commands_for_hosts_do_not_see_a_mount_of_the_same_name() {
+        // short enough for the control sockets, or the sessions of other tests would be in sight
+        let mut r = [0u8; 4];
+        getrandom::fill(&mut r).unwrap();
+        let base = std::env::temp_dir().join(format!("pc{}", trust::hex(&r)));
+        crate::sys::private::create_new_dir(&base).unwrap();
+        let d = crate::cloud::relay_host::tests::TmpDir(base);
+        let dirs = Dirs::under(&d.0);
+        dirs.ensure().unwrap();
+        assert!(dirs.ctl_socket("guest", "one").unwrap().starts_with(&d.0));
+        let root = d.0.join("web");
+        std::fs::create_dir(&root).unwrap();
+        let serve = |role: Role, id: &str| {
+            let (bus, _wake) = UiBus::new(role);
+            bus.update(|s| {
+                s.project = Name::new("web").ok();
+                match role {
+                    Role::Host => s.root = Some(root.clone()),
+                    _ => s.mount = Some(d.0.join(id)),
+                }
+            });
+            let word = if role == Role::Host { "host" } else { "guest" };
+            ctl::serve(
+                &dirs.ctl_socket(word, id).unwrap(),
+                ctl_handler(bus, guest_free(), None, None, None),
+            )
+            .unwrap()
+        };
+        let _held = (
+            serve(Role::Host, "h"),
+            serve(Role::Guest, "one"),
+            serve(Role::Guest, "two"),
+        );
+        let hosts = uplink::running_hosts(&dirs);
+        assert_eq!(hosts.len(), 1);
+        for sel in [Some("web"), None] {
+            assert_eq!(uplink::pick_host(&hosts, sel, None).unwrap().root, root);
+        }
+        assert_eq!(project_ctx::sessions(&dirs.ctl_sockets()).len(), 3);
+    }
+
+    #[test]
     fn parses_the_cloud_account_commands() {
         assert!(matches!(
             parse(&["login"]),
@@ -5638,7 +7264,15 @@ mod tests {
         }
         assert!(supports_json(&parse(&["sandbox", "ls"])));
         assert!(supports_json(&parse(&["sandbox", "options"])));
-        assert!(!supports_json(&parse(&["sandbox", "up"])));
+        for args in [
+            &["sandbox", "up"][..],
+            &["sandbox", "down", "b"],
+            &["sandbox", "rm", "b"],
+            &["sandbox", "key", "set"],
+            &["sandbox", "key", "rm"],
+        ] {
+            assert!(supports_json(&parse(args)), "{args:?}");
+        }
         assert!(!supports_json(&parse(&["sandbox", "key", "status"])));
         assert!(Cli::try_parse_from(["proj", "sandbox", "exec", "b", "--", "ls"]).is_err());
     }
@@ -5780,7 +7414,7 @@ mod tests {
         let sock = dir.0.join("h.sock");
         let srv = ctl::serve(
             &sock,
-            ctl_handler(bus.clone(), host_forget(tx), None, Some(up)),
+            ctl_handler(bus.clone(), host_forget(tx), None, Some(up), None),
         )
         .unwrap();
         let on = ctl::request(&sock, &CtlReq::GoOnline).unwrap();
@@ -5789,7 +7423,7 @@ mod tests {
         assert_eq!(off, "error this host is not online\n");
         drop(srv);
 
-        let plain = ctl::serve(&sock, ctl_handler(bus, guest_free(), None, None)).unwrap();
+        let plain = ctl::serve(&sock, ctl_handler(bus, guest_free(), None, None, None)).unwrap();
         let none = ctl::request(&sock, &CtlReq::GoOnline).unwrap();
         assert!(
             none.starts_with("error this session cannot go online"),
@@ -5800,6 +7434,231 @@ mod tests {
 
     fn guest_free() -> ForgetFn {
         Box::new(|_| Ok(0))
+    }
+
+    // a host's control socket whose commands land on the returned channel
+    fn host_socket(
+        bus: &Arc<UiBus>,
+    ) -> (
+        crate::cloud::relay_host::tests::TmpDir,
+        PathBuf,
+        ctl::CtlServer,
+        Receiver<UiCmd>,
+    ) {
+        let dir = crate::cloud::relay_host::tests::TmpDir::new();
+        let sock = dir.0.join("h.sock");
+        let (tx, rx) = bounded(4);
+        let srv = ctl::serve(
+            &sock,
+            ctl_handler(bus.clone(), guest_free(), None, None, Some(tx)),
+        )
+        .unwrap();
+        (dir, sock, srv, rx)
+    }
+
+    #[test]
+    fn stop_quits_the_session_and_only_keep_holds_on_to_the_relay_project() {
+        for keep in [false, true] {
+            let (bus, _wake) = UiBus::new(Role::Host);
+            let (_dir, sock, _srv, cmds) = host_socket(&bus);
+            let r = ctl::request_session(&sock, &SessionReq::Stop { keep }).unwrap();
+            assert_eq!(r, "stopping\n");
+            assert!(matches!(cmds.try_recv(), Ok(UiCmd::Quit)));
+            assert_eq!(bus.read().keep_relay, keep);
+        }
+        let kept = stopped_text("web", Some("proj.sh/web"), true, true);
+        assert!(
+            kept.contains("asked to keep") && !kept.contains("delete"),
+            "{kept}"
+        );
+        // a host that is offline, deposed or still shutting down may delete nothing, so none is claimed
+        for gone in [true, false] {
+            let ended = stopped_text("web", Some("proj.sh/web"), false, gone);
+            assert!(
+                ended.contains("if it can reach the server") && !ended.contains("are deleted"),
+                "{ended}"
+            );
+        }
+        assert_eq!(
+            stopped_text("web", None, false, true),
+            "stopped the host of web"
+        );
+    }
+
+    #[test]
+    fn a_stop_that_could_not_be_sent_leaves_keeping_as_it_was() {
+        let (bus, _wake) = UiBus::new(Role::Host);
+        let (tx, rx) = bounded(1);
+        drop(rx);
+        let r = session_reply(&bus, &tx, SessionReq::Stop { keep: true });
+        assert!(r.starts_with("error "), "{r}");
+        assert!(!bus.read().keep_relay);
+
+        let (tx, _rx) = bounded(2);
+        session_reply(&bus, &tx, SessionReq::Stop { keep: true });
+        assert!(bus.read().keep_relay);
+        session_reply(&bus, &tx, SessionReq::Stop { keep: false });
+        assert!(!bus.read().keep_relay, "a later plain stop deletes");
+    }
+
+    #[test]
+    fn a_second_detach_waits_for_a_starting_host_and_names_a_plain_one() {
+        let (bus, _wake) = UiBus::new(Role::Host);
+        bus.update(|s| s.starting = true);
+        let (_dir, sock, _srv, _cmds) = host_socket(&bus);
+        assert_eq!(
+            ctl::request_session(&sock, &SessionReq::Up).unwrap(),
+            "starting\n"
+        );
+        let (b, began) = (bus.clone(), std::time::Instant::now());
+        let up = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            b.update(|s| s.starting = false);
+        });
+        wait_until_up(&sock).unwrap();
+        assert!(began.elapsed() >= Duration::from_millis(400));
+        up.join().unwrap();
+        assert_eq!(
+            wait_until_up(&sock.with_file_name("gone.sock"))
+                .unwrap_err()
+                .code,
+            EXIT_FAIL
+        );
+
+        let plain = "session role=host pid=1 detached=false\n";
+        assert_eq!(hosted_notes(&sock, plain, false), [ENDS_WITH_ITS_COMMAND]);
+        let kept = "session role=host pid=1 detached=true\n";
+        assert!(hosted_notes(&sock, kept, false).is_empty());
+    }
+
+    #[test]
+    fn a_request_is_listed_and_answered_from_outside_and_a_stale_id_answers_nothing() {
+        let (bus, _wake) = UiBus::new(Role::Host);
+        let prompt = |expires_ms| crate::tui::PairPrompt {
+            peer: 1,
+            name: Name::new("vm").unwrap(),
+            sas: Some(*b"ABCDEFGH"),
+            expires_ms,
+            relay: None,
+        };
+        bus.update(|s| s.pairing = Some(prompt(10)));
+        let (_dir, sock, _srv, cmds) = host_socket(&bus);
+        let listed = ctl::request_session(&sock, &SessionReq::Pending).unwrap();
+        let id = field(listed.trim_end(), "id").unwrap().to_owned();
+        let accept = SessionReq::Answer {
+            id,
+            answer: Answer::Accept {
+                role: None,
+                remember: false,
+            },
+        };
+        assert_eq!(ctl::request_session(&sock, &accept).unwrap(), "ok\n");
+        assert!(matches!(cmds.try_recv(), Ok(UiCmd::Accept(1, None))));
+        bus.update(|s| s.pairing = Some(prompt(20)));
+        assert_eq!(ctl::request_session(&sock, &accept).unwrap(), "unknown\n");
+        assert!(cmds.try_recv().is_err(), "the newer request was answered");
+    }
+
+    #[test]
+    fn a_launched_host_gets_the_same_flags_and_the_resolved_root() {
+        let a = HostArgs {
+            path: None,
+            no_pair: false,
+            listen: None,
+            no_mdns: false,
+            all_interfaces: false,
+        };
+        for (cloud, want) in [
+            (Some(""), Some("")),
+            (Some("-web"), Some("-web")),
+            (None, None),
+        ] {
+            let args = launch_args(&a, cloud, Path::new("/r"), Path::new("/s/x.report"));
+            let cli =
+                Cli::try_parse_from(std::iter::once(OsString::from("proj")).chain(args)).unwrap();
+            match cli.cmd {
+                Some(Cmd::Host {
+                    cloud,
+                    path,
+                    detach,
+                    detach_launch,
+                    ..
+                }) => {
+                    assert_eq!(cloud.as_deref(), want);
+                    assert_eq!(path, Some(PathBuf::from("/r")));
+                    assert!(!detach);
+                    assert_eq!(detach_launch, Some(PathBuf::from("/s/x.report")));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let lan = HostArgs {
+            no_pair: true,
+            listen: Some("127.0.0.1:1".parse().unwrap()),
+            no_mdns: true,
+            all_interfaces: true,
+            ..a
+        };
+        let args = launch_args(&lan, None, Path::new("/r"), Path::new("/s/x.report"));
+        match Cli::try_parse_from(std::iter::once(OsString::from("proj")).chain(args))
+            .unwrap()
+            .cmd
+        {
+            Some(Cmd::Host {
+                no_pair,
+                listen,
+                no_mdns,
+                all_interfaces,
+                ..
+            }) => {
+                assert!(no_pair && no_mdns && all_interfaces);
+                assert_eq!(listen, lan.listen);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_the_detach_and_request_commands() {
+        assert!(supports_json(&parse(&["host", "--detach"])));
+        assert!(supports_json(&parse(&["host", "--cloud", "--detach"])));
+        assert!(supports_json(&parse(&["pending"])));
+        assert!(!supports_json(&parse(&["host"])));
+        assert!(Cli::try_parse_from(["proj", "host", "--detach", "--upgrade"]).is_err());
+        assert!(matches!(
+            parse(&["stop", "web", "--keep"]),
+            Cmd::Stop { project: Some(p), keep: true } if p == "web"
+        ));
+        assert!(matches!(
+            parse(&["logs", "-f"]),
+            Cmd::Logs {
+                project: None,
+                follow: true
+            }
+        ));
+        assert!(matches!(
+            parse(&["accept", "pair-1-ab", "viewer"]),
+            Cmd::Accept {
+                role: Some(ShareRole::Viewer),
+                remember: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&["reject", "exec-1-ab", "--forever"]),
+            Cmd::Reject { forever: true, .. }
+        ));
+        assert!(Cli::try_parse_from(["proj", "accept", "x", "editor", "--remember"]).is_err());
+    }
+
+    #[test]
+    fn human_status_names_the_version_and_log_of_a_detached_session() {
+        let r = "session role=host pid=1 version=1.2.3 detached=true log=/s/a%20b/host.log project=p root=/r\n";
+        let h = human_status(r);
+        assert!(
+            h.contains("pid 1  proj 1.2.3\n  detached, log /s/a b/host.log\n"),
+            "{h}"
+        );
     }
 
     #[test]
@@ -6421,7 +8280,14 @@ mod tests {
         }
         for args in [
             &["login"][..],
-            &["logout"],
+            &["share", "web"],
+            &["cloud", "push", "web"],
+            &["sync"],
+        ] {
+            assert!(supports_json(&parse(args)), "{args:?}");
+        }
+        for args in [
+            &["logout"][..],
             &["machines", "revoke", "x"],
             &["cache", "token", "create", "ci"],
             &["config", "get", "server"],

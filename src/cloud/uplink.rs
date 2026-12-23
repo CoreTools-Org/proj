@@ -15,7 +15,7 @@ use crate::links;
 use crate::proto::Name;
 use crate::settings::Vouch;
 use crate::tui::{UiBus, UiCmd, unescape};
-use crossbeam_channel::{Sender, bounded, select};
+use crossbeam_channel::{Sender, bounded, never, select};
 use std::{
     fmt, io,
     path::{Path, PathBuf},
@@ -162,7 +162,7 @@ impl Uplink {
         let (front, relay) = match started {
             Ok(r) => r,
             Err(e) => {
-                self.end_project(&acct, &info.project_id);
+                self.give_up_project(&acct, &info.project_id);
                 return Err(UplinkError::Failed(format!("cloud connection: {e}")));
             }
         };
@@ -180,7 +180,7 @@ impl Uplink {
             });
         if let Err(e) = asked {
             relay.stop();
-            self.end_project(&acct, &info.project_id);
+            self.give_up_project(&acct, &info.project_id);
             return Err(e);
         }
         if let Err(e) = links::record(
@@ -297,12 +297,22 @@ impl Uplink {
             }
         }
         live.relay.stop();
-        if live.relay.deposed() {
+        // going offline by request ends the project; the host ending may be meant to keep it
+        if live.relay.deposed() || (!ask_host && self.cfg.bus.read().keep_relay) {
             session::release_relay_project(&self.cfg.dirs, &self.cfg.root, &live.info.project_id);
         } else {
             self.end_project(&live.acct, &live.info.project_id);
         }
         self.cfg.bus.update(|s| s.host_addr = None);
+    }
+
+    // going online failed: a project made for it goes, one taken back keeps its shares for the next try
+    fn give_up_project(&self, acct: &Account, project_id: &str) {
+        if session::taken_back(project_id) {
+            session::release_relay_project(&self.cfg.dirs, &self.cfg.root, project_id);
+        } else {
+            self.end_project(acct, project_id);
+        }
     }
 
     fn end_project(&self, acct: &Account, project_id: &str) {
@@ -349,12 +359,9 @@ pub fn parse_host(sock: PathBuf, report: &str) -> Option<RunningHost> {
 
 // every host on this machine that answers its control socket
 pub fn running_hosts(dirs: &Dirs) -> Vec<RunningHost> {
-    dirs.ctl_sockets()
+    ctl::reports(&dirs.ctl_sockets(), &never())
         .into_iter()
-        .filter_map(|p| {
-            let report = ctl::request(&p, &CtlReq::Status).ok()?;
-            parse_host(p, &report)
-        })
+        .filter_map(|(p, report)| parse_host(p, &report))
         .collect()
 }
 
@@ -496,6 +503,41 @@ mod tests {
         assert_eq!(up.go_offline().unwrap_err(), UplinkError::NotOnline);
         up.close();
         assert!(ctl.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_host_quitting_to_keep_its_project_never_deletes_it() {
+        for (keep, id) in [(true, "up-keep"), (false, "up-end")] {
+            let dir = TmpDir::new();
+            let (up, ctl, bus) = uplink(&dir);
+            std::fs::create_dir_all(dir.0.join("web")).unwrap();
+            let made = format!(r#"{{"id":"{id}","name":"web","mode":"relay","role":"owner"}}"#);
+            // the server is gone after these two, so a delete that is sent fails and is reported
+            let (url, server) = session::tests::stub(vec![(200, "[]".into()), (201, made)]);
+            session::tests::account(&url)
+                .save(&Dirs::under(&dir.0))
+                .unwrap();
+            let host = thread::spawn(move || {
+                let Ok(HostCtl::GoOnline { front, reply }) =
+                    ctl.recv_timeout(Duration::from_secs(10))
+                else {
+                    panic!("the host was not asked to go online");
+                };
+                reply.send(Ok(())).unwrap();
+                (front, ctl)
+            });
+            up.go_online().unwrap();
+            let _front = host.join().unwrap();
+            server.join().unwrap();
+            bus.update(|s| s.keep_relay = keep);
+            up.close();
+            let tried = bus
+                .read()
+                .alerts
+                .iter()
+                .any(|a| a.contains("could not end"));
+            assert_eq!(tried, !keep, "{:?}", bus.read().alerts);
+        }
     }
 
     fn host(project: &str, root: &str, lan: bool, online: Option<&str>) -> RunningHost {

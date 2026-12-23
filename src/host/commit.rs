@@ -432,8 +432,7 @@ fn admit_content(guard: Guard, p: &RelPath, fd: BorrowedFd<'_>) -> Result<(), Wi
     let ok = match guard {
         Guard::Free => return Ok(()),
         Guard::Hooks => false,
-        Guard::Config => read_small(fd)?.is_some_and(|t| gitguard::config_safe(Some(p), &t)),
-        Guard::Redirect => read_small(fd)?.is_some_and(|t| gitguard::redirect_safe(p, &t)),
+        _ => read_small(fd)?.is_some_and(|t| gitguard::content_safe(guard, p, &t)),
     };
     if ok { Ok(()) } else { Err(WireErr::Denied) }
 }
@@ -650,9 +649,8 @@ fn cold_movable(core: &Core, from: &RelPath, to: &RelPath) -> Result<Vec<RelPath
             Class::GitRo => match content_guard(&rules, &dst) {
                 Guard::Free => {}
                 Guard::Hooks if content_guard(&rules, &src) == Guard::Hooks => {}
-                Guard::Config | Guard::Redirect if size <= gitguard::CONTENT_MAX as u64 => {
-                    fetch = true
-                }
+                Guard::Hooks => return Err(WireErr::Denied),
+                _ if size <= gitguard::CONTENT_MAX as u64 => fetch = true,
                 _ => return Err(WireErr::Denied),
             },
             Class::Internal => continue,
@@ -682,8 +680,8 @@ fn git_lands(
     match (guard, e.kind) {
         (Guard::Free, _) => Ok(()),
         (Guard::Hooks, _) if content_guard(rules, src) == Guard::Hooks => Ok(()),
-        (Guard::Config | Guard::Redirect, Some(Kind::Dir)) => Ok(()),
-        (Guard::Config | Guard::Redirect, Some(Kind::File)) => {
+        (g, Some(Kind::Dir)) if g != Guard::Hooks => Ok(()),
+        (g, Some(Kind::File)) if g != Guard::Hooks => {
             let f = crate::sys::fs::openat(
                 dir,
                 e.name.as_str(),

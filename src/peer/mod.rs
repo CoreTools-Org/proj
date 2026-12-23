@@ -4,6 +4,7 @@ pub mod lan;
 pub mod live;
 pub mod offers;
 pub mod prompt;
+pub mod seat;
 pub mod server_sig;
 pub mod services;
 pub mod session;
@@ -341,8 +342,24 @@ pub trait Signaller: Send + Sync {
         let _ = offer;
         Role::Peer
     }
+
+    // whether the other machines reach this one through this signaller; None while that cannot be told
+    fn holds_place(&self) -> Option<bool> {
+        None
+    }
+
+    // takes the place back from another session of this machine; true when that took a new connection
+    fn regain(&self) -> bool {
+        false
+    }
+
+    // how often its connection was made; each may have cost another session of this machine the place
+    fn joins(&self) -> u64 {
+        0
+    }
 }
 
+#[derive(Clone)]
 pub enum SignalCfg {
     // the proj server's peers channel, for relay and cloud projects
     Server(Account),

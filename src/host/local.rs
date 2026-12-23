@@ -154,6 +154,16 @@ impl LocalClient {
         self.rpc.call(op, Instant::now() + REPLY_WAIT)
     }
 
+    // a request whose reply streams chunks, such as a ranged read
+    #[cfg(test)]
+    pub(crate) fn call_stream(
+        &self,
+        op: Op,
+        sink: Box<dyn crate::net::rpc::ChunkSink>,
+    ) -> Result<Reply, RpcError> {
+        self.rpc.call_stream(op, sink, Instant::now() + REPLY_WAIT)
+    }
+
     // writes `len` bytes read from `data` as `path`, provided the entry is still what `base` expects
     pub fn commit(
         &self,

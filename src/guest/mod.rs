@@ -56,9 +56,9 @@ mod live {
     use super::pipe::Pipe;
     use super::prefetch::{Hint, Prefetch, TreeView};
     use super::ramcache::Watch;
-    use super::tree::{Effect, GDomain, GNode, GTree, NodeId, ROOT, Vis};
+    use super::tree::{self, Effect, GDomain, GNode, GTree, NodeId, ROOT, Vis};
     use super::wipe::{self, HostPaths};
-    use super::write::{FeedFn, NoticeFn, Writer};
+    use super::write::{FeedFn, NoticeFn, REFUSED, Writer};
     use crate::config::{GuestCfg, ensure_private_dir};
     use crate::crypto::noise::Reject;
     use crate::crypto::trust::{Identity, PeerKey, PublicKeys, TrustEntry, now_unix};
@@ -69,7 +69,8 @@ mod live {
     use crate::peer::{
         SignalCfg, Transport,
         lan::LanSig,
-        live::{NodeRun, NodeSpec, lan_project_in},
+        live::{NodeSpec, lan_project_in},
+        seat::NodeSeat,
     };
     use crate::proto::{
         BATCH_MAX, Bye, Change, ExcludeSrc, Hash32, Hello, IndexId, Kind, Msg, Name, Notice,
@@ -77,6 +78,7 @@ mod live {
         WireErr,
         hs::{HsHello, PAIR_TIMEOUT_S, PairStep, Role},
     };
+    use crate::settle::{Outbox, Sent};
     #[cfg(target_os = "macos")]
     use crate::sys::fd::AsFd;
     use crate::sys::fs::{Mode, OFlags};
@@ -90,7 +92,7 @@ mod live {
         collections::VecDeque,
         io,
         sync::{
-            Arc, Condvar, Mutex, OnceLock, RwLock,
+            Arc, Condvar, Mutex, OnceLock, RwLock, Weak,
             atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
         },
         thread::{self, JoinHandle},
@@ -198,6 +200,8 @@ mod live {
                 Fail::Fatal(denied("the host's key does not match the trusted key"))
             }
             NetError::Ended(m) => Fail::Fatal(denied(m)),
+            NetError::Full(m) if first => Fail::Fatal(io::Error::other(m)),
+            NetError::Full(_) => Fail::Retry,
             NetError::Rejected(r) if first => Fail::Fatal(denied(unverified(r))),
             NetError::Handshake(m) if first => Fail::Fatal(denied(m)),
             NetError::Rejected(_)
@@ -494,10 +498,15 @@ mod live {
         }
     }
 
-    fn wait_or_stop(stop: &AtomicBool, until: Instant) {
+    // true when the wait was cut short because the host came up on this device
+    fn wait_or_stop(stop: &AtomicBool, until: Instant, dialer: &dyn Dialer) -> bool {
         while !stop.load(Relaxed) && Instant::now() < until {
+            if dialer.host_came() {
+                return true;
+            }
             thread::sleep(STOP_POLL.min(until.saturating_duration_since(Instant::now())));
         }
+        false
     }
 
     // false when the user asked to quit while waiting
@@ -519,7 +528,7 @@ mod live {
 
     // whatever an earlier session left for this host is removed before anything is loaded, so a join always starts clean
     fn clear_previous(paths: &HostPaths, bus: &UiBus) -> io::Result<()> {
-        let crashed = wipe::marker_present(paths.state());
+        let crashed = paths.crashed();
         let sum = paths.wipe()?;
         if let Some(p) = sum.problem() {
             return Err(io::Error::other(format!(
@@ -559,6 +568,82 @@ mod live {
                 }
                 Err(_) => return false,
             }
+        }
+    }
+
+    // what `proj sync` waits on; weak so that it never holds up the unmount
+    pub(super) struct Undelivered(pub(super) Weak<Core>);
+
+    impl Outbox for Undelivered {
+        fn open(&self) -> Vec<u64> {
+            let Some(core) = self.0.upgrade() else {
+                return Vec::new();
+            };
+            let mut held = Vec::new();
+            {
+                let t = core.t();
+                let (mut dirs, mut kids) = (vec![ROOT], Vec::new());
+                while let Some(dir) = dirs.pop() {
+                    kids.clear();
+                    t.list_now(dir, &mut kids);
+                    for &(id, _) in &kids {
+                        let Some(n) = t.get(id) else { continue };
+                        if let Some(sid) = n.staging {
+                            held.push((id, sid));
+                        } else if n.is_dir() {
+                            dirs.push(id);
+                        }
+                    }
+                }
+            }
+            {
+                // new files whose name something else on the host took are out of the walk's sight
+                let copies = core.writer.copies();
+                let t = core.t();
+                let new = |id| t.get(id).is_some_and(|n| n.unacked.is_some());
+                held.extend(copies.into_iter().filter(|&(id, _)| new(id)));
+            }
+            // hard links name one node more than once
+            held.sort_unstable();
+            held.dedup();
+            // outside the tree lock: telling a clean copy apart may read it
+            held.into_iter()
+                .filter(|&(_, sid)| core.writer.is_dirty(sid))
+                .map(|(id, _)| id)
+                .collect()
+        }
+
+        // the same steps as an fsync of the file
+        fn deliver(&self, node: u64) -> Sent {
+            let Some(core) = self.0.upgrade() else {
+                return Sent::Waiting;
+            };
+            let _turn = core.stage_turn(node);
+            let Some(sid) = core.t().get(node).and_then(|n| n.staging) else {
+                return Sent::Done;
+            };
+            // a close left to the settler is counted with what is queued
+            if core.writer.parked_node(sid).is_some() || core.writer.staging_fd(sid).is_none() {
+                return Sent::Done;
+            }
+            core.place(node, sid);
+            let r = core.writer.flush(sid, true);
+            // a file refused earlier answers with the errno alone
+            let refused = r.as_ref().is_err_and(|e| e.refused || e.errno == REFUSED);
+            match core.finish(node, r) {
+                Ok(()) => Sent::Done,
+                Err(_) if refused => Sent::Refused,
+                Err(_) => Sent::Waiting,
+            }
+        }
+
+        // a session that is gone cannot say, so it is not settled
+        fn queued(&self) -> u64 {
+            self.0.upgrade().map_or(1, |core| core.queued())
+        }
+
+        fn lost(&self) -> u64 {
+            self.0.upgrade().map_or(0, |core| core.writer.lost())
         }
     }
 
@@ -672,6 +757,9 @@ mod live {
                 _ => Dial::Pair,
             };
             let r = dial(cfg.dialer.as_ref(), &cfg.identity, how, &hs, true).and_then(|s| {
+                if s.own {
+                    return Ok(s);
+                }
                 if pairing {
                     pair(&s, &cfg, &bus, &cmds)?;
                 } else if cfg.dialer.verifying() {
@@ -695,7 +783,7 @@ mod live {
             }
         };
         let key = sess.link.peer();
-        let paths = HostPaths::new(&cfg.dirs, &key);
+        let paths = HostPaths::claim(&cfg.dirs, &key)?;
         clear_previous(&paths, &bus)?;
         let (res, blocker) = session(cfg, bus.clone(), cmds, sess, key, &paths, peer);
         finish_wipe(&paths, &bus, blocker);
@@ -762,9 +850,10 @@ mod live {
         wipe::mark_live(state)?;
         let overlay_path = state.join(OVERLAY_DIR);
         ensure_private_dir(&overlay_path)?;
+        bus.update(|s| s.local_store = Some(overlay_path.clone()));
         let tree = Arc::new(RwLock::new(GTree::new()));
         let remote = RemoteSlot::new();
-        let cache = Arc::new(BlobCache::open(
+        let cache = Arc::new(paths.open_cache(
             &CacheConfig {
                 dir: paths.cache().to_path_buf(),
                 cap: Some(cfg.cache_cap),
@@ -789,7 +878,8 @@ mod live {
         let (landed, _) = unbounded();
         let pipe = Pipe::new(remote.clone(), landed)?;
         let writer = Writer::new(cache.clone(), pipe.clone(), notice.clone())
-            .with_feed(feed_fn(bus.clone()));
+            .with_feed(feed_fn(bus.clone()))
+            .with_read_only(cfg.read_only);
         bus.feed()
             .set_source(Arc::new(GuestPeek::new(&cache, &tree)));
         let view: Arc<dyn TreeView> = tree.clone();
@@ -825,10 +915,11 @@ mod live {
             staging_done: Condvar::new(),
             promote_later: Mutex::new(FxHashSet::default()),
             own_scopes: Mutex::new(FxHashSet::default()),
-            dir_moves: Mutex::new(Vec::new()),
-            dir_moved: Condvar::new(),
+            moves: Mutex::default(),
+            moved: Condvar::new(),
             git: fs::GitView::default(),
         });
+        bus.set_outbox(Arc::new(Undelivered(Arc::downgrade(&core))));
         let rules = Arc::new(RuleState::default());
         let (rules_tx, rules_rx) = bounded(RULE_JOBS);
         let rules_join = {
@@ -886,6 +977,7 @@ mod live {
             last_ping: Instant::now(),
             heard: Instant::now(),
             synced_at: None,
+            behind: None,
             redial: Duration::ZERO,
             redial_wait: Duration::ZERO,
             rtt_us: 0,
@@ -950,6 +1042,8 @@ mod live {
         heard: Instant,
         // when the current session applied its first batch
         synced_at: Option<Instant>,
+        // how far the host was when this link came up, until all of that has been told
+        behind: Option<u64>,
         // the backoff carried across sessions that died young, and the wait the next dialer starts with
         redial: Duration,
         redial_wait: Duration,
@@ -961,7 +1055,7 @@ mod live {
         bye: CloseReason,
         // a lan guest's peer signalling over this session
         lan: Option<LanSig>,
-        node: Option<NodeRun>,
+        node: Option<NodeSeat>,
         // a padded project's node, started once its folder of the base is mounted
         deferred_node: Option<NodeSpec>,
     }
@@ -1216,7 +1310,9 @@ mod live {
                 });
             }
             let rpc = Rpc::new(link.clone());
-            self.core.tw().clear_acked();
+            // what is queued goes out once the host's view of the tree is in
+            self.core.writer.pause();
+            self.core.tw().catch_up(true);
             let remote: Arc<dyn Remote> = if self.cfg.read_only {
                 Arc::new(ViewerRemote(rpc.clone()))
             } else {
@@ -1232,6 +1328,7 @@ mod live {
             self.inbox = inbox;
             self.heard = Instant::now();
             self.synced_at = None;
+            self.behind = Some(w.seq);
             self.dialing = false;
             self.snap_next = None;
             self.synced_entries = 0;
@@ -1345,7 +1442,7 @@ mod live {
                     None => return,
                 },
             };
-            match NodeRun::start(spec, signal) {
+            match NodeSeat::start(spec, signal) {
                 Ok(n) => {
                     // the host hears of the node only once it runs
                     if let (Some(lan), Some(l)) = (&lan, &self.link) {
@@ -1434,7 +1531,7 @@ mod live {
                 .spawn(move || {
                     let mut backoff = BACKOFF_MIN;
                     bus.update(|s| s.retry_at_ms = Some(now_ms() + first_wait.as_millis() as u64));
-                    wait_or_stop(&stop, Instant::now() + first_wait);
+                    wait_or_stop(&stop, Instant::now() + first_wait, dialer.as_ref());
                     while !stop.load(Relaxed) {
                         bus.update(|s| s.retry_at_ms = None);
                         match redial_once(dialer.as_ref(), &id, &hs, &key, &tree) {
@@ -1455,7 +1552,9 @@ mod live {
                                     s.retry_at_ms = Some(now_ms() + backoff.as_millis() as u64)
                                 });
                                 backoff = (backoff * 2).min(max);
-                                wait_or_stop(&stop, until);
+                                if wait_or_stop(&stop, until, dialer.as_ref()) {
+                                    backoff = BACKOFF_MIN;
+                                }
                             }
                             Err(e) => {
                                 let _ = tx.send(Err(e));
@@ -1535,6 +1634,10 @@ mod live {
                         let mut t = self.core.tw();
                         if part == 0 {
                             t.snapshot_reset();
+                            // nothing was sent on this link yet, so all that was answered for is older
+                            if self.behind.is_some() {
+                                t.clear_acked();
+                            }
                         }
                         t.apply_snapshot_part(&entries, last, &mut fx)
                     };
@@ -1585,6 +1688,10 @@ mod live {
                     // only the newest changes are read for the feed, so a huge batch stays cheap under the lock
                     let feed_from = self.bus.feed().is_on().then(|| rows_dropped(changes.len()));
                     let mut prior = Vec::new();
+                    let past = match self.behind {
+                        Some(_) => tree::outdated(&changes),
+                        None => vec![false; changes.len()],
+                    };
                     {
                         let mut t = self.core.tw();
                         for (i, c) in changes.iter().enumerate() {
@@ -1600,7 +1707,9 @@ mod live {
                             {
                                 continue;
                             }
-                            t.apply(c, &mut fx);
+                            if !past[i] {
+                                t.apply(c, &mut fx);
+                            }
                         }
                         let index = t.index_id();
                         t.set_version(index, seq);
@@ -1669,6 +1778,8 @@ mod live {
                     }
                 }
                 Push::HashesDone { index } => {
+                    // it follows all there was to tell
+                    self.caught_up();
                     if index == self.core.t().index_id() {
                         self.pull_hashes();
                     }
@@ -1709,8 +1820,17 @@ mod live {
         }
 
         // a batch is fully applied: ack it, refresh ignore rules, and mount on the first one
+        fn caught_up(&mut self) {
+            if self.behind.take().is_some() {
+                self.core.resume();
+            }
+        }
+
         fn synced(&mut self, seq: u64, snapshot: bool) -> io::Result<()> {
             self.synced_at.get_or_insert_with(Instant::now);
+            if snapshot || self.behind.is_some_and(|b| seq >= b) {
+                self.caught_up();
+            }
             if let Some(l) = &self.link {
                 let _ = l.send(Msg::Ack { seq });
             }
@@ -1911,6 +2031,7 @@ mod live {
             self.dial_stop.store(true, Relaxed);
             // handlers the unmount waits on must not wait for a link the stopped dialer never brings
             self.remote.close();
+            self.core.writer.resume();
             self.hash_stop.store(true, Relaxed);
             #[cfg(unix)]
             if let Some(t) = self.inj.take() {
@@ -1925,6 +2046,12 @@ mod live {
             let unmounted = self.mounted.take().is_none_or(|m| m.unmount().is_ok());
             self.bus.update(|s| s.mounted = false);
             self.core.writer.drain(Instant::now() + SETTLE_WAIT);
+            let left = self.core.queued();
+            if left > 0 {
+                let text =
+                    format!("{left} edits never reached the host and are gone with this session");
+                self.bus.update(|s| s.alert(text));
+            }
             self.pipe.close();
             self.core.writer.stop_settler();
             if let Some(j) = self.settle_join.take() {

@@ -65,6 +65,7 @@ pub fn lan_project_in(host: &PeerKey, scope: &str) -> String {
 }
 
 // what a session knows about its node before the node starts
+#[derive(Clone)]
 pub struct NodeSpec {
     pub project_id: String,
     pub transport: Transport,
@@ -83,7 +84,7 @@ pub struct NodeSpec {
     pub account: Option<Account>,
     // a cloud-hosted project: this machine keeps its shared key, through the same account
     pub keeper: bool,
-    // a lan guest reaches its host's own node at the host's listener here
+    // the lan host's listener, where a guest reaches the host's own node
     pub host_addr: Option<std::net::SocketAddr>,
     // a relay guest's host as it pinned it; see `NodeCfg::relay_host`
     pub relay_host: Option<Arc<dyn RelayHost>>,
@@ -166,9 +167,15 @@ pub struct NodeHandle {
     project_id: String,
     root: PathBuf,
     transport: Transport,
+    ended: AtomicBool,
 }
 
 impl NodeHandle {
+    // the server ended this node for good, as when another node of this machine took its place
+    pub fn ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
     pub fn node(&self) -> &Arc<Node> {
         &self.node
     }
@@ -344,6 +351,7 @@ impl NodeRun {
             project_id: spec.project_id,
             root: spec.root,
             transport: spec.transport,
+            ended: AtomicBool::new(false),
         });
         let (stop_tx, stop_rx) = bounded(1);
         let mut w = Worker {
@@ -536,7 +544,10 @@ impl Worker {
                 }
             }
             NodeEvent::Online(_) => {}
-            NodeEvent::Fatal(why) => self.bus.update(|s| s.alert(format!("peer node: {why}"))),
+            NodeEvent::Fatal(why) => {
+                self.handle.ended.store(true, Ordering::Release);
+                self.bus.update(|s| s.alert(format!("peer node: {why}")));
+            }
         }
     }
 

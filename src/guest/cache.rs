@@ -1,3 +1,6 @@
+mod siblings;
+
+use self::siblings::Siblings;
 use super::ramcache::{RamCache, RamSlice, RamStats, read_shared};
 use crate::delta;
 use crate::index::persist;
@@ -53,6 +56,8 @@ const VER_PART_BYTES: u64 = 1 << 20;
 // from here a file is filled in range units as it is read, unless an older version serves as a delta base
 const RANGE_FILL_MIN: u64 = 8 << 20;
 const VER_PART_ITEMS: usize = 512;
+// a blob another session has is hashed before the reader goes on up to this size, and beside it above
+const SIBLING_WAIT_MAX: u64 = 256 << 20;
 // parts of one listing in flight at once, so their round trips overlap
 const PART_WINDOW: usize = 4;
 
@@ -796,7 +801,10 @@ impl Inner {
 struct Shared {
     dir: PathBuf,
     _root: OwnedFd,
-    _lock: crate::sys::DirLock,
+    _lock: Arc<crate::sys::DirLock>,
+    siblings: Siblings,
+    #[cfg(test)]
+    unlinkable: AtomicBool,
     tmp: Arc<OwnedFd>,
     shards: Vec<OwnedFd>,
     cap: u64,
@@ -1134,6 +1142,27 @@ impl Shared {
             lock(&self.inner).add(v.hash, v.size, path.cloned());
             return Ok(());
         }
+        let t = self.link_tmp(fd, v)?;
+        self.publish_tmp(t, path)
+    }
+
+    // the file fd names under a name of its own in tmp/, copied where it cannot be linked or cloned
+    fn link_tmp(&self, fd: BorrowedFd<'_>, v: Version) -> Result<TmpBlob, i32> {
+        if let Some(t) = self.link_only(fd, v)? {
+            return Ok(t);
+        }
+        let mut t = self.new_tmp()?;
+        sys::clone_or_copy(fd, t.fd.as_fd()).map_err(|e| io_errno(&e))?;
+        t.ver = Some(v);
+        Ok(t)
+    }
+
+    // None where the file system can do neither
+    fn link_only(&self, fd: BorrowedFd<'_>, v: Version) -> Result<Option<TmpBlob>, i32> {
+        #[cfg(test)]
+        if self.unlinkable.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
         let name = self.tmp_name();
         #[cfg(target_os = "linux")]
         let linked = {
@@ -1151,7 +1180,7 @@ impl Shared {
         let linked = sys::fs_unix::clone_fd_at(fd, self.tmp.as_fd(), name.as_str());
         #[cfg(windows)]
         let linked = sys::windows::fs::link_handle(fd, self.tmp.as_fd(), name.as_str());
-        let t = match linked {
+        match linked {
             Ok(()) => {
                 let own = crate::sys::fs::openat(
                     &*self.tmp,
@@ -1171,16 +1200,98 @@ impl Shared {
                     t.ver = None;
                     return Err(libc::EIO);
                 }
-                t
+                Ok(Some(t))
             }
-            Err(_) => {
-                let mut t = self.new_tmp()?;
-                sys::clone_or_copy(fd, t.fd.as_fd()).map_err(|e| io_errno(&e))?;
-                t.ver = Some(v);
-                t
+            Err(_) => Ok(None),
+        }
+    }
+
+    // a blob another session of this host has here, as a file of this cache; its bytes are not checked yet
+    fn take_sibling(&self, h: &Hash32, size: u64) -> Option<TmpBlob> {
+        let fd = self.siblings.find(h, size).filter(|_| size > 0)?;
+        self.link_tmp(fd.as_fd(), Version { hash: *h, size }).ok()
+    }
+
+    // the same, once its bytes hash to `h` as a downloaded blob's must
+    fn take_checked_sibling(&self, h: &Hash32, size: u64) -> Option<TmpBlob> {
+        let t = self.take_sibling(h, size)?;
+        (hash_fd(t.fd(), size) == Ok(*h)).then_some(t)
+    }
+
+    // a copy of a sibling's blob and what its bytes hash to; it holds no cache between two parts, so neither the
+    // session's end nor a download that is done first waits for it
+    fn copy_beside(
+        weak: &Weak<Self>,
+        src: BorrowedFd<'_>,
+        v: Version,
+        go: &dyn Fn() -> bool,
+    ) -> Option<(TmpBlob, Hash32)> {
+        let mut t = weak.upgrade()?.new_tmp().ok()?;
+        let mut run = HashRun::default();
+        let mut buf = vec![0u8; PAR_BUF];
+        while run.off < v.size {
+            if !go() {
+                return None;
             }
+            let n = usize::try_from(v.size - run.off).map_or(PAR_BUF, |n| n.min(PAR_BUF));
+            let b = buf.get_mut(..n)?;
+            if pread_full(src, b, run.off).ok()? != n {
+                return None;
+            }
+            weak.upgrade()?
+                .with_room(n as u64, &mut || pwrite_all(t.fd.as_fd(), b, run.off))
+                .ok()?;
+            run.h.update(b);
+            run.off += n as u64;
+        }
+        t.ver = Some(v);
+        Some((t, run.finish()))
+    }
+
+    // a file too large to hash before the reader goes on is checked beside the download, which it then ends
+    fn sibling_beside(self: &Arc<Self>, fill: &Arc<Fill>) {
+        let Some(src) = self.siblings.find(&fill.h, fill.size) else {
+            return;
         };
-        self.publish_tmp(t, path)
+        let (weak, fill) = (Arc::downgrade(self), fill.clone());
+        let _ = std::thread::Builder::new()
+            .name("proj-sibling".into())
+            .spawn(move || {
+                let go = || weak.strong_count() > 0 && lock(&fill.st).done.is_none();
+                let v = Version {
+                    hash: fill.h,
+                    size: fill.size,
+                };
+                let linked = weak.upgrade().map(|s| s.link_only(src.as_fd(), v));
+                let taken = match linked {
+                    Some(Ok(Some(t))) => {
+                        let mut run = HashRun::default();
+                        let whole =
+                            hash_on(t.fd(), fill.size, false, &mut run, &mut Vec::new(), &go);
+                        (whole == Ok(true)).then(|| (t, run.finish()))
+                    }
+                    Some(Ok(None)) => Self::copy_beside(&weak, src.as_fd(), v, &go),
+                    _ => None,
+                };
+                let Some((t, _)) = taken.filter(|(_, h)| *h == fill.h) else {
+                    return;
+                };
+                let Some(s) = weak.upgrade() else { return };
+                {
+                    let mut st = lock(&fill.st);
+                    let ended = st.done.is_some();
+                    match st.ranges.as_mut() {
+                        Some(rg) if !ended && !rg.verifying => rg.verifying = true,
+                        _ => return,
+                    }
+                }
+                *lock(&fill.tmp) = Some(t);
+                s.complete(&fill, Ok(()));
+            });
+    }
+
+    fn cap(&self) -> u64 {
+        self.cap / (1 + self.siblings.count())
     }
 
     fn open_blob(&self, h: &Hash32) -> Result<OwnedFd, i32> {
@@ -1814,6 +1925,17 @@ impl Shared {
     }
 
     fn begin_batch(&self, items: &[(RelPath, Hash32, u64)]) -> Vec<Arc<Fill>> {
+        if self.siblings.count() > 0 {
+            for (path, h, size) in items.iter().filter(|(_, _, size)| *size < RANGE_FILE_MIN) {
+                let held = {
+                    let g = lock(&self.inner);
+                    g.slots.contains_key(h) || g.fills.contains_key(h)
+                };
+                if !held && let Some(t) = self.take_checked_sibling(h, *size) {
+                    let _ = self.publish_tmp(t, Some(path));
+                }
+            }
+        }
         let mut out = Vec::with_capacity(items.len());
         let mut g = lock(&self.inner);
         for (path, h, size) in items {
@@ -1901,6 +2023,12 @@ impl Shared {
                 Err(libc::EIO)
             };
             return self.complete(fill, r);
+        }
+        if fill.size > SIBLING_WAIT_MAX {
+            self.sibling_beside(fill);
+        } else if let Some(t) = self.take_checked_sibling(&fill.h, fill.size) {
+            *lock(&fill.tmp) = Some(t);
+            return self.complete(fill, Ok(()));
         }
         if fill.ranged {
             return;
@@ -2320,7 +2448,8 @@ impl Shared {
     }
 
     fn evict(&self) -> u64 {
-        self.evict_to(|bytes| (bytes > self.cap).then(|| self.cap - self.cap / 20))
+        let cap = self.cap();
+        self.evict_to(|bytes| (bytes > cap).then(|| cap - cap / 20))
     }
 
     // a disk filled by others: the cache's own coldest blobs go, whatever its cap, never one in use
@@ -2709,17 +2838,38 @@ impl Drop for Verifier {
 impl BlobCache {
     pub fn open(cfg: &CacheConfig, remote: Arc<RemoteSlot>) -> io::Result<Self> {
         crate::sys::private::create_dir(&cfg.dir)?;
-        let root = crate::sys::fs::open(
-            cfg.dir.as_path(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
+        let root = Self::root_of(cfg)?;
         let lock = crate::sys::lock_dir(root.as_fd()).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "the blob cache is in use by another proj process",
             )
         })?;
+        Self::load(cfg, remote, root, Arc::new(lock))
+    }
+
+    pub fn open_locked(
+        cfg: &CacheConfig,
+        remote: Arc<RemoteSlot>,
+        lock: Arc<crate::sys::DirLock>,
+    ) -> io::Result<Self> {
+        Self::load(cfg, remote, Self::root_of(cfg)?, lock)
+    }
+
+    fn root_of(cfg: &CacheConfig) -> io::Result<OwnedFd> {
+        Ok(crate::sys::fs::open(
+            cfg.dir.as_path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?)
+    }
+
+    fn load(
+        cfg: &CacheConfig,
+        remote: Arc<RemoteSlot>,
+        root: OwnedFd,
+        lock: Arc<crate::sys::DirLock>,
+    ) -> io::Result<Self> {
         let tmp = subdir(&root, "tmp")?;
         let blobs = subdir(&root, "blobs")?;
         sweep(&tmp)?;
@@ -2778,6 +2928,9 @@ impl BlobCache {
             dir: cfg.dir.clone(),
             _root: root,
             _lock: lock,
+            siblings: Siblings::of(&cfg.dir),
+            #[cfg(test)]
+            unlinkable: AtomicBool::new(false),
             tmp: Arc::new(tmp),
             shards,
             cap,
@@ -3103,7 +3256,10 @@ impl BlobCache {
     }
 
     pub fn usage(&self) -> (u64, u64) {
-        (lock(&self.s.inner).bytes, self.s.cap)
+        if self.s.siblings.joined() {
+            self.s.evict();
+        }
+        (lock(&self.s.inner).bytes, self.s.cap())
     }
 
     pub fn gate(&self) -> &Gate {
@@ -3425,6 +3581,164 @@ mod tests {
         assert_eq!(b.read_all(1 << 20).unwrap(), data);
         assert_eq!(std::fs::read(blob_path(&d.0, &h)).unwrap(), data);
         assert_eq!(names(&d.0.join("tmp")), 0);
+    }
+
+    fn slots(root: &Dir, fake: &Arc<Fake>) -> (Dir, BlobCache, Dir, BlobCache) {
+        let at = |n: &str| Dir(root.0.join(n));
+        let (a, b) = (at("00112233aabbccdd"), at("00112233aabbccdd-2"));
+        let (ca, cb) = (open(&a, 4000, fake), open(&b, 4000, fake));
+        (a, ca, b, cb)
+    }
+
+    #[test]
+    fn a_blob_another_session_has_is_taken_from_it_and_not_downloaded() {
+        let root = tmpdir("sib");
+        let fake = Arc::new(Fake::default());
+        let (da, a, db, b) = slots(&root, &fake);
+        let p = RelPath::new("a.txt").unwrap();
+        let data = vec![7u8; 1000];
+        let h = hash_of(&data);
+        a.insert_bytes(&h, &data, Some(&p)).unwrap();
+
+        let got = b.fetch_at(&h, &p, 1000, 0, 10, dl()).unwrap();
+        assert!(got.is_complete());
+        assert_eq!(got.read_all(4096).unwrap(), data);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0, "no download");
+        assert!(blob_path(&db.0, &h).exists());
+
+        drop(got);
+        drop(a);
+        std::fs::remove_dir_all(&da.0).unwrap();
+        assert_eq!(b.get(&h).unwrap().read_all(4096).unwrap(), data);
+    }
+
+    #[test]
+    fn a_batch_asks_the_host_only_for_what_no_session_has() {
+        let root = tmpdir("sib-batch");
+        let fake = Arc::new(Fake::default());
+        let (_da, a, _db, b) = slots(&root, &fake);
+        let p = |n: &str| RelPath::new(n).unwrap();
+        let (one, two) = (vec![1u8; 300], vec![2u8; 300]);
+        a.insert_bytes(&hash_of(&one), &one, None).unwrap();
+        let batch = b.begin_batch(&[
+            (p("one"), hash_of(&one), 300),
+            (p("two"), hash_of(&two), 300),
+        ]);
+        assert_eq!(batch.request().len(), 1);
+        assert_eq!(batch.request()[0].0, p("two"));
+        assert!(b.contains(&hash_of(&one)));
+    }
+
+    #[test]
+    fn a_corrupt_or_half_written_blob_of_another_session_is_refused_and_left_alone() {
+        let root = tmpdir("sib-bad");
+        let fake = Arc::new(Fake::default());
+        let (da, a, db, b) = slots(&root, &fake);
+        let p = RelPath::new("a.txt").unwrap();
+        let data = vec![7u8; 1000];
+        let h = hash_of(&data);
+        a.insert_bytes(&h, &data, Some(&p)).unwrap();
+        let theirs = blob_path(&da.0, &h);
+        *lock(&fake.inline) = Some(data.clone());
+        for bad in [vec![8u8; 1000], vec![7u8; 400]] {
+            std::fs::write(&theirs, &bad).unwrap();
+            let got = b.fetch_at(&h, &p, 1000, 0, 10, dl()).unwrap();
+            assert_eq!(got.read_all(4096).unwrap(), data, "the host's bytes");
+            assert_eq!(std::fs::read(&theirs).unwrap(), bad, "theirs is theirs");
+            drop(got);
+            lock(&b.s.inner).remove(&h);
+            std::fs::remove_file(blob_path(&db.0, &h)).unwrap();
+        }
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(names(&db.0.join("tmp")), 0);
+    }
+
+    #[test]
+    fn a_large_file_another_session_has_ends_its_own_download() {
+        let root = tmpdir("sib-big");
+        let fake = Arc::new(Fake::default());
+        let (_da, a, _db, b) = slots(&root, &fake);
+        let p = RelPath::new("big.bin").unwrap();
+        let data = vec![5u8; RANGE_FILL_MIN as usize + 9];
+        let h = hash_of(&data);
+        a.insert_bytes(&h, &data, Some(&p)).unwrap();
+        b.note(&h, &p, data.len() as u64);
+        let Ok(Join::Lead(fill)) = b.s.join(&h) else {
+            panic!("the first reader leads");
+        };
+        b.s.sibling_beside(&fill);
+        wait_for(|| b.contains(&h));
+        assert_eq!(lock(&fill.st).done, Some(Ok(())));
+        assert_eq!(b.get(&h).unwrap().size(), data.len() as u64);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_large_file_that_cannot_be_linked_is_copied_off_the_readers_thread() {
+        let root = tmpdir("sib-copy");
+        let fake = Arc::new(Fake::default());
+        let (_da, a, db, b) = slots(&root, &fake);
+        let p = RelPath::new("big.bin").unwrap();
+        let data = vec![6u8; RANGE_FILL_MIN as usize + 9];
+        let h = hash_of(&data);
+        a.insert_bytes(&h, &data, Some(&p)).unwrap();
+        b.note(&h, &p, data.len() as u64);
+        b.s.unlinkable.store(true, Ordering::Relaxed);
+        let Ok(Join::Lead(fill)) = b.s.join(&h) else {
+            panic!("the first reader leads");
+        };
+        // the copy asks this before each part, so nothing is copied while it is held
+        let held = lock(&fill.st);
+        let in_tmp = || -> u64 {
+            let all = std::fs::read_dir(db.0.join("tmp")).unwrap();
+            all.map(|e| e.unwrap().metadata().unwrap().len()).sum()
+        };
+        let before = in_tmp();
+        b.s.sibling_beside(&fill);
+        assert_eq!(in_tmp(), before, "the reader goes on before any copying");
+        drop(held);
+        wait_for(|| b.contains(&h));
+        assert_eq!(lock(&fill.st).done, Some(Ok(())));
+        assert_eq!(b.get(&h).unwrap().size(), data.len() as u64);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+
+        // a download that ended first ends the copy too, which leaves nothing behind
+        let v = Version {
+            hash: h,
+            size: data.len() as u64,
+        };
+        let src = b.s.siblings.find(&h, v.size).unwrap();
+        let weak = Arc::downgrade(&b.s);
+        assert!(Shared::copy_beside(&weak, src.as_fd(), v, &|| false).is_none());
+        assert_eq!(std::fs::read_dir(db.0.join("tmp")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sessions_of_one_host_share_one_cap() {
+        let root = tmpdir("sib-cap");
+        let fake = Arc::new(Fake::default());
+        let a = Dir(root.0.join("00112233aabbccdd"));
+        let first = open(&a, 4000, &fake);
+        let put = |c: &BlobCache, i: u8| {
+            let b = vec![i; 1000];
+            c.insert_bytes(&hash_of(&b), &b, None).unwrap();
+        };
+        (0..4).for_each(|i| put(&first, i));
+        assert_eq!(first.usage(), (4000, 4000));
+
+        let b = Dir(root.0.join("00112233aabbccdd-2"));
+        let second = open(&b, 4000, &fake);
+        wait_for(|| first.usage().1 == 2000);
+        assert!(first.usage().0 <= 2000, "{:?}", first.usage());
+        (0..4).for_each(|i| put(&second, i + 10));
+        second.evict();
+        assert!(first.usage().0 + second.usage().0 <= 4000);
+
+        drop(second);
+        std::fs::remove_dir_all(&b.0).unwrap();
+        wait_for(|| first.usage().1 == 4000);
+        // a cache that is no slot has no siblings
+        assert_eq!(open(&tmpdir("sib-none"), 4000, &fake).usage().1, 4000);
     }
 
     #[test]

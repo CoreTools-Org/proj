@@ -24,6 +24,117 @@ fn num(line: &str, key: &str) -> u64 {
     field(line, key).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
+// paths, commands and replies, which are only worth showing whole
+fn long_val(line: &str, key: &str) -> String {
+    field(line, key)
+        .map(|v| clean(&unescape(v), 4096))
+        .unwrap_or_default()
+}
+
+fn row(out: &Out, label: &str, value: String) -> Line {
+    let mut r = kv(label, 9, vec![seg(value, out.theme.text)], &out.theme);
+    r.0.insert(0, seg(spaces(INDENT), ratatui::style::Style::new()));
+    r
+}
+
+// a value on as many rows as it needs, so what is being approved is never cut off
+fn wrapped(out: &Out, label: &str, value: &str) -> Vec<Line> {
+    let room = out.width.saturating_sub(INDENT + 12).max(16);
+    let mut parts = vec![String::new()];
+    let mut used = 0;
+    for c in value.chars() {
+        let w = str_width(c.encode_utf8(&mut [0; 4]));
+        if used + w > room {
+            parts.push(String::new());
+            used = 0;
+        }
+        used += w;
+        if let Some(p) = parts.last_mut() {
+            p.push(c);
+        }
+    }
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| row(out, if i == 0 { label } else { "" }, p))
+        .collect()
+}
+
+// the styled form of `proj pending`, one block per request
+pub fn pending(out: &Out, records: &str) -> String {
+    let t = &out.theme;
+    let mut lines = Vec::new();
+    for (i, line) in records.lines().enumerate() {
+        if i > 0 {
+            lines.push(Line::new());
+        }
+        let kind = val(line, "kind");
+        let who = val(line, if kind == "exec" { "caller" } else { "name" });
+        let mut head = vec![seg(format!("{kind} request from {who}"), t.bold)];
+        let code = val(line, "sas");
+        if !code.is_empty() {
+            head.push(seg(format!("  code {code}"), t.accent));
+        }
+        lines.push(out.status_line(Mark::Warn, head));
+        for (label, value) in approved(line) {
+            if !value.is_empty() {
+                lines.extend(wrapped(out, label, &value));
+            }
+        }
+        // the commands are joined by a bar, which their own `[viewer|editor]` also holds
+        for (i, reply) in long_val(line, "reply").split("|proj ").enumerate() {
+            let command = if i == 0 {
+                reply.to_owned()
+            } else {
+                format!("proj {reply}")
+            };
+            lines.extend(wrapped(out, "Answer", &command));
+        }
+    }
+    out.lines(&lines)
+}
+
+// everything an answer to the request agrees to, as rows; an empty value is left out
+fn approved(line: &str) -> Vec<(&'static str, String)> {
+    let v = |key| long_val(line, key);
+    let exec = v("kind") == "exec";
+    let asks = match v("ask").as_str() {
+        "approve" => "approval of a new machine".to_owned(),
+        "raise" => format!("more access for a machine approved as {}", v("from")),
+        "vouch" => format!("a machine vouched for by {}", v("by")),
+        "peer" if v("dir") == "out" => "a code compare this machine opened".to_owned(),
+        "peer" => "a code compare the other machine opened".to_owned(),
+        other => other.to_owned(),
+    };
+    let yes = |key, when: &str| match v(key).as_str() {
+        "1" => when.to_owned(),
+        "0" => "no".to_owned(),
+        _ => String::new(),
+    };
+    let warning = if v("truncated") == "1" {
+        "cut on its way here: more may run than is shown"
+    } else if v("unverified") == "true" {
+        "the machine's account is not verified"
+    } else {
+        ""
+    };
+    vec![
+        ("Command", v("argv")),
+        ("Folder", v("cwd")),
+        ("Shell", yes("shell", "yes, run through the shell")),
+        ("Terminal", yes("pty", "yes")),
+        ("Input", yes("stdin", "the caller may send it input")),
+        ("Env", v("env")),
+        ("Limits", v("limits")),
+        ("Asks", if exec { String::new() } else { asks }),
+        ("Role", v("role")),
+        ("Key", v("fpr")),
+        ("Root", v("root")),
+        ("Id", v("id")),
+        ("Warning", warning.to_owned()),
+    ]
+}
+
 fn session(out: &Out, report: &str) -> Vec<Line> {
     let t = &out.theme;
     let mut lines = Vec::new();
@@ -35,15 +146,21 @@ fn session(out: &Out, report: &str) -> Vec<Line> {
         match line.split(' ').next().unwrap_or("") {
             "session" => {
                 let host = val(line, "role") == "host";
-                lines.push(
-                    Line::new()
-                        .plain(spaces(INDENT))
-                        .s(val(line, "role"), t.accent)
-                        .plain("  ")
-                        .s(val(line, "project"), t.bold)
-                        .plain("  ")
-                        .s(format!("pid {}", val(line, "pid")), t.dim),
-                );
+                let mut head = Line::new()
+                    .plain(spaces(INDENT))
+                    .s(val(line, "role"), t.accent)
+                    .plain("  ")
+                    .s(val(line, "project"), t.bold)
+                    .plain("  ")
+                    .s(format!("pid {}", val(line, "pid")), t.dim);
+                let version = val(line, "version");
+                if !version.is_empty() {
+                    head = head.plain("  ").s(format!("proj {version}"), t.dim);
+                }
+                if val(line, "detached") == "true" {
+                    head = head.plain("  ").s("detached", t.accent);
+                }
+                lines.push(head);
                 lines.push(Line::new());
                 let place = if host {
                     val(line, "root")
@@ -57,9 +174,11 @@ fn session(out: &Out, report: &str) -> Vec<Line> {
                 };
                 let place_label = if host { "Root" } else { "Mount" };
                 for (l, v) in [(place_label, place), (label, addr)] {
-                    let mut r = kv(l, 9, vec![seg(v, t.text)], t);
-                    r.0.insert(0, seg(spaces(INDENT), ratatui::style::Style::new()));
-                    rows.push(r);
+                    rows.push(row(out, l, v));
+                }
+                let log = long_val(line, "log");
+                if !log.is_empty() {
+                    rows.push(row(out, "Log", log));
                 }
             }
             "peer" => {
@@ -187,6 +306,47 @@ mod tests {
         hint text=hello%20world\n";
 
     #[test]
+    fn a_waiting_request_shows_all_that_an_answer_agrees_to() {
+        let o = Out::fixed(120, Depth::True, Tone::Dark, true, Motion::Off);
+        let shown = |record: &str| strip_ansi(&pending(&o, record));
+        let vouched = shown(
+            "pending id=pair-1-ab kind=pairing name=vm fpr=0a0b ask=vouch role=editor by=laptop reply=proj%20accept%20pair-1-ab%20[viewer|editor]|proj%20reject%20pair-1-ab%20[--forever]\n",
+        );
+        assert!(vouched.contains("vouched for by laptop") && vouched.contains("0a0b"));
+        assert!(
+            vouched.contains("proj accept pair-1-ab [viewer|editor]\n")
+                && vouched.contains("proj reject pair-1-ab [--forever]\n"),
+            "{vouched}"
+        );
+        let raised = shown("pending id=pair-2-ab kind=pairing name=vm ask=raise from=viewer\n");
+        assert!(raised.contains("approved as viewer"), "{raised}");
+        let peer = shown(
+            "pending id=peer-3-ab kind=peer name=box fpr=0c0d ask=peer dir=in unverified=true reply=proj%20accept%20peer-3-ab%20[viewer|editor]|proj%20reject%20peer-3-ab\n",
+        );
+        assert!(
+            peer.contains("the other machine opened") && peer.contains("not verified"),
+            "{peer}"
+        );
+        assert!(
+            peer.contains("proj accept peer-3-ab [viewer|editor]\n"),
+            "{peer}"
+        );
+        let exec = shown(
+            "pending id=exec-4-ab kind=exec caller=laptop argv=make shell=1 pty=1 stdin=1 env=PATH,TOKEN limits=mem=1G truncated=1\n",
+        );
+        for said in [
+            "run through the shell",
+            "Terminal",
+            "send it input",
+            "PATH,TOKEN",
+            "mem=1G",
+            "cut on its way",
+        ] {
+            assert!(exec.contains(said), "{said}: {exec}");
+        }
+    }
+
+    #[test]
     fn a_host_session_renders_as_labelled_blocks() {
         let o = Out::fixed(80, Depth::True, Tone::Dark, true, Motion::Full);
         let s = status(&o, &[REPORT.to_owned()]);
@@ -216,6 +376,36 @@ mod tests {
         );
         assert!(s.contains("\x1b["));
         assert!(p.lines().all(|l| crate::tui::widgets::str_width(l) <= 80));
+    }
+
+    #[test]
+    fn a_detached_session_shows_its_version_and_log() {
+        let o = Out::fixed(80, Depth::True, Tone::Dark, true, Motion::Full);
+        let r = "session role=host pid=7 version=1.2.3 detached=true log=/s/host.log project=demo root=/r\n";
+        let p = strip_ansi(&status(&o, &[r.to_owned()]));
+        assert!(
+            p.starts_with("  host  demo  pid 7  proj 1.2.3  detached\n")
+                && p.contains("/s/host.log"),
+            "{p}"
+        );
+    }
+
+    #[test]
+    fn a_pending_request_is_shown_whole_with_how_to_answer_it() {
+        let o = Out::fixed(60, Depth::True, Tone::Dark, true, Motion::Full);
+        let long = "a".repeat(200);
+        let r = format!(
+            "pending id=exec-1-abc kind=exec caller=laptop argv={long} reply=proj%20accept%20exec-1-abc|proj%20reject%20exec-1-abc\n"
+        );
+        let p = strip_ansi(&pending(&o, &r));
+        assert!(p.matches('a').count() >= 200 && !p.contains('…'), "{p}");
+        assert!(
+            p.contains("exec request from laptop")
+                && p.contains("proj accept exec-1-abc")
+                && p.contains("proj reject exec-1-abc"),
+            "{p}"
+        );
+        assert!(p.lines().all(|l| str_width(l) <= 60), "{p}");
     }
 
     #[test]

@@ -198,6 +198,8 @@ pub enum Outcome {
 pub struct RelayAdmit {
     roster: Arc<Roster>,
     approvals: Arc<Approvals>,
+    // this machine's own key: a guest with it is admitted at what the roster grants, without an approval
+    own: Option<PeerKey>,
     stale: AtomicBool,
     // the front was stopped for good; a host that was handed it late must not attach it
     halted: AtomicBool,
@@ -210,10 +212,20 @@ impl RelayAdmit {
         Self {
             roster,
             approvals,
+            own: None,
             stale: AtomicBool::new(false),
             halted: AtomicBool::new(false),
             vouch,
         }
+    }
+
+    pub fn with_own(mut self, key: PeerKey) -> Self {
+        self.own = Some(key);
+        self
+    }
+
+    pub fn is_own(&self, key: &PeerKey) -> bool {
+        self.own == Some(*key)
     }
 
     pub fn halt(&self) {
@@ -258,21 +270,25 @@ impl RelayAdmit {
         };
         let role = m.role.ceiling();
         let name = member_name(&m.name);
-        match standing {
-            Standing::Approved(a) => Verdict::Approved {
-                attach: Attach {
+        let ceiling = match standing {
+            Standing::Approved(a) => a.ceiling,
+            Standing::Unknown if self.is_own(key) => Ceiling::Editor,
+            Standing::Unknown | Standing::Denied(_) => {
+                return Verdict::Unknown {
                     name,
-                    read_only: role.min(a.ceiling) == Ceiling::Viewer || plan_read_only,
-                },
-                ceiling: a.ceiling,
-                role,
-                plan_read_only,
-            },
-            Standing::Unknown | Standing::Denied(_) => Verdict::Unknown {
+                    role,
+                    plan_read_only,
+                };
+            }
+        };
+        Verdict::Approved {
+            attach: Attach {
                 name,
-                role,
-                plan_read_only,
+                read_only: role.min(ceiling) == Ceiling::Viewer || plan_read_only,
             },
+            ceiling,
+            role,
+            plan_read_only,
         }
     }
 
@@ -304,7 +320,7 @@ impl RelayAdmit {
                 ceiling,
                 role,
                 ..
-            } if role > ceiling => Outcome::Ask(Approve::Raise {
+            } if role > ceiling && !self.is_own(key) => Outcome::Ask(Approve::Raise {
                 attach,
                 from: ceiling,
                 to: role,
@@ -500,6 +516,8 @@ struct Shared {
     fatal: Mutex<Option<String>>,
     // the server gave the project to another host or revoked this machine, so it is not this host's to delete
     deposed: AtomicBool,
+    // the first attempt at the control channel came back, connected or not
+    tried: AtomicBool,
     stop: watch::Sender<bool>,
     paths: Mutex<Option<HostPathHook>>,
 }
@@ -519,7 +537,9 @@ impl Shared {
         let (rev_tx, rev_rx) = unbounded();
         let (stop, _) = watch::channel(false);
         let roster = Arc::new(Roster::default());
-        let admit = Arc::new(RelayAdmit::new(roster.clone(), cfg.approvals, cfg.vouch));
+        let admit = Arc::new(
+            RelayAdmit::new(roster.clone(), cfg.approvals, cfg.vouch).with_own(cfg.identity.id()),
+        );
         let shared = Arc::new(Self {
             account: cfg.account,
             project_id: Mutex::new(cfg.project_id),
@@ -543,6 +563,7 @@ impl Shared {
             bus: cfg.bus,
             fatal: Mutex::new(None),
             deposed: AtomicBool::new(false),
+            tried: AtomicBool::new(false),
             stop,
             paths: Mutex::new(None),
         });
@@ -553,6 +574,11 @@ impl Shared {
         self.account
             .cfg()
             .ws_url(&format!("/ws/projects/{}/{tail}", lock(&self.project_id)))
+    }
+
+    fn serve(&self, id: Option<&str>) {
+        let serves = id.map(|id| session::project_ref(&self.account.url, id));
+        self.bus.update(|s| s.serves = serves);
     }
 
     fn online(&self, on: bool, now: Instant) {
@@ -721,6 +747,7 @@ impl RelayHost {
         self.0.stop.send_replace(true);
         self.0.shutdown_where(|_| true);
         self.0.clear_hints();
+        self.0.serve(None);
     }
 
     // why hosting ended on the server's side, if it did
@@ -731,6 +758,11 @@ impl RelayHost {
     // the server gave the project to another host or revoked this machine: the project is not this host's to delete
     pub fn deposed(&self) -> bool {
         self.0.deposed.load(Ordering::Acquire)
+    }
+
+    // the control channel is up, or could not be reached and is being retried; a refusal is `fatal` instead
+    pub fn tried(&self) -> bool {
+        self.0.tried.load(Ordering::Acquire)
     }
 
     pub fn roster(&self) -> Arc<Roster> {
@@ -778,6 +810,7 @@ pub fn start_front(cfg: RelayCfg) -> io::Result<(RelayFront, RelayHost)> {
         ));
     }
     let (shared, incoming, revoke) = Shared::new(cfg);
+    shared.serve(Some(&lock(&shared.project_id)));
     rt::spawn(control(shared.clone()))?;
     rt::spawn(grace_watch(shared.clone()))?;
     let front = RelayFront {
@@ -814,6 +847,7 @@ async fn control(sh: Arc<Shared>) {
                 was_online = true;
                 backoff = CTL_MIN;
                 sh.online(true, Instant::now());
+                sh.tried.store(true, Ordering::Release);
                 run_control(&sh, ports, &mut stop).await;
                 if sh.is_fatal() || *stop.borrow() {
                     return;
@@ -839,7 +873,10 @@ async fn control(sh: Arc<Shared>) {
                 sh.fail(status_message(&sh, s));
                 return;
             }
-            Err(_) => sh.online(false, Instant::now()),
+            Err(_) => {
+                sh.online(false, Instant::now());
+                sh.tried.store(true, Ordering::Release);
+            }
         }
         tokio::select! {
             () = sleep(backoff) => {}
@@ -881,6 +918,7 @@ async fn renew(sh: &Arc<Shared>, stop: &mut watch::Receiver<bool>) -> bool {
                 .await;
         match made {
             Ok(Ok(p)) => {
+                sh.serve(Some(&p.id));
                 *lock(&sh.project_id) = p.id;
                 let why = format!(
                     "relay project '{}' was removed or reaped while this host was offline; it was made again under the same name",
@@ -1138,9 +1176,13 @@ fn handshake(sh: &Shared, app: PairStream, key: PeerKey) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::cloud::dialer::{CloudDialer, Pins};
     use crate::crypto::approvals::{Approval, Via};
     use crate::crypto::trust::{PublicKeys, hex, test_keys};
     use crate::net::conn::{Dial, In, dial_stream};
+    #[cfg(unix)]
+    use crate::net::conn::{Dialer, Session};
     use crate::proto::{Msg, hs::PairStep};
     use serde_json::json;
     use std::io::Read;
@@ -1692,6 +1734,383 @@ pub(crate) mod tests {
             _ => panic!("expected an admitted session"),
         }
         drop(sess);
+    }
+
+    #[test]
+    fn this_machines_own_key_is_admitted_without_a_code_and_never_above_the_roster() {
+        let (sh, incoming, _rev, _quit, t) = shared();
+        let own = sh.identity.clone();
+        for (role, plan, read_only) in [
+            (MemberRole::Owner, false, false),
+            (MemberRole::Editor, false, false),
+            (MemberRole::Viewer, false, true),
+            (MemberRole::Owner, true, true),
+        ] {
+            sh.roster.replace(vec![(own.id(), member(role, "me"))]);
+            sh.roster.set_plan_read_only(plan);
+            let (sess, reached) = dial_relay(&sh, &own, false);
+            assert!(reached && sess.unwrap().own);
+            match incoming.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Ok(Incoming::Admitted(h, who)) => {
+                    assert!(h.own);
+                    assert_eq!(who.read_only, read_only, "{role:?}, read-only plan: {plan}");
+                }
+                _ => panic!("the own key was asked about or refused"),
+            }
+        }
+        sh.roster.set_plan_read_only(false);
+        assert!(sh.admit.approvals().approved().is_empty());
+        let stored = t.0.join(crate::crypto::approvals::APPROVED_FILE);
+        assert!(!stored.exists(), "nothing was written");
+
+        // an older proj asks for the code, and is still shown one
+        let (sess, _) = dial_relay(&sh, &own, true);
+        assert!(sess.is_ok());
+        assert!(matches!(
+            incoming.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(Incoming::Approval(_, Approve::Code { .. }))
+        ));
+
+        // another machine under the same name is asked about, and one off the roster is refused
+        let other = Identity::generate().unwrap();
+        sh.roster
+            .replace(vec![(other.id(), member(MemberRole::Owner, "me"))]);
+        let (sess, _) = dial_relay(&sh, &other, false);
+        assert!(!sess.unwrap().own);
+        assert!(matches!(
+            incoming.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Ok(Incoming::Approval(_, Approve::Code { .. }))
+        ));
+        let (_, reached) = dial_relay(&sh, &own, false);
+        assert!(!reached, "off the roster the own key is refused too");
+    }
+
+    #[test]
+    fn an_approval_of_this_machines_own_key_is_the_ceiling_it_joins_with() {
+        let (sh, incoming, _rev, _quit, _t) = shared();
+        let own = sh.identity.clone();
+        // as `accept viewer` left it when an older proj still asked
+        let allow = |c| {
+            let a = approval_of(&own.public, c, Via::Sas);
+            sh.admit.approvals().approve(a).unwrap();
+        };
+        for (ceiling, role, read_only) in [
+            (Ceiling::Viewer, MemberRole::Owner, true),
+            (Ceiling::Viewer, MemberRole::Viewer, true),
+            (Ceiling::Editor, MemberRole::Viewer, true),
+            (Ceiling::Editor, MemberRole::Editor, false),
+        ] {
+            allow(ceiling);
+            sh.roster.replace(vec![(own.id(), member(role, "me"))]);
+            let (sess, _) = dial_relay(&sh, &own, false);
+            assert!(sess.unwrap().own);
+            match incoming.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Ok(Incoming::Admitted(_, who)) => {
+                    assert_eq!(who.read_only, read_only, "{ceiling:?} {role:?}");
+                }
+                _ => panic!("the own key was asked about"),
+            }
+        }
+        allow(Ceiling::Viewer);
+        sh.roster
+            .replace(vec![(own.id(), member(MemberRole::Owner, "me"))]);
+        assert!(
+            sh.admit.vouch_check(&own.id(), Ceiling::Viewer).is_err(),
+            "a viewer vouches for nobody"
+        );
+    }
+
+    // a server that leads every join of any project to `sh`, once its host is online
+    #[cfg(unix)]
+    async fn lead_to(
+        sh: Arc<Shared>,
+        online: Arc<AtomicBool>,
+        key: Arc<Mutex<String>>,
+        l: tokio::net::TcpListener,
+    ) {
+        use futures_util::SinkExt;
+        use tokio::io::AsyncWriteExt;
+        let mut open = Vec::new();
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut head = [0u8; 256];
+            let n = s.peek(&mut head).await.unwrap();
+            let shown = lock(&key).clone();
+            let mut answer = json!({"mode": "relay", "host_key": shown, "host_machine": "m1"});
+            if String::from_utf8_lossy(&head[..n]).starts_with("GET /v1/") {
+                answer["role"] = "owner".into();
+                let body = answer.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                s.write_all((head + &body).as_bytes()).await.unwrap();
+                continue;
+            }
+            answer["t"] = "ready".into();
+            answer["session"] = "s".into();
+            let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+            ws.send(json!({"t": "wait"}).to_string().into())
+                .await
+                .unwrap();
+            while !online.load(Ordering::SeqCst) {
+                sleep(Duration::from_millis(5)).await;
+            }
+            ws.send(answer.to_string().into()).await.unwrap();
+            let ports = driver::ws_ports(ws);
+            let (app, drv) = crate::sys::ipc::pair().unwrap();
+            let (handle, carriers) = driver::channel();
+            driver::spawn_session(drv, carriers, PathRole::Host).unwrap();
+            handle.attach(CarrierId::Relay, ports.link);
+            open.push((handle, ports.text_tx, ports.text_rx));
+            let sh = sh.clone();
+            thread::spawn(move || handshake(&sh, app, sh.identity.id()));
+        }
+    }
+
+    // a relay host of this very machine behind that server, with the record of its session on this device
+    #[cfg(unix)]
+    struct OwnHost {
+        sh: Arc<Shared>,
+        incoming: Receiver<Result<Incoming, NetError>>,
+        account: Account,
+        online: Arc<AtomicBool>,
+        shown_key: Arc<Mutex<String>>,
+        dirs: crate::config::Dirs,
+        home: std::path::PathBuf,
+        pins: TmpDir,
+        _record: crate::ctl::CtlServer,
+        _rest: (Receiver<PeerKey>, Receiver<UiCmd>, TmpDir),
+    }
+
+    #[cfg(unix)]
+    impl OwnHost {
+        fn new() -> Self {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.set_nonblocking(true).unwrap();
+            let account = Account {
+                url: format!("http://{}", l.local_addr().unwrap()),
+                machine_id: "m".into(),
+                token: "pjm_t".into(),
+                email: String::new(),
+                user_id: "u1".into(),
+            };
+            let (sh, incoming, rev, quit, t) = shared_on(account.clone());
+            sh.roster
+                .replace(vec![(sh.identity.id(), member(MemberRole::Owner, "me"))]);
+            let online = Arc::new(AtomicBool::new(true));
+            let shown_key = Arc::new(Mutex::new(sh.identity.public.export()));
+            let (served, up, key) = (sh.clone(), online.clone(), shown_key.clone());
+            rt::block_on(async move {
+                let l = tokio::net::TcpListener::from_std(l).unwrap();
+                tokio::spawn(lead_to(served, up, key, l));
+            })
+            .unwrap();
+
+            let mut r = [0u8; 4];
+            getrandom::fill(&mut r).unwrap();
+            let home = std::env::temp_dir().join(format!("pr{}", hex(&r)));
+            crate::sys::private::create_new_dir(&home).unwrap();
+            let dirs = crate::config::Dirs::under(&home);
+            dirs.ensure().unwrap();
+            sh.bus.update(|s| {
+                s.root = Some(home.join("a"));
+                s.project = Some(sh.hello.name.clone());
+            });
+            let shown = sh.bus.clone();
+            let record = crate::ctl::serve(
+                &dirs.ctl_socket("host", "a").unwrap(),
+                crate::ctl::Handler::text(move |_| crate::tui::report(&shown.read())),
+            )
+            .unwrap();
+            Self {
+                sh,
+                incoming,
+                account,
+                online,
+                shown_key,
+                dirs,
+                home,
+                pins: TmpDir::new(),
+                _record: record,
+                _rest: (rev, quit, t),
+            }
+        }
+
+        fn dialer(&self, project: &str) -> CloudDialer {
+            CloudDialer::new(self.account.clone(), project.into(), "x".into())
+                .with_pins(Pins::new(&self.pins.0))
+                .with_dirs(self.dirs.clone())
+        }
+
+        fn dial(&self, d: &CloudDialer) -> Result<Session, NetError> {
+            d.dial(&self.sh.identity, Dial::Pair, &guest_hello("me"))
+        }
+
+        // whether the host was made to ask for the code by the session that just came in
+        fn asked(&self) -> bool {
+            match self.incoming.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Ok(Incoming::Approval(_, Approve::Code { .. })) => true,
+                Ok(Incoming::Admitted(..)) => false,
+                _ => panic!("refused"),
+            }
+        }
+
+        fn nobody_came(&self) -> bool {
+            self.incoming
+                .recv_timeout(Duration::from_millis(300))
+                .is_err()
+        }
+
+        // the host comes online first and its record a moment after, both while a dial waits for it
+        fn comes_online_then_says_so(&self) {
+            self.online.store(false, Ordering::SeqCst);
+            self.sh.serve(None);
+            let (online, sh) = (self.online.clone(), self.sh.clone());
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(200));
+                online.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(500));
+                sh.serve(Some("p1"));
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for OwnHost {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_projects_first_join_led_to_one_hosted_here_meets_the_code() {
+        let h = OwnHost::new();
+        let join = |project: &str| {
+            let d = h.dialer(project);
+            let s = h.dial(&d).unwrap_or_else(|e| panic!("{e:?}"));
+            (s, d.verifying(), h.asked())
+        };
+
+        // p1 is hosted here, and someone else's p9 is not: only its code tells that the server led it to p1
+        h.sh.serve(Some("p1"));
+        let (s, verifying, asked) = join("p9");
+        assert!(!s.own && verifying && asked, "p9 came to p1 without a code");
+        let (s, verifying, asked) = join("p1");
+        assert!(s.own && !verifying && !asked, "p1 is this machine's own");
+        // the host goes offline, comes back for another project, then for p1
+        for (serves, own) in [(None, false), (Some("p2"), false), (Some("p1"), true)] {
+            h.sh.serve(serves);
+            let (s, verifying, asked) = join("p1");
+            assert_eq!((s.own, verifying, asked), (own, !own, !own), "{serves:?}");
+        }
+        assert!(
+            !h.pins.0.join("cloud-pins").exists(),
+            "nothing is pinned before a code is compared"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_first_join_gives_a_host_that_just_came_online_time_to_say_what_it_serves() {
+        let h = OwnHost::new();
+        let d = h.dialer("p1");
+        h.comes_online_then_says_so();
+        let s = h.dial(&d).unwrap();
+        assert!(s.own && !d.verifying());
+        assert!(!h.asked(), "neither side is shown a code");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_was_up_waits_for_its_own_host_and_takes_no_other() {
+        let h = OwnHost::new();
+        h.sh.serve(Some("p1"));
+        let d = h.dialer("p1");
+        assert!(h.dial(&d).unwrap().own && !h.asked());
+
+        // the host restarts and is online before its record says so
+        h.comes_online_then_says_so();
+        assert!(h.dial(&d).unwrap().own && !h.asked());
+
+        // the record stays away, or names another project of this device: not yet, each time, and no code
+        for serves in [None, None, Some("p2")] {
+            h.sh.serve(serves);
+            let r = h.dial(&d);
+            assert!(
+                matches!(&r, Err(NetError::Io(e)) if e.kind() == io::ErrorKind::NotFound),
+                "{serves:?}"
+            );
+            assert!(!d.verifying() && h.nobody_came());
+        }
+        // led to a host that proves this machine's keys but goes by another name than the one that serves p1
+        h.sh.serve(Some("p1"));
+        let name = h.sh.hello.name.clone();
+        h.sh.bus.update(|s| s.project = Name::new("api").ok());
+        assert!(matches!(h.dial(&d), Err(NetError::Handshake(_))));
+        assert!(!h.asked() && !d.verifying());
+        h.sh.bus.update(|s| s.project = Some(name));
+        // and another machine never stands in for this one
+        let own = std::mem::replace(&mut *lock(&h.shown_key), test_keys(7).export());
+        assert!(matches!(h.dial(&d), Err(NetError::KeyMismatch)));
+        *lock(&h.shown_key) = own;
+        assert!(h.dial(&d).unwrap().own && !h.asked(), "p1 is back");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_redial_hears_once_that_its_host_came_back_on_this_device() {
+        let h = OwnHost::new();
+        h.sh.serve(Some("p1"));
+        let d = h.dialer("p1");
+        let socket = |project: &str| {
+            let name = session::project_ref(&h.account.url, project);
+            let at = crate::peer::seat::host_socket(&h.dirs, &name);
+            crate::ctl::serve(&at, crate::ctl::Handler::text(|_| String::new())).unwrap()
+        };
+        let first = socket("p1");
+        assert!(!d.host_came(), "this host was never proven");
+        assert!(h.dial(&d).unwrap().own);
+        assert!(!d.host_came(), "it is the one the session is with");
+        drop(first);
+        assert!(!d.host_came());
+        let _other = socket("p2");
+        assert!(!d.host_came());
+        let again = socket("p1");
+        assert!(d.host_came() && !d.host_came(), "once, not at every look");
+        // replaced between two looks, so none of them saw it gone
+        drop(again);
+        let _next = socket("p1");
+        assert!(d.host_came() && !d.host_came());
+    }
+
+    #[test]
+    fn a_relay_front_is_named_in_the_record_before_anyone_can_be_told_it_is_ready() {
+        let (bus, _wake) = UiBus::new(Role::Host);
+        let (quit, _quit_rx) = bounded(4);
+        let t = TmpDir::new();
+        let account = Account {
+            url: "http://127.0.0.1:1".into(),
+            machine_id: "m".into(),
+            token: "pjm_t".into(),
+            email: String::new(),
+            user_id: "u1".into(),
+        };
+        let (_front, relay) = start_front(RelayCfg {
+            approvals: host_approvals(&Approvals::load(&t.0).unwrap(), &account, "web"),
+            account,
+            project_id: "p1".into(),
+            project: Name::new("web").unwrap(),
+            identity: Arc::new(Identity::generate().unwrap()),
+            vouch: Vouch::Auto,
+            bus: bus.clone(),
+            quit,
+        })
+        .unwrap();
+        let record = || crate::tui::report(&bus.read());
+        assert!(record().contains(" serves=127.0.0.1:1/p1"), "{}", record());
+        relay.stop();
+        assert!(!record().contains(" serves="));
     }
 
     #[test]

@@ -136,6 +136,7 @@ pub fn run(dirs: &Dirs, o: &Opts) -> Vec<Check> {
     out.push(inotify_watches());
     out.push(clock_skew(dirs));
     out.push(git());
+    out.extend(std::env::current_dir().ok().and_then(|d| git_remotes(&d)));
     out.push(github());
     out.push(build_cache());
     out.push(trust_files(&dirs.config));
@@ -178,7 +179,7 @@ pub fn group(name: &str) -> &'static str {
         "cache space" | "reflink" | "clonefile" | "max_user_watches" | "project volume" => {
             "Storage"
         }
-        "git" | "github" | "build cache" | "agent skill" | "frust" => "Tools",
+        "git" | "git remotes" | "github" | "build cache" | "agent skill" | "frust" => "Tools",
         "clock skew" | "trust files" | "config file" | "server" => "proj",
         _ => "Other",
     }
@@ -1355,6 +1356,26 @@ fn git() -> Check {
     }
 }
 
+// none outside a repository
+fn git_remotes(cwd: &Path) -> Option<Check> {
+    const N: &str = "git remotes";
+    let root = cwd
+        .ancestors()
+        .find(|d| d.join(".git").symlink_metadata().is_ok())?;
+    Some(match crate::cloud::push::secret_remote_warning(root) {
+        Some(w) => check(
+            N,
+            Level::Warn,
+            w,
+            Some(
+                "run `git remote set-url NAME URL` without it and keep it in a credential helper"
+                    .into(),
+            ),
+        ),
+        None => check(N, Level::Pass, "no password or token in a remote url", None),
+    })
+}
+
 // the gh cli for github.com and the backend the git view will use; no token is read or shown
 fn github() -> Check {
     use crate::git::forge::gh;
@@ -1695,6 +1716,30 @@ mod tests {
                 .detail
                 .contains("ghp_")
         );
+    }
+
+    #[test]
+    fn a_remote_url_with_a_token_is_a_warning_from_anywhere_in_the_repository() {
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        let d = std::env::temp_dir().join(format!(
+            "proj-doctor-remotes-{}",
+            crate::crypto::trust::hex(&r)
+        ));
+        fs::create_dir_all(d.join(".git")).unwrap();
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::write(
+            d.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://x-access-token:s3cret@github.com/o/r.git\n",
+        )
+        .unwrap();
+        let c = git_remotes(&d.join("src")).unwrap();
+        assert_eq!((c.name, c.level), ("git remotes", Level::Warn));
+        assert!(c.detail.contains("origin") && !c.detail.contains("s3cret"));
+        assert!(c.fix.is_some());
+        fs::write(d.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        assert_eq!(git_remotes(&d).unwrap().level, Level::Pass);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -2039,6 +2084,7 @@ mod tests {
             "max_user_watches",
             "project volume",
             "git",
+            "git remotes",
             "github",
             "build cache",
             "agent skill",

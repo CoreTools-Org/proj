@@ -3,6 +3,7 @@ use crate::proto::{
     Name, Notice, NoticeKind,
     hs::{Ceiling, Role},
 };
+use crate::settle::{Outbox, Settler};
 use crossbeam_channel::Sender;
 use std::{collections::VecDeque, net::SocketAddr, path::PathBuf, sync::Mutex};
 
@@ -14,6 +15,7 @@ pub mod diff;
 pub mod dither;
 pub mod ds;
 pub mod feed;
+pub mod pending;
 pub mod theme;
 pub mod view;
 pub mod views;
@@ -198,6 +200,9 @@ pub struct UiSnapshot {
     pub mount: Option<PathBuf>,
     pub peers: Vec<PeerView>,
     pub pairing: Option<PairPrompt>,
+    // the `peer` of a pairing accepted here, which stays open until the other side confirms its code
+    #[serde(default)]
+    pub accepted: Option<u64>,
     pub hosts: Vec<FoundHost>,
     pub stats: Stats,
     pub notices: VecDeque<(u64, Notice)>,
@@ -229,6 +234,24 @@ pub struct UiSnapshot {
     // the machines of the project and the jobs on them, as this session's peer node last saw them
     #[serde(default)]
     pub fleet: crate::remote::fleet::Fleet,
+    // the log of a session that runs detached from the command that started it
+    #[serde(skip)]
+    pub detached: Option<PathBuf>,
+    // a relay project is let go of instead of deleted when this session ends
+    #[serde(skip)]
+    pub keep_relay: bool,
+    // a host whose fronts are not all up yet, which `up` asks
+    #[serde(skip)]
+    pub starting: bool,
+    // the same for every session of one project on this device, once its peer node is looked after
+    #[serde(default)]
+    pub room: Option<String>,
+    // host: the relay project it serves, as `project_ref` names it, while it is online
+    #[serde(default)]
+    pub serves: Option<String>,
+    // where a joined session keeps what never leaves this machine; it goes with the session
+    #[serde(default)]
+    pub local_store: Option<PathBuf>,
 }
 
 // which carrier a cloud or relay connection uses
@@ -334,6 +357,8 @@ pub struct UiBus {
     ver: AtomicU64,
     // front ends that can answer a prompt: a console, or a line client whose input is still open
     fronts: Arc<AtomicUsize>,
+    // a joined session's undelivered edits; a host has none
+    settler: std::sync::Mutex<Option<Arc<Settler>>>,
 }
 
 // held by a front end for as long as a user can answer prompts through it
@@ -367,6 +392,12 @@ impl UiBus {
     }
     pub fn feed(&self) -> &feed::FeedSlot {
         &self.feed
+    }
+    pub fn set_outbox(&self, outbox: Arc<dyn Outbox>) {
+        *crate::sys::lock(&self.settler) = Some(Arc::new(Settler::new(outbox)));
+    }
+    pub fn settler(&self) -> Option<Arc<Settler>> {
+        crate::sys::lock(&self.settler).clone()
     }
     // changes with every update, so a poller can skip a snapshot clone when nothing happened
     pub fn version(&self) -> u64 {
@@ -479,6 +510,48 @@ pub struct GuestStats {
     pub inval: wire::Label,
 }
 
+// below both of these, what quitting deletes is not worth a question
+const LOCAL_BYTES_NOTED: u64 = 50 * 1_000_000;
+const LOCAL_FILES_NOTED: u64 = 1_000;
+const LOCAL_MEASURE: std::time::Duration = std::time::Duration::from_millis(300);
+
+// what quitting a joined session deletes with it, when that is worth saying: a walk that stops at `budget`
+pub fn local_outputs(store: &std::path::Path, budget: std::time::Duration) -> Option<String> {
+    let until = std::time::Instant::now() + budget;
+    let (mut files, mut bytes, mut cut) = (0u64, 0u64, false);
+    let mut dirs = vec![store.to_path_buf()];
+    'walk: while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if std::time::Instant::now() >= until {
+                cut = true;
+                break 'walk;
+            }
+            // never follows a link
+            let Ok(m) = e.metadata() else { continue };
+            if m.is_dir() {
+                dirs.push(e.path());
+            } else {
+                files += 1;
+                bytes += m.len();
+            }
+        }
+    }
+    (files > LOCAL_FILES_NOTED || bytes > LOCAL_BYTES_NOTED).then(|| {
+        format!(
+            "quitting deletes the files kept only on this machine (target/, node_modules/ and the like): {}{files} files, {}",
+            if cut { "over " } else { "" },
+            dash::human_bytes(bytes)
+        )
+    })
+}
+
+pub fn quit_warning(s: &UiSnapshot) -> Option<String> {
+    local_outputs(s.local_store.as_deref()?, LOCAL_MEASURE)
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -515,6 +588,13 @@ impl UiSnapshot {
             peer_asks: Vec::new(),
             remote: RemoteCounts::default(),
             fleet: crate::remote::fleet::Fleet::default(),
+            detached: None,
+            keep_relay: false,
+            room: None,
+            serves: None,
+            accepted: None,
+            starting: false,
+            local_store: None,
         }
     }
 
@@ -574,6 +654,7 @@ impl UiBus {
                 feed: feed::FeedSlot::default(),
                 ver: AtomicU64::new(0),
                 fronts: Arc::new(AtomicUsize::new(0)),
+                settler: std::sync::Mutex::default(),
             }),
             rx,
         )
@@ -1258,7 +1339,12 @@ fn session_fields(s: &UiSnapshot) -> Vec<(&'static str, String)> {
     let mut f = vec![
         ("role", role_word(s.role).to_owned()),
         ("pid", std::process::id().to_string()),
+        ("version", env!("CARGO_PKG_VERSION").to_owned()),
+        ("detached", s.detached.is_some().to_string()),
     ];
+    if let Some(log) = &s.detached {
+        f.push(("log", path_str(log)));
+    }
     if let Some(p) = &s.project {
         f.push(("project", p.as_str().to_owned()));
     }
@@ -1277,6 +1363,12 @@ fn session_fields(s: &UiSnapshot) -> Vec<(&'static str, String)> {
     if let Some(m) = &s.mount {
         f.push(("mount", path_str(m)));
         f.push(("mounted", s.mounted.to_string()));
+    }
+    if let Some(r) = &s.room {
+        f.push(("room", r.clone()));
+    }
+    if let Some(p) = &s.serves {
+        f.push(("serves", p.clone()));
     }
     if !s.guest.backend.is_empty() {
         f.push(("backend", s.guest.backend.to_owned()));
@@ -1548,7 +1640,14 @@ const NUM_KEYS: [&str; 35] = [
     "ram_misses",
     "ram_evictions",
 ];
-const BOOL_KEYS: [&str; 4] = ["paired", "passthrough", "mounted", "online"];
+const BOOL_KEYS: [&str; 6] = [
+    "paired",
+    "passthrough",
+    "mounted",
+    "online",
+    "detached",
+    "outdated",
+];
 
 pub fn json_str(out: &mut String, s: &str) {
     out.push('"');
@@ -1590,18 +1689,35 @@ fn json_obj(out: &mut String, fields: &[(String, String)]) {
 // converts a report into one json object: list kinds become arrays named with a trailing s
 type Fields = Vec<(String, String)>;
 
+fn record_fields(line: &str) -> Fields {
+    line.split(' ')
+        .skip(1)
+        .filter_map(|t| t.split_once('='))
+        .map(|(k, v)| (unescape(k), unescape(v)))
+        .collect()
+}
+
+// a json array with one object for each record
+pub fn records_json(text: &str) -> String {
+    let mut out = String::from("[");
+    for (i, line) in text.lines().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        json_obj(&mut out, &record_fields(line));
+    }
+    out.push(']');
+    out
+}
+
 pub fn report_json(text: &str) -> String {
     let mut singles: Vec<(String, Fields)> = Vec::new();
     let mut lists: Vec<(String, Vec<Fields>)> = Vec::new();
     for line in text.lines() {
-        let mut it = line.split(' ');
-        let Some(kind) = it.next().filter(|k| !k.is_empty()) else {
+        let Some(kind) = line.split(' ').next().filter(|k| !k.is_empty()) else {
             continue;
         };
-        let fields: Fields = it
-            .filter_map(|t| t.split_once('='))
-            .map(|(k, v)| (unescape(k), unescape(v)))
-            .collect();
+        let fields = record_fields(line);
         if LIST_KINDS.contains(&kind) {
             let key = format!("{kind}s");
             match lists.iter_mut().find(|(k, _)| *k == key) {
@@ -1958,14 +2074,47 @@ fn exec_args(line: &str, s: &UiSnapshot) -> Result<Line, String> {
     Ok(Line::Ui(UiCmd::Exec(id, reply)))
 }
 
-fn print(out: &str) -> io::Result<()> {
-    if out.is_empty() {
-        return Ok(());
-    }
-    let mut o = io::stdout().lock();
-    o.write_all(out.as_bytes())?;
-    o.flush()
+// a reader that went away ends the printing, never the session. any other failure passes, and a detached
+// session's log is written to whatever happens
+struct Lines<'a> {
+    to: Option<&'a mut dyn Write>,
+    log: bool,
 }
+
+impl Lines<'_> {
+    fn print(&mut self, out: &str) {
+        if out.is_empty() {
+            return;
+        }
+        if let Some(w) = &mut self.to
+            && let Err(e) = w.write_all(out.as_bytes()).and_then(|()| w.flush())
+            && !self.log
+            && e.kind() == io::ErrorKind::BrokenPipe
+        {
+            self.to = None;
+        }
+    }
+}
+
+// said once, on the way out; the session quits as before
+fn warn_outputs(out: &mut String, s: &UiSnapshot) {
+    let Some(text) = quit_warning(s) else { return };
+    let mount = s.mount.as_ref().map(|m| m.display().to_string());
+    rec(
+        out,
+        "notice",
+        &[
+            ("ts", now_ms().to_string()),
+            ("kind", "local_outputs".into()),
+            ("path", mount.unwrap_or_default()),
+            ("text", text),
+        ],
+    );
+}
+
+const ENDS_WITH_COMMAND: &str = "this session ends with this command";
+const DETACH_KEEPS_IT: &str =
+    "this session ends with this command; `proj host --detach` keeps it running";
 
 // line-oriented status on stdout and commands on stdin, for scripts, agents and ci
 pub fn run_headless(
@@ -1974,9 +2123,6 @@ pub fn run_headless(
     cmds: &Sender<UiCmd>,
     ends: &mut Ends<'_>,
 ) -> io::Result<()> {
-    let done = ends.done;
-    let signals = ends.signals;
-    let mut sig_open = true;
     let (ltx, lrx) = bounded::<String>(16);
     thread::Builder::new()
         .name("proj-stdin".into())
@@ -1995,13 +2141,44 @@ pub fn run_headless(
                 }
             }
         })?;
+    headless(bus, wake, cmds, ends, &lrx, &mut io::stdout())
+}
+
+fn headless(
+    bus: &UiBus,
+    wake: &Receiver<()>,
+    cmds: &Sender<UiCmd>,
+    ends: &mut Ends<'_>,
+    lrx: &Receiver<String>,
+    to: &mut dyn Write,
+) -> io::Result<()> {
+    let done = ends.done;
+    let signals = ends.signals;
+    let mut sig_open = true;
+    let mut to = Lines {
+        to: Some(to),
+        log: bus.read().detached.is_some(),
+    };
     let mut lines_open = true;
     // while input is open a user or script can answer prompts; afterwards nobody can
     let mut front = Some(bus.front());
     let mut em = Emitter::default();
     let mut out = String::with_capacity(4096);
-    em.emit(&bus.read(), &mut out);
-    print(&out)?;
+    let first = bus.read();
+    let detached = first.detached.is_some();
+    em.emit(&first, &mut out);
+    if !detached {
+        let text = match first.role {
+            Role::Host => DETACH_KEEPS_IT,
+            Role::Guest | Role::Peer => ENDS_WITH_COMMAND,
+        };
+        rec(
+            &mut out,
+            "lifetime",
+            &[("ends", "command".into()), ("text", text.into())],
+        );
+    }
+    to.print(&out);
     loop {
         out.clear();
         let lines = if lines_open { lrx.clone() } else { never() };
@@ -2009,10 +2186,15 @@ pub fn run_headless(
         select! {
             recv(sigs) -> s => match s {
                 Ok(sig) => {
+                    // nobody asked a detached host to stop, so it keeps its relay project for next time
+                    if detached {
+                        bus.update(|s| s.keep_relay = true);
+                    }
+                    warn_outputs(&mut out, &bus.read());
                     let force = on_signal(sig, ends, cmds);
                     rec(&mut out, "signal", &[("number", sig.to_string()), ("action", if force { "exit" } else { "quit" }.into())]);
                     if force {
-                        print(&out)?;
+                        to.print(&out);
                         return Err(forced());
                     }
                 }
@@ -2025,6 +2207,9 @@ pub fn run_headless(
                     match parse_line(&l, &snap) {
                         Ok(None) => {}
                         Ok(Some(Line::Ui(c))) => {
+                            if matches!(c, UiCmd::Quit) {
+                                warn_outputs(&mut out, &snap);
+                            }
                             if cmds.send_timeout(c, CMD_TIMEOUT).is_err() {
                                 rec(&mut out, "error", &[("text", "the session is not accepting commands".into())]);
                             }
@@ -2041,11 +2226,11 @@ pub fn run_headless(
             },
             recv(done) -> r => {
                 em.emit(&bus.read(), &mut out);
-                print(&out)?;
+                to.print(&out);
                 return r.unwrap_or(Ok(()));
             }
         }
-        print(&out)?;
+        to.print(&out);
     }
 }
 
@@ -2075,6 +2260,170 @@ mod tests {
             },
         );
         s
+    }
+
+    struct Closed(usize);
+
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            self.0 += 1;
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn local_files(tag: &str, n: u32) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("proj-local-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("target")).unwrap();
+        for i in 0..n {
+            std::fs::write(d.join(format!("target/{i}")), b"x").unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn only_local_outputs_worth_naming_warn_and_the_line_protocol_still_quits() {
+        let long = Duration::from_secs(30);
+        let few = local_files("few", 3);
+        assert_eq!(local_outputs(&few, long), None);
+        let many = local_files("many", 1_001);
+        let said = local_outputs(&many, long).unwrap();
+        assert!(said.contains("1001 files"), "{said}");
+
+        let (bus, wake) = UiBus::new(Role::Guest);
+        bus.update(|s| s.local_store = Some(many.clone()));
+        let mut out = Vec::new();
+        ended_by_signal(&bus, &wake, &mut out);
+        let text = String::from_utf8(out).unwrap();
+        let notice = text
+            .lines()
+            .find(|l| l.starts_with("notice ") && l.contains("kind=local_outputs"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(unescape(notice).contains("target/"), "{notice}");
+        let _ = std::fs::remove_dir_all(&few);
+        let _ = std::fs::remove_dir_all(&many);
+    }
+
+    // fails its first write with `first`, then takes the rest
+    struct Flaky {
+        first: Option<io::ErrorKind>,
+        got: Vec<u8>,
+    }
+
+    impl Write for Flaky {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if let Some(kind) = self.first.take() {
+                return Err(kind.into());
+            }
+            self.got.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn output_is_given_up_only_on_a_broken_pipe_and_never_for_a_log() {
+        use io::ErrorKind::{BrokenPipe, StorageFull};
+        for (kind, log, after) in [
+            (StorageFull, false, "two\n"),
+            (BrokenPipe, false, ""),
+            (BrokenPipe, true, "two\n"),
+        ] {
+            let mut w = Flaky {
+                first: Some(kind),
+                got: Vec::new(),
+            };
+            let mut lines = Lines {
+                to: Some(&mut w),
+                log,
+            };
+            lines.print("one\n");
+            lines.print("two\n");
+            assert_eq!(String::from_utf8_lossy(&w.got), after, "{kind:?} {log}");
+        }
+    }
+
+    // runs the line protocol into `to`, sends a sigterm and lets the session end once it was asked to
+    fn ended_by_signal(bus: &Arc<UiBus>, wake: &Receiver<()>, to: &mut dyn Write) {
+        let (cmds, got) = bounded(4);
+        let (done_tx, done) = bounded(1);
+        let (sig_tx, signals) = bounded(1);
+        let (_lines, lines) = bounded::<String>(1);
+        let b = bus.clone();
+        let session = thread::spawn(move || {
+            b.update(|s| s.stats.files = 7);
+            sig_tx.send(crate::sys::sig::TERM).unwrap();
+            let c = got.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(matches!(c, UiCmd::Quit), "{c:?}");
+            done_tx.send(Ok(())).unwrap();
+        });
+        let mut ends = Ends {
+            done: &done,
+            signals: &signals,
+            got_signal: None,
+        };
+        headless(bus, wake, &cmds, &mut ends, &lines, to).unwrap();
+        assert_eq!(ends.got_signal, Some(crate::sys::sig::TERM));
+        session.join().unwrap();
+    }
+
+    #[test]
+    fn a_closed_output_stops_the_printing_and_a_signal_still_ends_the_session() {
+        let (bus, wake) = UiBus::new(Role::Host);
+        let mut to = Closed(0);
+        ended_by_signal(&bus, &wake, &mut to);
+        assert_eq!(to.0, 1, "nothing is written after the first failure");
+        assert!(!bus.read().keep_relay);
+    }
+
+    #[test]
+    fn only_a_detached_session_keeps_its_relay_project_on_a_signal() {
+        let (bus, wake) = UiBus::new(Role::Host);
+        bus.update(|s| s.detached = Some(PathBuf::from("/s/host.log")));
+        let mut to = Vec::new();
+        ended_by_signal(&bus, &wake, &mut to);
+        assert!(bus.read().keep_relay);
+        let text = String::from_utf8(to).unwrap();
+        assert!(
+            text.contains(" detached=true log=/s/host.log") && !text.contains("lifetime "),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_session_tied_to_its_command_says_so_and_names_detach_to_a_host() {
+        for (role, detach) in [(Role::Host, true), (Role::Guest, false)] {
+            let (bus, wake) = UiBus::new(role);
+            let mut to = Vec::new();
+            ended_by_signal(&bus, &wake, &mut to);
+            let text = String::from_utf8(to).unwrap();
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("lifetime "))
+                .unwrap_or_else(|| panic!("{text}"));
+            assert!(line.contains("ends=command"), "{line}");
+            assert_eq!(unescape(line).contains("--detach"), detach, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_session_record_says_whether_it_is_detached_and_which_version_runs() {
+        let mut s = sample();
+        let line = report(&s).lines().next().unwrap().to_owned();
+        let version = format!(" version={} detached=false ", env!("CARGO_PKG_VERSION"));
+        assert!(line.contains(&version) && !line.contains(" log="), "{line}");
+        s.detached = Some(PathBuf::from("/s/a b/host.log"));
+        let text = report(&s);
+        assert!(
+            text.contains("detached=true log=/s/a%20b/host.log "),
+            "{text}"
+        );
+        assert!(report_json(&text).contains("\"detached\":true,\"log\":\"/s/a b/host.log\""));
     }
 
     #[test]

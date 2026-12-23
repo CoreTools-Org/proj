@@ -1,5 +1,94 @@
 // in-process stream pairs and the per-user control socket
-use std::{io, path::Path};
+use std::{
+    fs::{File, OpenOptions, TryLockError},
+    io,
+    path::Path,
+};
+
+// held for as long as a session serves a control socket, so two launches cannot both take a stale one over
+pub struct Claim {
+    #[cfg(unix)]
+    at: std::path::PathBuf,
+    file: File,
+}
+
+impl Claim {
+    // None while someone else holds the socket
+    pub fn take(sock: &Path) -> io::Result<Option<Self>> {
+        let at = sock.with_extension("lock");
+        loop {
+            let mut o = OpenOptions::new();
+            o.read(true).write(true).create(true).truncate(false);
+            let file = crate::sys::private_mode(&mut o).open(&at)?;
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+            // a holder removes the file as it lets go, and a lock on a removed file holds nothing
+            if still_at(&file, &at) {
+                return Ok(Some(Self {
+                    #[cfg(unix)]
+                    at,
+                    file,
+                }));
+            }
+        }
+    }
+}
+
+// whether a running process serves the socket, without a connection that a suspended one would leave waiting
+pub fn is_held(sock: &Path) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(sock.with_extension("lock"))
+    else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // windows refuses nothing by leaving it, and cannot tell a replaced file apart
+        #[cfg(unix)]
+        if still_at(&self.file, &self.at) {
+            let _ = std::fs::remove_file(&self.at);
+        }
+        let _ = self.file.unlock();
+    }
+}
+
+#[cfg(unix)]
+fn still_at(file: &File, at: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (file.metadata(), std::fs::symlink_metadata(at)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn still_at(_: &File, _: &Path) -> bool {
+    true
+}
+
+// tells a socket file from another put at the same path; windows has no such number
+pub fn identity(p: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(p)
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = p;
+        None
+    }
+}
 
 #[cfg(unix)]
 pub use unix::*;
@@ -49,6 +138,15 @@ mod unix {
 
     pub fn connect(p: &Path) -> io::Result<CtlStream> {
         UnixStream::connect(p)
+    }
+
+    // the same, refused instead of waiting when too many already wait at a process that takes none
+    pub fn connect_now(p: &Path) -> io::Result<CtlStream> {
+        let s = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        s.set_nonblocking(true)?;
+        s.connect(&socket2::SockAddr::unix(p)?)?;
+        s.set_nonblocking(false)?;
+        Ok(std::os::fd::OwnedFd::from(s).into())
     }
 
     // ends the connection both ways and wakes any thread blocked reading or writing it
@@ -170,6 +268,10 @@ mod win {
         let s = Socket::new(Domain::UNIX, Type::STREAM, None)?;
         s.connect(&SockAddr::unix(p)?)?;
         Ok(CtlStream(s))
+    }
+
+    pub fn connect_now(p: &Path) -> io::Result<CtlStream> {
+        connect(p)
     }
 
     // a shutdown does not wake a recv or send already blocked on another thread here, so those are
