@@ -2942,7 +2942,7 @@ impl SessionCtx {
             Ok(a) => a,
             Err(e) => return self.g.reply(id, Err(e)),
         };
-        if let Err(e) = content::Content::ready_rules(&self.core) {
+        if let Err(e) = content::Content::ready_rules(&self.core, &op) {
             return self.g.reply(id, Err(e));
         }
         if let Err(holder) = self.git_gate(&op) {

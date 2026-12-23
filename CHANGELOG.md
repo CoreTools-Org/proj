@@ -31,6 +31,9 @@
   change when `proj sandbox up --name NAME` is run again.
 * One 429 or 502 to 504 answer from instabox no longer ends `proj sandbox up`. The box is named as soon as it exists, and
   a rerun waits for a box that is still starting.
+* A file in a cloud project whose content the server has lost can be saved over, removed or replaced by a rename. Every
+  change to it used to fail. A lost `.gitignore` holds up other changes to the project until it is saved again or removed.
+  An edit of a large file that the host cannot apply as a difference is sent again whole.
 * The default cache cap counts what the cache already holds, so on a nearly full disk each join no longer shrinks the
   cache and downloads the same files again. `proj doctor` reports the same cap.
 

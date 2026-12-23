@@ -10,7 +10,7 @@ use crate::{
         persist, scan,
         tree::{Domain, Entry, Observed, StatKey, Tree},
     },
-    proto::{Kind, Meta, RelPath, Version, WireErr},
+    proto::{Kind, Meta, Op, RelPath, Version, WireErr},
     sys,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -29,6 +29,7 @@ const FILL_PAR: usize = 32;
 // beside the index: a directory rename carrying unfetched entries that the index may not record yet
 const MOVE_FILE: &str = "index.move";
 
+// an error of kind NotFound says the content is gone for good, any other that it may still come
 pub type ContentSource =
     Arc<dyn Fn(Version, File) -> io::Result<Box<dyn FnOnce() + Send>> + Send + Sync>;
 
@@ -37,7 +38,28 @@ struct Prepared {
     landed: Box<dyn FnOnce() + Send>,
 }
 
-type Fill = OnceLock<Result<Mutex<Option<Prepared>>, WireErr>>;
+#[derive(Clone, Copy)]
+enum Unfilled {
+    Lost,
+    Wire(WireErr),
+}
+
+impl From<WireErr> for Unfilled {
+    fn from(e: WireErr) -> Self {
+        Self::Wire(e)
+    }
+}
+
+impl From<Unfilled> for WireErr {
+    fn from(e: Unfilled) -> Self {
+        match e {
+            Unfilled::Lost => Self::Io,
+            Unfilled::Wire(e) => e,
+        }
+    }
+}
+
+type Fill = OnceLock<Result<Mutex<Option<Prepared>>, Unfilled>>;
 
 pub(crate) struct Content {
     source: ContentSource,
@@ -102,11 +124,36 @@ impl Content {
     }
 
     pub(crate) fn ensure(core: &Core, path: &RelPath) -> Result<(), WireErr> {
-        Self::ensure_inner(core, path, false)
+        Ok(Self::ensure_inner(core, path, false)?)
     }
 
     pub(crate) fn ensure_for_write(core: &Core, path: &RelPath) -> Result<(), WireErr> {
-        Self::ensure_inner(core, path, true)
+        Ok(Self::ensure_inner(core, path, true)?)
+    }
+
+    // for a write that replaces the whole file: one whose content is gone is answered as the index knows it
+    pub(crate) fn ensure_or_lost(
+        core: &Core,
+        path: &RelPath,
+    ) -> Result<Option<commit::Cur>, WireErr> {
+        match Self::ensure_inner(core, path, true) {
+            Ok(()) => Ok(None),
+            Err(Unfilled::Wire(e)) => Err(e),
+            Err(Unfilled::Lost) => {
+                let tree = core.tree();
+                let entry = tree.get(path).filter(|e| e.is_unmaterialised());
+                Ok(entry.map(|e| commit::Cur::lost(e, tree.index_id())))
+            }
+        }
+    }
+
+    // saves an index without the lost entry a write just replaced, or a restart would bring it back. one that cannot
+    // be saved now goes with the next save
+    pub(crate) fn replaced_lost(core: &Core) {
+        if let Some(content) = &core.content {
+            content.promoted.store(true, Ordering::Release);
+            let _ = Self::checkpoint(core);
+        }
     }
 
     // a failure is left for the reader's own ensure
@@ -214,7 +261,7 @@ impl Content {
         }))
     }
 
-    fn ensure_inner(core: &Core, path: &RelPath, writing: bool) -> Result<(), WireErr> {
+    fn ensure_inner(core: &Core, path: &RelPath, writing: bool) -> Result<(), Unfilled> {
         let Some(content) = &core.content else {
             return Ok(());
         };
@@ -247,9 +294,9 @@ impl Content {
                 let _mutation = (!writing).then(|| lock(&content.mutations));
                 let mut prepared = lock(prepared);
                 match prepared.take() {
-                    Some(prepared) => content.install(core, path, &entry, prepared),
+                    Some(prepared) => Ok(content.install(core, path, &entry, prepared)?),
                     None if core.tree().get(path).is_some_and(Entry::is_unmaterialised) => {
-                        Err(WireErr::Io)
+                        Err(WireErr::Io.into())
                     }
                     None => Ok(()),
                 }
@@ -263,7 +310,7 @@ impl Content {
         result
     }
 
-    fn prepare(&self, core: &Core, entry: &Entry) -> Result<Mutex<Option<Prepared>>, WireErr> {
+    fn prepare(&self, core: &Core, entry: &Entry) -> Result<Mutex<Option<Prepared>>, Unfilled> {
         let version = Version {
             hash: entry.meta.hash.ok_or(WireErr::Invalid)?,
             size: entry.meta.size,
@@ -275,14 +322,15 @@ impl Content {
             crate::sys::fs::fcntl_dupfd_cloexec(&file.fd, 0).map_err(super::wire_errno)?,
         );
         let landed = (self.source)(version, output).map_err(|e| match e.kind() {
-            io::ErrorKind::StorageFull => WireErr::TooLarge,
-            _ => wire(&e),
+            io::ErrorKind::NotFound => Unfilled::Lost,
+            io::ErrorKind::StorageFull => WireErr::TooLarge.into(),
+            _ => wire(&e).into(),
         })?;
         let stat = sys::stat_key(file.fd.as_fd()).map_err(|e| wire(&e))?;
         if stat.size != version.size
             || super::hash_fd(file.fd.as_fd(), stat.size).map_err(|e| wire(&e))? != version.hash
         {
-            return Err(WireErr::Io);
+            return Err(WireErr::Io.into());
         }
         fs::fchmod(&file.fd, Mode::from_bits_truncate(entry.meta.perm as _))
             .map_err(super::wire_errno)?;
@@ -371,7 +419,9 @@ impl Content {
             })
     }
 
-    pub(crate) fn ready_rules(core: &Core) -> Result<(), WireErr> {
+    // without a lost ignore file nobody can tell what it kept out of the project, so until it is saved again or removed
+    // every other change is refused
+    pub(crate) fn ready_rules(core: &Core, op: &Op) -> Result<(), WireErr> {
         let Some(content) = &core.content else {
             return Ok(());
         };
@@ -403,8 +453,11 @@ impl Content {
                 }
             },
         );
+        let mut lost = Vec::new();
         for path in paths {
-            Self::ensure(core, &path)?;
+            if !Self::ensure_rules(core, &path)? {
+                lost.push(path);
+            }
         }
         for repo in repos {
             let inspect = || repo::inspect_contained(core.root.as_fd(), &core.root_path, &repo);
@@ -422,8 +475,23 @@ impl Content {
                 Self::ensure_metadata(core, &index, repo::INDEX_MAX)?;
             }
             if let Some(dir) = info.common_rel {
-                Self::ensure_child(core, &dir, "info/exclude", repo::EXTRA_PART_MAX)?;
+                lost.extend(Self::ensure_child(
+                    core,
+                    &dir,
+                    "info/exclude",
+                    repo::EXTRA_PART_MAX,
+                )?);
             }
+        }
+        // git's own files only say where things are, and git makes them anew
+        lost.retain(|p| p.split_last().is_none_or(|(_, name)| name != ".git"));
+        if !lost.is_empty() {
+            let mends = match op {
+                Op::Commit { path, .. } | Op::Remove { path, .. } => lost.contains(path),
+                Op::Rename { to, .. } => lost.contains(to),
+                _ => false,
+            };
+            return if mends { Ok(()) } else { Err(WireErr::Io) };
         }
         let mut rules = core.rules_w();
         rules_from_tree(core.root.as_fd(), &core.root_path, &core.tree(), &mut rules);
@@ -431,22 +499,39 @@ impl Content {
         Ok(())
     }
 
-    fn ensure_child(core: &Core, dir: &RelPath, suffix: &str, max: usize) -> Result<(), WireErr> {
-        if let Ok(path) = RelPath::new(&format!("{}/{suffix}", dir.as_str())) {
-            Self::ensure_metadata(core, &path, max)?;
+    // false when its content is gone
+    fn ensure_rules(core: &Core, path: &RelPath) -> Result<bool, WireErr> {
+        match Self::ensure_inner(core, path, false) {
+            Ok(()) => Ok(true),
+            Err(Unfilled::Lost) => Ok(false),
+            Err(Unfilled::Wire(e)) => Err(e),
         }
-        Ok(())
     }
 
-    fn ensure_metadata(core: &Core, path: &RelPath, max: usize) -> Result<(), WireErr> {
-        if core
+    // the path when its content is gone
+    fn ensure_child(
+        core: &Core,
+        dir: &RelPath,
+        suffix: &str,
+        max: usize,
+    ) -> Result<Option<RelPath>, WireErr> {
+        let Ok(path) = RelPath::new(&format!("{}/{suffix}", dir.as_str())) else {
+            return Ok(None);
+        };
+        let there = Self::ensure_metadata(core, &path, max)?;
+        Ok((!there).then_some(path))
+    }
+
+    fn ensure_metadata(core: &Core, path: &RelPath, max: usize) -> Result<bool, WireErr> {
+        let wanted = core
             .tree()
             .get(path)
-            .is_some_and(|e| e.meta.size <= max as u64)
-        {
-            Self::ensure(core, path)?;
+            .is_some_and(|e| e.meta.size <= max as u64);
+        if wanted {
+            Self::ensure_rules(core, path)
+        } else {
+            Ok(true)
         }
-        Ok(())
     }
 }
 

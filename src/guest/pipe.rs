@@ -60,6 +60,7 @@ pub enum Payload {
         ops: Vec<DeltaOp>,
         data_len: u64,
     },
+    Whole(Vec<u8>),
 }
 
 enum Sink {
@@ -208,6 +209,28 @@ fn uploads(op: &Op) -> bool {
     }
 }
 
+// turns a delta into the whole file it makes; false when the item sends none
+fn send_whole(item: &mut Item) -> bool {
+    let (Op::Commit { body, .. }
+    | Op::Rename {
+        body: Some((_, body)),
+        ..
+    }) = &mut item.op
+    else {
+        return false;
+    };
+    let (Body::Delta { .. }, Payload::Literals { new, .. }) = (&*body, &*item.payload) else {
+        return false;
+    };
+    let new = new.clone();
+    *body = Body::Stream {
+        len: new.len() as u64,
+    };
+    item.payload = Arc::new(Payload::Whole(new));
+    item.streamed = true;
+    true
+}
+
 // what a remove that already landed would have answered, as far as the request knows
 fn removed(expect: Expect) -> Meta {
     let v = match expect {
@@ -274,6 +297,10 @@ fn on_reply(g: &mut State, b: Back, now: Instant, fires: &mut Vec<Fire>) -> Opti
         Err(RpcError::Wire(WireErr::Busy)) if now + f.item.backoff < f.item.deadline => {
             f.item.not_before = Some(now + f.item.backoff);
             f.item.backoff = (f.item.backoff * 2).min(BUSY_MAX);
+            requeue(&mut g.queue, f.item);
+        }
+        // the host cannot build on what the delta copies from, as when that content was lost
+        Err(RpcError::Wire(WireErr::Invalid)) if send_whole(&mut f.item) => {
             requeue(&mut g.queue, f.item);
         }
         res => {
@@ -380,6 +407,14 @@ fn send_chunks(remote: &dyn Remote, id: ReqId, payload: &Payload) -> Result<(), 
             }
             if !buf.is_empty() {
                 remote.send_chunk(id, off, true, buf)?;
+            }
+            Ok(())
+        }
+        Payload::Whole(data) => {
+            for (i, c) in data.chunks(CHUNK_MAX).enumerate() {
+                let at = (i * CHUNK_MAX) as u64;
+                let end = at + c.len() as u64;
+                remote.send_chunk(id, at, end == data.len() as u64, c.to_vec())?;
             }
             Ok(())
         }
@@ -1487,6 +1522,48 @@ mod tests {
         for t in tickets {
             assert!(is_done(pipe.wait(t, later())));
         }
+    }
+
+    #[test]
+    fn a_delta_the_host_cannot_build_on_is_sent_again_whole() {
+        let refused = || Err(RpcError::Wire(WireErr::Invalid));
+        let fake = Fake::scripted(vec![refused(), done(), refused(), refused()]);
+        let (_slot, pipe, _rx) = rig(&fake);
+        let edit = |name: &str| {
+            let (mut op, _) = upload(name);
+            let ops = vec![DeltaOp::Copy { off: 0, len: 5 }];
+            if let Op::Commit { body, .. } = &mut op {
+                *body = Body::Delta {
+                    ops: ops.clone(),
+                    data_len: 0,
+                };
+            }
+            let payload = Payload::Literals {
+                new: b"whole".to_vec(),
+                ops,
+                data_len: 0,
+            };
+            pipe.push(op, payload, Tag::Sync, later()).unwrap()
+        };
+        assert!(is_done(pipe.wait(edit("a"), later())));
+        // refused whole as well, it is refused for good
+        assert!(matches!(
+            pipe.wait(edit("b"), later()),
+            Err(RpcError::Wire(WireErr::Invalid))
+        ));
+        let bodies: Vec<bool> = lock(&fake.log)
+            .iter()
+            .map(|op| {
+                matches!(
+                    op,
+                    Op::Commit {
+                        body: Body::Stream { len: 5 },
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(bodies, [false, true, false, true]);
     }
 
     #[test]

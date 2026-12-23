@@ -8,7 +8,7 @@ use crate::delta;
 use crate::ignore::rules::{Class, Rules};
 use crate::index::{
     scan,
-    tree::{Domain, Observed, ROOT, StatKey},
+    tree::{Domain, Entry, Observed, ROOT, StatKey},
 };
 use crate::proto::{
     Bytes, Change, DeltaOp, Expect, FILE_MAX, Hash32, INLINE_MAX, IndexId, Kind, LinkTarget, Meta,
@@ -734,6 +734,24 @@ pub(crate) struct Cur {
 }
 
 impl Cur {
+    // a file the index names and whose content is gone, so nothing of it is on disk
+    pub(crate) fn lost(e: &Entry, index: IndexId) -> Self {
+        Self {
+            kind: Kind::File,
+            stat: StatKey {
+                size: e.meta.size,
+                mtime_ns: e.meta.mtime_ns,
+                ctime_ns: e.meta.ctime_ns,
+                mode: u32::from(e.meta.perm),
+                ..StatKey::default()
+            },
+            fd: None,
+            hash: e.meta.hash,
+            ver: Some((index, e.seq)),
+            link: None,
+        }
+    }
+
     fn meta(&self) -> Option<Meta> {
         Some(match self.kind {
             Kind::File => file_meta(&self.stat, self.hash?, false),
@@ -1022,7 +1040,7 @@ fn commit(
     let gate = Gate::new(&core.rules_r(), path)?;
     gate.file?;
     let (dir, name) = open_parent(core, path)?;
-    Content::ensure_for_write(core, path)?;
+    let lost = Content::ensure_or_lost(core, path)?;
     let mut payload = payload;
     match &mut payload {
         Payload::File(s) | Payload::Delta { lits: Some(s), .. } => s.move_into(dir.as_fd())?,
@@ -1047,18 +1065,23 @@ fn commit(
     {
         return settle_same(core, path, c, perm, mtime_ns, origin);
     }
-    if !matches_expect(cur.as_ref(), base) {
-        return Ok(conflict(cur.as_ref()));
+    let lost = lost.filter(|_| cur.is_none());
+    let held = cur.as_ref().or(lost.as_ref());
+    let same = lost
+        .as_ref()
+        .is_some_and(|l| l.hash == Some(new.hash) && l.stat.size == new.size);
+    if !same && !matches_expect(held, base) {
+        return Ok(conflict(held));
     }
     match cur.as_ref().map(|c| c.kind) {
         Some(Kind::Dir) => return Err(WireErr::IsDir),
         Some(Kind::Symlink) => return Ok(conflict(cur.as_ref())),
         Some(Kind::File) | None => {}
     }
-    admit_growth(core, adm, path, cur.as_ref().map(|c| c.stat.size), new.size)?;
+    admit_growth(core, adm, path, held.map(|c| c.stat.size), new.size)?;
     let mode = perm
         .map(u32::from)
-        .or(cur.as_ref().map(|c| c.stat.mode))
+        .or(held.map(|c| c.stat.mode))
         .unwrap_or(0o644)
         & 0o777;
     // the parent fd moves into the temp; an uploaded temp already holds the same directory
@@ -1179,6 +1202,9 @@ fn commit(
         Vec::new(),
         origin,
     );
+    if lost.is_some() {
+        Content::replaced_lost(core);
+    }
     Ok(Reply::Done { meta })
 }
 
@@ -1374,6 +1400,22 @@ fn remove(
 ) -> Result<Reply, WireErr> {
     let gate = Gate::new(&core.rules_r(), path)?;
     let (dir, name) = open_parent(core, path)?;
+    if core.tree().get(path).is_some_and(|e| e.is_unmaterialised()) {
+        gate.file?;
+        let lost = Content::ensure_or_lost(core, path)?;
+        if let Some(c) = lost
+            && lstat(dir.as_fd(), name)?.is_none()
+        {
+            if !matches_expect(Some(&c), expect) {
+                return Ok(conflict(Some(&c)));
+            }
+            let meta = c.meta().ok_or(WireErr::Busy)?;
+            note_rule(core, path, &[None]);
+            record(core, path, Observed::Absent, Vec::new(), origin);
+            Content::replaced_lost(core);
+            return Ok(Reply::Done { meta });
+        }
+    }
     let c = existing(core, dir.as_fd(), path, name, &gate)?;
     if !matches_expect(Some(&c), expect) {
         return Ok(conflict(Some(&c)));
@@ -1668,9 +1710,10 @@ fn rename(
     if !matches_expect(Some(&fc), fe) {
         return Ok(conflict(Some(&fc)));
     }
+    let mut lost = None;
     if core.tree().get(to).is_some_and(|e| e.is_unmaterialised()) {
         tgate.file?;
-        Content::ensure_for_write(core, to)?;
+        lost = Content::ensure_or_lost(core, to)?;
     }
     let tst = lstat(tdir.as_fd(), tname)?;
     // a case or normalisation only rename: on a folding volume the new spelling resolves to the source itself
@@ -1687,8 +1730,13 @@ fn rename(
         return Err(WireErr::Exists);
     }
     let tc = current_from(core, tdir.as_fd(), to, tname, tst)?;
-    if !matches_expect(tc.as_ref(), te) {
-        return Ok(conflict(tc.as_ref()));
+    let lost = lost.filter(|_| tc.is_none());
+    let held = tc.as_ref().or(lost.as_ref());
+    if !matches_expect(held, te) {
+        return Ok(conflict(held));
+    }
+    if is_dir && lost.is_some() {
+        return Err(WireErr::NotDir);
     }
     if is_dir {
         if tkind == Some(Kind::Dir) && has_unmaterialised_children(core, to) {
@@ -1819,6 +1867,10 @@ fn rename(
         changes.extend(tree.observe(from, Observed::Absent));
         let foreign = fc.kind == Kind::File && meta.hash != fc.hash;
         core.publish_locked(&tree, changes, origin.filter(|_| !foreign));
+        drop(tree);
+        if lost.is_some() {
+            Content::replaced_lost(core);
+        }
     }
     Ok(Reply::Done { meta })
 }

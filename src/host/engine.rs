@@ -2227,6 +2227,156 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_whose_content_is_gone_can_be_saved_over_removed_and_renamed_onto() {
+        let t = tmp();
+        let old = |name: &str| format!("the old {name}").into_bytes();
+        let names = ["edited", "same", "removed", "onto", "later"];
+        let files: Vec<_> = names.iter().map(|n| lazy_file(n, &old(n))).collect();
+        let later = version_of(&old("later"));
+        let source: ContentSource = Arc::new(move |v, _| {
+            Err(if v == later {
+                io::Error::other("not now")
+            } else {
+                io::ErrorKind::NotFound.into()
+            })
+        });
+        let e = Engine::start_lazy(lazy_cfg(&t), Lazy::Seed(files), source.clone()).unwrap();
+        let c = e.local().unwrap();
+        let is = |name: &str| Expect::Is(version_of(&old(name)));
+        let done = |r| matches!(r, Ok(Reply::Done { .. }));
+        let conflicts = |r| {
+            matches!(
+                r,
+                Ok(Reply::Conflict {
+                    current: Some(_),
+                    ..
+                })
+            )
+        };
+        let holds = |c: &LocalClient, path: &str, want: &[u8]| matches!(lazy_fetch(c, path), Ok(Reply::Blob { body: Body::Inline(b), .. }) if b.0 == want);
+        assert!(matches!(
+            lazy_fetch(&c, "edited"),
+            Err(RpcError::Wire(WireErr::Io))
+        ));
+
+        // it still counts as the file it was
+        assert!(conflicts(c.call(commit_op(
+            "edited",
+            Expect::Absent,
+            b"new",
+            false
+        ))));
+        assert!(conflicts(c.call(commit_op(
+            "edited",
+            is("same"),
+            b"new",
+            false
+        ))));
+        assert!(done(c.call(commit_op(
+            "edited",
+            is("edited"),
+            b"new",
+            false
+        ))));
+        assert!(done(c.call(commit_op(
+            "same",
+            Expect::Absent,
+            &old("same"),
+            false
+        ))));
+        let remove = |name: &str, expect| Op::Remove {
+            path: rp(name),
+            expect,
+        };
+        assert!(conflicts(c.call(remove("removed", is("same")))));
+        assert!(done(c.call(remove("removed", is("removed")))));
+        assert!(done(c.call(commit_op(
+            "tmp",
+            Expect::Absent,
+            b"swapped in",
+            false
+        ))));
+        let onto = |to_expect| Op::Rename {
+            from: rp("tmp"),
+            to: rp("onto"),
+            from_expect: Expect::Any,
+            to_expect,
+            body: None,
+        };
+        assert!(conflicts(c.call(onto(Expect::Absent))));
+        assert!(done(c.call(onto(is("onto")))));
+        // content that may still come is not written over
+        assert!(matches!(
+            c.call(commit_op("later", is("later"), b"new", false)),
+            Err(RpcError::Wire(WireErr::Io))
+        ));
+        assert!(matches!(
+            c.call(remove("later", is("later"))),
+            Err(RpcError::Wire(WireErr::Io))
+        ));
+
+        let check = |c: &LocalClient| {
+            assert!(holds(c, "edited", b"new"));
+            assert!(holds(c, "same", &old("same")));
+            assert!(holds(c, "onto", b"swapped in"));
+            for gone in ["removed", "tmp"] {
+                assert!(matches!(
+                    lazy_fetch(c, gone),
+                    Err(RpcError::Wire(WireErr::NotFound))
+                ));
+            }
+        };
+        check(&c);
+        drop(c);
+        e.stop().unwrap();
+        let e = Engine::start_lazy(lazy_cfg(&t), resumed(), source).unwrap();
+        check(&e.local().unwrap());
+        e.stop().unwrap();
+    }
+
+    #[test]
+    fn a_lost_ignore_file_holds_up_every_change_but_the_one_that_mends_it() {
+        for mend in ["save", "remove"] {
+            let t = tmp();
+            let mut files = vec![lazy_dir(".git")];
+            files.extend(
+                [".gitignore", ".git/HEAD", ".git/index", "a"]
+                    .iter()
+                    .map(|p| lazy_file(p, p.as_bytes())),
+            );
+            let head = version_of(b".git/HEAD");
+            let source: ContentSource = Arc::new(move |v, mut dest| {
+                if v != head {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                io::Write::write_all(&mut dest, b".git/HEAD")?;
+                Ok(Box::new(|| {}))
+            });
+            std::fs::create_dir(t.0.join("root/.git")).unwrap();
+            let e = Engine::start_lazy(lazy_cfg(&t), Lazy::Seed(files), source).unwrap();
+            let c = e.local().unwrap();
+            let blocked = c.call(commit_op("new", Expect::Absent, b"x", false));
+            assert!(
+                matches!(blocked, Err(RpcError::Wire(WireErr::Io))),
+                "{blocked:?}"
+            );
+            let r = match mend {
+                "save" => c.call(commit_op(".gitignore", Expect::Any, b"target/\n", false)),
+                _ => c.call(Op::Remove {
+                    path: rp(".gitignore"),
+                    expect: Expect::Any,
+                }),
+            };
+            assert!(matches!(r, Ok(Reply::Done { .. })), "{mend}: {r:?}");
+            // git's own lost index is no reason to refuse anything
+            let r = c.call(commit_op("new", Expect::Absent, b"x", false));
+            assert!(matches!(r, Ok(Reply::Done { .. })), "{mend}: {r:?}");
+            drop(c);
+            e.stop().unwrap();
+        }
+    }
+
+    #[test]
     fn a_lazy_reopen_with_an_unreadable_index_never_scans_it_into_only_the_fetched_files() {
         use std::sync::atomic::AtomicUsize;
         for how in ["format", "corrupt"] {
