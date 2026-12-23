@@ -1017,17 +1017,26 @@ mod tests {
         let (near_r, near_w) = tokio::io::split(near);
         handle.attach(Relay, stream_link(near_r, near_w));
         let (_app_r, mut app_w) = app.into_split();
-        let writer = tokio::spawn(async move {
-            let _ = app_w.write_all(&pattern(8 << 20)).await;
-            app_w
+        let taken = Arc::new(AtomicUsize::new(0));
+        let writer = tokio::spawn({
+            let taken = taken.clone();
+            async move {
+                let part = pattern(SEG_DATA_MAX);
+                while app_w.write_all(&part).await.is_ok() {
+                    taken.fetch_add(part.len(), Ordering::Relaxed);
+                }
+            }
         });
 
         let (mut far_r, mut far_w) = tokio::io::split(far);
+        let limit = SendWindow::new().limit;
         let mut sent = 0;
         loop {
             let mut len = [0u8; 4];
-            let read = timeout(Duration::from_millis(500), far_r.read_exact(&mut len));
-            let Ok(n) = read.await else { break };
+            let quiet = Duration::from_millis(if sent < limit { 20_000 } else { 500 });
+            let Ok(n) = timeout(quiet, far_r.read_exact(&mut len)).await else {
+                break;
+            };
             n.unwrap();
             let mut seg = vec![0; u32::from_be_bytes(len) as usize];
             far_r.read_exact(&mut seg).await.unwrap();
@@ -1044,11 +1053,14 @@ mod tests {
                 _ => {}
             }
         }
-        let limit = SendWindow::new().limit;
         assert!(
             (limit..limit + SEG_DATA_MAX).contains(&sent),
             "{sent} bytes in flight"
         );
+        // the app is held up too, once what the system buffers for it is full
+        let held = taken.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(taken.load(Ordering::Relaxed), held);
         assert!(!writer.is_finished());
         writer.abort();
         driver.abort();

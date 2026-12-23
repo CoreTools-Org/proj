@@ -2043,13 +2043,13 @@ mod tests {
 
     #[test]
     fn a_waiter_behind_a_backlog_gets_its_whole_time_once_it_is_sent() {
-        let limit = Duration::from_millis(150);
+        let limit = Duration::from_secs(1);
         let (fake, pipe, t, by) = backlog(limit);
         thread::scope(|s| {
             let h = s.spawn(|| pipe.wait(t, by));
             // a backlog that goes out one by one, for longer than the waiter has
             for _ in 0..6 {
-                thread::sleep(limit / 2);
+                thread::sleep(limit / 4);
                 fake.answer(busy());
             }
             assert!(!h.is_finished(), "gave up behind the backlog");

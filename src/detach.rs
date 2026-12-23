@@ -491,7 +491,7 @@ mod tests {
         let me = std::process::id();
         let none = d.0.join("none.report");
         let paths = Dirs::under(&d.0)
-            .ctl_socket_candidates("host", "asked")
+            .ctl_socket_candidates("host", &config::path_id(&d.0))
             .unwrap();
         let record = format!("session role=host pid={me} detached=true");
         let said = format!("{record}\n");

@@ -731,8 +731,10 @@ impl Drop for CtlServer {
         self.halt = None;
         // a path that is someone else's by now cannot wake our accept, so that thread is left behind
         if ipc::identity(&self.path) == self.bound {
-            let _ = ipc::connect(&self.path);
-            if let Some(t) = self.thread.take() {
+            // nor can one that is gone, which windows does not tell apart
+            if ipc::connect(&self.path).is_ok()
+                && let Some(t) = self.thread.take()
+            {
                 let _ = t.join();
             }
             // gone with the listener and under the claim, so a successor's socket is never the one removed
@@ -1100,6 +1102,20 @@ mod tests {
         assert!(reports(&mutes, &stopped).is_empty());
         assert!(at.elapsed() < REPORT_WAIT / 2, "{:?}", at.elapsed());
         fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_server_whose_socket_is_gone_still_stops() {
+        let d = sock_dir("gone");
+        let srv = serve(&d.join("g.sock"), Handler::text(|_| "ok\n".into())).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        let (tx, rx) = bounded(1);
+        thread::spawn(move || {
+            drop(srv);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("the server waits for a connection that cannot come");
     }
 
     #[test]

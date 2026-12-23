@@ -88,6 +88,8 @@
   quitting no longer removes the socket of the one started after it.
 * A second `proj host --cloud` of a directory that is already hosted no longer deletes the first host's relay project.
 * A host whose output was closed keeps running and still ends on a signal. It used to hang and ignore every signal.
+* A session whose control socket was removed while it ran, as a cleaner of temporary files does, no longer hangs when it
+  quits.
 * A relay host whose machine slept for longer than the server keeps its project no longer quits on wake with "the project
   was deleted". It registers the project again, as it already did after a long absence while awake.
 * A control connection that has gone silent is noticed after 45 seconds and replaced. After a network change the host

@@ -435,6 +435,9 @@ mod tests {
     #[test]
     fn the_machines_come_with_their_keys_this_one_first_and_roster_machines_offline_follow() {
         let t = two("fleet-machines");
+        eventually("b's beacon", || {
+            machines(&ctx(&t.a)).iter().all(|m| m.exec_mode.is_some())
+        });
         let ms = machines(&ctx(&t.a));
         assert_eq!(ms.len(), 2);
         assert!(

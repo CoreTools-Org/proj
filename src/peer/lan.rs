@@ -1680,6 +1680,9 @@ pub(crate) mod tests {
     fn a_session_whose_node_starts_later_takes_the_machines_place_once() {
         let host = Lan::new();
         let b = Guest::join(&host, "b");
+        eventually("the other guest's node", || {
+            host.hub.announced() == [b.key()]
+        });
         let id = Arc::new(Identity::generate().unwrap());
         let (s1, s2) = (host.session(&id, "one"), host.session(&id, "two"));
         let one = LanSig::new(id.id(), name("one"), None, false);

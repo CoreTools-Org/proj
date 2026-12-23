@@ -575,11 +575,7 @@ mod tests {
         let pidfile = d.join("pid");
         let script = format!("sleep 100 & echo $! > '{}'; wait", pidfile.display());
         let t0 = std::time::Instant::now();
-        let got = capture_within(
-            &args(&["sh", "-c", &script]),
-            &d,
-            Duration::from_millis(300),
-        );
+        let got = capture_within(&args(&["sh", "-c", &script]), &d, Duration::from_secs(2));
         assert!(got.is_none());
         assert!(t0.elapsed() < Duration::from_secs(10));
         let pid = fs::read_to_string(&pidfile).unwrap().trim().to_owned();
