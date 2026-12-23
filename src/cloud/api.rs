@@ -103,6 +103,15 @@ pub struct MachineInfo {
     pub current: bool,
 }
 
+// the fields of the machine list that decide whether one may be revoked unasked
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct MachineRow {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub ephemeral: bool,
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ProjectSummary {
     pub id: String,
@@ -606,6 +615,10 @@ impl Api {
     }
 
     pub fn machines(&self) -> Result<Vec<MachineInfo>, ApiError> {
+        self.get("/v1/machines")
+    }
+
+    pub fn machine_rows(&self) -> Result<Vec<MachineRow>, ApiError> {
         self.get("/v1/machines")
     }
 

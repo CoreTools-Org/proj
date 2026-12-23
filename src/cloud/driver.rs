@@ -49,40 +49,81 @@ type Segs = mpsc::Sender<Vec<u8>>;
 type DataTx = mpsc::UnboundedSender<(Vec<u8>, OwnedSemaphorePermit)>;
 type CtlQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
 
-// the replay cap is much larger than the amount a slow websocket can drain in one round trip
-struct WebSocketWindow {
+// the shortest stretch of acks a rate is read from
+const SAMPLE_MIN: Duration = Duration::from_millis(25);
+
+// the replay cap is much larger than the amount a slow carrier can drain in one round trip
+struct SendWindow {
     limit: usize,
     base_rtt: Option<Duration>,
     since: Option<Instant>,
     delivered: usize,
+    // the window held the sender back during this sample, so a low rate is the link's doing
+    held: bool,
+    empty_since: Option<Instant>,
 }
 
-impl WebSocketWindow {
+impl SendWindow {
     fn new() -> Self {
         Self {
             limit: 8 * SEG_DATA_MAX,
             base_rtt: None,
             since: None,
             delivered: 0,
+            held: false,
+            empty_since: None,
         }
     }
 
-    fn acknowledge(&mut self, now: Instant, bytes: usize, rtt_us: Option<u64>) {
+    // forgets the sample but keeps what was learned about the link
+    fn restart(&mut self) {
+        self.since = None;
+        self.delivered = 0;
+        self.held = false;
+        self.empty_since = None;
+    }
+
+    // data is entering an empty pipe: time it sat empty says nothing about the link
+    fn fill(&mut self, now: Instant) {
+        let idle = self.empty_since.take();
+        if idle.is_some_and(|t| now.duration_since(t) >= SAMPLE_MIN) {
+            self.restart();
+        }
+    }
+
+    // `bytes` of the `outstanding` ones were acked
+    fn acknowledge(&mut self, now: Instant, outstanding: usize, bytes: usize, rtt_us: Option<u64>) {
         if let Some(us) = rtt_us {
             let rtt = Duration::from_micros(us);
             self.base_rtt = Some(self.base_rtt.map_or(rtt, |old| old.min(rtt)));
         }
-        let elapsed = now.duration_since(*self.since.get_or_insert(now));
+        self.held |= outstanding >= self.limit;
+        if bytes >= outstanding {
+            self.empty_since = Some(now);
+        }
+        // the first ack only starts the clock, its bytes travelled before it
+        let Some(since) = self.since else {
+            self.since = Some(now);
+            return;
+        };
+        let elapsed = now.duration_since(since);
         self.delivered += bytes;
-        if elapsed < Duration::from_millis(25) {
+        // a sample shorter than a round trip can fall into the gap between two bursts
+        let rtt = self.base_rtt.unwrap_or(Duration::from_millis(50));
+        if elapsed < rtt.max(SAMPLE_MIN) {
             return;
         }
         // allow a round trip of data plus headroom for scheduling and delayed acks
-        let rtt = self.base_rtt.unwrap_or(Duration::from_millis(50));
         let target = rtt + rtt / 4 + Duration::from_millis(40);
-        let bytes = self.delivered as f64 * target.as_secs_f64() / elapsed.as_secs_f64();
-        self.limit = (bytes as usize).clamp(4 * SEG_DATA_MAX, UNACKED_CAP);
+        let fits = (self.delivered as f64 * target.as_secs_f64() / elapsed.as_secs_f64()) as usize;
+        let limit = if self.held {
+            fits
+        } else {
+            fits.max(self.limit)
+        };
+        self.limit = limit.clamp(4 * SEG_DATA_MAX, UNACKED_CAP);
         self.delivered = 0;
+        self.held = false;
         self.since = Some(now);
     }
 }
@@ -97,7 +138,7 @@ pub struct SegTx {
     budget: Arc<Semaphore>,
     ctl: CtlQueue,
     wake: mpsc::Sender<()>,
-    window: Option<WebSocketWindow>,
+    window: Option<SendWindow>,
 }
 
 impl SegTx {
@@ -184,6 +225,13 @@ pub struct LinkPorts {
 }
 
 impl Link {
+    // like `open`, with the bytes in flight held to what the carrier is seen to deliver
+    pub fn windowed() -> (Link, LinkPorts) {
+        let (mut link, ports) = Link::open();
+        link.tx.window = Some(SendWindow::new());
+        (link, ports)
+    }
+
     pub fn open() -> (Link, LinkPorts) {
         let (data_tx, data_rx) = mpsc::unbounded_channel();
         let budget = Arc::new(Semaphore::new(LINK_OUT_BYTES));
@@ -311,6 +359,8 @@ struct Driver {
     w_tx: Option<mpsc::UnboundedSender<Delivery>>,
     paused: bool,
     closed: Option<CloseCause>,
+    // the carrier whose window the last events were judged by
+    carrying: CarrierId,
 }
 
 impl Driver {
@@ -322,16 +372,30 @@ impl Driver {
                 .is_none_or(|w| self.core.unacked_len() < w.limit)
     }
 
+    fn window(&mut self) -> Option<&mut SendWindow> {
+        let tx = self.slots[self.core.active().idx()].tx.as_mut()?;
+        tx.window.as_mut()
+    }
+
+    fn app(&mut self, bytes: Vec<u8>) {
+        if self.core.unacked_len() == 0
+            && let Some(window) = self.window()
+        {
+            window.fill(Instant::now());
+        }
+        self.feed(Ev::App(bytes));
+    }
+
     fn receive(&mut self, c: CarrierId, seg: Vec<u8>) {
         let before = self.core.unacked_len();
         self.feed(Ev::Seg(c, seg));
         let taken = before.saturating_sub(self.core.unacked_len());
+        let rtt_us = self.core.status().rtt_us;
         if taken > 0
             && self.core.active() == c
-            && let Some(tx) = &mut self.slots[c.idx()].tx
-            && let Some(window) = &mut tx.window
+            && let Some(window) = self.window()
         {
-            window.acknowledge(Instant::now(), taken, self.core.status().rtt_us);
+            window.acknowledge(Instant::now(), before, taken, rtt_us);
         }
     }
 
@@ -348,7 +412,15 @@ impl Driver {
             }
             self.pull(&mut queue);
             if queue.is_empty() {
-                return;
+                break;
+            }
+        }
+        // a window that sat out while the other carrier was used starts its sample over
+        let on = self.core.active();
+        if on != self.carrying {
+            self.carrying = on;
+            if let Some(window) = self.window() {
+                window.restart();
             }
         }
     }
@@ -520,6 +592,7 @@ pub async fn run(app: AsyncPair, carriers: Carriers, role: PathRole) -> CloseCau
         w_tx: Some(w_tx),
         paused: false,
         closed: None,
+        carrying: CarrierId::Relay,
     };
     let mut buf = vec![0u8; SEG_DATA_MAX];
     let mut attach_open = true;
@@ -559,7 +632,7 @@ pub async fn run(app: AsyncPair, carriers: Carriers, role: PathRole) -> CloseCau
             },
             (c, p) = room(want) => d.granted(c, p),
             r = app_r.read(&mut buf), if !eof && d.can_read_app() => match r {
-                Ok(n) if n > 0 => d.feed(Ev::App(buf[..n].to_vec())),
+                Ok(n) if n > 0 => d.app(buf[..n].to_vec()),
                 _ => {
                     eof = true;
                     d.feed(Ev::AppEof);
@@ -609,7 +682,7 @@ where
             out: mut out_rx,
             inn: in_tx,
         },
-    ) = Link::open();
+    ) = Link::windowed();
     tokio::spawn(async move {
         loop {
             let mut len = [0u8; 4];
@@ -669,13 +742,12 @@ where
 {
     let (mut sink, mut stream) = ws.split();
     let (
-        mut link,
+        link,
         LinkPorts {
             out: mut seg_out_rx,
             inn: seg_in_tx,
         },
-    ) = Link::open();
-    link.tx.window = Some(WebSocketWindow::new());
+    ) = Link::windowed();
     let (txt_out_tx, mut txt_out_rx) = mpsc::unbounded_channel::<String>();
     let (txt_in_tx, txt_in_rx) = mpsc::channel::<String>(TEXT_QUEUE);
     let (done_tx, mut done_rx) = oneshot::channel::<()>();
@@ -776,20 +848,144 @@ mod tests {
     const WAIT: Duration = Duration::from_secs(20);
 
     #[test]
-    fn websocket_window_tracks_delivery_without_treating_queue_delay_as_distance() {
-        let mut w = WebSocketWindow::new();
+    fn the_window_tracks_delivery_without_treating_queue_delay_as_distance() {
+        let mut w = SendWindow::new();
         let now = Instant::now();
-        w.acknowledge(now, SEG_DATA_MAX, Some(40_000));
+        w.acknowledge(now, UNACKED_CAP, SEG_DATA_MAX, Some(40_000));
         w.acknowledge(
             now + Duration::from_millis(100),
+            UNACKED_CAP,
             9 * SEG_DATA_MAX,
             Some(2_300_000),
         );
         assert!((8 * SEG_DATA_MAX..=10 * SEG_DATA_MAX).contains(&w.limit));
-        w.acknowledge(now + Duration::from_millis(150), UNACKED_CAP, Some(40_000));
+        w.acknowledge(
+            now + Duration::from_millis(150),
+            UNACKED_CAP + 1,
+            UNACKED_CAP,
+            Some(40_000),
+        );
         assert_eq!(w.limit, UNACKED_CAP);
-        w.acknowledge(now + Duration::from_secs(2), 1, Some(40_000));
+        w.acknowledge(now + Duration::from_secs(2), UNACKED_CAP, 1, Some(40_000));
         assert_eq!(w.limit, 4 * SEG_DATA_MAX);
+    }
+
+    // a window that has grown to `limit` over a fast link, with its sample just closed at `now`
+    fn grown(now: Instant, limit: usize) -> SendWindow {
+        let mut w = SendWindow::new();
+        w.limit = limit;
+        w.base_rtt = Some(Duration::from_millis(40));
+        w.since = Some(now);
+        w
+    }
+
+    #[test]
+    fn a_sample_the_app_limited_never_shrinks_the_window() {
+        let now = Instant::now();
+        let mut w = grown(now, 4 << 20);
+        for i in 1..=50 {
+            let at = now + Duration::from_millis(100 * i);
+            w.acknowledge(at, 2 << 10, 1 << 10, Some(40_000));
+        }
+        assert_eq!(w.limit, 4 << 20);
+        // the same rate with the window full is the link itself
+        let at = now + Duration::from_millis(5_100);
+        w.acknowledge(at, 4 << 20, 1 << 10, Some(40_000));
+        assert_eq!(w.limit, 4 * SEG_DATA_MAX);
+    }
+
+    #[test]
+    fn an_app_limited_sample_still_grows_the_window() {
+        let now = Instant::now();
+        let mut w = grown(now, 8 * SEG_DATA_MAX);
+        let at = now + Duration::from_millis(100);
+        w.acknowledge(at, 4 << 10, 8 << 20, Some(40_000));
+        assert!(w.limit > 4 << 20, "{}", w.limit);
+    }
+
+    #[test]
+    fn an_idle_gap_restarts_the_sample_instead_of_counting_against_the_link() {
+        let now = Instant::now();
+        let mut w = grown(now, 4 << 20);
+        w.acknowledge(now + Duration::from_millis(10), 4 << 20, 4 << 20, None);
+        let later = now + Duration::from_secs(30);
+        w.fill(later);
+        // the burst fills the window, and its first ack only starts the clock
+        let first = later + Duration::from_millis(40);
+        w.acknowledge(first, 4 << 20, SEG_DATA_MAX, None);
+        assert_eq!(w.limit, 4 << 20);
+        let next = first + Duration::from_millis(50);
+        w.acknowledge(next, 4 << 20, 4 << 20, None);
+        assert!(w.limit >= 4 << 20, "{}", w.limit);
+    }
+
+    #[test]
+    fn a_pipe_that_drains_for_a_moment_keeps_its_sample() {
+        let now = Instant::now();
+        let mut w = grown(now, 4 << 20);
+        w.acknowledge(now + Duration::from_millis(10), 64 << 10, 64 << 10, None);
+        w.fill(now + Duration::from_millis(11));
+        assert_eq!(w.since, Some(now));
+        assert_eq!(w.delivered, 64 << 10);
+    }
+
+    #[test]
+    fn a_sample_covers_at_least_a_round_trip() {
+        let now = Instant::now();
+        let mut w = grown(now, 8 * SEG_DATA_MAX);
+        w.base_rtt = Some(Duration::from_millis(200));
+        let at = now + Duration::from_millis(100);
+        w.acknowledge(at, 8 * SEG_DATA_MAX, SEG_DATA_MAX, None);
+        assert_eq!(w.limit, 8 * SEG_DATA_MAX);
+        assert_eq!(w.since, Some(now));
+    }
+
+    // a stream carrier, which is what a quic one is, takes a window from the app and then waits for acks
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_stream_carrier_holds_only_a_window_in_flight() {
+        use crate::cloud::path::{Seg, parse};
+        let (handle, carriers) = channel();
+        let (drv, app) = async_pair();
+        let driver = tokio::spawn(run(drv, carriers, PathRole::Guest));
+        let (near, far) = tokio::io::duplex(1 << 20);
+        let (near_r, near_w) = tokio::io::split(near);
+        handle.attach(Relay, stream_link(near_r, near_w));
+        let (_app_r, mut app_w) = app.into_split();
+        let writer = tokio::spawn(async move {
+            let _ = app_w.write_all(&pattern(8 << 20)).await;
+            app_w
+        });
+
+        let (mut far_r, mut far_w) = tokio::io::split(far);
+        let mut sent = 0;
+        loop {
+            let mut len = [0u8; 4];
+            let read = timeout(Duration::from_millis(500), far_r.read_exact(&mut len));
+            let Ok(n) = read.await else { break };
+            n.unwrap();
+            let mut seg = vec![0; u32::from_be_bytes(len) as usize];
+            far_r.read_exact(&mut seg).await.unwrap();
+            match parse(&seg) {
+                Some(Seg::Sync(_)) => {
+                    let answer = Seg::Sync(0).encode();
+                    far_w
+                        .write_all(&(answer.len() as u32).to_be_bytes())
+                        .await
+                        .unwrap();
+                    far_w.write_all(&answer).await.unwrap();
+                }
+                Some(Seg::Data { bytes, .. }) => sent += bytes.len(),
+                _ => {}
+            }
+        }
+        let limit = SendWindow::new().limit;
+        assert!(
+            (limit..limit + SEG_DATA_MAX).contains(&sent),
+            "{sent} bytes in flight"
+        );
+        assert!(!writer.is_finished());
+        writer.abort();
+        driver.abort();
     }
 
     fn pattern(n: usize) -> Vec<u8> {

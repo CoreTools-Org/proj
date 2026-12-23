@@ -20,8 +20,20 @@ pub const PING_DIRECT: Duration = Duration::from_millis(500);
 pub const PING_RELAY: Duration = Duration::from_secs(5);
 pub const MISSED_PONGS: u32 = 3;
 pub const DOWN_LIMIT: Duration = Duration::from_secs(30);
+// direct is preferred while comparable: a margin is a fixed part plus a fraction of the relay's round trip
 const WIN_MARGIN: Duration = Duration::from_millis(2);
+const WIN_SHARE: u32 = 10;
 const STAY_MARGIN: Duration = Duration::from_millis(4);
+const STAY_SHARE: u32 = 4;
+// between two live carriers, the least time on one before moving again
+const MIN_DWELL: Duration = Duration::from_secs(3);
+// carriers are compared by their best round trip this recent
+const RTT_WINDOW: Duration = Duration::from_secs(6);
+// how much of a loaded carrier's extra round trip is put down to its own queue
+const QUEUE_ALLOWANCE: Duration = Duration::from_millis(300);
+// data moved around a ping from which its round trip counts as loaded
+const LOADED_BYTES: u64 = SEG_DATA_MAX as u64;
+const PINGS_KEPT: usize = 32;
 
 pub const CLOSE_NORMAL: u8 = 0;
 pub const CLOSE_TIMEOUT: u8 = 1;
@@ -251,8 +263,50 @@ struct Carrier {
     up: bool,
     last_rx: Instant,
     next_ping: Instant,
-    ping: Option<(u64, Instant)>,
-    rtt: Option<Duration>,
+}
+
+#[derive(Default)]
+struct Meter {
+    // unanswered pings: nonce, send time and the data moved by then
+    pings: VecDeque<(u64, Instant, u64)>,
+    // data bytes sent and received on the carrier
+    moved: u64,
+    last: Option<Duration>,
+    // recent round trips with queueing taken out, for comparing carriers
+    recent: VecDeque<(Instant, Duration)>,
+}
+
+impl Meter {
+    fn ping(&mut self, nonce: u64, now: Instant) {
+        if self.pings.len() == PINGS_KEPT {
+            self.pings.pop_front();
+        }
+        self.pings.push_back((nonce, now, self.moved));
+    }
+
+    // a pong may arrive after later pings went out; `backlog` says our own data was queued ahead
+    fn pong(&mut self, nonce: u64, now: Instant, backlog: bool) {
+        let Some(i) = self.pings.iter().position(|p| p.0 == nonce) else {
+            return;
+        };
+        let Some((_, at, before)) = self.pings.drain(..=i).next_back() else {
+            return;
+        };
+        let rtt = now.saturating_duration_since(at);
+        let loaded = backlog || self.moved - before >= LOADED_BYTES;
+        let judged = match self.base() {
+            Some(base) if loaded => rtt.min(base.max(rtt.saturating_sub(QUEUE_ALLOWANCE))),
+            _ => rtt,
+        };
+        self.recent
+            .retain(|(t, _)| now.saturating_duration_since(*t) < RTT_WINDOW);
+        self.recent.push_back((now, judged));
+        self.last = Some(rtt);
+    }
+
+    fn base(&self) -> Option<Duration> {
+        self.recent.iter().map(|s| s.1).min()
+    }
 }
 
 fn ping_every(c: CarrierId) -> Duration {
@@ -279,6 +333,10 @@ pub struct PathCore {
     // guest only: a SYNC went out and the peer's SYNC answer has not come back yet
     awaiting: bool,
     carriers: [Carrier; 2],
+    meters: [Meter; 2],
+    // guest only: the carrier last picked, and when the pick last moved
+    chosen: Option<CarrierId>,
+    switched: Option<Instant>,
     paused: bool,
     eof: bool,
     closed: bool,
@@ -293,8 +351,6 @@ impl PathCore {
             up: false,
             last_rx: now,
             next_ping: now,
-            ping: None,
-            rtt: None,
         };
         Self {
             role,
@@ -311,6 +367,9 @@ impl PathCore {
             synced: false,
             awaiting: false,
             carriers: [idle; 2],
+            meters: Default::default(),
+            chosen: None,
+            switched: None,
             paused: false,
             eof: false,
             closed: false,
@@ -338,7 +397,7 @@ impl PathCore {
         PathStatus {
             via,
             rtt_us: via
-                .and_then(|c| self.carriers[c.idx()].rtt)
+                .and_then(|c| self.meters[c.idx()].last)
                 .map(|d| d.as_micros() as u64),
             relay_up: self.carriers[CarrierId::Relay.idx()].up,
             direct_up: self.carriers[CarrierId::Direct.idx()].up,
@@ -384,6 +443,7 @@ impl PathCore {
         }
         let seg = self.data_seg(self.sent, n);
         self.sent += n as u64;
+        self.meters[c.idx()].moved += n as u64;
         Some(seg)
     }
 
@@ -456,9 +516,8 @@ impl PathCore {
         self.nonce += 1;
         let n = self.nonce;
         out.push(Act::Send(c, Seg::Ping(n).encode()));
-        let st = &mut self.carriers[c.idx()];
-        st.ping = Some((n, self.now));
-        st.next_ping = self.now + ping_every(c);
+        self.meters[c.idx()].ping(n, self.now);
+        self.carriers[c.idx()].next_ping = self.now + ping_every(c);
     }
 
     fn up(&mut self, c: CarrierId, out: &mut Vec<Act>) {
@@ -469,9 +528,8 @@ impl PathCore {
             up: true,
             last_rx: self.now,
             next_ping: self.now,
-            ping: None,
-            rtt: None,
         };
+        self.meters[c.idx()] = Meter::default();
         self.none_since = None;
         self.ping(c, out);
         if self.consumed > self.ack_sent {
@@ -488,8 +546,7 @@ impl PathCore {
             return;
         }
         st.up = false;
-        st.ping = None;
-        st.rtt = None;
+        self.meters[c.idx()] = Meter::default();
         let was_active = self.active == Some(c);
         if was_active {
             self.active = None;
@@ -519,22 +576,26 @@ impl PathCore {
             (true, false) => Some(CarrierId::Relay),
             (false, true) => Some(CarrierId::Direct),
             (true, true) => {
-                let Some(d) = direct.rtt else {
-                    return Some(
-                        self.active
-                            .filter(|a| self.carriers[a.idx()].up)
-                            .unwrap_or(CarrierId::Relay),
-                    );
+                let keep = self.active.filter(|a| self.carriers[a.idx()].up);
+                let Some(d) = self.meters[CarrierId::Direct.idx()].base() else {
+                    return Some(keep.unwrap_or(CarrierId::Relay));
                 };
-                let margin = if self.active == Some(CarrierId::Direct) {
-                    STAY_MARGIN
+                let (margin, share) = if self.active == Some(CarrierId::Direct) {
+                    (STAY_MARGIN, STAY_SHARE)
                 } else {
-                    WIN_MARGIN
+                    (WIN_MARGIN, WIN_SHARE)
                 };
-                match relay.rtt {
-                    Some(r) if d > r + margin => Some(CarrierId::Relay),
-                    _ => Some(CarrierId::Direct),
-                }
+                let better = match self.meters[CarrierId::Relay.idx()].base() {
+                    Some(r) if d > r + margin + r / share => CarrierId::Relay,
+                    _ => CarrierId::Direct,
+                };
+                let dwelling = self
+                    .switched
+                    .is_some_and(|t| self.now.saturating_duration_since(t) < MIN_DWELL);
+                Some(match keep {
+                    Some(k) if dwelling => k,
+                    _ => better,
+                })
             }
         }
     }
@@ -542,6 +603,9 @@ impl PathCore {
     fn pick(&mut self, out: &mut Vec<Act>) {
         let Some(b) = self.best() else { return };
         if self.active != Some(b) {
+            if self.chosen.replace(b).is_some_and(|old| old != b) {
+                self.switched = Some(self.now);
+            }
             self.active = Some(b);
             self.resync(b, out);
         }
@@ -595,18 +659,16 @@ impl PathCore {
             return;
         };
         match s {
-            Seg::Data { off, .. } => self.on_data(off, raw, out),
+            Seg::Data { off, bytes } => {
+                self.meters[c.idx()].moved += bytes.len() as u64;
+                self.on_data(off, raw, out);
+            }
             Seg::Ack(upto) => self.on_ack(upto, out),
             Seg::Sync(rx) => self.on_sync(c, rx, out),
             Seg::Ping(n) => out.push(Act::Send(c, Seg::Pong(n).encode())),
             Seg::Pong(n) => {
-                let st = &mut self.carriers[c.idx()];
-                if let Some((pn, at)) = st.ping
-                    && pn == n
-                {
-                    st.rtt = Some(self.now.saturating_duration_since(at));
-                    st.ping = None;
-                }
+                let backlog = self.active == Some(c) && self.unacked.len() as u64 >= LOADED_BYTES;
+                self.meters[c.idx()].pong(n, self.now, backlog);
                 if self.role == PathRole::Guest {
                     self.pick(out);
                 }
@@ -1330,6 +1392,156 @@ mod tests {
         out.clear();
         g.on(Ev::CarrierDown(D), &mut out);
         assert_eq!(sends(&out, R), vec![Seg::Sync(0).encode()]);
+    }
+
+    const STEP: u64 = 10;
+
+    // a guest with a host behind both carriers: each has a round trip, and while loading, the one in use also queues
+    struct Net {
+        g: PathCore,
+        base: Instant,
+        ms: u64,
+        rtt: [u64; 2],
+        queue: u64,
+        loading: bool,
+        wire: Vec<(u64, CarrierId, Vec<u8>)>,
+        off: u64,
+        on: CarrierId,
+        switches: usize,
+    }
+
+    impl Net {
+        fn new(relay_ms: u64, direct_ms: u64, queue: u64) -> Self {
+            let g = PathCore::new(PathRole::Guest);
+            let mut net = Self {
+                g,
+                base: Instant::now(),
+                ms: 0,
+                rtt: [relay_ms, direct_ms],
+                queue,
+                loading: false,
+                wire: Vec::new(),
+                off: 0,
+                on: R,
+                switches: 0,
+            };
+            net.feed(Ev::CarrierUp(R));
+            net
+        }
+
+        fn feed(&mut self, ev: Ev) {
+            let mut out = Vec::new();
+            let now = self.base + Duration::from_millis(self.ms);
+            self.g.on(Ev::Tick(now), &mut out);
+            self.g.on(ev, &mut out);
+            if self.g.active() != self.on {
+                self.on = self.g.active();
+                self.switches += 1;
+            }
+            for act in out {
+                let Act::Send(c, seg) = act else { continue };
+                let answer = match parse(&seg) {
+                    Some(Seg::Ping(n)) => Seg::Pong(n),
+                    Some(Seg::Sync(_)) => Seg::Sync(0),
+                    _ => continue,
+                };
+                let queued = if self.loading && c == self.on {
+                    self.queue
+                } else {
+                    0
+                };
+                let due = self.ms + self.rtt[c.idx()] + queued;
+                self.wire.push((due, c, answer.encode()));
+            }
+        }
+
+        // runs until `ms`, with a download on the carrier in use while loading
+        fn run(&mut self, ms: u64) {
+            while self.ms < ms {
+                self.ms += STEP;
+                self.feed(Ev::Tick(self.base + Duration::from_millis(self.ms)));
+                while let Some(i) = self.wire.iter().position(|w| w.0 <= self.ms) {
+                    let (_, c, seg) = self.wire.remove(i);
+                    self.feed(Ev::Seg(c, seg));
+                }
+                if self.loading && self.g.status().via.is_some() {
+                    let bytes = [0u8; 16 << 10];
+                    let seg = Seg::Data {
+                        off: self.off,
+                        bytes: &bytes,
+                    }
+                    .encode();
+                    self.feed(Ev::Seg(self.on, seg));
+                    self.feed(Ev::Taken(bytes.len() as u64));
+                    self.off += bytes.len() as u64;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn queueing_on_the_carrier_in_use_does_not_make_the_path_flap() {
+        for queue in [50, 100, 250] {
+            let mut net = Net::new(60, 20, queue);
+            net.run(500);
+            net.loading = true;
+            net.run(1_000);
+            net.feed(Ev::CarrierUp(D));
+            net.run(60_000);
+            assert_eq!(net.g.status().via, Some(D), "queue {queue}");
+            assert_eq!(net.switches, 1, "queue {queue}");
+        }
+    }
+
+    #[test]
+    fn a_carrier_that_turns_clearly_worse_under_load_loses_within_seconds() {
+        let mut net = Net::new(60, 20, 100);
+        net.run(500);
+        net.loading = true;
+        net.feed(Ev::CarrierUp(D));
+        net.run(10_000);
+        assert_eq!(net.g.status().via, Some(D));
+        net.rtt[D.idx()] = 1_000;
+        net.run(19_000);
+        assert_eq!(net.g.status().via, Some(R));
+        net.run(60_000);
+        assert_eq!(net.switches, 2);
+    }
+
+    #[test]
+    fn two_live_carriers_are_not_swapped_again_within_the_dwell_but_loss_is() {
+        let mut net = Net::new(200, 40, 0);
+        net.run(4_900);
+        net.feed(Ev::CarrierUp(D));
+        net.run(4_960);
+        assert_eq!(net.g.active(), D);
+        net.rtt[R.idx()] = 10;
+        net.run(7_800);
+        assert_eq!(net.g.active(), D, "moved back inside the dwell");
+        net.run(9_000);
+        assert_eq!(net.g.active(), R);
+        net.feed(Ev::CarrierDown(R));
+        assert_eq!(net.g.active(), D, "a lost carrier is left at once");
+    }
+
+    #[test]
+    fn a_pong_that_arrives_after_the_next_ping_still_counts() {
+        let mut g = PathCore::new(PathRole::Guest);
+        let t0 = Instant::now();
+        let mut out = Vec::new();
+        g.on(Ev::Tick(t0), &mut out);
+        g.on(Ev::CarrierUp(D), &mut out);
+        let first = ping_nonce(&out, D);
+        g.on(Ev::Seg(D, Seg::Sync(0).encode()), &mut out);
+        out.clear();
+        g.on(Ev::Tick(t0 + PING_DIRECT), &mut out);
+        let second = ping_nonce(&out, D);
+        g.on(Ev::Tick(t0 + Duration::from_millis(600)), &mut out);
+        g.on(Ev::Seg(D, Seg::Pong(first).encode()), &mut out);
+        assert_eq!(g.status().rtt_us, Some(600_000));
+        g.on(Ev::Tick(t0 + Duration::from_millis(700)), &mut out);
+        g.on(Ev::Seg(D, Seg::Pong(second).encode()), &mut out);
+        assert_eq!(g.status().rtt_us, Some(200_000));
     }
 
     #[test]

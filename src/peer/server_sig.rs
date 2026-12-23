@@ -24,6 +24,7 @@ use crate::proto::{
 use crate::sys::ipc::PairStream;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use crossbeam_channel::{Sender, bounded};
+use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::HashMap,
     io,
@@ -31,11 +32,20 @@ use std::{
         Arc, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{mpsc, watch},
-    time::{interval, sleep, timeout},
+    io::{AsyncRead, AsyncWrite},
+    sync::{mpsc, oneshot, watch},
+    time::{interval, interval_at, sleep, timeout},
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        self, Message,
+        client::IntoClientRequest,
+        http::{HeaderValue, header::AUTHORIZATION},
+    },
 };
 
 // the server drops a control connection after 45 s without a frame from the node
@@ -43,12 +53,108 @@ pub const PING_EVERY: Duration = Duration::from_secs(15);
 const CTL_MIN: Duration = Duration::from_secs(1);
 const CTL_MAX: Duration = Duration::from_secs(15);
 const CTL_TICK: Duration = Duration::from_secs(1);
+// a control socket that delivers nothing at all, pongs included, for this long is dead
+const CTL_SILENT: Duration = Duration::from_secs(45);
+const CTL_CONNECT: Duration = Duration::from_secs(10);
+const CTL_TEXT_QUEUE: usize = 64;
 const LEG_WAIT: Duration = Duration::from_secs(10);
 const LEG_MIN: Duration = Duration::from_millis(500);
 const LEG_MAX: Duration = Duration::from_secs(5);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// wall-clock time of the last contact with the server, which keeps counting while the machine sleeps
+pub(crate) type Heard = Arc<Mutex<Option<SystemTime>>>;
+
+// a control websocket: `text_rx` ends when the socket closes or falls silent, and dropping `text_tx` closes it
+pub(crate) struct CtlPorts {
+    pub(crate) text_tx: mpsc::UnboundedSender<String>,
+    pub(crate) text_rx: mpsc::Receiver<String>,
+}
+
+pub(crate) async fn ctl_connect(
+    url: &str,
+    bearer: &str,
+    heard: Heard,
+) -> Result<CtlPorts, WsError> {
+    let mut req = url
+        .into_client_request()
+        .map_err(|e| WsError::Other(e.to_string()))?;
+    let auth = HeaderValue::from_str(&format!("Bearer {bearer}"))
+        .map_err(|_| WsError::Other("token contains invalid characters".into()))?;
+    req.headers_mut().insert(AUTHORIZATION, auth);
+    let connect = tokio_tungstenite::connect_async_with_config(req, None, true);
+    match timeout(CTL_CONNECT, connect).await {
+        Err(_) => Err(WsError::Timeout),
+        Ok(Err(tungstenite::Error::Http(resp))) => Err(WsError::Status(resp.status().as_u16())),
+        Ok(Err(e)) => Err(WsError::Other(e.to_string())),
+        Ok(Ok((ws, _))) => Ok(ctl_ports(ws, heard, PING_EVERY, CTL_SILENT)),
+    }
+}
+
+// a ping carries the time it was sent, so a pong read late, after a sleep, never counts as recent contact
+fn ping_stamp(t: SystemTime) -> Vec<u8> {
+    let ms = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    u64::try_from(ms).unwrap_or(u64::MAX).to_be_bytes().to_vec()
+}
+
+fn pong_time(payload: &[u8]) -> Option<SystemTime> {
+    let ms = u64::from_be_bytes(payload.try_into().ok()?);
+    UNIX_EPOCH.checked_add(Duration::from_millis(ms))
+}
+
+fn ctl_ports<S>(ws: WebSocketStream<S>, heard: Heard, every: Duration, silent: Duration) -> CtlPorts
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sink, mut stream) = ws.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (in_tx, in_rx) = mpsc::channel::<String>(CTL_TEXT_QUEUE);
+    let (done_tx, mut done_rx) = oneshot::channel::<()>();
+    *lock(&heard) = Some(SystemTime::now());
+    tokio::spawn(async move {
+        let _done = done_tx;
+        while let Ok(Some(Ok(m))) = timeout(silent, stream.next()).await {
+            match m {
+                Message::Text(t) => {
+                    if !driver::oversized_signal(t.as_str()) {
+                        let _ = in_tx.try_send(t.as_str().to_owned());
+                    }
+                }
+                Message::Pong(p) => {
+                    if let Some(at) = pong_time(&p) {
+                        *lock(&heard) = Some(at);
+                    }
+                }
+                Message::Close(_) => return,
+                _ => {}
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut ping = interval_at(tokio::time::Instant::now() + every, every);
+        loop {
+            let m = tokio::select! {
+                // the owner is done with the socket, and what it sent last is out
+                t = out_rx.recv() => match t {
+                    Some(t) => Message::text(t),
+                    None => break,
+                },
+                _ = ping.tick() => Message::Ping(ping_stamp(SystemTime::now()).into()),
+                _ = &mut done_rx => break,
+            };
+            if !matches!(timeout(silent, sink.send(m)).await, Ok(Ok(()))) {
+                break;
+            }
+        }
+        let _ = timeout(CTL_MIN, sink.close()).await;
+    });
+    CtlPorts {
+        text_tx: out_tx,
+        text_rx: in_rx,
+    }
 }
 
 // the server names sessions by url-safe base64 of 16 random bytes
@@ -453,12 +559,10 @@ impl Shared {
     async fn run_conn(
         &self,
         core: &mut CtlCore,
-        ports: WsPorts,
+        ports: CtlPorts,
         stop: &mut watch::Receiver<bool>,
     ) -> After {
-        // the link stays bound: dropping it would close the socket's writer
-        let WsPorts {
-            link: _link,
+        let CtlPorts {
             text_tx,
             mut text_rx,
         } = ports;
@@ -503,7 +607,7 @@ impl Shared {
             if *stop.borrow() {
                 break;
             }
-            let after = match ws_connect(&url, &self.account.token).await {
+            let after = match ctl_connect(&url, &self.account.token, Heard::default()).await {
                 Ok(ports) => self.run_conn(&mut core, ports, &mut stop).await,
                 Err(WsError::Status(s)) => core.failed(Some(s)),
                 Err(_) => core.failed(None),
@@ -1020,5 +1124,68 @@ mod tests {
         assert_eq!(session_id(&sid(3)), Some([3; 16]));
         assert_eq!(session_id(&URL_SAFE_NO_PAD.encode([1u8; 15])), None);
         assert_eq!(session_id("!!"), None);
+    }
+
+    async fn socket_pair(
+        silent: Duration,
+    ) -> (CtlPorts, Heard, WebSocketStream<tokio::io::DuplexStream>) {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let (near, far) = tokio::io::duplex(4096);
+        let near = WebSocketStream::from_raw_socket(near, Role::Client, None).await;
+        let far = WebSocketStream::from_raw_socket(far, Role::Server, None).await;
+        let heard = Heard::default();
+        let ports = ctl_ports(near, heard.clone(), silent / 4, silent);
+        (ports, heard, far)
+    }
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    #[test]
+    fn a_control_socket_that_answers_nothing_is_given_up() {
+        run(async {
+            let (mut ports, _heard, far) = socket_pair(Duration::from_millis(400)).await;
+            let closed = timeout(Duration::from_secs(5), ports.text_rx.recv()).await;
+            assert_eq!(closed.expect("the silent socket is dropped"), None);
+            drop(far);
+        });
+    }
+
+    #[test]
+    fn a_control_socket_that_only_pongs_stays_up() {
+        run(async {
+            let (mut ports, heard, mut far) = socket_pair(Duration::from_millis(400)).await;
+            let start = *lock(&heard);
+            // reading is what makes the far end answer pings
+            let server = tokio::spawn(async move { while far.next().await.is_some() {} });
+            let open = timeout(Duration::from_millis(1200), ports.text_rx.recv()).await;
+            assert!(open.is_err(), "pongs keep the socket alive");
+            assert!(*lock(&heard) > start);
+            server.abort();
+        });
+    }
+
+    #[test]
+    fn letting_go_of_a_control_socket_sends_what_was_queued_and_closes_it() {
+        run(async {
+            let (ports, _heard, mut far) = socket_pair(Duration::from_secs(60)).await;
+            ports.text_tx.send("last".into()).unwrap();
+            drop(ports);
+            let mut next = async || timeout(Duration::from_secs(5), far.next()).await.unwrap();
+            assert!(matches!(next().await, Some(Ok(Message::Text(t))) if t.as_str() == "last"));
+            assert!(matches!(next().await, Some(Ok(Message::Close(_)))));
+        });
+    }
+
+    #[test]
+    fn a_pong_counts_from_when_its_ping_was_sent() {
+        let sent = UNIX_EPOCH + Duration::from_millis(1_700_000_000_123);
+        assert_eq!(pong_time(&ping_stamp(sent)), Some(sent));
+        assert_eq!(pong_time(b""), None);
     }
 }

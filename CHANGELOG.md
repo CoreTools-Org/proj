@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+* `proj sandbox ls` shows the proj version each box was set up with and names the command that updates an older one.
+  `--json` adds `proj_version` and `outdated`.
+* `proj sandbox rm` and `proj sandbox down` revoke the box's machine once the box is deleted, so a token copied from it
+  stops working at once. A revocation that fails is reported with the command to run by hand.
+
+### Changed
+
+* With a server that has the change too, a relay project is kept for 24 hours without a host instead of 15 minutes, and
+  a paused or disconnected sandbox keeps its access for 24 hours instead of two minutes, so both come back by themselves.
+* A lookup or a file open no longer waits behind bulk data on cloud projects and on direct connections: what is in
+  flight is held to what the connection is seen to deliver. The window no longer collapses after a pause.
+* Direct connections are no longer held to about 1.25 MB per round trip.
+* The choice between the relay and a direct connection is judged over several seconds, with a loaded connection's own
+  queue taken into account, so a busy path no longer makes the session switch back and forth.
+* A dropped relay connection is reopened at once, then with the same backoff as before.
+
+### Fixes
+
+* A relay host whose machine slept for longer than the server keeps its project no longer quits on wake with "the project
+  was deleted". It registers the project again, as it already did after a long absence while awake.
+* A control connection that has gone silent is noticed after 45 seconds and replaced. After a network change the host
+  could look online for minutes while no guest reached it.
+* A sandbox box that boots before its network is up keeps trying. `proj join --cloud` without a console waits up to two
+  minutes for the server, and the box's service restarts after an environment error. Boxes made earlier get the service
+  change when `proj sandbox up --name NAME` is run again.
+* One 429 or 502 to 504 answer from instabox no longer ends `proj sandbox up`. The box is named as soon as it exists, and
+  a rerun waits for a box that is still starting.
+* The default cache cap counts what the cache already holds, so on a nearly full disk each join no longer shrinks the
+  cache and downloads the same files again. `proj doctor` reports the same cap.
+
 ## 0.4.4
 
 ### Security

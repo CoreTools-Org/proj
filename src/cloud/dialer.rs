@@ -40,6 +40,8 @@ const SHARD_MAX: Duration = Duration::from_secs(5);
 const READY_WAIT: Duration = Duration::from_secs(10);
 const RECONNECT_MIN: Duration = Duration::from_millis(500);
 const RECONNECT_MAX: Duration = Duration::from_secs(5);
+// a deploy drops every client at once, so even the immediate reconnect is spread a little
+const RECONNECT_JITTER: Duration = Duration::from_millis(100);
 
 const PINS_DIR: &str = "cloud-pins";
 // pins of the post-quantum keys; the x25519-only pins beside it are never read again
@@ -209,6 +211,21 @@ async fn open_guest(url: String, token: String) -> Result<(WsPorts, Ready), NetE
     Ok((ports, ready))
 }
 
+// the waits before each attempt to replace a socket that lasted `lived`
+fn reconnect_delays(lived: Duration) -> impl Iterator<Item = Duration> {
+    // one that dropped young gets no immediate retry, or a server closing each upgrade would be hammered
+    let now = (lived >= RECONNECT_MAX).then(|| {
+        // without a random source the retry is only less spread
+        let mut r = [0u8; 8];
+        let _ = getrandom::fill(&mut r);
+        Duration::from_micros(u64::from_le_bytes(r) % (RECONNECT_JITTER.as_micros() as u64 + 1))
+    });
+    now.into_iter()
+        .chain(std::iter::successors(Some(RECONNECT_MIN), |d| {
+            Some((*d * 2).min(RECONNECT_MAX))
+        }))
+}
+
 struct Keeper {
     url: String,
     token: String,
@@ -224,7 +241,7 @@ async fn keep_guest(
     _out_keep: mpsc::Sender<String>,
 ) {
     let mut leg = Some(first);
-    let mut backoff = RECONNECT_MIN;
+    let mut opened = Instant::now();
     loop {
         if let Some((tx, mut rx)) = leg.take() {
             tokio::select! {
@@ -232,9 +249,9 @@ async fn keep_guest(
                 () = direct::ended(&k.handle) => return,
             }
         }
-        loop {
+        for delay in reconnect_delays(opened.elapsed()) {
             tokio::select! {
-                () = sleep(backoff) => {}
+                () = sleep(delay) => {}
                 () = direct::ended(&k.handle) => return,
             }
             match ws_connect(&k.url, &k.token).await {
@@ -248,11 +265,11 @@ async fn keep_guest(
                         return;
                     }
                     leg = Some((text_tx, text_rx));
-                    backoff = RECONNECT_MIN;
+                    opened = Instant::now();
                     break;
                 }
                 Err(WsError::Status(401..=404)) => return,
-                Err(_) => backoff = (backoff * 2).min(RECONNECT_MAX),
+                Err(_) => {}
             }
         }
     }
@@ -862,6 +879,29 @@ mod tests {
             .collect();
         assert_eq!(all, vec![500, 1000, 2000, 4000, 5000, 5000]);
         assert_eq!(shard_backoff(u32::MAX), SHARD_MAX);
+    }
+
+    #[test]
+    fn a_dropped_socket_is_reopened_at_once_and_then_backs_off() {
+        let firsts: Vec<Duration> = (0..64)
+            .map(|_| reconnect_delays(RECONNECT_MAX).next().unwrap())
+            .collect();
+        assert!(firsts.iter().all(|d| *d <= RECONNECT_JITTER), "{firsts:?}");
+        assert!(firsts.iter().any(|d| *d != firsts[0]), "no jitter");
+        let rest: Vec<u64> = reconnect_delays(Duration::from_secs(60))
+            .skip(1)
+            .take(6)
+            .map(|d| d.as_millis() as u64)
+            .collect();
+        assert_eq!(rest, vec![500, 1000, 2000, 4000, 5000, 5000]);
+    }
+
+    #[test]
+    fn a_socket_that_dropped_young_is_not_retried_at_once() {
+        assert_eq!(
+            reconnect_delays(Duration::from_millis(20)).next(),
+            Some(RECONNECT_MIN)
+        );
     }
 
     #[test]

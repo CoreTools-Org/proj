@@ -14,7 +14,7 @@ use std::{
 
 const END_TIMEOUT: Duration = Duration::from_secs(5);
 
-// the server reaps a relay project this long after its host disconnects
+// no server reaps a relay project sooner than this after its host disconnects; newer ones keep it for 24 hours
 pub const REAP_SECS: u64 = 15 * 60;
 
 // a relay project this process created or took over; `current` is `first` until the server removed it and it was
@@ -148,7 +148,7 @@ pub fn create_relay_project(acct: &Account, name: &str) -> Result<ProjectSummary
                 return Ok(claim(p));
             }
             Err(conflict(format!(
-                "a relay project named '{name}' already exists{}; going online never takes over a project another machine hosts or one with a host online, and the server removes a relay project {REAP_SECS} s after its host disconnects",
+                "a relay project named '{name}' already exists{}; going online never takes over a project another machine hosts or one with a host online, and the server removes a relay project within 24 hours of its host disconnecting",
                 if host.as_ref().is_none_or(|h| h.online) {
                     " and has a host online"
                 } else {
@@ -208,7 +208,7 @@ fn ended(r: Result<Value, ApiError>) -> Result<(), String> {
     match r {
         Ok(_) | Err(ApiError::NotFound(_)) => Ok(()),
         Err(e) => Err(format!(
-            "could not end the relay project ({e}); the server removes it {REAP_SECS} s after the host disconnects"
+            "could not end the relay project ({e}); the server removes it within 24 hours of the host disconnecting"
         )),
     }
 }
@@ -326,7 +326,7 @@ pub(crate) mod tests {
         assert!(ended(Ok(Value::Null)).is_ok());
         assert!(ended(Err(ApiError::NotFound("gone".into()))).is_ok());
         let e = ended(Err(ApiError::Transport("offline".into()))).unwrap_err();
-        assert!(e.contains("offline") && e.contains("900 s"), "{e}");
+        assert!(e.contains("offline") && e.contains("24 hours"), "{e}");
     }
 
     #[test]
@@ -449,7 +449,7 @@ pub(crate) mod tests {
         let (url, t) = stub(vec![(200, listing("pe2", "relay", false)), (200, other)]);
         let m = conflict_text(create_relay_project(&account(&url), "web").unwrap_err());
         assert!(
-            m.contains("hosted by another machine") && m.contains("900 s"),
+            m.contains("hosted by another machine") && m.contains("24 hours"),
             "{m}"
         );
         assert_eq!(t.join().unwrap().len(), 2, "nothing was patched or deleted");

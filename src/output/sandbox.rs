@@ -248,9 +248,21 @@ pub struct BoxRow {
     // empty when the project is not known to this account
     pub project: String,
     pub server: String,
+    // the proj the box was set up with, empty for a box that did not record it
+    pub version: String,
+    // set up with a proj older than this one
+    pub outdated: bool,
 }
 
 impl BoxRow {
+    fn version_text(&self) -> &str {
+        if self.version.is_empty() {
+            "unknown"
+        } else {
+            &self.version
+        }
+    }
+
     fn project_text(&self) -> &str {
         if self.project.is_empty() {
             &self.project_id
@@ -272,6 +284,8 @@ pub fn boxes(out: &Out, rows: &[BoxRow]) -> String {
                     "project_id": r.project_id,
                     "project": r.project,
                     "server": r.server,
+                    "proj_version": (!r.version.is_empty()).then_some(&r.version),
+                    "outdated": r.outdated,
                 })
             })
             .collect();
@@ -286,17 +300,24 @@ pub fn boxes(out: &Out, rows: &[BoxRow]) -> String {
         );
     }
     if !out.styled() {
-        return rows
+        let table: String = rows
             .iter()
             .map(|r| {
                 format!(
-                    "{:<28} {:<10} {}\n",
+                    "{:<28} {:<10} {}  proj {}\n",
                     clean(&r.name, 28),
                     clean(&r.state, 10),
-                    clean(r.project_text(), 64)
+                    clean(r.project_text(), 64),
+                    clean(r.version_text(), 16)
                 )
             })
             .collect();
+        let updates: String = rows
+            .iter()
+            .filter(|r| r.outdated)
+            .map(|r| format!("{}\n", update_hint(r)))
+            .collect();
+        return table + &updates;
     }
     let t = &out.theme;
     let cells: Vec<Vec<_>> = rows
@@ -311,6 +332,10 @@ pub fn boxes(out: &Out, rows: &[BoxRow]) -> String {
                 state,
                 seg(clean(r.project_text(), 48), t.text),
                 seg(clean(&r.server, 48), t.dim),
+                seg(
+                    clean(r.version_text(), 16),
+                    if r.outdated { t.text } else { t.dim },
+                ),
             ]
         })
         .collect();
@@ -319,8 +344,22 @@ pub fn boxes(out: &Out, rows: &[BoxRow]) -> String {
         Col::new("STATE"),
         Col::new("PROJECT").shrink(10),
         Col::new("SERVER").optional(1),
+        Col::new("PROJ"),
     ];
-    out.lines(&table(&cols, &cells, out.width, INDENT, t, &out.glyphs))
+    let mut text = out.lines(&table(&cols, &cells, out.width, INDENT, t, &out.glyphs));
+    for r in rows.iter().filter(|r| r.outdated) {
+        text.push_str(&line(out, Mark::Info, &update_hint(r)));
+    }
+    text
+}
+
+fn update_hint(r: &BoxRow) -> String {
+    format!(
+        "{} has proj {}; update it with `proj sandbox up --name {}`",
+        clean(&r.name, 48),
+        clean(&r.version, 16),
+        clean(&r.name, 48)
+    )
 }
 
 pub fn choice_prompt(out: &Out, name: &str) -> String {
@@ -421,6 +460,8 @@ mod tests {
             project_id: "p1".into(),
             project: project.into(),
             server: "proj.sh".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            outdated: false,
         }
     }
 
@@ -437,11 +478,11 @@ mod tests {
         let lines: Vec<&str> = s.lines().collect();
         assert_eq!(lines.len(), 2);
         assert!(
-            lines[0].starts_with("proj-web") && lines[0].ends_with("web"),
+            lines[0].starts_with("proj-web") && lines[0].contains(" web  proj "),
             "{s}"
         );
         assert!(
-            lines[1].contains("suspended") && lines[1].ends_with("p1"),
+            lines[1].contains("suspended") && lines[1].contains(" p1  proj "),
             "{s}"
         );
     }
@@ -457,6 +498,33 @@ mod tests {
         assert_eq!(v[0]["project_id"], "p1");
         assert_eq!(v[0]["state"], "running");
         assert_eq!(boxes(&o, &[]).trim(), "[]");
+    }
+
+    #[test]
+    fn an_older_box_is_marked_with_its_update_command_and_an_unrecorded_one_is_unknown() {
+        let old = BoxRow {
+            version: "0.1.0".into(),
+            outdated: true,
+            ..row("proj-old", "running", "web")
+        };
+        let none = BoxRow {
+            version: String::new(),
+            ..row("proj-new", "running", "web")
+        };
+        let rows = [old, none];
+        for o in [
+            Out::plain(false),
+            Out::fixed(100, Depth::True, Tone::Dark, true, Motion::Off),
+        ] {
+            let s = strip_ansi(&boxes(&o, &rows));
+            assert!(s.contains("proj sandbox up --name proj-old"), "{s}");
+            assert!(!s.contains("up --name proj-new"), "{s}");
+            assert!(s.contains("unknown"), "{s}");
+        }
+        let v: serde_json::Value = serde_json::from_str(&boxes(&Out::plain(true), &rows)).unwrap();
+        assert_eq!(v[0]["proj_version"], "0.1.0");
+        assert_eq!(v[0]["outdated"], true);
+        assert!(v[1]["proj_version"].is_null());
     }
 
     #[test]

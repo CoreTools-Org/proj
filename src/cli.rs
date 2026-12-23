@@ -2673,7 +2673,7 @@ impl hub::Launch for BaseLaunch {
         let a = args_of(spec, &self.at).map_err(|c| coded_io(c.code, c.msg))?;
         let base = Some(self.ready.wait(hub::MOUNT_WAIT)?);
         let p = match cloud {
-            Some(project) => prepare_join_cloud(&project, a, true, base),
+            Some(project) => prepare_join_cloud(&project, a, true, base, false),
             None => prepare_join_in(a, true, base),
         }
         .map_err(|c| coded_io(c.code, c.msg))?;
@@ -3726,9 +3726,49 @@ fn cmd_host_cloud(name: String, path: Option<PathBuf>, headless: bool) -> Result
 }
 
 fn cmd_join_cloud(spec: &str, a: JoinArgs, headless: bool) -> Result<u8, Coded> {
-    let p = prepare_join_cloud(spec, a, false, None)?;
+    let p = prepare_join_cloud(spec, a, false, None, headless)?;
     drive(&p.bus, &p.wake, &p.cmds, headless, p.work)?;
     Ok(EXIT_OK)
+}
+
+const STARTUP_WAIT: Duration = Duration::from_secs(120);
+const STARTUP_PAUSE_MAX: Duration = Duration::from_secs(15);
+
+// the server cannot be reached or is failing, which a network still coming up at boot also looks like
+fn passing(e: &ApiError) -> bool {
+    matches!(
+        e,
+        ApiError::Transport(_)
+            | ApiError::Status {
+                status: 500..=599,
+                ..
+            }
+    )
+}
+
+// repeats a startup call for as long as `again` accepts its failure and `limit` of pauses lasts, then fails as it did
+fn outlast<T, E: std::fmt::Debug>(
+    limit: Duration,
+    pause: &mut dyn FnMut(Duration),
+    again: impl Fn(&E) -> bool,
+    mut call: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut waited = Duration::ZERO;
+    let mut step = Duration::from_secs(1);
+    loop {
+        match call() {
+            Err(e) if waited < limit && again(&e) => {
+                eprintln!(
+                    "proj: waiting for the proj server, trying again in {}s ({e:?})",
+                    step.as_secs()
+                );
+                pause(step);
+                waited += step;
+                step = (step * 2).min(STARTUP_PAUSE_MAX);
+            }
+            done => return done,
+        }
+    }
 }
 
 // `join --cloud` up to the session: `quiet` keeps stderr clear for a screen that is up, and `shared` is the padded
@@ -3738,6 +3778,7 @@ fn prepare_join_cloud(
     mut a: JoinArgs,
     quiet: bool,
     shared: Option<SharedBase>,
+    unattended: bool,
 ) -> Result<Prepared, Coded> {
     if !cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         return Err(coded(
@@ -3785,7 +3826,17 @@ fn prepare_join_cloud(
     let (identity, trust) = load_keys(&dirs)?;
     let approvals = Arc::new(load_approvals(&dirs)?);
     let acct = account(&dirs)?;
-    let project = acct.api().resolve_project(spec).map_err(api_coded)?;
+    // no signal handler is installed yet, so sigint and sigterm still end a waiting process
+    let patience = if unattended {
+        STARTUP_WAIT
+    } else {
+        Duration::ZERO
+    };
+    let mut pause = std::thread::sleep;
+    let project = outlast(patience, &mut pause, passing, || {
+        acct.api().resolve_project(spec)
+    })
+    .map_err(api_coded)?;
     #[cfg(windows)]
     if let Seat::Padded(None) = seat {
         let dir = Name::new(&project.name).map_err(|_| {
@@ -3808,8 +3859,19 @@ fn prepare_join_cloud(
     let project_id = project.id.clone();
     let transport = transport_of(&project.mode);
     let node_acct = acct.clone();
+    let probe = acct.clone();
     let dialer = CloudDialer::new(acct, project.id.clone(), label.clone());
-    let info = dialer.connect_info().map_err(net_coded)?;
+    // the dialer's error no longer tells an outage from a refusal, so the server is asked again
+    let outage = |e: &NetError| {
+        matches!(e, NetError::Io(_))
+            && probe
+                .api()
+                .connect(&project.id)
+                .err()
+                .is_none_or(|e| passing(&e))
+    };
+    let info =
+        outlast(patience, &mut pause, outage, || dialer.connect_info()).map_err(net_coded)?;
     let host_key = PublicKeys::from_export(&info.host_key)
         .ok_or_else(|| coded(EXIT_FAIL, UNUSABLE_HOST_KEY))?;
     let relay_host = (transport == Transport::Relay)
@@ -5031,6 +5093,51 @@ mod tests {
     }
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn startup_waits_out_an_unreachable_server_and_then_fails_as_before() {
+        let down = || ApiError::Transport("no route".into());
+        let mut waits = Vec::new();
+        let mut calls = 0;
+        let ok: Result<u8, ApiError> = outlast(
+            STARTUP_WAIT,
+            &mut |d| waits.push(d.as_secs()),
+            passing,
+            || {
+                calls += 1;
+                if calls < 4 { Err(down()) } else { Ok(7) }
+            },
+        );
+        assert_eq!(ok.unwrap(), 7);
+        assert_eq!(waits, [1, 2, 4]);
+
+        let mut waited = Duration::ZERO;
+        let never: Result<(), ApiError> =
+            outlast(STARTUP_WAIT, &mut |d| waited += d, passing, || Err(down()));
+        assert_eq!(api_coded(never.unwrap_err()).code, EXIT_ENV);
+        assert!(waited >= STARTUP_WAIT && waited < STARTUP_WAIT + STARTUP_PAUSE_MAX);
+    }
+
+    #[test]
+    fn startup_does_not_wait_on_an_answer_or_with_a_console_up() {
+        let status = |status| ApiError::Status {
+            status,
+            code: "c".into(),
+            message: "m".into(),
+        };
+        assert!(passing(&status(503)));
+        assert!(!passing(&status(409)));
+        assert!(!passing(&ApiError::NotSignedIn));
+        for (limit, err) in [(STARTUP_WAIT, status(403)), (Duration::ZERO, status(503))] {
+            let mut pauses = 0;
+            let mut err = Some(err);
+            let r: Result<(), ApiError> = outlast(limit, &mut |_| pauses += 1, passing, || {
+                Err(err.take().unwrap())
+            });
+            assert!(r.is_err());
+            assert_eq!(pauses, 0);
+        }
+    }
 
     #[test]
     fn cli_definition_is_consistent() {

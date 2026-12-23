@@ -1211,7 +1211,8 @@ fn cache_space(cache: &Path) -> Check {
     const N: &str = "cache space";
     match config::free_bytes(cache) {
         Ok(free) => {
-            let cap = config::cache_cap_for_free(free);
+            let cap = config::default_cache_cap(cache)
+                .unwrap_or_else(|_| config::cache_cap_for_free(free));
             let detail = format!(
                 "{} free under {}, default cache cap {}",
                 crate::tui::view::fmt_bytes(free),

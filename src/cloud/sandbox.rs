@@ -2,7 +2,7 @@
 
 use super::{
     Account, DEFAULT_URL,
-    api::{ApiError, ProjectSummary},
+    api::{ApiError, MachineRow, ProjectSummary},
     dialer::{CloudDialer, PinSlot, Pins, account_tag, check_id},
     instabox::{
         self, ApiKey, CreateMachine, ExecOut, ExecReq, InstaError, Instabox, KeySource, Machine,
@@ -29,6 +29,7 @@ use crate::{
         Bye, Bytes, Hello, Msg, Name, PROTO,
         hs::{Ceiling, HsHello, PairStep, Role},
     },
+    update::parse_version,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -44,6 +45,10 @@ const META_PROJECT: &str = "proj_project";
 // a relay project gets a new id every session, so a box is tied to its project by owner and name
 const META_PROJECT_KEY: &str = "proj_project_key";
 const META_SERVER: &str = "proj_server";
+const META_VERSION: &str = "proj_version";
+const META_MACHINE: &str = "proj_machine";
+const MACHINES_BEGIN: &str = "proj-machines-begin";
+const MACHINES_END: &str = "proj-machines-end";
 // the box registers scoped to its project and edits it; the server caps this at the caller's own role
 const BOX_ROLE: &str = "editor";
 // how long the creating machine waits for the host to take its vouch
@@ -76,6 +81,18 @@ impl Fail {
             Fail::Auth(_) => EXIT_AUTH,
             Fail::NoMatch(_) => EXIT_NO_MATCH,
             Fail::Failed(_) => EXIT_FAIL,
+        }
+    }
+
+    // the same failure, and so the same exit code, with more to say
+    fn with_note(self, more: &str) -> Self {
+        let add = |m: String| format!("{m}\n{more}");
+        match self {
+            Fail::Usage(m) => Fail::Usage(add(m)),
+            Fail::Env(m) => Fail::Env(add(m)),
+            Fail::Auth(m) => Fail::Auth(add(m)),
+            Fail::NoMatch(m) => Fail::NoMatch(add(m)),
+            Fail::Failed(m) => Fail::Failed(add(m)),
         }
     }
 
@@ -398,9 +415,10 @@ impl Setup<'_> {
         Ok(())
     }
 
-    // restart on failure, but not on the exit codes that a retry cannot fix: usage, environment, auth and a vanished project
+    // restart on failure, but not on the exit codes that a retry cannot fix: usage, auth and a vanished project.
+    // the environment code also covers a network that is not up yet, so it is retried, slowly
     pub fn unit(&self) -> String {
-        let prevent = [EXIT_USAGE, EXIT_ENV, EXIT_AUTH, EXIT_NO_MATCH]
+        let prevent = [EXIT_USAGE, EXIT_AUTH, EXIT_NO_MATCH]
             .map(|c| c.to_string())
             .join(" ");
         let lines = [
@@ -426,7 +444,7 @@ impl Setup<'_> {
                 exec_word(self.mount)
             ),
             "Restart=on-failure".to_owned(),
-            "RestartSec=5".to_owned(),
+            "RestartSec=15".to_owned(),
             format!("RestartPreventExitStatus={prevent}"),
             "TimeoutStopSec=30".to_owned(),
             String::new(),
@@ -489,6 +507,9 @@ impl Setup<'_> {
             sh_quote(self.box_name)
         ));
         s.push("exec 3<&-".into());
+        s.push(format!("echo {MACHINES_BEGIN}"));
+        s.push(r#""$PROJ" machines --json || true"#.into());
+        s.push(format!("echo {MACHINES_END}"));
         s.push(r#""$PROJ" key show --export"#.into());
         s.push(format!(
             r#""$PROJ" exec policy init --sandbox --creator {}"#,
@@ -559,6 +580,39 @@ pub fn parse_export(stdout: &str) -> Option<PublicKeys> {
         .map(str::trim)
         .rfind(|l| l.starts_with(EXPORT_PREFIX))
         .and_then(PublicKeys::from_export)
+}
+
+// the id the box registered under, from the machine list the first phase printed
+fn parse_machine_id(stdout: &str) -> Option<String> {
+    let (_, rest) = stdout.split_once(MACHINES_BEGIN)?;
+    let (list, _) = rest.split_once(MACHINES_END)?;
+    let list: Vec<serde_json::Value> = serde_json::from_str(list.trim()).ok()?;
+    list.iter()
+        .find(|m| m.get("current").and_then(serde_json::Value::as_bool) == Some(true))
+        .and_then(|m| m.get("id")?.as_str())
+        .map(str::to_owned)
+}
+
+fn string_metadata(m: &Machine) -> BTreeMap<String, String> {
+    m.metadata
+        .iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+        .collect()
+}
+
+// sets or clears one label; the box works without it, so a failure is only reported
+fn record(out: &Out, ib: &Instabox, box_id: &str, key: &str, value: Option<&str>) {
+    let done = ib.machine(box_id).and_then(|m| {
+        let mut meta = string_metadata(&m);
+        match value {
+            Some(v) => meta.insert(key.to_owned(), v.to_owned()),
+            None => meta.remove(key),
+        };
+        ib.set_metadata(&m.id, &meta).map(drop)
+    });
+    if let Err(e) = done {
+        out.warn(&format!("could not record {key} on the box: {e}"));
+    }
 }
 
 // the last lines of what a failed command printed, without any secret it might have echoed
@@ -825,11 +879,7 @@ fn retag(
     server_url: &str,
     project: &ProjectSummary,
 ) -> Result<(), Fail> {
-    let mut meta: BTreeMap<String, String> = m
-        .metadata
-        .iter()
-        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
-        .collect();
+    let mut meta = string_metadata(m);
     let want = box_metadata(project, server_url);
     if want.iter().all(|(k, v)| meta.get(k) == Some(v)) {
         return Ok(());
@@ -889,15 +939,31 @@ fn create_box(
     let op = out
         .working("creating the box", || ib.create_machine(&req))
         .map_err(|e| quota_failure(ib, e))?;
-    let done = out.working("waiting for the box to start", || {
-        ib.wait_operation(op, OP_LIMIT)
-    })?;
-    let id = done.machine_id.unwrap_or_else(|| name.to_owned());
-    Ok(ib.machine(&id)?)
+    // said before the wait, so an interrupted run has already named the box
+    out.note(&format!(
+        "box '{name}' now exists; if this stops early, `proj sandbox up --name {name}` finishes it and `proj sandbox rm {name}` removes it"
+    ));
+    let started = || -> Result<Machine, Fail> {
+        let done = out.working("waiting for the box to start", || {
+            ib.wait_operation(op, OP_LIMIT)
+        })?;
+        let id = done.machine_id.unwrap_or_else(|| name.to_owned());
+        Ok(ib.wait_settled(&id, OP_LIMIT)?)
+    };
+    started().map_err(|e| {
+        e.with_note(&format!(
+            "box '{name}' exists; remove it with `proj sandbox rm {name}`"
+        ))
+    })
 }
 
-// a suspended box is resumed before setup runs in it
-fn revive(out: &Out, ib: &Instabox, m: Machine) -> Result<Machine, Fail> {
+// a box between states is waited for, and a suspended one is resumed before setup runs in it
+fn revive(out: &Out, ib: &Instabox, mut m: Machine) -> Result<Machine, Fail> {
+    if m.settling() {
+        m = out.working("waiting for the box to settle", || {
+            ib.wait_settled(&m.id, OP_LIMIT)
+        })?;
+    }
     if !m.suspended() {
         return Ok(m);
     }
@@ -962,6 +1028,13 @@ fn provision(
     if !res.ok() {
         return Err(exec_failure("the setup", &res, &[token]));
     }
+    record(
+        out,
+        ib,
+        box_id,
+        META_MACHINE,
+        parse_machine_id(&res.stdout).as_deref(),
+    );
     let key = parse_export(&res.stdout)
         .ok_or_else(|| "the box did not print its proj-pub3: key after signing in".to_owned())?;
     out.working("approving the box on the host", || approve(&key))?;
@@ -969,6 +1042,7 @@ fn provision(
         run_script(ib, box_id, setup.start_script(), None)
     })?;
     if res.ok() {
+        record(out, ib, box_id, META_VERSION, Some(setup.version));
         Ok(())
     } else {
         Err(exec_failure("the setup", &res, &[token]))
@@ -1287,11 +1361,12 @@ pub fn up(out: &Out, dirs: &Dirs, a: UpArgs, interactive: bool) -> Result<u8, Fa
             acct.api().create_enrollment(&name, &project.id, BOX_ROLE)
         })
         .map_err(enroll_fail)?;
-    if let Target::Reuse(m) = &target {
-        retag(&ib, m, &acct.url, &project)?;
-    }
     let machine = match target {
-        Target::Reuse(m) => revive(out, &ib, m)?,
+        Target::Reuse(m) => {
+            let m = revive(out, &ib, m)?;
+            retag(&ib, &m, &acct.url, &project)?;
+            m
+        }
         Target::Create(l) => create_box(out, &ib, &name, &acct, &project, &a, &l)?,
     };
     let ctx = Ctx {
@@ -1310,7 +1385,7 @@ pub fn up(out: &Out, dirs: &Dirs, a: UpArgs, interactive: bool) -> Result<u8, Fa
             out.note(&format!(
                 "box '{name}' was kept; retry with `proj sandbox up --name {name}` or delete it with `proj sandbox rm {name}`"
             ));
-            settle(out, &ib, &machine, &name, interactive);
+            settle(out, dirs, &ib, &machine, &name, interactive);
             Ok(EXIT_FAIL)
         }
     }
@@ -1378,18 +1453,77 @@ fn set_up(
 }
 
 // the box is kept after a failure; a person at a terminal may still delete or pause it
-fn settle(out: &Out, ib: &Instabox, m: &Machine, name: &str, interactive: bool) {
+fn settle(out: &Out, dirs: &Dirs, ib: &Instabox, m: &Machine, name: &str, interactive: bool) {
     if !interactive {
         return;
     }
     let choice = ask_choice(out, name).unwrap_or(Choice::Keep);
-    if let Err(e) = apply(out, ib, m, name, choice) {
+    if let Err(e) = apply(out, dirs, ib, m, name, choice) {
         out.warn(&e.to_string());
+    }
+}
+
+// the one ephemeral machine of this name, for a box that did not record its own
+fn only_ephemeral<'a>(all: &'a [MachineRow], name: &str) -> Result<Option<&'a MachineRow>, String> {
+    let mut named = all.iter().filter(|m| m.ephemeral && m.name == name);
+    match (named.next(), named.next()) {
+        (found, None) => Ok(found),
+        _ => Err(format!(
+            "several machines are named '{name}', so none was revoked; find the box's one with `proj machines` and run `proj machines revoke ID`"
+        )),
+    }
+}
+
+// the box itself said which machine it is, so what it named is only revoked when it is a sandbox
+fn revocable<'a>(
+    all: &'a [MachineRow],
+    recorded: Option<&str>,
+    name: &str,
+) -> Result<Option<&'a MachineRow>, String> {
+    let Some(id) = recorded else {
+        return only_ephemeral(all, name);
+    };
+    match all.iter().find(|m| m.id == id) {
+        Some(m) if !m.ephemeral => Err(format!(
+            "the box says it is '{}', which is not a sandbox, so nothing was revoked; find the box's machine with `proj machines` and run `proj machines revoke ID`",
+            m.name
+        )),
+        found => Ok(found),
+    }
+}
+
+// a deleted box's token must stop working; true when a machine was revoked, false when none was left
+fn revoke_box(dirs: &Dirs, m: &Machine) -> Result<bool, String> {
+    let recorded = m.meta(META_MACHINE);
+    let by_hand = format!(
+        "run `proj machines revoke {}`",
+        recorded.map_or_else(|| shell_word(&m.name), shell_word)
+    );
+    let failed = |why: String| format!("its machine was not revoked: {why}; {by_hand}");
+    let acct = require_account(dirs).map_err(|e| failed(e.to_string()))?;
+    if let Some(server) = m.meta(META_SERVER)
+        && server != host_of(&acct.url)
+    {
+        return Err(failed(format!(
+            "the box signed in to {server}, not {}",
+            host_of(&acct.url)
+        )));
+    }
+    let api = acct.api();
+    let all = api.machine_rows().map_err(|e| failed(e.to_string()))?;
+    let Some(target) = revocable(&all, recorded, &m.name)? else {
+        return Ok(false);
+    };
+    match api.revoke_machine(&target.id) {
+        Ok(_) => Ok(true),
+        Err(ApiError::NotFound(_)) => Ok(false),
+        Err(e) => Err(failed(e.to_string())),
     }
 }
 
 fn apply(
     out: &Out,
+    dirs: &Dirs,
     ib: &Instabox,
     m: &Machine,
     name: &str,
@@ -1397,11 +1531,27 @@ fn apply(
 ) -> Result<(), InstaError> {
     match choice {
         Choice::Delete => {
-            let op = out.working("deleting the box", || ib.delete_machine(m))?;
+            // read again: setup may have recorded the machine since `m` was fetched
+            let latest = ib.machine(&m.id).unwrap_or_else(|_| m.clone());
+            let op = out.working("deleting the box", || ib.delete_machine(&latest))?;
             out.working("waiting for the box to go", || {
                 ib.wait_operation(op, OP_LIMIT)
             })?;
-            out.block(&view::line(out, Mark::Ok, &format!("deleted box {name}")));
+            match out.working("revoking the box's machine", || revoke_box(dirs, &latest)) {
+                Ok(revoked) => {
+                    let also = if revoked {
+                        " and revoked its machine"
+                    } else {
+                        ""
+                    };
+                    out.block(&view::line(
+                        out,
+                        Mark::Ok,
+                        &format!("deleted box {name}{also}"),
+                    ));
+                }
+                Err(why) => out.warn(&format!("box {name} was deleted, but {why}")),
+            }
         }
         Choice::Pause => {
             let op = out.working("pausing the box", || ib.suspend_machine(&m.id))?;
@@ -1463,11 +1613,7 @@ pub fn down(
             ib.exec(&m.id, &ExecReq::shell(STOP_CMD, 60))
         });
         match res {
-            Ok(r) if r.ok() => out.block(&view::line(
-                out,
-                Mark::Ok,
-                "stopped proj in the box; the cloud removes its machine shortly after",
-            )),
+            Ok(r) if r.ok() => out.block(&view::line(out, Mark::Ok, "stopped proj in the box")),
             Ok(r) => out.warn(&exec_failure("stopping the service", &r, &[])),
             Err(e) => out.warn(&format!("could not stop proj in the box: {e}")),
         }
@@ -1482,7 +1628,7 @@ pub fn down(
             Choice::Keep
         }
     };
-    apply(out, &ib, &m, name, choice)?;
+    apply(out, dirs, &ib, &m, name, choice)?;
     Ok(EXIT_OK)
 }
 
@@ -1497,7 +1643,7 @@ pub fn rm(out: &Out, dirs: &Dirs, name: &str, yes: bool, interactive: bool) -> R
             return Err(Fail::Failed("not confirmed; nothing deleted".into()));
         }
     }
-    apply(out, &ib, &m, name, Choice::Delete)?;
+    apply(out, dirs, &ib, &m, name, Choice::Delete)?;
     Ok(EXIT_OK)
 }
 
@@ -1522,6 +1668,8 @@ pub fn list(out: &Out, dirs: &Dirs) -> Result<u8, Fail> {
                 project: names.get(&project_id).cloned().unwrap_or_default(),
                 project_id,
                 server: m.meta(META_SERVER).unwrap_or_default().to_owned(),
+                version: m.meta(META_VERSION).unwrap_or_default().to_owned(),
+                outdated: older_than_this(m.meta(META_VERSION)),
             }
         })
         .collect();
@@ -1531,6 +1679,14 @@ pub fn list(out: &Out, dirs: &Dirs) -> Result<u8, Fail> {
     } else {
         EXIT_OK
     })
+}
+
+fn older_than_this(version: Option<&str>) -> bool {
+    let this = parse_version(env!("CARGO_PKG_VERSION"));
+    version
+        .and_then(parse_version)
+        .zip(this)
+        .is_some_and(|(theirs, ours)| theirs < ours)
 }
 
 // the boxes of a project, when an instabox key is configured; any problem means none
@@ -1578,7 +1734,7 @@ pub fn offer_after_host(
         let Ok(choice) = ask_choice(out, &m.name) else {
             return;
         };
-        if let Err(e) = apply(out, &ib, m, &m.name, choice) {
+        if let Err(e) = apply(out, dirs, &ib, m, &m.name, choice) {
             out.warn(&e.to_string());
         }
     }
@@ -1755,8 +1911,8 @@ mod tests {
             r#"Environment="HOME=/data/home""#,
             "ExecStart=/data/home/.local/bin/proj join --cloud prj_123 --no-tui /data/home/web",
             "Restart=on-failure",
-            "RestartSec=5",
-            "RestartPreventExitStatus=2 3 4 6",
+            "RestartSec=15",
+            "RestartPreventExitStatus=2 4 6",
             "WantedBy=multi-user.target",
             "Wants=network-online.target",
         ] {
@@ -1995,8 +2151,73 @@ mod tests {
             .split(' ')
             .map(|c| c.parse().unwrap())
             .collect();
-        assert_eq!(codes, [EXIT_USAGE, EXIT_ENV, EXIT_AUTH, EXIT_NO_MATCH]);
+        assert_eq!(codes, [EXIT_USAGE, EXIT_AUTH, EXIT_NO_MATCH]);
         assert!(!codes.contains(&EXIT_FAIL), "a plain failure is retried");
+        assert!(!codes.contains(&EXIT_ENV), "dns may not be up at boot");
+        assert!(unit.lines().any(|l| l == "RestartSec=15"), "{unit}");
+    }
+
+    #[test]
+    fn the_box_machine_id_is_read_from_the_list_the_setup_prints() {
+        let out = format!(
+            "signed in\n{MACHINES_BEGIN}\n[\n  {{\"id\": \"mch_1\", \"current\": true}}\n]\n{MACHINES_END}\nproj-pub3:x\n"
+        );
+        assert_eq!(parse_machine_id(&out).as_deref(), Some("mch_1"));
+        let none = format!("{MACHINES_BEGIN}\n{MACHINES_END}\n");
+        assert_eq!(parse_machine_id(&none), None);
+        assert_eq!(parse_machine_id("signed in\n"), None);
+        let script = setup("/h/w", DEFAULT_URL, false).script();
+        assert!(
+            script.find("machines --json").unwrap() > script.find("login --enroll-stdin").unwrap()
+        );
+    }
+
+    #[test]
+    fn a_box_that_names_a_machine_of_its_owner_revokes_nothing() {
+        let row = |id: &str, ephemeral| MachineRow {
+            id: id.into(),
+            name: "n".into(),
+            ephemeral,
+        };
+        let all = [row("laptop", false), row("box", true)];
+        assert!(revocable(&all, Some("laptop"), "n").is_err());
+        assert_eq!(
+            revocable(&all, Some("box"), "n").unwrap().unwrap().id,
+            "box"
+        );
+        assert!(revocable(&all, Some("gone"), "n").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_box_without_a_recorded_machine_revokes_only_an_unambiguous_one() {
+        let row = |id: &str, name: &str, ephemeral| MachineRow {
+            id: id.into(),
+            name: name.into(),
+            ephemeral,
+        };
+        let all = [
+            row("a", "laptop", false),
+            row("b", "proj-web", true),
+            row("c", "proj-web", false),
+            row("d", "proj-two", true),
+            row("e", "proj-two", true),
+        ];
+        assert_eq!(
+            only_ephemeral(&all, "proj-web").unwrap().map(|m| &*m.id),
+            Some("b")
+        );
+        assert_eq!(only_ephemeral(&all, "laptop").unwrap(), None);
+        let e = only_ephemeral(&all, "proj-two").unwrap_err();
+        assert!(e.contains("proj machines revoke"), "{e}");
+    }
+
+    #[test]
+    fn only_a_recorded_older_version_is_marked_outdated() {
+        assert!(older_than_this(Some("0.0.1")));
+        assert!(!older_than_this(Some(env!("CARGO_PKG_VERSION"))));
+        assert!(!older_than_this(Some("999.0.0")));
+        assert!(!older_than_this(None));
+        assert!(!older_than_this(Some("")));
     }
 
     #[test]

@@ -19,6 +19,7 @@ use crate::host::{
     engine::{Admit, Approve, Attach},
 };
 use crate::net::conn::{CloseReason, Incoming, NetError, accept_stream};
+use crate::peer::server_sig::{CtlPorts, Heard, ctl_connect};
 use crate::proto::{
     Name, PROTO,
     hs::{Ceiling, HsHello, HsMode, Role},
@@ -37,7 +38,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -487,6 +488,7 @@ struct Shared {
     admit: Arc<RelayAdmit>,
     // set while the control channel is down
     offline_since: Mutex<Option<Instant>>,
+    heard: Heard,
     active: Mutex<HashMap<String, Active>>,
     // sessions holding a slot while their data leg connects, per guest key; locked after `active`
     opening: Mutex<HashMap<PeerKey, usize>>,
@@ -531,6 +533,7 @@ impl Shared {
             roster,
             admit,
             offline_since: Mutex::new(None),
+            heard: Heard::default(),
             active: Mutex::new(HashMap::new()),
             opening: Mutex::new(HashMap::new()),
             next_gen: AtomicU64::new(1),
@@ -806,7 +809,7 @@ async fn control(sh: Arc<Shared>) {
             return;
         }
         let url = sh.ws_path("host");
-        match ws_connect(&url, &sh.account.token).await {
+        match ctl_connect(&url, &sh.account.token, sh.heard.clone()).await {
             Ok(ports) => {
                 was_online = true;
                 backoff = CTL_MIN;
@@ -818,7 +821,8 @@ async fn control(sh: Arc<Shared>) {
                 sh.online(false, Instant::now());
             }
             Err(WsError::Status(404)) if was_online => {
-                if !reapable(*lock(&sh.offline_since), Instant::now()) {
+                let (since, heard) = (*lock(&sh.offline_since), *lock(&sh.heard));
+                if !reapable(since, heard, Instant::now(), SystemTime::now()) {
                     sh.fail("the project was deleted".to_owned());
                     return;
                 }
@@ -846,10 +850,18 @@ async fn control(sh: Arc<Shared>) {
 }
 
 // a project is reaped only after its host was gone for the whole grace, so a shorter absence that ends in a 404
-// means the owner deleted it
-fn reapable(offline_since: Option<Instant>, now: Instant) -> bool {
+// means the owner deleted it. the monotonic clock stands still while the machine sleeps, so the wall clock counts too
+fn reapable(
+    offline_since: Option<Instant>,
+    heard: Option<SystemTime>,
+    now: Instant,
+    wall: SystemTime,
+) -> bool {
     offline_since.is_some_and(|t| {
-        now.saturating_duration_since(t) >= Duration::from_secs(session::REAP_SECS)
+        let slept = heard
+            .and_then(|h| wall.duration_since(h).ok())
+            .unwrap_or_default();
+        now.saturating_duration_since(t).max(slept) >= Duration::from_secs(session::REAP_SECS)
     })
 }
 
@@ -925,10 +937,9 @@ async fn grace_watch(sh: Arc<Shared>) {
     }
 }
 
-async fn run_control(sh: &Arc<Shared>, ports: WsPorts, stop: &mut watch::Receiver<bool>) {
-    // the link stays bound: dropping it would close the socket's writer
-    let WsPorts {
-        link: _link,
+async fn run_control(sh: &Arc<Shared>, ports: CtlPorts, stop: &mut watch::Receiver<bool>) {
+    // the sender stays bound for as long as the socket is read
+    let CtlPorts {
         text_tx: _text_tx,
         mut text_rx,
     } = ports;
@@ -2002,12 +2013,27 @@ pub(crate) mod tests {
     #[test]
     fn only_an_absence_of_the_whole_grace_can_have_been_a_reap() {
         let t0 = Instant::now();
+        let w0 = SystemTime::now();
         let grace = Duration::from_secs(session::REAP_SECS);
-        assert!(!reapable(None, t0));
-        assert!(!reapable(Some(t0), t0 + Duration::from_secs(60)));
-        assert!(!reapable(Some(t0), t0 + grace - Duration::from_secs(1)));
-        assert!(reapable(Some(t0), t0 + grace));
-        assert!(reapable(Some(t0), t0 + grace * 2));
+        let gone = |after: Duration| reapable(Some(t0), Some(w0), t0 + after, w0 + after);
+        assert!(!reapable(None, Some(w0), t0, w0 + grace));
+        assert!(!gone(Duration::from_secs(60)));
+        assert!(!gone(grace - Duration::from_secs(1)));
+        assert!(gone(grace));
+        assert!(gone(grace * 2));
+    }
+
+    #[test]
+    fn a_sleep_the_monotonic_clock_missed_still_counts_as_absence() {
+        let t0 = Instant::now();
+        let w0 = SystemTime::now();
+        let grace = Duration::from_secs(session::REAP_SECS);
+        let woke = t0 + Duration::from_secs(3);
+        assert!(reapable(Some(t0), Some(w0), woke, w0 + grace * 4));
+        assert!(!reapable(Some(t0), Some(w0), woke, w0 + grace / 2));
+        assert!(!reapable(Some(t0), Some(w0), woke, w0 - grace * 4));
+        assert!(!reapable(Some(t0), None, woke, w0 + grace * 4));
+        assert!(reapable(Some(t0), Some(w0), t0 + grace, w0 - grace));
     }
 
     #[test]

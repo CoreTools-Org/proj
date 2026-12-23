@@ -32,6 +32,8 @@ const KEY_FILE_MAX: u64 = 1024;
 const ATTEMPTS: u32 = 4;
 const RETRY_DEFAULT: Duration = Duration::from_secs(2);
 const RETRY_CAP: Duration = Duration::from_secs(20);
+const RETRY_AFTER_CAP: Duration = Duration::from_secs(60);
+const SETTLE_POLL: Duration = Duration::from_secs(2);
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const OP_WAIT: Duration = Duration::from_secs(25);
 const PAGES_MAX: usize = 50;
@@ -283,13 +285,16 @@ impl InstaError {
         }
     }
 
-    fn retry_delay(&self) -> Duration {
+    // the server's own wait when it names one, else doubling from the default
+    fn retry_delay(&self, attempt: u32) -> Duration {
         match self {
             InstaError::Api(ApiFailure {
                 retry_after: Some(s),
                 ..
-            }) => Duration::from_secs(*s).min(RETRY_CAP),
-            _ => RETRY_DEFAULT,
+            }) => Duration::from_secs(*s).min(RETRY_AFTER_CAP),
+            _ => RETRY_DEFAULT
+                .saturating_mul(1 << attempt.saturating_sub(1).min(8))
+                .min(RETRY_CAP),
         }
     }
 }
@@ -315,13 +320,15 @@ pub fn parse_failure(status: u16, body: &str, header_retry: Option<u64>) -> ApiF
             t.to_owned()
         }
     });
-    let retryable = body_err
-        .and_then(|e| e.get("retryable"))
-        .and_then(Value::as_bool)
-        .unwrap_or(matches!(
-            code.as_str(),
-            "no_capacity" | "operation_conflict"
-        ));
+    // a gateway or rate limit answer often says nothing about retrying; a full quota never clears by itself
+    let retryable = code != "quota_exceeded"
+        && body_err
+            .and_then(|e| e.get("retryable"))
+            .and_then(Value::as_bool)
+            .unwrap_or(
+                matches!(code.as_str(), "no_capacity" | "operation_conflict")
+                    || matches!(status, 429 | 502..=504),
+            );
     ApiFailure {
         status,
         request_id: text("requestId"),
@@ -822,6 +829,24 @@ impl Machine {
     pub fn suspended(&self) -> bool {
         self.state.to_ascii_lowercase().contains("suspend")
     }
+
+    // on the way to another state, so nothing can be done with it yet
+    pub fn settling(&self) -> bool {
+        matches!(
+            self.state.to_ascii_lowercase().as_str(),
+            "creating"
+                | "provisioning"
+                | "pending"
+                | "queued"
+                | "scheduling"
+                | "starting"
+                | "booting"
+                | "restoring"
+                | "resuming"
+                | "suspending"
+                | "pausing"
+        )
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -1198,7 +1223,7 @@ impl Instabox {
             });
             match r {
                 Err(e) if retry && attempt < ATTEMPTS && e.retryable() => {
-                    (self.pause)(e.retry_delay());
+                    (self.pause)(e.retry_delay(attempt));
                     attempt += 1;
                 }
                 other => return other,
@@ -1308,20 +1333,52 @@ impl Instabox {
     pub fn wait_operation(&self, op: Operation, limit: Duration) -> Result<Operation, InstaError> {
         let deadline = Instant::now() + limit;
         poll_operation(op, &mut |id| {
-            if Instant::now() >= deadline {
-                return Err(InstaError::Timeout(format!(
-                    "instabox did not finish operation {id} within {}s",
-                    limit.as_secs()
-                )));
-            }
-            let began = Instant::now();
-            let next = self.operation(id)?;
+            let mut failures = 0;
+            let (began, next) = loop {
+                if Instant::now() >= deadline {
+                    return Err(InstaError::Timeout(format!(
+                        "instabox did not finish operation {id} within {}s",
+                        limit.as_secs()
+                    )));
+                }
+                let began = Instant::now();
+                match self.operation(id) {
+                    Ok(next) => break (began, next),
+                    Err(e) if e.retryable() => {
+                        failures += 1;
+                        (self.pause)(e.retry_delay(failures));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             let floor = Duration::from_secs(1);
             if op_step(&next) == OpStep::Pending && began.elapsed() < floor {
                 (self.pause)(floor - began.elapsed());
             }
             Ok(next)
         })
+    }
+
+    // the machine once it is no longer between states
+    pub fn wait_settled(&self, id: &str, limit: Duration) -> Result<Machine, InstaError> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let seen = self.machine(id);
+            let late = Instant::now() >= deadline;
+            match seen {
+                Ok(m) if !m.settling() => return Ok(m),
+                Ok(m) if late => {
+                    return Err(InstaError::Timeout(format!(
+                        "box '{}' is still {} after {}s",
+                        m.name,
+                        m.state,
+                        limit.as_secs()
+                    )));
+                }
+                Err(e) if late || !e.retryable() => return Err(e),
+                _ => (self.pause)(SETTLE_POLL),
+            }
+        }
     }
 
     // never retried: a second run could repeat what the first already did
@@ -1565,6 +1622,81 @@ mod tests {
         assert!(!html.message.contains('<'));
         let plain = parse_failure(500, r#"{"error":"oops"}"#, None);
         assert_eq!(plain.code, "oops");
+    }
+
+    #[test]
+    fn gateway_and_rate_limit_answers_are_retryable_and_a_full_quota_is_not() {
+        for status in [429, 502, 503, 504] {
+            assert!(
+                parse_failure(status, "<html>oops</html>", None).retryable,
+                "{status}"
+            );
+        }
+        let quota = r#"{"error":{"code":"quota_exceeded","message":"m","retryable":true}}"#;
+        assert!(!parse_failure(429, quota, Some(1)).retryable);
+        let no = r#"{"error":{"code":"rate_limited","message":"m","retryable":false}}"#;
+        assert!(!parse_failure(429, no, None).retryable);
+        assert!(!parse_failure(500, "<html>oops</html>", None).retryable);
+    }
+
+    #[test]
+    fn a_get_and_a_keyed_call_outlast_gateway_errors() {
+        let stub = serve(vec![
+            (502, "<html>bad gateway</html>"),
+            (429, "slow down"),
+            (200, r#"{"id":"m1","name":"b","state":"running"}"#),
+            (504, "<html>timeout</html>"),
+            (202, r#"{"id":"op_1","state":"pending"}"#),
+        ]);
+        let c = client(&stub);
+        assert_eq!(c.machine("b").unwrap().id, "m1");
+        c.suspend_machine("m1").unwrap();
+        let seen = stub.finish();
+        assert_eq!(
+            seen[3].header("idempotency-key"),
+            seen[4].header("idempotency-key")
+        );
+    }
+
+    #[test]
+    fn an_exec_is_not_repeated_after_a_gateway_error() {
+        let stub = serve(vec![(502, "<html>bad gateway</html>")]);
+        let e = client(&stub)
+            .exec("m1", &ExecReq::shell("true", 60))
+            .unwrap_err();
+        assert_eq!(e.status(), Some(502));
+        assert_eq!(stub.finish().len(), 1);
+    }
+
+    #[test]
+    fn polling_an_operation_outlasts_more_failures_than_one_call_retries() {
+        let mut replies = vec![(503, "<html>down</html>"); ATTEMPTS as usize + 2];
+        replies.push((200, r#"{"id":"op_1","state":"succeeded"}"#));
+        let stub = serve(replies);
+        let first = Operation {
+            id: "op_1".into(),
+            machine_id: None,
+            state: "pending".into(),
+            error: None,
+        };
+        client(&stub)
+            .wait_operation(first, Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(stub.finish().len(), ATTEMPTS as usize + 3);
+    }
+
+    #[test]
+    fn a_box_still_starting_is_waited_for() {
+        let stub = serve(vec![
+            (200, r#"{"id":"m1","name":"b","state":"starting"}"#),
+            (200, r#"{"id":"m1","name":"b","state":"resuming"}"#),
+            (200, r#"{"id":"m1","name":"b","state":"running"}"#),
+        ]);
+        let m = client(&stub)
+            .wait_settled("m1", Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(m.state, "running");
+        assert_eq!(stub.finish().len(), 3);
     }
 
     #[test]

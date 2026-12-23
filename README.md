@@ -191,7 +191,7 @@ proj join --cloud orbit ./orbit         # mount it from any machine
   When the network allows, the pair upgrades to a direct QUIC path, authenticated with a P-384 certificate whose hash
   was exchanged over the signalling channel, and falls back to the relay without dropping the session. A relay project
   is a session: it exists while it is hosted, and proj Cloud deletes it, with its shares, when the host quits or
-  has been gone for fifteen minutes. A host that comes back after the project was deleted registers it again under the
+  has been gone for 24 hours. A host that comes back after the project was deleted registers it again under the
   same name, so its approvals carry over. Share it again for the next session.
 - **Going online from a LAN host.** A plain `proj host` can also become a relay project while it runs, so a machine
   that only reaches the cloud, such as a sandbox, can join it: `proj host --upgrade` (the `o` key in the console, or
@@ -223,13 +223,13 @@ proj sandbox key set                    # paste the instabox API key (ibk_...)
 proj sandbox up orbit                   # new box, proj installed, project mounted at ~/orbit
 proj sandbox options                    # the sizes, templates and snapshots your instabox plan can start from
 proj sandbox up orbit --snapshot my-dev --template universal   # (pick one) start from a snapshot or another template
-proj sandbox ls                         # boxes proj made, with their project and state
+proj sandbox ls                         # boxes proj made, with their project, state and proj version
 proj sandbox down box-name              # disconnect, then delete, pause or keep the box (asks)
 ```
 
 `up` asks proj Cloud for a single-use enrollment key that expires after 30 minutes and hands it to the box over the
 exec channel only. The box installs proj, signs in as an ephemeral machine and runs `proj join` as a systemd service, so
-the mount survives reconnects and restarts of the box. For a relay project the box is approved before it joins, with no
+the mount survives reconnects and restarts of the box, and the service keeps retrying while the network is not up. For a relay project the box is approved before it joins, with no
 code to compare: the box pins the host this machine verified, and the host approves the box directly when this machine
 is the host. When this machine is an editor guest, it vouches for the box and the host shows a prompt for a sandbox
 that guest is creating; approve it there, or set `relay.vouch = auto` on the host to take such vouches without a prompt.
@@ -237,8 +237,8 @@ Revoking a guest on the host revokes every box it vouched for. The box's approva
 unless the box is attached, which renews it every 10 minutes. The box's sign-in is limited to that one project, at editor role or lower, whatever the rest of your account can reach.
 It runs the install script of the server you use and is approved as an editor, so create sandboxes only with a server
 you trust. The box starts with an exec policy that runs commands from machines approved there as editors without a prompt (see
-[remote machines](#remote-machines-and-shared-files)). Join the project once from this machine first so it has verified the host. An ephemeral machine is deleted from your account two minutes
-after it disconnects. `--mount PATH` picks another mount point, `--cd` makes shells in the box start in the project, and
+[remote machines](#remote-machines-and-shared-files)). Join the project once from this machine first so it has verified the host. Deleting a box with `proj sandbox down` or `rm` revokes its machine; a paused box keeps it, and an ephemeral machine
+that stays disconnected for 24 hours is deleted from your account. `--mount PATH` picks another mount point, `--cd` makes shells in the box start in the project, and
 `--name` reuses a box proj made before. `--template TEMPLATE[@VERSION]` starts from another built-in instabox template and
 `--snapshot SNAPSHOT` (an id or a name) from one of your own snapshots instead of the default `agent-browser`;
 `proj sandbox options` lists what your plan offers, and a size, template or snapshot it does not allow is refused before

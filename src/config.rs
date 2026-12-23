@@ -302,8 +302,23 @@ pub fn cache_cap_for_free(free: u64) -> u64 {
         .min(CACHE_CAP_MAX)
 }
 
+// what earlier sessions left in the cache, from the size index each host's cache keeps, so no blob is visited
+fn cached_bytes(cache_dir: &Path) -> u64 {
+    let Ok(hosts) = fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    hosts
+        .flatten()
+        .filter_map(|h| crate::index::persist::load_lru(&h.path().join(LRU_FILE)))
+        .flatten()
+        .fold(0, |sum, (_, size, _)| sum.saturating_add(size))
+}
+
+// space the cache already holds counts as available, or a full disk would shrink the cap at every join
 pub fn default_cache_cap(cache_dir: &Path) -> io::Result<u64> {
-    Ok(cache_cap_for_free(free_bytes(cache_dir)?))
+    Ok(cache_cap_for_free(
+        free_bytes(cache_dir)?.saturating_add(cached_bytes(cache_dir)),
+    ))
 }
 
 // the default ram tier is a quarter of the memory available at join, never below this
@@ -509,6 +524,22 @@ mod tests {
         assert_eq!(cache_cap_for_free(10 << 30), (10u64 << 30) / 100 * 20);
         assert_eq!(cache_cap_for_free(100 << 20), (100u64 << 20) / 100 * 20);
         assert_eq!(cache_cap_for_free(0), 0);
+    }
+
+    #[test]
+    fn what_the_cache_holds_is_summed_from_each_hosts_index() {
+        let mut r = [0u8; 6];
+        getrandom::fill(&mut r).unwrap();
+        let base = std::env::temp_dir().join(format!("proj-cap-{}", crate::crypto::trust::hex(&r)));
+        assert_eq!(cached_bytes(&base), 0);
+        for (host, size) in [("a", 3u64), ("b", 4)] {
+            fs::create_dir_all(base.join(host)).unwrap();
+            let entry = ([size as u8; 32], size << 20, 1);
+            crate::index::persist::save_lru(&base.join(host).join(LRU_FILE), &[entry]).unwrap();
+        }
+        fs::create_dir_all(base.join("empty")).unwrap();
+        assert_eq!(cached_bytes(&base), 7 << 20);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

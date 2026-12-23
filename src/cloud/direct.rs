@@ -7,6 +7,7 @@ use crate::cloud::{
 use crate::crypto::trust::PeerKey;
 use quinn::{
     ClientConfig, Connection, Endpoint, EndpointConfig, IdleTimeout, ServerConfig, TransportConfig,
+    VarInt,
     crypto::rustls::{QuicClientConfig, QuicServerConfig},
 };
 use rustls::{
@@ -61,6 +62,10 @@ const UP_WAIT: Duration = Duration::from_secs(5);
 // the host answers at most one candidate per gap; a guest sending them faster has its newest one answered next
 const HOST_ROUND_GAP: Duration = Duration::from_secs(2);
 const HOST_CANDIDATE_TTL: Duration = Duration::from_secs(5);
+// room for a distant link to fill; the path window keeps what is actually in flight far below it
+const QUIC_WINDOW: u32 = 16 << 20;
+// what a connection may make us hold before its hello proved who it is
+const STRANGER_WINDOW: u32 = 256 << 10;
 // frames this side sends to the peer and has not yet handed to a leg
 pub const OUT_QUEUE: usize = 16;
 
@@ -434,6 +439,9 @@ fn transport() -> Arc<TransportConfig> {
     if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(10)) {
         t.max_idle_timeout(Some(idle));
     }
+    t.stream_receive_window(VarInt::from_u32(QUIC_WINDOW));
+    t.receive_window(VarInt::from_u32(STRANGER_WINDOW));
+    t.send_window(QUIC_WINDOW.into());
     Arc::new(t)
 }
 
@@ -549,6 +557,7 @@ async fn dial_one(
         conn.close(1u32.into(), b"hello");
         return None;
     }
+    conn.set_receive_window(VarInt::from_u32(QUIC_WINDOW));
     Some((conn, driver::quic_link(send, recv)))
 }
 
@@ -569,6 +578,7 @@ async fn accept_one(incoming: quinn::Incoming, k: Secrets) -> Option<(Connection
     {
         return None;
     }
+    conn.set_receive_window(VarInt::from_u32(QUIC_WINDOW));
     Some((conn, driver::quic_link(send, recv)))
 }
 
@@ -1255,6 +1265,34 @@ mod tests {
             let inc = host.accept().await.unwrap();
             accept_one(inc, k).await
         })
+    }
+
+    // quinn's default stream window stalls an unread stream near 1.25 MB
+    #[tokio::test(flavor = "current_thread")]
+    async fn one_stream_takes_far_more_than_the_default_window_unread() {
+        let (guest, _, _) = local_endpoint();
+        let (host, host_addr, host_fp) = local_endpoint();
+        let server = host.clone();
+        let accepted = tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() });
+        let cfg = client_config(host_fp).unwrap();
+        let conn = guest
+            .connect_with(cfg, host_addr, SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        let peer = accepted.await.unwrap();
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        let data = vec![0u8; 8 << 20];
+        let stranger = timeout(Duration::from_millis(500), send.write_all(&data)).await;
+        assert!(
+            stranger.is_err(),
+            "an unproven peer was given the full window"
+        );
+        peer.set_receive_window(VarInt::from_u32(QUIC_WINDOW));
+        timeout(Duration::from_secs(5), send.write_all(&data))
+            .await
+            .expect("the stream window stalled the write")
+            .unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
