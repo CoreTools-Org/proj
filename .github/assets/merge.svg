@@ -1,66 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 368" width="960" height="368" role="img" aria-labelledby="t d">
-<title id="t">When both sides edit the same file</title>
-<desc id="d">Three panels. One: the host and the guest edit different lines of one file at the same time. Two: because the hunks do not overlap, the guest runs a three-way merge and both edits land. Three: when both edit the same line, the later edit is refused with ECANCELED and the guest shows the host's content; no .orig, .bak or conflict-marker files are written.</desc>
-<style>
-.s{font-family:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif}
-.m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;font-size:12px;fill:#b4b4b8}
-.p{fill:#0e0f11;stroke:#2a2b2f}
-.i{fill:#08090a;stroke:#2a2b2f}
-.h{font-size:14px;font-weight:700;fill:#f1f0ed}
-.c{font-size:12px;fill:#8a8a90}
-.b{font-size:13px;font-weight:700}
-</style>
-<rect x=".5" y=".5" width="959" height="367" rx="12" fill="#08090a" stroke="#2a2b2f"/>
-<rect class="p" x="24" y="24" width="288" height="320" rx="10"/>
-<circle cx="54" cy="50" r="11" fill="none" stroke="#8a8a90"/><text class="s h" x="54" y="55" text-anchor="middle" font-size="13">1</text>
-<text class="s h" x="74" y="55">Both sides edit</text>
-<text class="s c" x="40" y="82">one file, the same moment</text>
-<rect class="i" x="40" y="96" width="256" height="136" rx="6"/>
-<text class="m" x="52" y="118" xml:space="preserve">fn retry(n: u32) {</text>
-<rect x="41" y="124" width="254" height="20" fill="#ff6b2c" fill-opacity=".12"/><rect x="41" y="124" width="3" height="20" fill="#ff6b2c"/>
-<text class="m" x="52" y="138" xml:space="preserve">  let wait = 250;</text>
-<text class="m" x="52" y="158" xml:space="preserve">  for _ in 0..n {</text>
-<text class="m" x="52" y="178" xml:space="preserve">    send();</text>
-<text class="m" x="52" y="198" xml:space="preserve">  }</text>
-<rect x="41" y="204" width="254" height="20" fill="#3ddc84" fill-opacity=".12"/><rect x="41" y="204" width="3" height="20" fill="#3ddc84"/>
-<text class="m" x="52" y="218" xml:space="preserve">  done(n)</text>
-<text class="s" x="40" y="248" font-size="11" font-weight="700" fill="#ff6b2c">host edits line 2</text>
-<text class="s" x="174" y="248" font-size="11" font-weight="700" fill="#3ddc84">guest edits line 6</text>
-<text class="s b" x="40" y="276" fill="#f1f0ed">Two writes, one file</text>
-<text class="s c" x="40" y="298">each write is a compare-and-set against</text>
-<text class="s c" x="40" y="316">the version its writer started from</text>
-<rect class="p" x="336" y="24" width="288" height="320" rx="10"/>
-<circle cx="366" cy="50" r="11" fill="none" stroke="#8a8a90"/><text class="s h" x="366" y="55" text-anchor="middle" font-size="13">2</text>
-<text class="s h" x="386" y="55">Hunks apart</text>
-<text class="s c" x="352" y="82">no overlap, so merge</text>
-<rect class="i" x="352" y="96" width="256" height="136" rx="6"/>
-<text class="m" x="364" y="118" xml:space="preserve">fn retry(n: u32) {</text>
-<rect x="353" y="124" width="254" height="20" fill="#ff6b2c" fill-opacity=".12"/><rect x="353" y="124" width="3" height="20" fill="#ff6b2c"/>
-<text class="m" x="364" y="138" xml:space="preserve">  let wait = 250;</text>
-<text class="m" x="364" y="158" xml:space="preserve">  for _ in 0..n {</text>
-<text class="m" x="364" y="178" xml:space="preserve">    send();</text>
-<text class="m" x="364" y="198" xml:space="preserve">  }</text>
-<rect x="353" y="204" width="254" height="20" fill="#3ddc84" fill-opacity=".12"/><rect x="353" y="204" width="3" height="20" fill="#3ddc84"/>
-<text class="m" x="364" y="218" xml:space="preserve">  done(n)</text>
-<text class="s" x="352" y="248" font-size="11" font-weight="700" fill="#ff6b2c">from the host</text>
-<text class="s" x="486" y="248" font-size="11" font-weight="700" fill="#3ddc84">from the guest</text>
-<text class="s b" x="352" y="276" fill="#3ddc84">Merged, both edits land</text>
-<text class="s c" x="352" y="298">the guest fetches the new version,</text>
-<text class="s c" x="352" y="316">runs a three-way merge and retries</text>
-<rect class="p" x="648" y="24" width="288" height="320" rx="10"/>
-<circle cx="678" cy="50" r="11" fill="none" stroke="#8a8a90"/><text class="s h" x="678" y="55" text-anchor="middle" font-size="13">3</text>
-<text class="s h" x="698" y="55">Hunks overlap</text>
-<text class="s c" x="664" y="82">same line, so refuse</text>
-<rect class="i" x="664" y="96" width="256" height="136" rx="6"/>
-<text class="m" x="676" y="118" xml:space="preserve">fn retry(n: u32) {</text>
-<rect x="665" y="124" width="254" height="20" fill="#ff5c5c" fill-opacity=".12"/><rect x="665" y="124" width="3" height="20" fill="#ff5c5c"/>
-<text class="m" x="676" y="138" xml:space="preserve">  let wait = 250;</text>
-<text class="m" x="676" y="158" xml:space="preserve">  for _ in 0..n {</text>
-<text class="m" x="676" y="178" xml:space="preserve">    send();</text>
-<text class="m" x="676" y="198" xml:space="preserve">  }</text>
-<text class="m" x="676" y="218" xml:space="preserve">  done()</text>
-<text class="s" x="664" y="248" font-size="11" font-weight="700" fill="#ff5c5c">host wrote 250, guest sent 500</text>
-<text class="s b" x="664" y="276" fill="#ff5c5c">Later edit refused: ECANCELED</text>
-<text class="s c" x="664" y="298">the guest shows the host&#x27;s version again;</text>
-<text class="s c" x="664" y="316">no .orig, .bak or conflict markers</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 372" width="960" height="372" role="img" aria-labelledby="t d">
+<title id="t">What happens when both machines edit one file</title>
+<desc id="d">On the left the host changed line 2 and the guest changed line 6, so both edits are kept. On the right both changed line 2: the host saved first, so the guest's save is refused.</desc>
+<rect width="960" height="372" fill="#08090a"/>
+<text x="36" y="58" font-family="ui-sans-serif,system-ui,-apple-system,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif" font-size="28" font-weight="700" fill="#f4f1ec" letter-spacing="-0.8">Different lines</text>
+<text x="36" y="86" font-family="ui-sans-serif,system-ui,-apple-system,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif" font-size="16" font-weight="400" fill="#9a9a9f">Both edits are kept.</text>
+<text x="48" y="128" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">fn retry(n: u32) {</text>
+<rect x="36" y="138" width="408" height="29" fill="#ff6b2c"/>
+<text x="67.2" y="158" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#170702">let wait = 250;</text>
+<text x="432" y="158" font-family="ui-sans-serif,system-ui,-apple-system,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#170702" text-anchor="end">host</text>
+<text x="67.2" y="188" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">for _ in 0..n {</text>
+<text x="86.4" y="218" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">send();</text>
+<text x="67.2" y="248" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">}</text>
+<rect x="36" y="258" width="408" height="29" fill="#f4f1ec"/>
+<text x="67.2" y="278" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#170702">done(n)</text>
+<text x="432" y="278" font-family="ui-sans-serif,system-ui,-apple-system,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#170702" text-anchor="end">guest</text>
+<text x="48" y="308" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">}</text>
+<text x="516" y="58" font-family="ui-sans-serif,system-ui,-apple-system,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif" font-size="28" font-weight="700" fill="#f4f1ec" letter-spacing="-0.8">The same line</text>
+<text x="516" y="86" font-family="ui-sans-serif,system-ui,-apple-system,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif" font-size="16" font-weight="400" fill="#9a9a9f">The first save is kept. The later one is refused.</text>
+<text x="528" y="128" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">fn retry(n: u32) {</text>
+<rect x="516" y="138" width="408" height="29" fill="#ff6b2c"/>
+<text x="547.2" y="158" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#170702">let wait = 250;</text>
+<text x="912" y="158" font-family="ui-sans-serif,system-ui,-apple-system,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#170702" text-anchor="end">host, saved first</text>
+<rect x="516.75" y="168.75" width="406.5" height="27.5" fill="none" stroke="#9a9a9f" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="547.2" y="188" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#9a9a9f" text-decoration="line-through">let wait = 500;</text>
+<text x="912" y="188" font-family="ui-sans-serif,system-ui,-apple-system,&quot;Segoe UI&quot;,Helvetica,Arial,sans-serif" font-size="14" font-weight="600" fill="#9a9a9f" text-anchor="end">guest, refused</text>
+<text x="547.2" y="218" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">for _ in 0..n {</text>
+<text x="566.4" y="248" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">send();</text>
+<text x="547.2" y="278" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">}</text>
+<text x="547.2" y="308" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">done(n)</text>
+<text x="528" y="338" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,&quot;Liberation Mono&quot;,monospace" font-size="16" font-weight="500" fill="#f4f1ec">}</text>
 </svg>

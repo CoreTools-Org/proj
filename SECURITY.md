@@ -3,213 +3,261 @@
 ## Reporting a vulnerability
 
 Report vulnerabilities privately through GitHub's
-[private vulnerability reporting](https://github.com/CoreTools-Org/proj/security/advisories/new),
-not in a public issue. Include the version, both platforms (host and guest), and a reproduction if you have one.
+[private vulnerability reporting](https://github.com/CoreTools-Org/proj/security/advisories/new), not in a public issue.
+Include the version, both platforms (host and guest) and a reproduction if you have one. Expect an acknowledgement
+within a few days. Fixes ship in a new release, and the advisory credits you unless you prefer otherwise.
 
-You can expect an acknowledgement within a few days. Fixes ship in a new release, and the advisory credits the
-reporter unless they prefer otherwise.
+Of particular interest:
+
+- a guest that escapes the project root, reads ignored files, or writes `.git` without the claim or past its guard;
+- an unpaired peer that gets past the handshake, or a relay guest that attaches without the host's approval;
+- the install scripts.
+
+Out of scope: other local users beyond file permissions, and a malicious host attacking its guest beyond the mount's own
+confinement.
 
 ## Supported versions
 
 Only the latest release receives fixes.
 
-## Threat model in brief
+## Threat model
 
-proj assumes an attacker on the LAN or VPN can read, inject and replay traffic and spoof mDNS.
+Each part covers one party you trust: what it can and cannot do, and what risk is left.
 
-* **Authenticated peers.** Every connection is a Noise handshake over X25519, ChaCha20-Poly1305 and BLAKE2s with
-  ML-KEM-768 mixed in through the Noise pre-shared key slot: `XXpsk3` for first pairing, `IKpsk2` plus a confirm
-  message for every later connection. Session keys stay secret if either X25519 or ML-KEM-768 holds, so recorded
-  traffic cannot be decrypted later by a quantum computer. Protocol version 3 has no classical fallback, and older
-  versions are refused. A machine identity is an X25519 key and an ML-KEM-768 key. proj refuses to load identity and
-  peer files that other users can access. A host whose key changes is rejected; there is no silent re-pairing.
-* **Pairing code.** First pairing needs the host to accept and the guest to confirm, after both users compare an
-  8-character code derived from the handshake. The guest commits to its keys, hello and a random nonce in its first
-  message, before the code can be known, so a man in the middle gets one guess per attempt and cannot search offline
-  for a matching code. Only one pairing is pending at a time, and it expires after 120 s. `proj host --no-pair`
-  refuses new pairings.
-* **Replay.** A resume handshake ends with a confirm message under the session keys. The host creates no session, and
-  takes no guest slot, until that message verifies, so a replayed first message does nothing.
-* **Project-root confinement.** A paired guest can read and write the synced project and nothing else. Every path
-  is validated and opened beneath the project root without following symlinks; `..` is rejected. Ignored files
-  such as `.env` are never served, and `.git` is read-only to the guest.
-* **Hostile input.** All peer data is length-bounded before decoding, and the decoders are fuzzed.
-* **proj Cloud.** Cloud projects pin a per-project server key on first connect. For relay projects the Noise session
-  runs end to end between the host and each guest and the relay carries ciphertext; for cloud projects the server runs
-  the host engine, so it can read that project's files by design. A direct QUIC path uses a fresh P-384 certificate
-  whose SHA-256 the peer pinned over the signalling channel, and a first message authenticated with a secret of the
-  session.
-* **Relay trust root.** The relay host is the trust root for its guests, not the server. A guest attaches only when its
-  key is not denied, is approved on the host machine itself, and is on the roster the server sends; its role is the
-  lower of the roster role and the ceiling the host set (viewer or editor). The server can remove or downgrade a key
-  but never add one or raise a role. First contact in either direction is the pairing-code flow: the host's user
-  approves the machine by its code (as shown, or as a viewer), the guest's user confirms the same code, and only then
-  is the approval stored on the host and the host machine pinned on the guest. Guests pin a relay host per account and
-  host machine, so a new relay session id does not reset the pin, and a changed host key is refused and never
-  overwritten. A guest also binds each relay project to the host machine it verified it with and refuses a server
-  answer that calls that project cloud-hosted or names another machine; a session is used only when its handshake
-  proved the host keys the user verified, on the first join and on every reconnect, and a reconnect that would need the
-  code compared again ends the guest. Revoking a relay guest removes its approval and denies its key, together with
-  every machine approved through its vouches, directly or transitively; `proj trust allow` lifts one deny at a time,
-  after which a fresh approval is needed. A rejected machine is not prompted for again for 10 minutes, doubling per
-  reject up to 24 hours, and is denied on the third reject. When the host loses its control channel to the server for
-  60 s, every guest session is cut, and nothing attaches until a fresh roster arrives. A sandbox the host machine
-  creates is approved locally over its control socket and never asks. One an editor guest creates is vouched for by
-  that guest over its own end-to-end session, capped at the guest's own rights; with `relay.vouch = ask` (the default)
-  the host shows it as a prompt for a sandbox that guest is creating, and only `relay.vouch = auto` approves it without
-  a prompt. Accepting the prompt checks the voucher again, denying the voucher ends its open prompt, and the store
-  refuses a vouch whose voucher is denied. A sandbox's approval lapses 24 hours after it was made unless its session is attached, which renews it. A
-  host keeps at most 256 approvals, 32 per voucher, and takes 4 vouches a minute per guest.
-* **Approval scope.** Every approval holds in one place: a relay project (by its server, its owner's account on the
-  host or the verified host machine on a guest, and the name the host chose, which a new relay session keeps), a
-  cloud project (by its server and id), or the LAN. A relay host refuses a server that answers a new project under
-  another name than the one asked for. Relay admission, peer callers and the shared storage key
-  each read approvals for their own project only, so a server that lists a machine approved for project B on project
-  A's roster gets it a code compare in A, not access. A deny holds everywhere. Approvals stored by earlier builds of
-  this release carry no scope and count only for LAN peer sessions; they authorise nothing on a relay or cloud project
-  until the machine is approved there again. Writers of the approvals and denies take a file lock, so concurrent proj
-  processes do not drop each other's change.
-* **Membership and sandboxes.** Sharing a cloud project is an invitation: membership starts when the invitee accepts it
-  with a verified account, and the answer to an invitation is the same for every address, so it does not reveal which
-  addresses have accounts. A sandbox machine enrolled with a single-use key (valid 30 minutes, at most 10 unused per
-  account) is limited to one project and holds at most the editor role there, never more than the machine that
-  enrolled it; every other project looks missing to it, and an ephemeral machine cannot enroll others.
-* **Git claim.** On cloud projects one editor session at a time may write `.git`. Even the holder cannot write anything
-  under a `hooks` directory, config keys outside an allowlist, or a gitlink or `commondir` file that points outside a
-  `.git` tree, because git would run them on every member's machine.
-* **Peer sessions.** Machines of one project talk to each other over their own Noise session, end to end, with the same
-  hybrid handshake and pinned keys as the sync. On a LAN project the host only signals and forwards ciphertext between
-  two guests; on relay and cloud projects the proj server does. A forwarder can drop or delay a session and sees who
-  talks to whom, when and how much, but cannot read or start anything: it holds no machine's secret keys. A caller
-  counts only if its key is in the approvals of the target machine itself, so a key the server adds to an account or a
-  roster is unknown to every target, and an approval for another project does not count. A first contact between two
-  machines is a code compare shown to the target's user, and so is every session that did not resume against a pinned
-  key, approved machine or not; the server's name for the machine is marked unverified until this machine has stored
-  one. A machine
-  takes part in at most 8 such sessions in both directions together and 2 with any one other machine, and a LAN guest
-  may ask its host to open at most 20 a minute. Peer sessions have a version of their own, currently 2, which is
-  checked in the first message after the handshake; two machines on different peer versions refuse each other and
-  both need `proj update`.
-* **Remote exec.** A machine runs another's command only under its own `exec-policy.toml` (off by default), for a key
-  it approved itself as an editor; a viewer never executes. The server cannot start a job. argv[0] is resolved with the
-  node's own `PATH` (absolute entries only), a program path with a `..` component is refused, and what runs is the
-  canonical file the policy matched. A bare pattern such as `git` matches only a bare argv[0]; a program named by a path
-  is matched only by a pattern that spells that path out, and a program inside the project (compared by file identity,
-  so a firmlink or bind mount of the tree is still inside) only by a path from the project root such as
-  `./scripts/x`. Remembering a prompt answer records that same path. Deny rules apply in every mode, to argv commands,
-  to the commands found inside wrappers proj recognises (`env`, `env -S`, `nice`, `timeout`, `sudo`, `sh -c` and
-  others), and to the simple commands a conservative lexer finds in a shell string; variables, `eval`, aliases,
-  functions, scripts and wrappers it does not know get past them, so in `allow-all` the deny rules are a speed bump,
-  not a boundary. Substitutions nested more than 8 deep and wrappers nested past 256 commands cannot be checked and are
-  refused. `git config --edit` is refused; outside the repository (`--global`, `--system`, `--file`) `git config` may write
-  only `user.name`, `user.email`, `init.defaultBranch` and `color.ui`, and inside it no key that runs a program or
-  loads more config (`core.fsmonitor`, `core.pager`, `core.sshCommand`, `alias.*`, `filter.*`, `url.*`, `protocol.*`,
-  `credential.helper`, `include.path`, `submodule.*.update` and the like). A
-  job that runs git gets proj's own hardened git config from the node (no hooks, no fsmonitor, no implicit bare
-  repositories, no `file` or `ext` transport), plus `core.sshCommand=ssh`, no credential helper and `core.pager=cat`,
-  and `GIT_CEILING_DIRECTORIES` just above the project; every job gets `LESSSECURE=1`. A caller may never set
-  variables that carry secrets, locate proj, or make a program load code or config the node did not choose (`PATH`,
-  `HOME`, `LD_*`, `GIT_*`, `MAKEFLAGS`, `NPM_CONFIG_*`, `RUSTFLAGS`, `CARGO_TARGET_*_RUNNER`, `PYTHONPATH`, `PERL5OPT`,
-  `JAVA_TOOL_OPTIONS`, `BASH_FUNC_*`, the proxy and certificate variables and more), compared without case, and an
-  `[env] caller` glob that could reach one, such as `*`, makes the policy file an error. A prompt that goes unanswered
-  holds its caller off for a minute, and three rejected or unanswered prompts in ten minutes for an hour. Refusals are logged at most 20 a minute per key and their command text is capped, with a
-  BLAKE3 digest of the whole; the log keeps ten files of 8 MiB, and nodes sharing a state directory rotate it under a
-  lock. Revoking a key refuses its spawns under the job table's lock and ends its running jobs.
-* **What a job may leave behind.** A job is its process group. Processes it started are also looked for every second
-  while their parent chain leads back to the job, and are killed when the job ends, is killed, is revoked or the node
-  quits, even after `setsid` or a daemon's fork. A kill, a wall limit and a revocation look again at once, before the
-  first signal, and once more shortly after; the final kill stops every process it finds, looks below them again
-  until nothing new turns up, and only then sends `SIGKILL`, so a stopped process cannot fork past it. A process
-  whose parent exited before any look saw it is reparented to init and is not found: one that leaves the process group
-  and is started and detached between two looks outlives the job, as under any supervisor without cgroups or a job
-  object. On Linux every job also gets `SIGKILL` when the node dies uncleanly (`PR_SET_PDEATHSIG`,
-  from one long-lived spawning thread); its own children do not inherit that. On macOS a node that dies uncleanly
-  leaves its jobs running with no wall-clock limit. On Windows a job object holds the whole tree and dies with the node.
-  Every running job is recorded in the private state directory, and the next node to start ends what is left of a job
-  whose node died, only where the pid and start time still match, and logs it as `node-crash`; until then the job
-  (on macOS) or its descendants (on Linux) run on unlimited.
-  CPU and memory limits are per process, not per job, and there is no process-count limit.
-* **Shared storage.** A file of a cloud project is sealed on the sending machine before it leaves: its content is
-  encrypted in 1 MiB chunks with XChaCha20-Poly1305 under a random per-file key, each chunk bound to the object, its
-  position and a last-chunk flag, and the name, size and hash are sealed in a record under a key derived from the file
-  key. The file key is wrapped under a project key, and the project key is wrapped for each machine with a hybrid
-  wrap (ephemeral and static X25519 plus ML-KEM-768 to the recipient). A machine opens a wrap only from itself or from
-  a key it approved for that same project, and wraps the key only for such keys, asking through the code compare the
-  first time; the server cannot plant a project key of its own, though a machine approved for the project can (which
-  it could also do as an editor making a new epoch). Each machine records the highest epoch it held per project and
-  refuses to seal or to start an epoch when the server names an older one, so the server cannot roll a project back
-  to a key a removed machine kept. After a restore that lost the newest epochs the owner runs
-  `proj shared reset-epoch PROJECT` on each machine, which confirms with a person, only lowers that project's mark to
-  the server's epoch and logs a line in `audit/shared.jsonl`; nothing runs it automatically and agents must never run
-  it. A machine handed the key stores its own wrap of it, so the key survives the
-  machine that handed it over. When a member or machine loses access the server drops that key's wraps and a machine
-  that holds the key makes a new epoch for the machines it approved; a machine denied locally starts one too where
-  the server allows it. File contents are not encrypted again, so a removed machine that already holds the old key or
-  the plaintext keeps what it had. The server sees ciphertext, sizes, timestamps, scope and which machine shared a
-  file, and can delete, hide or delay files. Files of relay and LAN projects never reach the server: they stay on the
-  machine that shared them and are served over a peer session. A pull goes to a temporary file beside its destination,
-  is checked against the file's BLAKE3 hash and is renamed into place without writing through a link. Shared storage
-  needs the owner's `cache` plan as an entitlement only; it never uses the build cache.
-* **Release signing.** Each release publishes `SHA256SUMS`, which lists the SHA-256 of every release archive
-  (`proj-<target>.tar.gz` or `.zip`, and `Proj-macos.zip`), and `SHA256SUMS.sig`. The signature file holds an Ed25519
-  signature and an ML-DSA-65 signature, both over the release tag, a newline and the manifest, so a manifest signed
-  for one release does not verify for another. `proj update` installs a release only when both signatures verify
-  against a key in `release-keys.txt`, which is compiled into the binary, and only then compares the archive with its
-  one line in the manifest. A forged release therefore needs both keys. `release-keys.txt` holds one signer per line,
-  newest first, and any listed signer is accepted, so a key can be rotated; a binary knows only the keys it was built
-  with. The private keys are the `PROJ_RELEASE_SIGNING_KEY` secret of the `macos-signing` environment. The `sign` job
-  of `release.yml` builds `tools/release-sign` before the secret is passed to the job, signs the manifest in one step,
-  and checks the result against the keys in the repository before the release is published. Updating `Proj.app` also
-  verifies its Developer ID signature, team and bundle identifier.
+### The network
 
-Known limits of release verification:
+An attacker on the LAN or VPN can read, inject and replay traffic and spoof mDNS.
 
-* `install.sh` and `install.ps1` check only the `.sha256` file published beside each archive, and on macOS the Developer
-  ID signature of `Proj.app`. They cannot verify ML-DSA-65, so that check shows the download is intact, not who
-  published it: whoever can replace a release's assets can replace an archive and its `.sha256` together.
-  `proj update` has no such gap. To check a release by hand, build `tools/release-sign` from a checkout you trust, run
-  `release-sign verify TAG SHA256SUMS SHA256SUMS.sig`, then `sha256sum -c SHA256SUMS`.
-* A release published before signing started has no `SHA256SUMS.sig`, and `proj update --version` refuses it. Use the
-  install script for it.
+Protections:
 
-Known limits of remote exec:
+- Every connection is a Noise handshake (X25519, ChaCha20-Poly1305, BLAKE2s) with ML-KEM-768 mixed in: `XXpsk3` for
+  first pairing, `IKpsk2` plus a confirm message afterwards. Recorded traffic stays secret while either X25519 or
+  ML-KEM-768 holds, also against a later quantum computer. There is no classical fallback and older protocol versions
+  are refused.
+- Pairing needs the host to accept and the guest to confirm after both users compare an 8-character code. The guest
+  commits to its keys, hello and a random nonce in its first message, so a man in the middle gets one guess per attempt
+  and cannot search offline for a matching code. One pairing is pending at a time and it expires after 120 s.
+  `proj host --no-pair` refuses new pairings.
+- A replayed resume creates no session, because the confirm message never verifies.
+- An identity is an X25519 and an ML-KEM-768 key. A changed host key is rejected, never silently re-paired.
+- Peer data is length-bounded before decoding, decoders are fuzzed, and handshakes and pairings are rate limited.
 
-* A command that exec policy lets another machine run has the rights of the user that runs the node. It can read
-  anything that user can, `cloud.json` and the identity file included. That is why exec is off by default, needs an
-  approval of the caller's key on the target itself and is never available to viewers.
-* Allowing a tool that reads project files or project config equals allow-all for anyone who can edit the project:
-  `cargo` (`.cargo/config.toml`, build scripts, `rustc-wrapper`, runners, even for `cargo metadata`), `npm`, `pip`,
-  `make`, `python`, `node`, and `git` with a repository config the project carries (a pager, diff driver, filter or
-  alias). On cloud projects the server is the sync host and can change file content, so an allowed build or git
-  command on any machine runs server-chosen content; the server still cannot start a job.
-* A malicious server can list made-up keys named like your machines and ask for a code compare. A first contact from
-  another machine is offered as viewer (`a`); editor needs its own key (`e`). A card shows the name this machine stored
-  for the key, or marks the server's as unverified; at most 4 such cards are open and 6 are shown an hour, past which
-  they are refused with a hint.
+Residual risk:
 
-Known limits of the post-quantum change:
+- mDNS announces the project name, machine name and host key fingerprint in clear. Use `--no-mdns`.
+- Rate limits slow an attacker down, but one with several addresses can still occupy handshake slots up to the limits.
+- A pinned peer is authenticated by both key types. A pairing handshake proves only the caller's X25519 key, so the
+  code you compare is the authentication and a target never skips it on one, even for a key it approved.
+- Identity hiding and the confidentiality of the first two handshake messages are classical only. They carry public keys
+  and machine names.
+- The ML-KEM-768 known-answer test is pinned to the output of the `ml-kem` crate in use and has not been checked against
+  a FIPS 203 test vector.
 
-* Authentication of a pinned peer is hybrid: a resume handshake needs both the X25519 static key and the ML-KEM-768
-  static key, through encapsulation to the pinned key. A pairing handshake proves only the caller's X25519 key, so a
-  target never skips the code compare on one, even for a key it approved. In pairing, authentication is the short
-  code you compare.
-* Identity hiding and the confidentiality of the first two handshake messages stay classical. They carry only public
-  keys and machine names.
-* The wrap that hands a cloud project's shared-storage key to a machine is authenticated by the wrapper's static X25519
-  key only, so that authentication is classical; its confidentiality is hybrid. A server cannot forge a wrap, but a
-  quantum computer could forge one in the name of an approved machine whose X25519 key it has broken.
-* A vouch is trusted as far as the editor guest that sent it: with `relay.vouch = auto` the host approves a machine an
-  editor or owner guest vouches for without a prompt, so a compromised editor machine can add machines up to its own
-  ceiling until it is revoked; revoking it revokes those machines too.
-* The sandbox bootstrap runs the server's install script in the box, and the creating machine pre-approves the key the
-  box prints, so a malicious server can obtain editor access to that one project through a sandbox you create, until
-  the box's approval lapses: create sandboxes only with servers you trust.
-* The ML-KEM-768 known-answer test is pinned to the output of the `ml-kem` crate in use and has not yet been checked
-  against a FIPS 203 test vector.
+### A guest you paired
 
-Of particular interest: anything that lets a guest escape the project root, read ignored files, or write `.git` without the claim or past its guard;
-anything that lets an unpaired peer get past the handshake, or a relay guest attach without the host's approval; and the
-install script.
+Can:
 
-Out of scope: other local users beyond file permissions, and a malicious host attacking its guest beyond the
-FUSE mount's own confinement.
+- read, modify and delete any synced file. Pair only machines you control.
+
+Cannot:
+
+- leave the project root: paths are validated and opened beneath it without following symlinks, `..` is rejected, and a
+  symlink it creates must resolve inside the root;
+- read ignored files such as `.env`, or widen what is synced by editing an ignore file;
+- write `.git` on a LAN host, or create the reserved names starting `.proj~`;
+- use another spelling, such as `.GIT/...`, to reach ignored files on a case-insensitive volume;
+- move a directory that would carry ignored entries, or symlinks that would then leave the root.
+
+Residual risk:
+
+- A host process that keeps a file open and writes to it after a guest's commit replaced it writes into the old,
+  unlinked file. Those writes are lost.
+
+### The host
+
+A guest trusts the content its host sends. The host is also the trust root for relay projects, described below.
+
+### This machine
+
+- Identity and peer files must belong to you and not be accessible to other users, or proj refuses to load them.
+- The local control socket accepts only connections from the same user.
+- Peer-supplied names are stripped of control characters before they reach the terminal or status output.
+
+Other local users are kept out only by file permissions.
+
+### proj Cloud
+
+What it can read depends on the project:
+
+| Project | What the server sees |
+|---|---|
+| Cloud project | It runs the host engine, so it can read the project's files |
+| Relay project | File data only as ciphertext: the Noise session runs end to end between host and guests |
+| Shared files of a cloud project | Ciphertext, sizes, timestamps, scope and which machine shared each file |
+
+Protections:
+
+- Cloud projects pin a per-project server key on first connect.
+- A direct QUIC path uses a fresh P-384 certificate whose SHA-256 the peer pinned over the signalling channel, and a
+  first message authenticated with a session secret.
+- The server cannot start a job on your machines, and a key it adds to an account or roster is unknown to every target.
+- A guest binds each relay project to the host machine it verified and refuses an answer calling it cloud-hosted or
+  naming another machine. Every join and reconnect must prove the verified host keys, or the guest ends.
+- The pin is per account and host machine, so a new session id does not reset it and a changed key is refused. A relay
+  host refuses a server that answers a new project under another name.
+- Sharing is an invitation: membership starts when a verified account accepts it, and the answer is the same for every
+  address, so it does not reveal which addresses have accounts.
+
+Residual risk:
+
+- On cloud projects the server can change file content, so an allowed build or git command on any machine runs
+  server-chosen content.
+- It can delete, hide or delay shared files.
+- A malicious server can list fake keys named like your machines and ask you to compare a code. First contact is offered
+  as viewer (`a`); editor needs `e`. Server-supplied names are marked unverified; at most 4 such prompts are open and 6
+  shown an hour.
+
+### A relay guest
+
+The host machine, not the server, decides who attaches.
+
+- A guest attaches only when its key is not denied, was approved on the host itself and is on the server's roster. Its
+  role is the lower of the roster role and the ceiling the host set (viewer or editor). The server can remove or
+  downgrade a key but never add one or raise a role.
+- First contact is the code comparison: the host's user approves (optionally as viewer), the guest's user confirms the
+  same code, and only then is the approval stored and the host pinned.
+- Revoking a guest denies its key and removes every machine approved through its vouches, directly or transitively.
+  `proj trust allow` lifts one deny at a time, after which a fresh approval is needed.
+- A rejected machine is not prompted for again for 10 minutes, doubling per reject up to 24 hours; the third reject
+  denies it. These counts are forgotten when the host stops, or a day after a cooldown ends.
+- If the host loses its control channel for 60 s, every guest session is cut until a fresh roster arrives.
+
+### Approvals
+
+- Each approval holds in one place: one relay project, one cloud project, or the LAN. A project B approval seen on
+  project A's roster leads to a new code comparison, not access. A deny holds everywhere.
+- Approvals stored by earlier builds carry no scope, count only for LAN peer sessions and must be given again for relay
+  or cloud.
+- A host keeps at most 256 approvals, 32 per voucher, and takes 4 vouches a minute per guest.
+- Approvals and denies are written under a file lock.
+
+On a cloud project, one editor session at a time holds the git claim and may write `.git`. Even it cannot write under a
+`hooks` directory, set config keys outside an allowlist, or create a gitlink or `commondir` file pointing outside a
+`.git` tree, because git would run these on every member's machine.
+
+### A sandbox
+
+- It enrolls with a single-use key (valid 30 minutes, at most 10 unused per account), is limited to one project, holds at
+  most the editor role there and never more than the machine that enrolled it, and cannot enroll others.
+- A sandbox the host machine creates is approved locally without a prompt. One an editor guest creates is vouched for by
+  that guest, capped at the guest's rights. With `relay.vouch = ask` (default) the host is prompted; accepting checks the
+  voucher again, and denying the voucher ends its open prompt.
+- Its approval lapses 24 hours after it was made unless the box is attached, which renews it. A box that stays
+  disconnected for 24 hours is deleted from the account.
+
+Residual risk:
+
+- With `relay.vouch = auto`, a compromised editor machine can add machines up to its own ceiling until revoked.
+- The box runs your server's install script and the creating machine pre-approves the key the box prints. A malicious
+  server can get editor access to that one project this way until the approval lapses. Create sandboxes only with servers
+  you trust.
+
+### Machines of the project
+
+Machines talk over their own end-to-end Noise session with the same hybrid handshake and pinned keys as sync.
+
+- The forwarder (the LAN host, or proj Cloud) can drop or delay sessions and sees who talks to whom, when and how much.
+  It cannot read them or start anything.
+- A first contact, and every session that did not resume against a pinned key, needs a code comparison shown to the
+  target's user.
+- A machine takes part in at most 8 such sessions, 2 with any one machine, and a LAN guest may ask its host to open at
+  most 20 a minute. Peers on different peer protocol versions (currently 2) refuse each other.
+
+### Remote commands
+
+A machine runs another's command only for a key it approved itself as an editor, under its own `exec-policy.toml`, which
+is off by default and never changed over the network. A viewer never runs anything.
+
+Protections:
+
+- Programs resolve on the node's own absolute `PATH` entries, `..` in a program path is refused, and the canonical file
+  the policy matched is what runs. An allow pattern that is a bare name such as `git` matches only a bare name; a path
+  needs a pattern that spells it, from the project root for programs inside the project.
+- Deny rules apply in every mode, including inside wrappers proj recognises (`env`, `nice`, `timeout`, `sudo`, `sh -c`
+  and others) and simple commands found in a shell string. Nesting too deep to check is refused.
+- `git config --edit` is refused. Outside the repository `git config` may write only `user.name`, `user.email`,
+  `init.defaultBranch` and `color.ui`; inside it, none of the keys proj lists as running a program or loading more
+  config. A command proj sees running git gets a hardened config (no hooks, fsmonitor or `file`/`ext` transports, no
+  credential helper).
+- Callers cannot set variables that carry secrets, locate proj or make programs load code or config (`PATH`, `HOME`,
+  `LD_*`, `GIT_*`, `RUSTFLAGS`, `PYTHONPATH` and more). An `[env] caller` glob that could match a listed name is an
+  error, and a name that looks like a secret is dropped when a caller sends it.
+- An unanswered prompt holds its caller off for a minute, and three rejected or unanswered prompts in ten minutes for an
+  hour.
+- Refusals are logged, at most 20 a minute per key, in ten files of 8 MiB. Revoking a key ends its jobs.
+
+Residual risk:
+
+- An allowed command has your user's rights and can read anything you can, including proj's identity and `cloud.json`.
+- Allowing a tool that reads project files or config (`cargo`, `npm`, `pip`, `make`, `python`, `node`, `git` with the
+  project's repository config) equals `allow-all` for anyone who can edit the project.
+- In `allow-all`, deny rules are a speed bump, not a boundary: variables, `eval`, aliases, functions, scripts and unknown
+  wrappers get past them.
+
+What a job may leave behind:
+
+- A job is its process group plus descendants proj finds by looking every second; they are killed when the job ends, is
+  revoked or the node quits, even after `setsid`. On macOS and Linux a process that detaches and loses its parent between
+  two looks outlives the job.
+- If the node dies uncleanly, Linux kills the job's first process but not its children, macOS leaves jobs running with no
+  wall-clock limit, and Windows ends the whole tree. The next node to start ends what it still finds in the job's session
+  and logs it. It misses processes that left the session, and signals nothing after a reboot or when the job's process id
+  now names another process.
+- CPU and memory limits are per process on Linux and per job on Windows. macOS limits CPU per process and has no memory
+  limit. There is no process-count limit.
+
+### Shared files
+
+Relay and LAN project files stay on the sharing machine and are served over a peer session. Cloud project files are
+encrypted before upload, names included:
+
+- Content is encrypted in 1 MiB chunks with XChaCha20-Poly1305 under a random per-file key, each chunk bound to its
+  object, position and last-chunk flag. The name, size and hash are sealed under a key derived from the file key.
+- The file key is wrapped under a project key, which is wrapped to each machine with X25519 and ML-KEM-768. A machine
+  accepts a wrap only from itself or a key it approved for that project, and hands the key only to such keys. The server
+  cannot plant a project key of its own.
+- Each machine records the highest key epoch it held and refuses to seal or start an epoch below it, so the server cannot
+  roll a project back to a removed machine's key.
+- A pulled file is checked against its BLAKE3 hash and renamed into place without writing through a link.
+
+Residual risk:
+
+- Every approved machine of a project can read its shared files, and an approved machine can start a new project key.
+- Removing access makes a new key for later files. Older files are not re-encrypted, so a removed machine keeps what it
+  already had.
+- Wrap authentication rests on the sender's static X25519 key alone. A quantum computer could forge a wrap in the name of
+  an approved machine whose X25519 key it broke.
+- After a server restore that lost epochs, the owner runs `proj shared reset-epoch PROJECT` on each machine. It asks for
+  confirmation (`--yes` skips it), only lowers that project's mark and logs it. Nothing runs it automatically and agents
+  must never run it.
+
+### The update channel
+
+- Each release has `SHA256SUMS` and `SHA256SUMS.sig`, an Ed25519 and an ML-DSA-65 signature over the release tag and the
+  manifest. `proj update` installs only when both verify against the keys compiled into the binary (`release-keys.txt`)
+  and the archive matches its line. A forged release needs both private keys.
+- Updating `Proj.app` also checks its Developer ID signature, team and bundle identifier.
+
+Residual risk:
+
+- `install.sh` and `install.ps1` check only the `.sha256` file beside each archive (and on macOS the app's Developer ID
+  signature). Whoever can replace a release's assets can replace both.
+- Releases published before signing have no `SHA256SUMS.sig`, and `proj update --version` refuses them; use the install
+  script.
+
+To verify a release by hand, build `tools/release-sign` from a checkout you trust, then run:
+
+```sh
+release-sign verify TAG SHA256SUMS SHA256SUMS.sig
+sha256sum -c SHA256SUMS
+```
