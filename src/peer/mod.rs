@@ -1643,7 +1643,7 @@ impl NodeInner {
         let resumed = sess.conn.mode() == HsMode::Resume;
         let host = self.host_ceiling(&sess.conn);
         if host.is_none() && (!resumed || sess.conn.hello().verify || !approved) {
-            let _comparing = self.start_compare(offer.peer, None).map_err(&refuse)?;
+            let _comparing = self.start_compare(offer.peer, None).map_err(refuse)?;
             if !sess.conn.send(Msg::Pair(PairStep::Verify)) {
                 return Err(PeerError::Offline("the session closed".into()));
             }
@@ -1655,7 +1655,7 @@ impl NodeInner {
                 &entry.name,
                 granted.min(role_ceiling(entry.role)),
             )
-            .map_err(&refuse)?;
+            .map_err(refuse)?;
         }
         let Some(ceiling) = self.approvals.ceiling(&offer.peer).or(host) else {
             return Err(refuse(PeerError::Denied("not approved here".into())));

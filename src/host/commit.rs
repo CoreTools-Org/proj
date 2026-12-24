@@ -1182,11 +1182,11 @@ fn commit(
         reindex(core, path);
         wire(&e)
     };
-    let post = sys::stat_key(tmp.fd.as_fd()).map_err(&unindexed)?;
+    let post = sys::stat_key(tmp.fd.as_fd()).map_err(unindexed)?;
     let hash = if sys::same_version(&post, &pre) {
         new.hash
     } else {
-        hash_fd(tmp.fd.as_fd(), post.size).map_err(&unindexed)?
+        hash_fd(tmp.fd.as_fd(), post.size).map_err(unindexed)?
     };
     let meta = file_meta(&post, hash, false);
     record(
