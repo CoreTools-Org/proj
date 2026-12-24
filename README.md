@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/hero.webp" alt="proj, in black letters on orange and white letters on black" width="880">
+<img src="https://raw.githubusercontent.com/CoreTools-Org/proj/main/.github/assets/hero.webp" alt="The proj logo, and the headline: two machines, one working tree" width="880">
 
 **One working tree on every machine.**
 
