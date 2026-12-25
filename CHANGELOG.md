@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+* Git on a guest no longer loses a branch, `HEAD` or an object for a moment while the host commits, packs refs or runs
+  `git gc`. A name in `.git` is no longer kept by the guest's kernel after the host removed it, the host tells of a
+  packed ref, a pack or a new object before anything that depends on it, and a pack the host repacked away fails to open
+  instead of failing to read. On a macOS guest this is far rarer than before but can still happen under constant packing.
+* A file whose time moved but whose content did not, after `touch` or when git would write an object it already has, is
+  served at once. A guest opening it just then could wait up to five seconds or fail.
+
 ## 0.5.0
 
 ### Added

@@ -1521,7 +1521,7 @@ impl Shared {
         self.publish_tmp(t, path)
     }
 
-    // one request on the live link, repeated on each fresh link while one dropped under it; Gone is ESTALE, anything else EIO
+    // one request on the live link, repeated on each fresh link while one dropped under it; a version or file the host no longer has is ESTALE, anything else EIO
     fn call(&self, op: Op, deadline: Instant) -> Result<Reply, i32> {
         let mut deadline = deadline;
         let (mut gen_seen, mut remote) = self.remote.get(deadline)?;
@@ -1536,7 +1536,9 @@ impl Shared {
                     }
                     (gen_seen, remote) = self.remote.newer(gen_seen, deadline)?;
                 }
-                Err(RpcError::Wire(WireErr::Gone)) => return Err(crate::sys::errno::ESTALE),
+                Err(RpcError::Wire(WireErr::Gone | WireErr::NotFound)) => {
+                    return Err(crate::sys::errno::ESTALE);
+                }
                 Err(_) => return Err(libc::EIO),
             }
         }
@@ -1589,7 +1591,9 @@ impl Shared {
                     let r = match res {
                         Ok(reply) => Ok(reply),
                         Err(RpcError::Closed) => self.call(op, deadline),
-                        Err(RpcError::Wire(WireErr::Gone)) => Err(crate::sys::errno::ESTALE),
+                        Err(RpcError::Wire(WireErr::Gone | WireErr::NotFound)) => {
+                            Err(crate::sys::errno::ESTALE)
+                        }
                         Err(_) => Err(libc::EIO),
                     };
                     got(t, r, &mut queue);

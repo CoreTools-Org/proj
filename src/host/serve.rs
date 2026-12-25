@@ -40,7 +40,7 @@ impl Kept {
         let now = Instant::now();
         let mut v = super::lock(&self.0);
         if let Some(k) = v.iter_mut().find(|k| k.hash == hash) {
-            k.used = now;
+            (k.stat, k.fd, k.used) = (stat, fd.clone(), now);
             return;
         }
         v.retain(|k| now.duration_since(k.used) < KEEP_TTL);
@@ -59,15 +59,27 @@ impl Kept {
     }
 
     fn find(&self, hash: &Hash32) -> Option<(Meta, StatKey, Arc<OwnedFd>)> {
-        let mut v = super::lock(&self.0);
-        let i = v.iter().position(|k| &k.hash == hash)?;
-        if !unchanged(v[i].fd.as_fd(), &v[i].stat) {
-            v.swap_remove(i);
-            return None;
+        let (meta, mut stat, fd) = {
+            let mut v = super::lock(&self.0);
+            let k = v.iter_mut().find(|k| &k.hash == hash)?;
+            k.used = Instant::now();
+            (k.meta.clone(), k.stat, k.fd.clone())
+        };
+        let now = sys::stat_key(fd.as_fd()).ok();
+        if !now.is_some_and(|k| sys::same_bytes(&k, &stat)) {
+            let held = now.filter(|k| holds(fd.as_fd(), k, hash));
+            let mut v = super::lock(&self.0);
+            let i = v.iter().position(|k| &k.hash == hash);
+            let Some(k) = held else {
+                i.map(|i| v.swap_remove(i));
+                return None;
+            };
+            stat = k;
+            if let Some(i) = i {
+                v[i].stat = k;
+            }
         }
-        let k = &mut v[i];
-        k.used = Instant::now();
-        Some((k.meta.clone(), k.stat, k.fd.clone()))
+        Some((meta, stat, fd))
     }
 
     pub(crate) fn prune(&self) {
@@ -178,6 +190,24 @@ fn open_verified(core: &Core, path: &RelPath, stat: &StatKey) -> Result<OwnedFd,
         return Err(gone(core, path));
     }
     Ok(fd)
+}
+
+fn holds(fd: BorrowedFd<'_>, now: &StatKey, want: &Hash32) -> bool {
+    matches!(hash_verified(fd, now), Ok(Some(h)) if h == *want)
+}
+
+// git moves the time of an object it would write again, as touch does, and the index learns of it a little later:
+// the bytes a guest asked for by hash are there all the same, and it waits for new ones that never come
+fn touched(
+    core: &Core,
+    path: &RelPath,
+    was: &StatKey,
+    want: &Hash32,
+) -> Option<(OwnedFd, StatKey)> {
+    let fd = sys::open_beneath(core.root.as_fd(), path, OFlags::RDONLY | OFlags::NONBLOCK).ok()?;
+    let now = sys::stat_key(fd.as_fd()).ok()?;
+    let file = sys::kind_of_mode(now.mode) == Some(Kind::File);
+    (file && now.size == was.size && holds(fd.as_fd(), &now, want)).then_some((fd, now))
 }
 
 fn unchanged(fd: BorrowedFd<'_>, stat: &StatKey) -> bool {
@@ -397,7 +427,23 @@ fn find(core: &Core, path: &RelPath, want: Option<Want>) -> Result<Found, WireEr
             l = readable(core, path)?;
             asked = check(&l)?;
         }
-        let fd = Arc::new(open_verified(core, path, &l.stat)?);
+        let fd = match open_verified(core, path, &l.stat) {
+            Ok(fd) => Arc::new(fd),
+            Err(e) => {
+                let hash = asked.ok_or(e)?;
+                let (fd, stat) = touched(core, path, &l.stat, &hash).ok_or(e)?;
+                return Ok(Found::Src(Src {
+                    meta: Meta {
+                        hash: Some(hash),
+                        ..l.meta
+                    },
+                    stat,
+                    fd: Arc::new(fd),
+                    hash,
+                    unverified: None,
+                }));
+            }
+        };
         let (hash, unverified) = match (l.meta.hash, asked) {
             (Some(h), _) => (h, None),
             (None, Some(h)) => (h, Some(l.seq)),
@@ -1205,6 +1251,57 @@ mod tests {
             Some(WireErr::Gone)
         );
         assert_eq!(indexed_hash(&core, "big.bin"), None);
+    }
+
+    #[test]
+    fn a_file_whose_time_alone_moved_is_still_served() {
+        let (t, core, _rx) = fixture();
+        fs::create_dir_all(t.0.join(".git/objects/pack")).unwrap();
+        let later = |name: &str, by: u64| {
+            let f = fs::File::options().append(true).open(t.0.join(name));
+            let at = std::time::SystemTime::now() + Duration::from_secs(by);
+            f.unwrap().set_modified(at).unwrap();
+        };
+        let bytes = |s: &Src| read_all(s.fd.as_fd(), s.stat.size).unwrap();
+        let ask = |name: &str, b: &[u8]| source(&core, &rp(name), Some(Want::Hash(h(b))));
+        for hashed in [true, false] {
+            index_file(&core, &t.0, "a.txt", b"the same", hashed);
+            later("a.txt", 5);
+            let s = ask("a.txt", b"the same").expect("touched");
+            assert_eq!(bytes(&s), b"the same");
+            fs::write(t.0.join("a.txt"), "not same").unwrap();
+            later("a.txt", 9);
+            assert_eq!(ask("a.txt", b"the same").err(), Some(WireErr::Gone));
+        }
+
+        // a pack git would have written again, and then repacked away under a guest still reading it
+        let pack = ".git/objects/pack/pack-1.pack";
+        let kept = |k: &Kept| k.find(&h(b"PACK")).map(|(_, stat, fd)| (stat, fd));
+        let mut tree = core.tree();
+        for d in [".git", ".git/objects", ".git/objects/pack"] {
+            let f = fs::File::open(t.0.join(d)).unwrap();
+            let stat = sys::stat_key(f.as_fd()).unwrap();
+            let meta = crate::host::dir_meta(&stat, true);
+            let domain = Domain::GitRo;
+            let _ = tree.observe(&rp(d), Observed::Present { meta, stat, domain });
+        }
+        drop(tree);
+        index_file(&core, &t.0, pack, b"PACK", true);
+        assert!(ask(pack, b"PACK").is_ok());
+        later(pack, 5);
+        assert!(ask(pack, b"PACK").is_ok());
+        later(pack, 9);
+        let held = fs::File::options()
+            .write(true)
+            .open(t.0.join(pack))
+            .unwrap();
+        fs::remove_file(t.0.join(pack)).unwrap();
+        let s = ask(pack, b"PACK").expect("a pack a guest was reading");
+        assert_eq!(bytes(&s), b"PACK");
+        assert!(kept(&core.kept).is_some());
+        std::io::Write::write_all(&mut &held, b"JUNK").unwrap();
+        assert_eq!(ask(pack, b"PACK").err(), Some(WireErr::Gone));
+        assert!(kept(&core.kept).is_none());
     }
 
     #[test]

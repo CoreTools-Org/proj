@@ -33,6 +33,14 @@ fn git_stays_healthy_while_the_host_commits() {
 }
 
 #[test]
+fn git_never_loses_a_branch_or_an_object_the_host_packs() {
+    #[cfg(target_os = "linux")]
+    git::packed_under_readers();
+    #[cfg(not(target_os = "linux"))]
+    eprintln!("skip: the FUSE git test runs on Linux only");
+}
+
+#[test]
 fn git_file_replaced_under_a_reader_opens_whole() {
     #[cfg(target_os = "linux")]
     git::replaced_under_a_reader();
@@ -1180,6 +1188,93 @@ mod git {
             let o = run_git(&m, &["status", "--porcelain"]);
             o.status.success() && o.stdout.is_empty()
         });
+        rig.guest.quit(Duration::from_secs(30));
+    }
+
+    // the host packs a new branch and commit away at once, over and over: git finds each loose or packed, never in neither
+    pub fn packed_under_readers() {
+        const READ_FOR: Duration = Duration::from_secs(12);
+        const ASK: &[&[&str]] = &[
+            &["rev-parse", "HEAD"],
+            &["cat-file", "-p", "HEAD^{tree}"],
+            &["log", "--oneline", "-n", "5"],
+        ];
+        if !ready() {
+            return;
+        }
+        let mut rig = rig("gitpack", churn_fixture);
+        let (m, proj) = (rig.m.clone(), rig.w.proj.clone());
+        let done = AtomicBool::new(false);
+        let failures: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let asked = AtomicUsize::new(0);
+        let made: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let ask = |args: &[&str]| {
+            let o = run_bounded(git_command(&m, args), Duration::from_secs(30));
+            asked.fetch_add(1, Ordering::SeqCst);
+            o
+        };
+        let fail = |args: &[&str], o: &Output| {
+            let told = format!("git {args:?}: {:?}: {}", o.status.code(), clip(&o.stderr));
+            failures.lock().unwrap().push(told);
+        };
+        thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !done.load(Ordering::SeqCst) {
+                        for args in ASK {
+                            let o = ask(args);
+                            if !o.status.success() {
+                                fail(args, &o);
+                            }
+                        }
+                    }
+                });
+            }
+            // a branch seen once is there from then on
+            s.spawn(|| {
+                let mut seen = String::new();
+                while !done.load(Ordering::SeqCst) {
+                    let newest = made.lock().unwrap().last().cloned().unwrap_or_default();
+                    let args = ["rev-parse", "--verify", "-q", newest.as_str()];
+                    if !newest.is_empty() && ask(&args).status.success() {
+                        seen = newest;
+                    }
+                    let args = ["rev-parse", "--verify", seen.as_str()];
+                    if !seen.is_empty() {
+                        let o = ask(&args);
+                        if !o.status.success() {
+                            fail(&args, &o);
+                        }
+                    }
+                }
+            });
+            let _stop = Stop(&done);
+            let end = Instant::now() + READ_FOR;
+            for i in 0usize.. {
+                if Instant::now() >= end {
+                    break;
+                }
+                fs::write(proj.join("f0.txt"), format!("pack {i}\n")).unwrap();
+                git(&proj, &["commit", "-qam", &format!("p{i}")]);
+                let branch = format!("b{i}");
+                git(&proj, &["branch", &branch]);
+                made.lock().unwrap().push(branch);
+                thread::sleep(Duration::from_millis(40));
+                if i % 4 == 3 {
+                    git(&proj, &["gc", "-q", "--prune=now"]);
+                } else {
+                    git(&proj, &["pack-refs", "--all"]);
+                }
+            }
+        });
+        let (failures, asked) = (failures.into_inner().unwrap(), asked.into_inner());
+        assert!(
+            failures.is_empty(),
+            "{} of {asked} guest git commands failed while the host packed:\n{failures:#?}",
+            failures.len()
+        );
+        assert!(asked >= 200, "only {asked} guest git commands ran");
+        good(&m, &["fsck", "--full"]);
         rig.guest.quit(Duration::from_secs(30));
     }
 
