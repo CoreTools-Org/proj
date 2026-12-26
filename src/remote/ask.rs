@@ -262,7 +262,10 @@ mod tests {
                     &never,
                 )
             });
-            thread::sleep(Duration::from_millis(150));
+            // held by the board, by the thread that asks and by the poll that waits with it
+            until("the second poll waiting", || {
+                Arc::strong_count(&lock(&BOARD.flights)[0].2) == 3
+            });
             release.send(()).unwrap();
             poll.join().unwrap()
         });

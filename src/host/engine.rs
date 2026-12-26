@@ -3152,7 +3152,11 @@ pub(crate) mod tests {
         .unwrap();
         let a = attach_as(&e, "alice", false);
         let mv = |from, to| a.call(rename_op(from, to));
-        let denied = |r: Result<Reply, RpcError>| matches!(r, Err(RpcError::Wire(WireErr::Denied)));
+        let denied = |r: Result<Reply, RpcError>| {
+            let is = matches!(r, Err(RpcError::Wire(WireErr::Denied)));
+            assert!(is, "answered with {r:?}");
+            is
+        };
         let done = |r: Result<Reply, RpcError>| matches!(r, Ok(Reply::Done { .. }));
 
         assert!(denied(mv(".git/a/sub", "plain/sub")));

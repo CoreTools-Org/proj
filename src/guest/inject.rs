@@ -61,8 +61,10 @@ const LANES: usize = 8;
 const LANES: usize = 1;
 #[cfg(unix)]
 const BATCH_MAX: usize = 64;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 const RENAMED: Duration = Duration::from_millis(5);
+#[cfg(unix)]
+const RETRIES: u32 = 4;
 #[cfg(unix)]
 // fskit cannot drop the root's cached names, so only a create through the mount clears a negative entry there
 const FAST_ROOT: bool = cfg!(target_os = "macos");
@@ -144,6 +146,8 @@ pub(super) struct Shared {
     hurried: Mutex<FxHashSet<NodeId>>,
     #[cfg(target_os = "linux")]
     lent: AtomicU64,
+    // the file the injector's last open or change of attributes came to
+    reached: AtomicU64,
 }
 
 #[cfg(unix)]
@@ -172,6 +176,7 @@ impl Shared {
             hurried: Mutex::new(FxHashSet::default()),
             #[cfg(target_os = "linux")]
             lent: AtomicU64::new(0),
+            reached: AtomicU64::new(0),
         }
     }
 }
@@ -676,6 +681,10 @@ impl Injector {
         );
     }
 
+    pub fn reached(&self, node: NodeId) {
+        self.sh.reached.store(node, Ordering::Release);
+    }
+
     // a read-only file is open to a write only while the injector raises its event
     #[cfg(target_os = "linux")]
     pub fn lends(&self, node: NodeId) -> bool {
@@ -1175,11 +1184,16 @@ impl Worker {
         let fd = match last.filter(|(d, _)| *d == id) {
             Some((_, fd)) => fd,
             None => {
-                let fd = Arc::new(if super::coherence::native_module() {
+                let fd = if super::coherence::native_module() {
                     open_dir(root, id, path)?
                 } else {
-                    self.open_dir_still_at(root, id, path)?
-                });
+                    match self.open_dir_still_at(root, id, path) {
+                        // one that may not be listed can still be gone through
+                        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(None),
+                        r => r?,
+                    }
+                };
+                let fd = Arc::new(fd);
                 *lock(&self.last_dir) = Some((id, fd.clone()));
                 fd
             }
@@ -1277,6 +1291,7 @@ impl Worker {
         size: u64,
     ) -> io::Result<()> {
         self.sh.lent.store(node, Ordering::Release);
+        self.sh.reached.store(0, Ordering::Release);
         let resized = rustix::fs::chmodat(root, rel, mode(perm | 0o200), AtFlags::empty())
             .and_then(|()| {
                 crate::sys::fs::openat(
@@ -1286,6 +1301,7 @@ impl Worker {
                     Mode::empty(),
                 )
             })
+            .and_then(|fd| self.hit(node).map(|()| fd))
             .and_then(|fd| crate::sys::fs::ftruncate(&fd, size));
         let back = match resized {
             Ok(()) => Ok(()),
@@ -1295,41 +1311,46 @@ impl Worker {
         Ok(resized.and(back)?)
     }
 
-    #[cfg(target_os = "linux")]
     fn replay(&self, root: &OwnedFd, s: &Synth, a: &mut String, b: &mut String) -> io::Result<()> {
-        self.inject(root, s, a, b)
-    }
-
-    #[cfg(target_os = "macos")]
-    fn replay(&self, root: &OwnedFd, s: &Synth, a: &mut String, b: &mut String) -> io::Result<()> {
+        let mut left = RETRIES;
         loop {
-            let was = self.place(s);
             let done = self.inject(root, s, a, b);
-            if done.is_ok() {
+            let Err(e) = &done else { return done };
+            #[cfg(target_os = "macos")]
+            {
+                *lock(&self.last_dir) = None;
+            }
+            let missed = matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESTALE));
+            if left == 0 || !missed || !self.is_there(s) {
                 return done;
             }
-            *lock(&self.last_dir) = None;
-            let now = self.place(s);
-            if now.is_none() || now == was {
-                return done;
-            }
-            // a program renamed it meanwhile, and may still have to hear that it did
+            left -= 1;
+            // a program is renaming it, which is known here before the kernel has done it
             thread::sleep(RENAMED);
         }
     }
 
-    // where a changed file is to be found. proj's own module is asked by number as well, and has its names checked
-    #[cfg(target_os = "macos")]
-    fn place(&self, s: &Synth) -> Option<String> {
+    // whether a changed file is one to be found. proj's own module is asked by number as well, and has its names checked
+    fn is_there(&self, s: &Synth) -> bool {
         let (Synth::Modify { node } | Synth::Attrib { node }) = s else {
-            return None;
+            return false;
         };
+        #[cfg(target_os = "macos")]
         if super::coherence::native_module() {
-            return None;
+            return false;
         }
-        let mut at = String::new();
         let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
-        t.visible_path_of(*node, &mut at).then_some(at)
+        t.get(*node).is_some_and(|n| n.vis == Vis::Live)
+            && t.visible_path_of(*node, &mut String::new())
+    }
+
+    // the kernel can still have another file at the name, and what was asked of that one says nothing of this
+    fn hit(&self, node: NodeId) -> Result<(), Errno> {
+        match self.sh.reached.swap(0, Ordering::AcqRel) {
+            0 => Ok(()),
+            n if n == node => Ok(()),
+            _ => Err(Errno::STALE),
+        }
     }
 
     // as `open_dir`, where the numbers are another module's: a rename is known here before the kernel makes it
@@ -1471,6 +1492,7 @@ impl Worker {
                         return self.resize(root, (parent, name), (*node, size));
                     }
                     // truncating to the current size raises IN_MODIFY without touching content
+                    self.sh.reached.store(0, Ordering::Release);
                     let opened = {
                         let _w = self.arm(&[Act::Open(*node, true)]);
                         crate::sys::fs::openat(
@@ -1480,7 +1502,7 @@ impl Worker {
                             Mode::empty(),
                         )
                     };
-                    match opened {
+                    match opened.and_then(|fd| self.hit(*node).map(|()| fd)) {
                         // macos has no fallocate, so a modify there is always the truncate
                         #[cfg(target_os = "linux")]
                         Ok(fd) if SIZES_FROM_ATTRS.load(Ordering::Relaxed) => {
@@ -1526,7 +1548,9 @@ impl Worker {
                     #[cfg(target_os = "macos")]
                     Act::ModeAt(parent, name.as_bytes(), u32::from(perm) & 0o7777),
                 ]);
+                self.sh.reached.store(0, Ordering::Release);
                 rustix::fs::chmodat(root, a.as_str(), mode(perm), AtFlags::empty())?;
+                self.hit(*node)?;
             }
             Synth::Delete { parent, name, dir } => {
                 {
@@ -2375,6 +2399,42 @@ mod tests {
             let gone = w.open_dir_still_at(&root, d, "d").unwrap_err();
             assert_eq!(gone.raw_os_error(), Some(libc::ESTALE));
             assert!(w.open_dir_still_at(&root, d, "old").is_ok());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn a_change_that_came_to_another_file_of_the_name_is_shown_once_more() {
+            let (base, _) = scratch();
+            let dir = base.join(format!("proj-inject-hit-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let made = std::process::Command::new("mkfifo")
+                .arg(dir.join("f"))
+                .status();
+            assert!(made.unwrap().success());
+            let mut t = GTree::new();
+            let node = live(&mut t, ROOT, "f", false);
+            t.get_mut(node).unwrap().meta.size = 5;
+            let (w, _feeds) = worker_at(t, dir.clone());
+            let root = open_root(&dir).unwrap();
+            thread::scope(|sc| {
+                let run = sc.spawn(|| {
+                    let (mut a, mut b) = (String::new(), String::new());
+                    w.replay(&root, &Synth::Modify { node }, &mut a, &mut b)
+                });
+                let end = Instant::now() + Duration::from_secs(10);
+                while w.sh.window.armed.load(Ordering::Acquire) == 0 && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // the kernel has yet to put it where another one was
+                w.sh.reached.store(node + 1, Ordering::Release);
+                std::fs::rename(dir.join("f"), dir.join("before")).unwrap();
+                std::fs::write(dir.join("f"), b"new").unwrap();
+                let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+                let reader = crate::sys::fs::open(dir.join("before"), flags, Mode::empty());
+                run.join().unwrap().unwrap();
+                drop(reader);
+            });
+            assert_eq!(std::fs::metadata(dir.join("f")).unwrap().len(), 5);
             std::fs::remove_dir_all(&dir).unwrap();
         }
 

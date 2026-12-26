@@ -3082,6 +3082,13 @@ impl Served {
                 .is_some_and(|i| i.recognises(req.pid(), &act))
     }
 
+    #[cfg(unix)]
+    fn reached(&self, node: NodeId) {
+        if let Some(i) = self.core.inj.get() {
+            i.reached(node);
+        }
+    }
+
     // a delete that only the kernel is to act on
     #[cfg(target_os = "macos")]
     fn drops(&self, parent: NodeId, name: &OsStr) -> bool {
@@ -7084,6 +7091,8 @@ impl Filesystem for GuestFs {
             if cfg!(target_os = "linux") && size.is_some() && self.core.owe(ino.0) {
                 return reply.error(Errno::EBUSY);
             }
+            #[cfg(unix)]
+            self.reached(ino.0);
             return self.reply_attrs(ino.0, fh, mode, reply);
         }
         #[cfg(target_os = "macos")]
@@ -7329,6 +7338,8 @@ impl Filesystem for GuestFs {
         self.core.ctr.op(Op::Open);
         let reading = flags.acc_mode() == OpenAccMode::O_RDONLY;
         if self.is_inj(req, Act::Open(ino.0, !reading)) {
+            #[cfg(unix)]
+            self.reached(ino.0);
             let nf = self.noflush(&Src::Empty);
             let live = self.backing(ino.0);
             lock(&self.inj_backing).clone_from(&live);
