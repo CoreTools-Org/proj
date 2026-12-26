@@ -924,6 +924,10 @@ impl Applier {
             if !settled && kind == Kind::File && !p.path.as_str().contains("/objects/") {
                 continue;
             }
+            if domain == Domain::GitRo && !super::serve::hold_pack(&core, &p.path, &meta, &stat) {
+                settled = false;
+                continue;
+            }
             out.extend(tree.observe(&p.path, Observed::Present { meta, stat, domain }));
             kin.told.insert(p.path);
         }
@@ -1086,6 +1090,12 @@ impl Applier {
                             (Kind::Dir, _, _) => dir_meta(&stat, git_ro),
                             _ => continue,
                         };
+                        if domain == Domain::GitRo
+                            && !super::serve::hold_pack(&core, &p.path, &meta, &stat)
+                        {
+                            retry.push(p.path.clone());
+                            continue;
+                        }
                         out.extend(tree.observe(&p.path, Observed::Present { meta, stat, domain }));
                         if tree.get(&p.path).is_none() {
                             match top_missing(&tree, &p.path) {
@@ -1562,6 +1572,8 @@ mod tests {
         let _clean_mark = Clean(mark.into());
         let app = Applier::new(core.clone(), watcher, rx, stop_rx, idx);
         let h = std::thread::spawn(move || app.run());
+        // as the engine does on macos, where the events alone can be minutes late
+        let unsaid = crate::host::unsaid::Unsaid::start(core.clone()).unwrap();
         fs::rename(root.join("foo.txt"), root.join("FOO.txt")).unwrap();
         fs::rename(root.join("Src"), root.join("SRC")).unwrap();
         fs::rename(root.join("cafe\u{301}.txt"), root.join("caf\u{e9}.txt")).unwrap();
@@ -1595,6 +1607,7 @@ mod tests {
         assert!(t.get(&rp("SRC/._main.c")).is_none());
         assert!(t.get(&rp("foo.txt")).is_none());
         drop(t);
+        drop(unsaid);
         let _ = stop_tx.send(());
         h.join().unwrap();
     }
@@ -1948,6 +1961,29 @@ mod tests {
                 assert!(packed < g && pack < g, "{all:?}");
             }
         }
+
+        // a guest told of a pack can still read it once the next repack has deleted it here, whichever way it was told
+        let (_gs, hs) = crate::net::conn::tests::test_pair();
+        let guest = crate::host::Guest::new(1, hs.link.clone(), Name::new("g").unwrap());
+        crate::host::lock(&core.hub.guests).push(Arc::new(guest));
+        let packs = [2, 3].map(|n| format!(".git/objects/pack/pack-{n}.pack"));
+        fs::write(root.join(&packs[0]), "event").unwrap();
+        app.process(batch(&packs[..1]));
+        fs::write(root.join(&packs[1]), "before a ref").unwrap();
+        fs::write(root.join(".git/refs/heads/next"), "moved").unwrap();
+        app.process(batch(&[".git/refs/heads/next".to_owned()]));
+        for (p, b) in packs.iter().zip(["event", "before a ref"]) {
+            assert!(core.tree().get(&rp(p)).is_some());
+            fs::remove_file(root.join(p)).unwrap();
+            assert!(
+                core.kept
+                    .find(blake3::hash(b.as_bytes()).as_bytes())
+                    .is_some()
+            );
+        }
+        crate::host::lock(&core.hub.guests).clear();
+        app.process(batch(&packs));
+        told.0.lock().unwrap().clear();
 
         // a packed-refs this host is still replacing holds the deletion back
         let (packed, next) = (rp(".git/packed-refs"), ".git/refs/heads/next".to_owned());
