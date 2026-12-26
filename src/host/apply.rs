@@ -2111,10 +2111,13 @@ mod tests {
                 }
             });
             let host = Some(body(b"host\n").hash);
-            let n = (1..=500).find(|_| {
+            let n = (1..=100).find(|_| {
                 app.process(batch(vec![f.clone()]));
                 app.take_retries();
-                hash(&f) == host
+                hash(&f) == host || {
+                    std::thread::sleep(RETRY_DELAY);
+                    false
+                }
             });
             stop.store(true, Ordering::Relaxed);
             n

@@ -90,6 +90,12 @@ final class ProjVolume: FSVolume, FSVolume.Handler, FSVolume.DataCacheHandler, F
         if item.returnFile(file) { transport.release(ino: item.ino, fh: file.fh, flags: 0) }
     }
 
+    private func install(_ item: ProjItem, _ new: OpenFile) -> OpenFile {
+        let (file, spare) = item.install(new)
+        if let spare { transport.release(ino: item.ino, fh: spare.fh, flags: 0) }
+        return file
+    }
+
     private func acquireFile(_ item: ProjItem, write: Bool, _ who: Caller, completion: @escaping Reply<OpenFile>) {
         if let file = item.borrowFile(write: write) {
             completion(.success(file))
@@ -100,9 +106,7 @@ final class ProjVolume: FSVolume, FSVolume.Handler, FSVolume.DataCacheHandler, F
             case .failure(let failure):
                 completion(.failure(failure))
             case .success(let opened):
-                let file = OpenFile(fh: opened.fh, writable: write)
-                if let old = item.install(file) { transport.release(ino: item.ino, fh: old.fh, flags: 0) }
-                completion(.success(file))
+                completion(.success(install(item, OpenFile(fh: opened.fh, writable: write))))
             }
         }
     }
@@ -189,11 +193,7 @@ final class ProjVolume: FSVolume, FSVolume.Handler, FSVolume.DataCacheHandler, F
             case .success(let made):
                 let item = items.acquire(made.entry.attr, parent: dir.ino)
                 if perm != nil { attributes.consumedAttributes.insert(.mode) }
-                let file = OpenFile(fh: made.opened.fh, writable: true)
-                if made.opened.fh != 0 {
-                    if let old = item.install(file) { transport.release(ino: item.ino, fh: old.fh, flags: 0) }
-                    finish(item, file)
-                }
+                if made.opened.fh != 0 { finish(item, install(item, OpenFile(fh: made.opened.fh, writable: true))) }
                 directoryAttributes(dir, who) { dirAttributes in
                     replyHandler(FSCreateItemResult(newItem: item, newItemName: name, newItemAttributes: item.attributes(), directoryAttributes: dirAttributes, freeSpace: nil), nil)
                 }
