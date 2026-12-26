@@ -27,14 +27,13 @@ jobs:
           retention-days: 1
   stress:
     needs: build
-    name: ${{ matrix.bin }} ${{ matrix.mode }}
+    name: ${{ matrix.part }}
     runs-on: xcode-27
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        bin: [released, new]
-        mode: [light, heavy, save]
+        part: [new files, new git, released]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -72,26 +71,36 @@ jobs:
       - name: stress
         shell: bash
         env:
-          TORN: /plain.txt
           SPIN: "0"
           SPIN_OUT: ${{ github.workspace }}/spindump.txt
         run: |
-          chmod +x new/proj
-          case "${{ matrix.bin }}" in released) bin="$HOME/.local/bin/proj";; new) bin="$PWD/new/proj";; esac
-          case "${{ matrix.mode }}" in
-            light) export READERS=2 NAP=.2; pause=.5;;
-            heavy) export READERS=6 NAP=.05; pause=.2;;
-            save) export READERS=2 NAP=.2 WRITERS=1; pause=.6;;
+          chmod +x new/proj; n=0
+          part="${{ matrix.part }}"
+          case "$part" in released) bin="$HOME/.local/bin/proj";; *) bin="$PWD/new/proj";; esac
+          # a program stuck in the kernel keeps a pipe open for good, so everything goes to a file
+          torn() { # mode seconds
+            n=$((n + 1)); local pause
+            case "$1" in
+              light) export READERS=2 NAP=.2 WRITERS=0; pause=.5;;
+              heavy) export READERS=6 NAP=.05 WRITERS=0; pause=.2;;
+              save) export READERS=2 NAP=.2 WRITERS=1; pause=.6;;
+            esac
+            python3 tests/torn.py "$part-$1-$n" "$bin" "$2" "$pause" "$((7800 + n))" "$RUNNER_TEMP/w$n" > out.txt 2>&1; shown
+          }
+          shown() { cut -c1-260 out.txt; if grep -q STUCK out.txt; then echo "locked up in run $n"; exit 1; fi; }
+          watch() { n=$((n + 1)); python3 tests/watch_mac.py "$part-watch" "$bin" "$((7800 + n))" "$RUNNER_TEMP/w$n" > out.txt 2>&1; shown; }
+          case "$part" in
+            "new git") torn heavy 45
+              for p in .1 .3; do n=$((n + 1)); python3 tests/git_stress_mac.py "git-$p" "$bin" 60 "$p" "$((7800 + n))" "$RUNNER_TEMP/w$n" > out.txt 2>&1; shown; done
+              export TORN=/plain.txt; for r in 1 2 3 4; do torn heavy 45; done;;
+            *) export TORN=/plain.txt; watch
+              for r in 1 2; do torn light 40; torn save 40; done
+              torn heavy 40;;
           esac
-          for n in 1 2 3 4 5 6 7 8; do
-            python3 tests/torn.py "${{ matrix.bin }}-${{ matrix.mode }}-$n" "$bin" 45 "$pause" "$((7800 + n))" "$RUNNER_TEMP/w$n" 2>&1 | cut -c1-260 | tee out.txt
-            sed -n '/^{/p' out.txt >> "$GITHUB_STEP_SUMMARY"
-            if grep -q STUCK out.txt; then echo "locked up in run $n"; break; fi
-          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: spin-${{ matrix.bin }}-${{ matrix.mode }}
+          name: spin-${{ matrix.part }}
           path: spindump.txt
           if-no-files-found: ignore
           retention-days: 2

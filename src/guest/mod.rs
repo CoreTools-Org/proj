@@ -1134,6 +1134,9 @@ mod live {
                 }
                 None => coherence::run_unverified(backend),
             };
+            if backend == BackendKind::Native {
+                core.tw().replace_files();
+            }
             done.ident
         })
     }

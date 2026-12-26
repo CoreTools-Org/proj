@@ -466,14 +466,6 @@ fn node_type(n: &GNode) -> FileType {
     }
 }
 
-// writeback cache makes the kernel ignore the server's i_size; only the injected truncate restores the host length
-fn host_content_won(node: NodeId) -> Vec<Effect> {
-    vec![
-        Effect::InvalInode(node),
-        Effect::Synth(Synth::Modify { node }),
-    ]
-}
-
 // git expects renamed refs and packs to show at once, which a cached dentry only does after the injector catches up
 fn ttl_of(n: &GNode) -> Duration {
     match n.domain {
@@ -1023,16 +1015,16 @@ impl Core {
             Ok(Flushed::Committed { meta, merged }) => {
                 self.ctr.commits.fetch_add(1, Relaxed);
                 self.own_rule(node, meta.version());
-                let mut fx = Vec::new();
                 if let Some(n) = self.tw().get_mut(node) {
                     n.read_ver = meta.version();
                     n.meta = meta;
                 }
-                if merged {
-                    fx.extend(host_content_won(node));
-                }
-                self.kick(fx);
                 self.taken(node, None);
+                if merged {
+                    let mut fx = Vec::new();
+                    self.tw().host_won(node, &mut fx);
+                    self.kick(fx);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -1060,7 +1052,7 @@ impl Core {
                 if let Some(n) = t.get_mut(node) {
                     n.meta = m;
                 }
-                fx = host_content_won(node);
+                t.host_won(node, &mut fx);
             }
             // the kernel fails an inode whose type changes, so another kind of entry gets a new node
             Some(m) => {
@@ -3320,6 +3312,7 @@ impl Served {
                 keep = false;
                 let (mut fresh, mut behind) = (false, false);
                 let mut t = self.core.tw();
+                let replaces = t.replaces() && domain == GDomain::Synced;
                 if let Some(n) = t.get_mut(id) {
                     let early = n.behind()
                         || switching(id)
@@ -3354,7 +3347,11 @@ impl Served {
                 }
                 t.add_open(id);
                 drop(t);
-                if fresh && let Some(k) = self.core.inval.get() {
+                // a file on proj's own macos volume never changes, and to have it looked at again could lock the kernel up
+                if fresh
+                    && !replaces
+                    && let Some(k) = self.core.inval.get()
+                {
                     k.attrs(id);
                 }
                 if behind {

@@ -16,7 +16,10 @@ use crate::sys::fs::Errno;
 #[cfg(unix)]
 use crate::sys::fs::{AtFlags, Mode, OFlags};
 #[cfg(target_os = "macos")]
-use crate::sys::{fd::AsFd, fs_unix::resize_nofollow};
+use crate::{
+    proto::path::TMP_PREFIX,
+    sys::{fd::AsFd, fs_unix::resize_nofollow},
+};
 #[cfg(target_os = "macos")]
 use crossbeam_channel::RecvTimeoutError;
 #[cfg(unix)]
@@ -79,6 +82,12 @@ const ROOT_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC);
 
+#[cfg(target_os = "macos")]
+const REPLACE_WAITS: [Duration; 3] = [
+    Duration::from_millis(1),
+    Duration::from_millis(3),
+    Duration::from_millis(9),
+];
 #[cfg(target_os = "macos")]
 const ROOT_POLL: Duration = Duration::from_millis(20);
 #[cfg(target_os = "macos")]
@@ -991,6 +1000,36 @@ impl Worker {
         false
     }
 
+    // someone who looked the name up since has the new file under it already, and the kernel does nothing to move a file
+    // onto itself: its names are dropped for another try, and what is left then is to say the file changed
+    #[cfg(target_os = "macos")]
+    fn show_replaced(
+        &self,
+        root: &OwnedFd,
+        from: (NodeId, &Name),
+        to: &str,
+        rename: impl Fn() -> Result<(), Errno>,
+    ) -> io::Result<()> {
+        let missed = || {
+            let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+            let id = t.ghost(from.0, from.1)?;
+            t.get(id).map(|n| (id, n.meta.size))
+        };
+        for wait in REPLACE_WAITS {
+            if missed().is_none() {
+                return Ok(());
+            }
+            let _ = self.back.send(vec![Effect::InvalInode(from.0)]);
+            thread::sleep(wait);
+            rename()?;
+        }
+        let Some((id, size)) = missed() else {
+            return Ok(());
+        };
+        let _w = self.arm(&[Act::Truncate(id, true, size)]);
+        resize_nofollow(root.as_fd(), to, size)
+    }
+
     // the kernel takes a size only from a truncate and lets nobody truncate a read-only file, so it is told for the
     // moment that this one is not; the truncate's reply takes that back
     #[cfg(target_os = "linux")]
@@ -1186,12 +1225,19 @@ impl Worker {
                 push_name(a, from);
                 push_name(b, to);
                 let (src, dst) = (from.as_str().as_bytes(), to.as_str().as_bytes());
-                let _w = self.arm(&[
-                    Act::Lookup(*from_parent, src),
-                    Act::Lookup(*to_parent, dst),
-                    Act::Rename(*from_parent, src, *to_parent, dst),
-                ]);
-                crate::sys::fs::renameat(root, a.as_str(), root, b.as_str())?;
+                let rename = || {
+                    let _w = self.arm(&[
+                        Act::Lookup(*from_parent, src),
+                        Act::Lookup(*to_parent, dst),
+                        Act::Rename(*from_parent, src, *to_parent, dst),
+                    ]);
+                    crate::sys::fs::renameat(root, a.as_str(), root, b.as_str())
+                };
+                rename()?;
+                #[cfg(target_os = "macos")]
+                if from.as_str().starts_with(TMP_PREFIX) {
+                    return self.show_replaced(root, (*from_parent, from), b, rename);
+                }
             }
         }
         Ok(())

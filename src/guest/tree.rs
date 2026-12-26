@@ -1,7 +1,7 @@
 use crate::ignore::rules::Class;
 use crate::proto::{
     Change, DEPTH_MAX, Expect, Hash32, IndexId, Kind, Meta, Name, RelPath, Seq, SnapEntry, VerKey,
-    Version, check_snapshot_part,
+    Version, check_snapshot_part, path::TMP_PREFIX,
 };
 use rustc_hash::FxHashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -405,6 +405,8 @@ pub struct GTree {
     // the kernel keeps a name it asked for, there or not, until told. the injector asks for each one it is about to make,
     // and git would be told that a pack it has just seen listed is not there, so .git names are not made through it
     keeps_names: bool,
+    // a file the kernel knows is never changed: its new version is another file moved over it
+    replaces: bool,
     buried: FxHashMap<(NodeId, Name), Buried>,
     // entries made here and not answered for, behind an entry of another kind the host has at their name;
     // kept out of the children maps. the host may still turn out to be telling of the past
@@ -471,6 +473,7 @@ impl GTree {
             stamp: 0,
             git_claim: false,
             keeps_names: cfg!(target_os = "macos"),
+            replaces: false,
             buried: FxHashMap::default(),
             aside: FxHashMap::default(),
             catching_up: false,
@@ -496,6 +499,75 @@ impl GTree {
 
     fn made_by_injector(&self, parent: NodeId, name: &str, domain: GDomain) -> bool {
         !(self.keeps_names && self.place(parent, name, domain) == GDomain::GitRo)
+    }
+
+    pub fn replace_files(&mut self) {
+        self.replaces = true;
+    }
+
+    pub fn replaces(&self) -> bool {
+        self.replaces
+    }
+
+    fn replaceable(&self, id: NodeId) -> bool {
+        self.replaces
+            && self.mounted
+            && !self.has_links(id)
+            && self.reachable(id)
+            && self.get(id).is_some_and(|n| {
+                n.meta.kind == Kind::File
+                    && n.domain == GDomain::Synced
+                    && n.vis != Vis::PendingCreate
+                    && n.staging.is_none()
+                    && n.unacked.is_none()
+                    && n.nlookup.load(Relaxed) > 0
+            })
+    }
+
+    // the new version under the file's name, as an editor saves it: moved there from a name of its own. whoever has
+    // the old one open keeps it
+    fn replace(&mut self, id: NodeId, meta: Meta, fx: &mut Vec<Effect>) -> Option<NodeId> {
+        let n = self.get(id)?;
+        let (parent, name, r#gen) = (n.parent, n.name.clone(), n.r#gen);
+        let (read_ver, ver) = (n.read_ver, n.ver);
+        let from = Name::new(&format!("{TMP_PREFIX}{id:x}.{:x}", self.stamp)).ok()?;
+        self.detach_at(id, parent, name.as_str(), fx);
+        let new = self.insert(parent, name.clone(), meta, GDomain::Synced, Vis::Live);
+        let n = self.get_mut(new)?;
+        (n.edited, n.read_ver, n.ver) = (true, read_ver, ver);
+        if self.acked.remove(&id) {
+            self.acked.insert(new);
+        }
+        self.ghosts.insert((parent, from.clone()), new);
+        self.moving.insert(new, (parent, from.clone()));
+        self.shadows.insert(new, Some((id, r#gen)));
+        fx.push(Effect::InvalInode(parent));
+        fx.push(Effect::Synth(Synth::Move {
+            from_parent: parent,
+            from,
+            to_parent: parent,
+            to: name,
+        }));
+        Some(new)
+    }
+
+    // the entry whose move from this name the kernel has not asked for yet
+    #[cfg(target_os = "macos")]
+    pub fn ghost(&self, parent: NodeId, name: &Name) -> Option<NodeId> {
+        self.ghosts.get(&(parent, name.clone())).copied()
+    }
+
+    // what the host has at an entry is not what was written here. a writeback cache ignores the size told with it, so
+    // only the injected truncate gives the kernel the host's
+    pub fn host_won(&mut self, id: NodeId, fx: &mut Vec<Effect>) {
+        if self.replaceable(id)
+            && let Some(meta) = self.get(id).map(|n| n.meta.clone())
+            && self.replace(id, meta, fx).is_some()
+        {
+            return;
+        }
+        fx.push(Effect::InvalInode(id));
+        fx.push(Effect::Synth(Synth::Modify { node: id }));
     }
 
     pub fn stamp(&self) -> u64 {
@@ -636,7 +708,7 @@ impl GTree {
             }
         }
         for ((p, name), &id) in &self.ghosts {
-            if *p == dir {
+            if *p == dir && !name.as_str().starts_with(TMP_PREFIX) {
                 out.push((id, Some(name.clone())));
             }
         }
@@ -1955,6 +2027,15 @@ impl GTree {
             return Some(nid);
         }
         let domain = self.place(parent, name, domain_of(&meta));
+        let seen = content || perm || mtime || was == Vis::PendingDelete;
+        let keeps = kind == Kind::File && domain == GDomain::Synced && self.replaceable(id);
+        if keeps && seen {
+            let new = self.replace(id, meta, fx)?;
+            if warm {
+                fx.push(hash.map_or(Effect::WarmPending(new), |h| Effect::Warm(new, h)));
+            }
+            return Some(new);
+        }
         let n = self.get_mut(id)?;
         n.domain = domain;
         if cfg!(target_os = "linux")
@@ -1983,7 +2064,7 @@ impl GTree {
                 self.drop_removed_kids(id, fx);
             }
         }
-        if !on || !(content || perm || times || gitro || was == Vis::PendingDelete) {
+        if !on || keeps || !(seen || times || gitro) {
             return Some(id);
         }
         fx.push(Effect::InvalInode(id));
