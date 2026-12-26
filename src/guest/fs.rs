@@ -911,7 +911,6 @@ impl Core {
     }
 
     // the injector's own create, counted as looked up from then on so that nothing takes its number before the answer
-    #[cfg(unix)]
     fn complete_create(&self, parent: NodeId, name: &Name, kind: Kind) -> Option<NodeId> {
         let id = {
             let mut t = self.tw();
