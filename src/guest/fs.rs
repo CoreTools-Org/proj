@@ -3081,6 +3081,38 @@ impl GuestFs {
         Some((shown, t.rel_path(h.node)?))
     }
 
+    // fskit has one handle for everyone who has a file open, and the injector's takes the place of theirs
+    fn read_shared(&self, id: NodeId, offset: u64, want: usize, reply: ReplyData) {
+        if let Some(fd) = self.node_staging_fd(id) {
+            return read_into(
+                want,
+                |dst| pread_full(fd.as_fd(), dst, offset).map_err(|e| eio(&e)),
+                reply,
+            );
+        }
+        let (shown, path) = {
+            let t = self.core.t();
+            let Some(n) = t.get(id).filter(|n| n.meta.kind == Kind::File) else {
+                return reply.error(Errno::ESTALE);
+            };
+            let Some(path) = t.rel_path(id) else {
+                return reply.error(Errno::ESTALE);
+            };
+            (n.kernel_ver(), path)
+        };
+        let ver = match shown {
+            Some(v) => Some(v),
+            None => match self.core.version_or_new(id, Instant::now() + WAIT) {
+                Ok(v) => v,
+                Err(e) => return reply.error(e),
+            },
+        };
+        match ver {
+            Some(v) => self.read_version(id, v, &path, offset, want, reply, None),
+            None => reply.data(&[]),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn read_version(
         &self,
@@ -6359,7 +6391,7 @@ impl Filesystem for GuestFs {
     fn read(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         size: u32,
@@ -6368,10 +6400,13 @@ impl Filesystem for GuestFs {
         reply: ReplyData,
     ) {
         self.core.ctr.op(Op::Read);
+        let want = size.min(IO_MAX) as usize;
         let Some(h) = self.handle(fh.0) else {
+            if cfg!(target_os = "macos") && fh.0 == INJ_FH {
+                return self.read_shared(ino.0, offset, want, reply);
+            }
             return reply.error(Errno::EBADF);
         };
-        let want = size.min(IO_MAX) as usize;
         if let Some((cur, path)) = self.moved_on(&h) {
             let cur = match cur {
                 Some(v) => Some(v),
