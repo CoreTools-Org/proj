@@ -756,14 +756,20 @@ impl Injector {
     #[cfg(target_os = "macos")]
     pub fn strayed(
         &self,
+        id: NodeId,
         (parent, name): (NodeId, &Name),
         size: Option<u64>,
         mode: Option<u32>,
     ) -> bool {
+        // told apart by who asks, a request of someone else's is their own
+        if self.sh.ident.load(Ordering::Acquire) != IDENT_WINDOW {
+            return false;
+        }
         let n = name.as_str().as_bytes();
         let armed = |a: Act<'_>| self.sh.window.matches(&a);
-        size.is_some_and(|s| armed(Act::SizeAt(parent, n, s)))
-            || mode.is_some_and(|m| armed(Act::ModeAt(parent, n, m & 0o7777)))
+        let sized = |s| armed(Act::SizeAt(parent, n, s)) && !armed(Act::Truncate(id, true, s));
+        let moded = |m| armed(Act::ModeAt(parent, n, m)) && !armed(Act::Chmod(id, true, m));
+        size.is_some_and(sized) || mode.is_some_and(|m| moded(m & 0o7777))
     }
 
     // whether it is emptying the file for a moment
@@ -1434,14 +1440,15 @@ impl Worker {
                             return Ok(rustix::fs::fallocate(&fd, keep, 0, 1)?);
                         }
                         Ok(fd) => {
-                            // what was opened can be another file, put there since: a length is a user's to give it
+                            // renamed or replaced since, so what was opened can be another file
                             #[cfg(target_os = "macos")]
                             {
                                 let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
-                                if t.get(*node).is_none_or(|n| n.vis != Vis::Live)
-                                    || t.visible_at(*node) != at
-                                {
-                                    return Err(Errno::STALE.into());
+                                let now = t.visible_at(*node);
+                                drop(t);
+                                if now != at {
+                                    drop(fd);
+                                    return self.inject(root, s, a, b);
                                 }
                             }
                             let _w = self.arm(&[Act::Truncate(*node, true, size)]);
@@ -2063,6 +2070,25 @@ mod tests {
             assert!(!inj.recognises(0, &Act::Unlink(2, b"g")));
             drop(g);
             assert!(!inj.recognises(0, &act));
+        }
+
+        #[test]
+        fn a_change_strays_only_to_another_file_under_the_name_and_never_from_a_known_program() {
+            let inj = bare();
+            let name = Name::new("f").unwrap();
+            let _g = inj.sh.window.arm(&[
+                Act::Chmod(7, true, 0o644),
+                Act::ModeAt(3, b"f", 0o644),
+                Act::Truncate(7, true, 40),
+                Act::SizeAt(3, b"f", 40),
+            ]);
+            let mode = |id| inj.strayed(id, (3, &name), None, Some(0o100644));
+            let size = |id| inj.strayed(id, (3, &name), Some(40), None);
+            inj.sh.ident.store(IDENT_PID, Ordering::Release);
+            assert!(!mode(8) && !size(8));
+            inj.sh.ident.store(IDENT_WINDOW, Ordering::Release);
+            assert!(mode(8) && size(8));
+            assert!(!mode(7) && !size(7), "a program's own change to that file");
         }
 
         #[test]

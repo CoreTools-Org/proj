@@ -237,9 +237,10 @@ fn redial(deadline: Instant) -> Instant {
     deadline.max(Instant::now() + REDIAL_WAIT)
 }
 
-// until when the next link is waited for once one has dropped, None once there have been enough
-fn relink(now: Instant, by: Instant, first: bool, anew: Option<Instant>) -> Option<Instant> {
-    if first || anew.is_some_and(|t| now < t) {
+// until when the next link is waited for once one has dropped, None once there have been enough. `spare`: one more is
+// waited for in full
+fn relink(now: Instant, by: Instant, spare: &mut bool, anew: Option<Instant>) -> Option<Instant> {
+    if anew.is_some_and(|t| now < t) || std::mem::take(spare) {
         return Some(by.max(now + REDIAL_WAIT));
     }
     (now < by).then_some(by)
@@ -1580,14 +1581,13 @@ impl Shared {
     ) -> Result<Reply, i32> {
         let mut deadline = deadline;
         let (mut gen_seen, mut remote) = self.remote.get(deadline)?;
-        let mut redialed = false;
+        let mut spare = true;
         loop {
             match ask(&*remote, op.clone(), deadline) {
                 Ok(reply) => return Ok(reply),
                 Err(RpcError::Closed) => {
-                    deadline =
-                        relink(Instant::now(), deadline, !redialed, anew).ok_or(libc::EIO)?;
-                    redialed = true;
+                    let by = relink(Instant::now(), deadline, &mut spare, anew);
+                    deadline = by.ok_or(libc::EIO)?;
                     (gen_seen, remote) = self.remote.newer(gen_seen, deadline)?;
                 }
                 Err(RpcError::Wire(WireErr::Gone | WireErr::NotFound)) => {
@@ -4408,14 +4408,22 @@ mod tests {
         let t = Instant::now();
         let s = |n| t + Duration::from_secs(n);
         let (by, after) = (s(5), |n| s(n) + REDIAL_WAIT);
-        assert_eq!(relink(s(1), by, true, None), Some(after(1)));
-        assert_eq!(relink(s(1), after(9), true, None), Some(after(9)));
-        assert_eq!(relink(s(2), after(1), false, None), Some(after(1)));
-        assert_eq!(relink(after(1), after(1), false, None), None);
-        let anew = Some(s(300));
-        assert_eq!(relink(s(299), after(1), false, anew), Some(after(299)));
-        assert_eq!(relink(s(300), after(299), false, anew), Some(after(299)));
-        assert_eq!(relink(after(299), after(299), false, anew), None);
+        assert_eq!(relink(s(1), after(9), &mut true, None), Some(after(9)));
+        let mut spare = true;
+        assert_eq!(relink(s(1), by, &mut spare, None), Some(after(1)));
+        assert_eq!(relink(s(2), after(1), &mut spare, None), Some(after(1)));
+        assert_eq!(relink(after(1), after(1), &mut spare, None), None);
+
+        let (mut spare, anew) = (true, Some(s(300)));
+        for n in [1, 150, 299] {
+            assert_eq!(relink(s(n), by, &mut spare, anew), Some(after(n)));
+        }
+        // the one after that had it for longer than the time it was to come in
+        assert_eq!(
+            relink(s(900), after(299), &mut spare, anew),
+            Some(after(900))
+        );
+        assert_eq!(relink(s(1800), after(900), &mut spare, anew), None);
     }
 
     #[test]
