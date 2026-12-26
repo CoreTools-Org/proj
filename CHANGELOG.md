@@ -16,6 +16,8 @@
   only once, so a command on a slow or busy guest could stop with `unable to read tree`.
 * A file is no longer read cut off at the length of the version before it when the host replaced it just after the
   guest's system had dropped it from memory. Git could stop with `unterminated line in .git/packed-refs`.
+* "Relaunch" in Proj.app quits and reopens the app after an update. macOS drops a quit while a sheet is open, and the
+  button is in one, so nothing happened until the app was quit by hand. "Quit Proj" in the menu bar had the same fault.
 * A file whose time moved but whose content did not, after `touch` or when git would write an object it already has, is
   served at once. A guest opening it just then could wait up to five seconds or fail.
 
