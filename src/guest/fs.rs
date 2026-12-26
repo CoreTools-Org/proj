@@ -15,14 +15,16 @@ use super::gitindex::{self, Shown};
 use super::inject::Act;
 #[cfg(unix)]
 use super::inject::Injector;
+#[cfg(target_os = "macos")]
+use super::names::LOOKED;
 use super::prefetch::{Hint, Prefetch};
 use super::tree::{
-    DETACHED, Effect, GDomain, GNode, GTree, NodeId, ROOT, Refuse, Special, Standing, Synth, Vis,
-    Word, dir_meta, domain_for_new, domain_of,
+    DETACHED, Effect, GDomain, GNode, GTree, NodeId, ROOT, Refuse, Renaming, Seat, Special,
+    Standing, Stood, Synth, Vis, Word, dir_meta, domain_for_new, domain_of,
 };
 use super::write::{
     Attr, DeleteSlot, Flushed, Job, Landing, NoticeFn, OpenW, Queued, REFUSED, Refusal, Removal,
-    RenameReq, Seen, Unlink, Writer, dest_expect, node_expect,
+    RenameReq, Seen, Unlink, Writer, dest_expect, node_expect, numbered_anew,
 };
 use crate::host::gitguard::{self, Guard};
 use crate::ignore::rules::{Class, Rules};
@@ -63,13 +65,21 @@ pub(super) const TTL: Duration = Duration::from_secs(86_400);
 pub(super) const LOCAL_TTL: Duration = Duration::from_secs(1);
 // a cached handle held open this long sees a host edit even if it may be mid-read
 const SHOW_LAG: Duration = Duration::from_secs(1);
+// the same for a file of one request, counted from its open, when someone else waits to open the edit
+const READ_LAG: Duration = Duration::from_millis(300);
 const INJ_FH: u64 = 0;
+// a macos volume shares one handle between all who have a file open, so waiting for them to let go gains nothing
+const PARKS: bool = !cfg!(target_os = "macos");
 pub(super) const IO_MAX: u32 = 1 << 20;
 const BACKGROUND_MAX: u16 = 64;
+// what the host tells along with an answer is here by then
+const TOLD_BY: Duration = Duration::from_secs(1);
 const STALE_TRIES: u32 = 100;
 const STALE_STEP: Duration = Duration::from_millis(10);
 // a tree writer that bypasses `tree_write` does not ring, so a wait re-checks at least this often
 const STALE_BEAT: Duration = Duration::from_millis(50);
+// how long the host's word of a newer version is given before it is asked for one
+const ASK_AFTER: Duration = Duration::from_millis(100);
 const RESOLVE_TRIES: u32 = 4;
 // looks at a name on the host that a change here overtook, before it is left for the next link
 const LOOK_TRIES: u32 = 16;
@@ -323,6 +333,30 @@ pub struct Core {
     pub moves: Mutex<Moves>,
     pub moved: Condvar,
     pub git: GitView,
+    #[cfg(target_os = "macos")]
+    pub redrives: Mutex<Redrives>,
+    // the open files are kept with what serves them
+    pub(crate) served: Mutex<Weak<Served>>,
+}
+
+// opens the kernel was sent back to the path with, by file and thread, and since when: it tries ten times in 400 ms,
+// and the program gets the last answer
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+pub struct Redrives(FxHashMap<(NodeId, u32), Instant>);
+
+#[cfg(any(target_os = "macos", test))]
+impl Redrives {
+    const LONGEST: Duration = Duration::from_millis(350);
+    // by then all who began with the first have had their answer, where threads are not told apart
+    const OVER: Duration = Duration::from_secs(1);
+
+    fn again(&mut self, id: NodeId, pid: u32, now: Instant) -> bool {
+        self.0
+            .retain(|_, first| now.saturating_duration_since(*first) < Self::OVER);
+        let first = *self.0.entry((id, pid)).or_insert(now);
+        now.saturating_duration_since(first) < Self::LONGEST
+    }
 }
 
 pub(crate) type InitialRules = Box<dyn Fn(&Core) + Send + Sync>;
@@ -333,8 +367,29 @@ pub struct StageTurn<'a> {
     id: NodeId,
 }
 
+impl<'a> StageTurn<'a> {
+    fn begin(core: &'a Core, id: NodeId) -> Self {
+        if let Some(n) = core.t().get(id) {
+            n.turn.store(true, Relaxed);
+        }
+        Self { core, id }
+    }
+}
+
 impl Drop for StageTurn<'_> {
     fn drop(&mut self) {
+        let waits = {
+            let t = self.core.t();
+            t.get(self.id).is_some_and(|n| {
+                n.turn.store(false, Relaxed);
+                (n.held.is_some() || n.owed) && n.staging.is_none()
+            })
+        };
+        if waits {
+            let mut fx = Vec::new();
+            self.core.tw().end_turn(self.id, &mut fx);
+            self.core.kick(fx);
+        }
         lock(&self.core.staging_busy).remove(&self.id);
         self.core.staging_done.notify_all();
     }
@@ -342,35 +397,74 @@ impl Drop for StageTurn<'_> {
 
 #[derive(Default)]
 pub struct Moves {
-    under_way: Vec<(RelPath, RelPath)>,
+    under_way: Vec<UnderWay>,
     // how many ever began
     begun: u64,
+}
+
+struct UnderWay {
+    no: u64,
+    paths: (RelPath, RelPath),
+    // needs no other answer to finish once it has its own
+    alone: bool,
+}
+
+impl UnderWay {
+    fn touches(&self, path: &RelPath) -> bool {
+        path.starts_with(&self.paths.0) || path.starts_with(&self.paths.1)
+    }
 }
 
 // a move sent to the host, registered until the worker has made it in the tree or given up
 pub struct Moving<'a> {
     core: &'a Core,
-    paths: (RelPath, RelPath),
+    of: Option<NodeId>,
+    no: u64,
+}
+
+impl Moving<'_> {
+    // the host has answered: what it told of the old name until then, and later news is of what is there now
+    fn settle(&mut self, t: &mut GTree) -> Renaming {
+        let n = self.of.take().and_then(|id| t.get_mut(id));
+        n.map_or(Renaming::No, |n| std::mem::take(&mut n.renaming))
+    }
 }
 
 impl Drop for Moving<'_> {
     fn drop(&mut self) {
-        let mut m = lock(&self.core.moves);
-        if let Some(i) = m.under_way.iter().position(|m| *m == self.paths) {
-            m.under_way.swap_remove(i);
+        if self.of.is_some() {
+            self.settle(&mut self.core.tw());
         }
+        let mut m = lock(&self.core.moves);
+        m.under_way.retain(|m| m.no != self.no);
         drop(m);
         self.core.moved.notify_all();
     }
 }
 
 impl Core {
-    pub fn begin_move(&self, from: &RelPath, to: &RelPath) -> Moving<'_> {
-        let paths = (from.clone(), to.clone());
+    // `alone`: once it has its answer, nothing else has to be asked before it is made here
+    pub fn begin_move(
+        &self,
+        of: Option<NodeId>,
+        from: &RelPath,
+        to: &RelPath,
+        alone: bool,
+    ) -> Moving<'_> {
+        if let Some(id) = of
+            && let Some(n) = self.tw().get_mut(id)
+        {
+            n.renaming = Renaming::Sent;
+        }
         let mut m = lock(&self.moves);
-        m.under_way.push(paths.clone());
         m.begun += 1;
-        Moving { core: self, paths }
+        let no = m.begun;
+        m.under_way.push(UnderWay {
+            no,
+            paths: (from.clone(), to.clone()),
+            alone,
+        });
+        Moving { core: self, of, no }
     }
 
     // called with the node's turn held before its copy may be committed; a move under way settles the name itself
@@ -378,9 +472,7 @@ impl Core {
         let path = self.t().rel_path(node);
         let Some(path) = path else { return };
         let m = lock(&self.moves);
-        let across =
-            |(from, to): &(RelPath, RelPath)| path.starts_with(from) || path.starts_with(to);
-        if !m.under_way.iter().any(across) {
+        if !m.under_way.iter().any(|m| m.touches(&path)) {
             drop(m);
             self.writer.place(sid, path);
         }
@@ -388,20 +480,26 @@ impl Core {
 
     // waits until no move of the path is under way; how many moves had begun by then
     fn await_moves(&self, path: &RelPath) -> u64 {
-        let across =
-            |(from, to): &(RelPath, RelPath)| path.starts_with(from) || path.starts_with(to);
         let mut m = lock(&self.moves);
-        while m.under_way.iter().any(across) {
+        while m.under_way.iter().any(|m| m.touches(path)) {
             m = self.moved.wait(m).unwrap_or_else(|e| e.into_inner());
         }
         m.begun
     }
 
-    // the worker holding this move already has its reply and needs nothing from the caller to finish
-    pub fn await_dir_move(&self, m: &(RelPath, RelPath)) {
-        let mut v = lock(&self.moves);
-        while v.under_way.contains(m) {
-            v = self.moved.wait(v).unwrap_or_else(|e| e.into_inner());
+    // the moves an answer that is about to be handed out can be for
+    pub fn moves_answered(&self, paths: &(RelPath, RelPath)) -> Vec<u64> {
+        let m = lock(&self.moves);
+        let of = m.under_way.iter().filter(|m| m.alone && m.paths == *paths);
+        of.map(|m| m.no).collect()
+    }
+
+    // the worker holding one of them has its answer by now and needs nothing from the caller to finish
+    pub fn await_move(&self, any: &[u64]) {
+        let mut m = lock(&self.moves);
+        let left = |m: &Moves, no: &u64| m.under_way.iter().any(|m| m.no == *no);
+        while !any.is_empty() && any.iter().all(|no| left(&m, no)) {
+            m = self.moved.wait(m).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -464,14 +562,6 @@ fn node_type(n: &GNode) -> FileType {
         Special::Fifo => FileType::NamedPipe,
         Special::Socket => FileType::Socket,
     }
-}
-
-// writeback cache makes the kernel ignore the server's i_size; only the injected truncate restores the host length
-fn host_content_won(node: NodeId) -> Vec<Effect> {
-    vec![
-        Effect::InvalInode(node),
-        Effect::Synth(Synth::Modify { node }),
-    ]
 }
 
 // git expects renamed refs and packs to show at once, which a cached dentry only does after the injector catches up
@@ -687,7 +777,7 @@ fn await_ver_change(tree: &RwLock<GTree>, id: NodeId, ver: Seq, deadline: Instan
         {
             let t = tree.read().unwrap_or_else(|e| e.into_inner());
             match t.get(id) {
-                Some(n) if n.ver == ver && n.meta.hash.is_none() && n.attached() => {}
+                Some(n) if n.latest().1 == ver && n.meta.hash.is_none() && n.attached() => {}
                 _ => return true,
             }
         }
@@ -703,6 +793,7 @@ fn resolve_node(
     tree: &RwLock<GTree>,
     id: NodeId,
     deadline: Instant,
+    ask: impl Fn(&RelPath, Seq) -> bool,
     mut resolve: impl FnMut(&RelPath, VerKey, bool, Instant) -> Result<Version, i32>,
 ) -> Result<Version, Errno> {
     for _ in 0..RESOLVE_TRIES {
@@ -717,6 +808,10 @@ fn resolve_node(
             }
             if n.domain == GDomain::Local || n.ver == 0 {
                 return Err(Errno::ENOENT);
+            }
+            // the host has another by now, and what is shown here has no hash to be fetched by
+            if n.held.is_some() {
+                return Err(Errno::ESTALE);
             }
             let key = n.ver_key(t.index_id()).ok_or(Errno::EIO)?;
             (t.rel_path(id).ok_or(Errno::ESTALE)?, key)
@@ -735,7 +830,11 @@ fn resolve_node(
                 }
             }
             Err(crate::sys::errno::ESTALE) => {
-                if !await_ver_change(tree, id, key.ver, deadline) {
+                let soon = deadline.min(Instant::now() + ASK_AFTER);
+                if !await_ver_change(tree, id, key.ver, soon)
+                    && !ask(&path, key.ver)
+                    && !await_ver_change(tree, id, key.ver, deadline)
+                {
                     return Err(Errno::ESTALE);
                 }
             }
@@ -748,9 +847,32 @@ fn resolve_node(
 impl Core {
     // a file the host has not hashed yet is resolved first, so no caller acts on an unknown hash
     pub fn version_of(&self, id: NodeId, deadline: Instant) -> Result<Version, Errno> {
-        resolve_node(&self.tree, id, deadline, |p, key, inline, d| {
+        let ask = |p: &RelPath, ver| self.ask_anew(id, p, ver);
+        resolve_node(&self.tree, id, deadline, ask, |p, key, inline, d| {
             self.cache.resolve(p, key, inline, d)
         })
+    }
+
+    // the host says nothing to a guest of its own changes, so word of the file before one that is heard after its answer
+    // would stand for good: what the host has there now is asked for
+    fn ask_anew(&self, id: NodeId, path: &RelPath, ver: Seq) -> bool {
+        let Seen::File(meta) = self.writer.look_now(path) else {
+            return false;
+        };
+        let mut fx = Vec::new();
+        {
+            let mut t = self.tw();
+            let same = t.resolve(path) == Some(id)
+                && t.get(id)
+                    .is_some_and(|n| n.latest().1 == ver && n.is_pending());
+            if !same {
+                return true;
+            }
+            let path = path.clone();
+            t.apply(&Change::Upsert { path, meta, ver }, &mut fx);
+        }
+        self.kick(fx);
+        true
     }
 
     // None only for a file this guest made and the host has not reported: it has no host content to name
@@ -771,10 +893,11 @@ impl Core {
         id: NodeId,
         ver: Version,
         path: &RelPath,
+        most: u64,
     ) -> Result<(Version, RelPath), Errno> {
         let start = Instant::now();
         let (mut v, mut at) = (ver, path.clone());
-        while v.size > 0 && v.size <= INLINE_MAX as u64 {
+        while v.size > 0 && v.size <= most {
             let deadline = start + WAIT + Duration::from_millis(v.size >> 12);
             match self.cache.fetch_whole(&v.hash, &at, v.size, deadline) {
                 Ok(_) => break,
@@ -787,6 +910,119 @@ impl Core {
         Ok((v, at))
     }
 
+    // the injector's own create, counted as looked up from then on so that nothing takes its number before the answer
+    #[cfg(unix)]
+    fn complete_create(&self, parent: NodeId, name: &Name, kind: Kind) -> Option<NodeId> {
+        let id = {
+            let mut t = self.tw();
+            let of = t.child(parent, name.as_str()).and_then(|id| t.get(id));
+            of.filter(|n| n.meta.kind == kind)?;
+            let id = t.complete_create(parent, name.as_str())?;
+            t.add_lookup(id);
+            id
+        };
+        #[cfg(target_os = "macos")]
+        LOOKED.settle(parent, name.as_str());
+        Some(id)
+    }
+
+    // the kernel has yet to answer the injector for this entry, and with that answer goes back to the host's size
+    fn appearing(&self, id: NodeId) -> bool {
+        cfg!(target_os = "linux")
+            && self.t().get(id).is_some_and(|n| {
+                (n.making || n.vis == Vis::PendingCreate) && n.meta.kind == Kind::File
+            })
+    }
+
+    fn await_made(&self, id: NodeId, until: Instant) {
+        loop {
+            let seen = TREE_BELL.epoch();
+            if !self.appearing(id) || Instant::now() >= until {
+                return;
+            }
+            tree_wait(seen, until);
+        }
+    }
+
+    // macfuse forgets a file's pages when it is emptied, which the injector does to show the host's. a program that
+    // empties it to save it cannot be told from that, so it gets its file after
+    #[cfg(target_os = "macos")]
+    fn await_zeroed(&self, id: NodeId) {
+        let until = Instant::now() + SHOW_LAG;
+        while self.inj.get().is_some_and(|i| i.zeroing(id)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    // whether the kernel finds another file by going back to the name this one had, which is then shown to it first
+    #[cfg(target_os = "macos")]
+    fn redrive(&self, id: NodeId, pid: u32) -> bool {
+        let due = {
+            let t = self.t();
+            if t.taken_by(id).is_none() {
+                return false;
+            }
+            t.due_move(id)
+        };
+        if let (Some(m), Some(i)) = (due, self.inj.get()) {
+            i.hurry_move(m);
+        }
+        lock(&self.redrives).again(id, pid, Instant::now())
+    }
+
+    // returns once the kernel shows the file as the host last had it, or at the deadline
+    fn await_shown(&self, id: NodeId, until: Instant) {
+        let mut asked = false;
+        loop {
+            let seen = TREE_BELL.epoch();
+            let (moving, sized) = self
+                .t()
+                .get(id)
+                .filter(|n| n.attached() && n.domain == GDomain::Synced && n.staging.is_none())
+                .map_or((false, None), |n| {
+                    let moving = n.kernel_ver() != n.meta.version();
+                    (moving, n.size_pending.then_some(n.size_gen))
+                });
+            let moving = moving || self.inval.get().is_some_and(|k| k.switching(id));
+            if !moving && sized.is_none() || Instant::now() >= until {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if !moving
+                && super::inject::SIZES_FROM_ATTRS.load(Relaxed)
+                && let Some(gen_) = sized
+            {
+                self.learn_size(id, gen_);
+                continue;
+            }
+            if !std::mem::replace(&mut asked, true) {
+                self.kick(vec![Effect::Reshow(id)]);
+                #[cfg(target_os = "linux")]
+                if sized.is_some()
+                    && let Some(i) = self.inj.get()
+                {
+                    i.hurry(id);
+                }
+            }
+            tree_wait(seen, until);
+        }
+    }
+
+    // linux marks new attributes valid just before it writes the size, so whoever asks at that instant gets the old one:
+    // the size is asked for here, while every open of the file still waits
+    #[cfg(target_os = "linux")]
+    fn learn_size(&self, id: NodeId, gen_: u32) {
+        let path = self.t().rel_path(id);
+        if let (Some(p), Some(i)) = (path, self.inj.get()) {
+            i.look(&p);
+        }
+        if let Some(n) = self.tw().get_mut(id)
+            && n.size_gen == gen_
+        {
+            n.size_pending = false;
+        }
+    }
+
     // the host's change that made a fetch of old gone is on its way: the version that replaced it
     fn replaced(&self, id: NodeId, old: Version, deadline: Instant) -> Option<(Version, RelPath)> {
         let until = Instant::now() + STALE_STEP * STALE_TRIES;
@@ -794,7 +1030,9 @@ impl Core {
             let seen = TREE_BELL.epoch();
             let (held, path) = {
                 let t = self.t();
-                let n = t.get(id).filter(|n| n.meta.kind == Kind::File)?;
+                let n = t
+                    .get(id)
+                    .filter(|n| n.meta.kind == Kind::File && n.held.is_none())?;
                 (n.meta.version(), t.rel_path(id)?)
             };
             match held {
@@ -809,6 +1047,19 @@ impl Core {
         }
     }
 
+    // what is cached of a file being written is the writer's, so a change of the host's waits until that ends
+    fn owe(&self, id: NodeId) -> bool {
+        if self.t().get(id).is_none_or(|n| n.staging.is_none()) {
+            return false;
+        }
+        let mut t = self.tw();
+        let n = t.get_mut(id).filter(|n| n.staging.is_some());
+        n.is_some_and(|n| {
+            n.owed = true;
+            true
+        })
+    }
+
     // waits for any other step on this node's staged copy, so each one sees the state the last left
     pub fn stage_turn(&self, id: NodeId) -> StageTurn<'_> {
         let mut busy = lock(&self.staging_busy);
@@ -819,13 +1070,14 @@ impl Core {
                 .unwrap_or_else(|e| e.into_inner());
         }
         busy.insert(id);
-        StageTurn { core: self, id }
+        drop(busy);
+        StageTurn::begin(self, id)
     }
 
     // None while another step has the turn, for a caller that must not wait for it
     fn try_stage_turn(&self, id: NodeId) -> Option<StageTurn<'_>> {
         let fresh = lock(&self.staging_busy).insert(id);
-        fresh.then_some(StageTurn { core: self, id })
+        fresh.then(|| StageTurn::begin(self, id))
     }
 
     pub fn t(&self) -> RwLockReadGuard<'_, GTree> {
@@ -969,16 +1221,16 @@ impl Core {
             Ok(Flushed::Committed { meta, merged }) => {
                 self.ctr.commits.fetch_add(1, Relaxed);
                 self.own_rule(node, meta.version());
-                let mut fx = Vec::new();
                 if let Some(n) = self.tw().get_mut(node) {
                     n.read_ver = meta.version();
-                    n.meta = meta;
+                    n.answered(meta);
                 }
-                if merged {
-                    fx.extend(host_content_won(node));
-                }
-                self.kick(fx);
                 self.taken(node, None);
+                if merged {
+                    let mut fx = Vec::new();
+                    self.tw().host_won(node, &mut fx);
+                    self.kick(fx);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -1004,9 +1256,9 @@ impl Core {
             _ if t.is_aside(node) => t.remove(node),
             Some(m) if t.get(node).is_some_and(|n| n.meta.kind == m.kind) => {
                 if let Some(n) = t.get_mut(node) {
-                    n.meta = m;
+                    n.answered(m);
                 }
-                fx = host_content_won(node);
+                t.host_won(node, &mut fx);
             }
             // the kernel fails an inode whose type changes, so another kind of entry gets a new node
             Some(m) => {
@@ -1055,6 +1307,9 @@ impl Core {
         let word = n.word.take();
         let path = t.rel_path(node);
         let mine = t.get(node).map(|n| (n.meta.kind, n.meta.version()));
+        let unsure = word
+            .as_ref()
+            .is_some_and(|w| t.get(node).is_some_and(|n| w.may_follow(&n.meta)));
         let since = self.said_since(node, word);
         let mut behind = since.is_some() && t.is_aside(node);
         // a rename under way still has to learn that the host moved the directory
@@ -1079,8 +1334,14 @@ impl Core {
         let stands = path.as_ref().and_then(|p| t.standing(p));
         drop(t);
         self.kick(fx);
-        if let (Some(w), Some(p)) = (since, path) {
-            self.look_or(p, Some((w, stands)));
+        match (since, path) {
+            (Some(w), Some(p)) => {
+                self.look_or(p, Some((w, stands)));
+            }
+            (None, Some(p)) if unsure => {
+                self.look_again(p);
+            }
+            _ => {}
         }
     }
 
@@ -1195,6 +1456,7 @@ impl Core {
                 path,
                 expect: Expect::Is(v),
                 ours: Vec::new(),
+                shown: None,
                 stand,
                 retried: false,
                 quiet: true,
@@ -1212,18 +1474,21 @@ impl Core {
         if self.writer.staging_fd(sid).is_some() {
             return;
         }
+        let mut fx = Vec::new();
         let (word, path, stands, unmade) = {
             let mut t = self.tw();
-            let Some(n) = t.get_mut(node).filter(|n| n.staging == Some(sid)) else {
+            if t.get(node).is_none_or(|n| n.staging != Some(sid)) {
                 return;
-            };
-            n.staging = None;
+            }
+            t.end_copy(node, &mut fx);
+            let Some(n) = t.get_mut(node) else { return };
             let unmade = n.unacked.take().is_some();
             let word = n.word.take();
             let path = t.rel_path(node);
             let stands = path.as_ref().and_then(|p| t.standing(p));
             (word, path, stands, unmade)
         };
+        self.kick(fx);
         let word = self.said_since(node, word);
         let Some(path) = path else { return };
         // the host never took the file, and what it has there instead is not known
@@ -1276,7 +1541,7 @@ impl Core {
         // shutdown fails what is still queued; nothing further can reach the host and nobody is left to tell
         if !self.writer.closed() {
             match (mk, what) {
-                (true, Landing::Done) => self.acknowledge(node, born),
+                (true, Landing::Done(_)) => self.acknowledge(node, born),
                 (true, Landing::Ignored) => self.mk_ignored(node, born),
                 (true, Landing::Conflict(_)) => self.mk_refused(node, born, REFUSED),
                 (true, Landing::Failed(e)) => self.mk_refused(node, born, e),
@@ -1288,16 +1553,22 @@ impl Core {
 
     // the answer to a mode or time set without waiting
     fn attr_landed(&self, node: NodeId, born: u64, what: Landing) {
-        let waits = {
+        let (waits, said) = {
             let mut t = self.tw();
             let Some(n) = t.get_mut(node).filter(|n| n.r#gen == born && n.attached()) else {
                 return;
             };
             n.attrs = n.attrs.saturating_sub(1);
-            n.unacked.is_some()
+            let said = if n.attrs == 0 { n.said.take() } else { None };
+            (n.unacked.is_some(), said)
         };
         match what {
-            Landing::Done | Landing::Conflict(None) => {}
+            Landing::Done(at) => {
+                if let Some(m) = said.filter(|m| m.ctime_ns >= at) {
+                    self.said_later(node, *m);
+                }
+            }
+            Landing::Conflict(None) => {}
             // the creation it follows is being sent again, and carries the change
             Landing::Conflict(_) if waits => {}
             // a host save won while the change was queued: the host's entry stands, as for a synchronous one
@@ -1313,6 +1584,58 @@ impl Core {
                 self.writer.lose();
                 self.late_error(node, born, e);
             }
+        }
+    }
+
+    // the host's own word on a mode or time came after its answer to ours
+    fn said_later(&self, node: NodeId, m: Meta) {
+        let mut fx = Vec::new();
+        let look = {
+            let mut t = self.tw();
+            let Some(path) = t.rel_path(node) else { return };
+            let Some(n) = t.get(node) else { return };
+            if n.meta.kind == Kind::File {
+                Some(path)
+            } else {
+                let (ver, now) = (n.ver, n.meta.clone());
+                let meta = Meta {
+                    perm: m.perm,
+                    mtime_ns: m.mtime_ns,
+                    ctime_ns: m.ctime_ns,
+                    ..now
+                };
+                t.apply(&Change::Upsert { path, meta, ver }, &mut fx);
+                None
+            }
+        };
+        self.kick(fx);
+        if let Some(p) = look {
+            self.look_again(p);
+        }
+    }
+
+    // the host's answer to a mode or time set here, unless it told of the entry since the change was sent: `ver` is
+    // the number the entry had then
+    fn attrs_set(&self, node: NodeId, ver: Seq, m: &Meta, mode: bool) {
+        let look = {
+            let mut t = self.tw();
+            let path = t.rel_path(node);
+            let Some(n) = t.get_mut(node) else { return };
+            let told = n.latest().1 != ver;
+            let held = n.held.as_mut().map(|h| &mut h.now);
+            for at in std::iter::once(&mut n.meta).chain(held) {
+                if !told || m.ctime_ns >= at.ctime_ns {
+                    if mode {
+                        at.perm = m.perm;
+                    }
+                    at.mtime_ns = m.mtime_ns;
+                    at.ctime_ns = m.ctime_ns;
+                }
+            }
+            path.filter(|_| told && n.meta.kind == Kind::File)
+        };
+        if let Some(p) = look {
+            self.look_again(p);
         }
     }
 
@@ -1367,6 +1690,14 @@ impl Core {
                 if self.writer.remove_async(unlink.clone()).is_ok() {
                     return;
                 }
+            }
+        }
+        if let Removal::Kept { current, .. } = &what
+            && let Some(e) = numbered_anew(unlink.expect, unlink.shown.as_deref(), current.as_ref())
+        {
+            unlink.expect = e;
+            if self.writer.remove_async(unlink.clone()).is_ok() {
+                return;
             }
         }
         // it holds what an earlier send of the same file left there, whose answer was lost
@@ -1568,6 +1899,11 @@ impl Core {
         let mut perm = m.perm & 0o7777;
         if n.domain == GDomain::GitRo && !self.git.writable() {
             perm &= !0o222;
+            // or the kernel would let nothing be replayed there; a user's change is refused here all the same
+            #[cfg(target_os = "macos")]
+            if coherence::may_be_deaf() {
+                perm |= m.perm & 0o200;
+            }
         }
         let mtime = systime(mtime_ns);
         FileAttr {
@@ -1655,6 +1991,10 @@ impl Core {
         let Some(sid) = self.t().get(node).and_then(|n| n.staging) else {
             return;
         };
+        self.drop_copy(node, sid);
+    }
+
+    fn drop_copy(&self, node: NodeId, sid: u32) {
         self.writer.cancel_deferred(sid);
         if self.writer.staging_fd(sid).is_none()
             && let Some(n) = self.tw().get_mut(node)
@@ -1982,6 +2322,7 @@ impl Core {
                     local: Some((fd.as_fd(), perm)),
                     discard: false,
                     meta: None,
+                    over: None,
                     made: &[],
                 });
                 match r {
@@ -2012,7 +2353,7 @@ impl Core {
                 n.domain = GDomain::Synced;
                 if let Some(m) = done {
                     n.read_ver = m.version();
-                    n.meta = m;
+                    n.answered(m);
                 }
             }
         }
@@ -2094,7 +2435,8 @@ impl Core {
                 continue;
             }
             n.domain = GDomain::Local;
-            n.staging = None;
+            t.end_copy(id, &mut fx);
+            let Some(n) = t.get_mut(id) else { continue };
             if meta.kind == Kind::File {
                 n.unacked = None;
             }
@@ -2215,28 +2557,10 @@ impl Core {
     }
 }
 
-// the kernel needs passthrough to the same backing file, so only files that cannot change while open get one
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BKey {
-    Staged(u32),
-    Local(bool),
-}
-
-impl BKey {
-    // a read-write overlay backing also serves read-only opens
-    fn serves(self, want: BKey) -> bool {
-        self == want || (self == BKey::Local(true) && want == BKey::Local(false))
-    }
-
-    // 0: the blob cache filesystem, 1: the overlay
-    fn fs(self) -> usize {
-        usize::from(matches!(self, BKey::Local(_)))
-    }
-}
-
+// the kernel gives everyone who has a file open the same backing file, so only guest-only files, which nothing ever
+// replaces, get one
 #[derive(Default)]
 struct NodeIo {
-    key: Option<BKey>,
     backing: Weak<BackingId>,
     cached: u32,
 }
@@ -2248,6 +2572,8 @@ enum Io {
     Fresh,
     Direct,
     Pass(Arc<BackingId>),
+    // direct io beside others that have a backing file open: the kernel then takes no open without it
+    Beside(Arc<BackingId>),
 }
 
 type Listing = Arc<Vec<(NodeId, Option<Name>)>>;
@@ -2339,6 +2665,11 @@ enum Src {
         id: u32,
         fd: Arc<OwnedFd>,
     },
+    // opened to read while it was being written
+    Joined {
+        fd: Arc<OwnedFd>,
+        seat: Arc<Seat>,
+    },
     Local {
         fd: OwnedFd,
     },
@@ -2348,6 +2679,9 @@ struct Handle {
     node: NodeId,
     io: Io,
     src: Src,
+    // the round of readers it was counted in: see GNode::cached
+    round: Option<u32>,
+    at: Instant,
 }
 
 // past these bounds a directory rename between tree and overlay gets EXDEV and mv copies itself
@@ -2377,6 +2711,26 @@ struct Moved {
     open: bool,
 }
 
+// whether a directory still holds what was copied of it, no more and no less
+fn copied_whole(t: &GTree, root: NodeId, items: &[Moved]) -> bool {
+    let live = |id: &NodeId| t.get(*id).is_some_and(|n| n.vis != Vis::PendingDelete);
+    let dirs = items.iter().filter(|m| m.meta.kind == Kind::Dir);
+    let held: usize = std::iter::once(root)
+        .chain(dirs.map(|m| m.id))
+        .filter_map(|d| t.get(d)?.children.as_ref())
+        .map(|kids| kids.values().filter(|id| live(id)).count())
+        .sum();
+    held == items.len()
+        && items.iter().all(|m| {
+            let up = m.up.and_then(|i| items.get(i)).map_or(root, |u| u.id);
+            t.get(m.id).filter(|_| live(&m.id)).is_some_and(|n| {
+                n.parent == up
+                    && m.rel.rsplit('/').next() == Some(n.name.as_str())
+                    && (m.local || n.is_dir() || n.staging == m.staging && n.meta == m.meta)
+            })
+        })
+}
+
 // what an unlink or rmdir names, once nothing this side knows stands against it
 struct Doomed {
     id: NodeId,
@@ -2387,6 +2741,7 @@ struct Doomed {
     // what it names is content of this guest's the host has not answered for
     unheard: bool,
     path: RelPath,
+    meta: Meta,
     // the host is to be told
     queued: bool,
 }
@@ -2420,7 +2775,7 @@ fn expect_of(m: &Meta) -> Expect {
 // what the host said it has at a path, over what is shown there
 fn show_seen(t: &mut GTree, path: &RelPath, seen: Seen, fx: &mut Vec<Effect>) {
     let n = t.resolve(path).and_then(|id| t.get(id));
-    let (ver, shown) = (n.map_or(0, |n| n.ver), n.map(|n| n.meta.kind));
+    let (ver, shown) = (n.map_or(0, |n| n.latest().1), n.map(|n| n.meta.kind));
     let path = path.clone();
     let up = path.parent();
     let change = match seen {
@@ -2492,7 +2847,103 @@ fn restore_left(t: &mut GTree, p: &RelPath, meta: Meta, fx: &mut Vec<Effect>) {
     fx.push(Effect::InvalInode(cur));
 }
 
-pub struct GuestFs {
+// threads just told ESTALE. linux walks the path again for that, once: a second one goes to the program
+#[derive(Default)]
+struct SentBack {
+    any: AtomicBool,
+    by: Mutex<FxHashMap<u32, Instant>>,
+}
+
+impl SentBack {
+    const KEPT: Duration = Duration::from_secs(1);
+
+    fn note(&self, pid: u32) {
+        let mut by = lock(&self.by);
+        by.retain(|_, t| t.elapsed() < Self::KEPT);
+        by.insert(pid, Instant::now());
+        self.any.store(true, SeqCst);
+    }
+
+    // an open's asker is known by its thread, and all those in other containers as 0
+    fn asker(&self, pid: u32) -> Asker {
+        // windows asks once
+        let mut again = cfg!(windows);
+        if self.any.load(SeqCst) {
+            let mut by = lock(&self.by);
+            let was = match pid {
+                0 => by.get(&0).copied(),
+                _ => by.remove(&pid),
+            };
+            again |= was.is_some_and(|t| t.elapsed() < Self::KEPT);
+            self.any.store(!by.is_empty(), SeqCst);
+        }
+        Asker {
+            pid,
+            again,
+            ..Asker::default()
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Asker {
+    pid: u32,
+    again: bool,
+    // where this very open last saw its file
+    at: Option<RelPath>,
+    // whatever has the name now will do
+    last: bool,
+}
+
+// shared, so an open that has to wait leaves the thread that serves requests and is answered from its own
+pub struct GuestFs(Arc<Served>);
+
+impl GuestFs {
+    pub fn new(core: Arc<Core>) -> Self {
+        GuestFs(Arc::new(Served::new(core)))
+    }
+}
+
+impl GuestFs {
+    // the thread that serves requests must stay free: what a request waits for may be a request itself. without a
+    // thread to wait on it is answered as things are, which `job` is told
+    fn aside(&self, job: impl FnOnce(&Served, bool) + Send + 'static) {
+        let held = Arc::new(Mutex::new(Some(job)));
+        let (fs, theirs) = (self.0.clone(), held.clone());
+        let begun = std::thread::Builder::new()
+            .name("proj-aside".into())
+            .spawn(move || {
+                let job = lock(&theirs).take();
+                if let Some(job) = job {
+                    job(&fs, true);
+                }
+            });
+        let left = lock(&held).take_if(|_| begun.is_err());
+        if let Some(job) = left {
+            job(self, false);
+        }
+    }
+
+    fn open_later(&self, id: NodeId, flags: OpenFlags, who: Asker, reply: ReplyOpen) {
+        self.aside(move |fs, wait| {
+            if wait {
+                fs.open_waiting(id, flags, who, reply);
+            } else {
+                fs.try_open(id, flags, &who, reply, true);
+            }
+        });
+    }
+}
+
+impl Deref for GuestFs {
+    type Target = Served;
+
+    fn deref(&self) -> &Served {
+        &self.0
+    }
+}
+
+pub struct Served {
     core: Arc<Core>,
     handles: Mutex<FxHashMap<u64, Arc<Handle>>>,
     next: AtomicU64,
@@ -2504,7 +2955,10 @@ pub struct GuestFs {
     kept: Kept,
     next_tag: AtomicU32,
     pass: bool,
-    no_backing: [AtomicBool; 2],
+    no_backing: AtomicBool,
+    sent_back: SentBack,
+    // the backing file the injector was given with its open, until it lets go
+    inj_backing: Mutex<Option<Arc<BackingId>>>,
     no_opendir: bool,
     noflush: bool,
     hold: Mutex<Option<Hold>>,
@@ -2547,6 +3001,8 @@ fn fopen(io: &Io) -> FopenFlags {
         Io::Cached => FopenFlags::FOPEN_KEEP_CACHE,
         Io::Fresh => FopenFlags::empty(),
         Io::Direct => FopenFlags::FOPEN_DIRECT_IO,
+        // the kernel fails a passthrough open with EIO for any other flag, KEEP_CACHE included
+        Io::Beside(_) => FopenFlags::FOPEN_DIRECT_IO,
         Io::None | Io::Pass(_) => FopenFlags::empty(),
     }
 }
@@ -2561,13 +3017,13 @@ fn fopen(_io: &Io) -> FopenFlags {
 #[cfg(target_os = "macos")]
 fn fopen(io: &Io) -> FopenFlags {
     match io {
-        Io::Direct => FopenFlags::FOPEN_DIRECT_IO,
+        Io::Direct | Io::Beside(_) => FopenFlags::FOPEN_DIRECT_IO,
         Io::Cached | Io::Fresh | Io::None | Io::Pass(_) => FopenFlags::empty(),
     }
 }
 
-impl GuestFs {
-    pub fn new(core: Arc<Core>) -> Self {
+impl Served {
+    fn new(core: Arc<Core>) -> Self {
         Self {
             core,
             handles: Mutex::new(FxHashMap::default()),
@@ -2578,7 +3034,9 @@ impl GuestFs {
             kept: Kept::default(),
             next_tag: AtomicU32::new(0),
             pass: false,
-            no_backing: [AtomicBool::new(false), AtomicBool::new(false)],
+            no_backing: AtomicBool::new(false),
+            sent_back: SentBack::default(),
+            inj_backing: Mutex::new(None),
             no_opendir: false,
             noflush: false,
             hold: Mutex::new(None),
@@ -2623,6 +3081,13 @@ impl GuestFs {
                 .inj
                 .get()
                 .is_some_and(|i| i.recognises(req.pid(), &act))
+    }
+
+    // a delete that only the kernel is to act on
+    #[cfg(target_os = "macos")]
+    fn drops(&self, parent: NodeId, name: &OsStr) -> bool {
+        let act = Act::Drop(parent, name.as_encoded_bytes());
+        self.core.inj.get().is_some_and(|i| i.drops(&act))
     }
 
     // no injector runs on windows: host changes reach it as change notifications, never as requests
@@ -2670,43 +3135,51 @@ impl GuestFs {
     fn choose_io(
         &self,
         node: NodeId,
-        src: Option<(BKey, BorrowedFd<'_>)>,
+        src: &Src,
         mk: &dyn Fn(BorrowedFd<'_>) -> io::Result<BackingId>,
     ) -> Io {
+        let own = match src {
+            Src::Local { fd } => Some(fd.as_fd()),
+            _ => None,
+        };
         let mut m = lock(&self.io);
         let e = m.entry(node).or_default();
-        let live = e.backing.upgrade();
-        if self.pass
-            && self.core.passthrough.load(Relaxed)
-            && let Some((key, fd)) = src
-            && !self.no_backing[key.fs()].load(Relaxed)
-        {
-            match &live {
-                Some(b) if e.key.is_some_and(|k| k.serves(key)) => return Io::Pass(b.clone()),
-                None if e.cached == 0 => match mk(fd) {
-                    Ok(b) => {
-                        let b = Arc::new(b);
-                        e.backing = Arc::downgrade(&b);
-                        e.key = Some(key);
-                        return Io::Pass(b);
-                    }
-                    // a stacked or unsupported backing filesystem refuses every file on it alike
-                    Err(err) => match err.raw_os_error() {
-                        Some(libc::EPERM) => self.core.passthrough.store(false, Relaxed),
-                        Some(libc::ELOOP | libc::EOPNOTSUPP | libc::EINVAL) => {
-                            self.no_backing[key.fs()].store(true, Relaxed)
-                        }
-                        _ => {}
-                    },
-                },
-                _ => {}
-            }
+        if let Some(b) = e.backing.upgrade() {
+            return own.map_or_else(|| Io::Beside(b.clone()), |_| Io::Pass(b.clone()));
         }
-        if live.is_some() {
-            return Io::Direct;
+        if self.pass
+            && e.cached == 0
+            && self.core.passthrough.load(Relaxed)
+            && !self.no_backing.load(Relaxed)
+            && let Some(fd) = own
+        {
+            match mk(fd) {
+                Ok(b) => {
+                    let b = Arc::new(b);
+                    e.backing = Arc::downgrade(&b);
+                    return Io::Pass(b);
+                }
+                // a stacked or unsupported backing filesystem refuses every file on it alike
+                Err(err) => match err.raw_os_error() {
+                    Some(libc::EPERM) => self.core.passthrough.store(false, Relaxed),
+                    Some(libc::ELOOP | libc::EOPNOTSUPP | libc::EINVAL) => {
+                        self.no_backing.store(true, Relaxed)
+                    }
+                    _ => {}
+                },
+            }
         }
         e.cached += 1;
         Io::Cached
+    }
+
+    // the backing file someone has this file open with
+    fn backing(&self, node: NodeId) -> Option<Arc<BackingId>> {
+        lock(&self.io).get(&node)?.backing.upgrade()
+    }
+
+    fn direct_io(&self, node: NodeId) -> Io {
+        self.backing(node).map_or(Io::Direct, Io::Beside)
     }
 
     fn listing(&self, ino: NodeId) -> Result<Listing, Errno> {
@@ -2857,13 +3330,22 @@ impl GuestFs {
 
     fn close_handle(&self, h: Arc<Handle>) {
         let node = h.node;
+        let seat = match &h.src {
+            Src::Joined { seat, .. } => Some(seat.clone()),
+            _ => None,
+        };
+        let round = h.round;
         let cached = matches!(h.io, Io::Cached | Io::Fresh);
         let dir = matches!(h.src, Src::Dir(_));
-        let blob = matches!(h.src, Src::Blob { .. } | Src::Empty);
         drop(h);
-        if cached && blob {
-            self.uncache(node);
-        }
+        // a copy ends under the write lock and counts the readers whose seat is still taken
+        let round = seat.map_or(round, |s| {
+            let _t = self.core.t();
+            let r = s.round();
+            drop(s);
+            r
+        });
+        self.uncache(node, round);
         if !dir {
             let mut m = lock(&self.io);
             if let Some(e) = m.get_mut(&node) {
@@ -2879,29 +3361,576 @@ impl GuestFs {
         }
     }
 
-    // the last reader of a page cache another version waits behind lets the notify thread move it
-    fn uncache(&self, id: NodeId) {
+    // the last reader of a version another one waits behind lets the notify thread move the kernel on
+    fn uncache(&self, id: NodeId, round: Option<u32>) {
+        let Some(round) = round else { return };
         let moved = self.core.t().get(id).is_some_and(|n| {
-            let mut c = n.cached.load(Relaxed);
-            while c > 0 {
-                match n.cached.compare_exchange_weak(c, c - 1, Relaxed, Relaxed) {
-                    Ok(_) => break,
-                    Err(now) => c = now,
-                }
-            }
-            c == 1 && n.kernel_ver() != n.meta.version()
+            // a round only ends under the write lock, so no reader of it is counted down twice
+            n.round == round
+                && n.cached.fetch_sub(1, Relaxed) == 1
+                && n.kernel_ver() != n.meta.version()
         });
         if moved {
             self.core.kick(vec![Effect::Reshow(id)]);
         }
     }
 
-    // a blob open counted as cached before its io was known gives the count back if it is not
-    fn counted(&self, id: NodeId, io: Io) -> Io {
-        if !matches!(io, Io::Cached | Io::Fresh) {
-            self.uncache(id);
+    // answers an open, or hands it back while the kernel cannot show the version it would read
+    fn try_open(
+        &self,
+        id: NodeId,
+        flags: OpenFlags,
+        who: &Asker,
+        reply: ReplyOpen,
+        last: bool,
+    ) -> Option<ReplyOpen> {
+        let mut later = None;
+        self.open_file(id, flags, who, reply, (!last).then_some(&mut later));
+        later
+    }
+
+    fn open_waiting(&self, id: NodeId, flags: OpenFlags, mut who: Asker, mut reply: ReplyOpen) {
+        who.at = self.core.t().rel_path(id).or(who.at);
+        let until = Instant::now() + SHOW_LAG * 2;
+        if flags.acc_mode() != OpenAccMode::O_RDONLY {
+            self.core.await_made(id, until);
         }
-        io
+        loop {
+            self.core.await_shown(id, until);
+            match self.try_open(id, flags, &who, reply, Instant::now() >= until) {
+                Some(r) => reply = r,
+                None => return,
+            }
+        }
+    }
+
+    // the kernel came by a name that another file has since: it has to walk the path again to find that
+    fn walk_again(
+        &self,
+        id: NodeId,
+        flags: OpenFlags,
+        who: &Asker,
+        reply: ReplyOpen,
+        later: Option<&mut Option<ReplyOpen>>,
+    ) {
+        // the other one takes the name once the change made here is through
+        if self.core.t().get(id).is_some_and(|n| n.held.is_some()) {
+            drop(self.core.stage_turn(id));
+        }
+        let (synced, here, path) = {
+            let t = self.core.t();
+            let synced = t.get(id).is_some_and(|n| n.domain == GDomain::Synced);
+            let path = t.rel_path(id);
+            let now = || t.taken_by(id).and_then(|n| t.rel_path(n));
+            (synced, synced && path.is_some(), path.or_else(now))
+        };
+        if let Some(l) = later.filter(|_| here && PARKS) {
+            *l = Some(reply);
+            return;
+        }
+        // at once: the rename that shows the kernel the new file may be waiting for this very open
+        #[cfg(target_os = "macos")]
+        if coherence::native_module() && self.core.redrive(id, who.pid) {
+            return reply.error(Errno::REDRIVE);
+        }
+        let at = path.or_else(|| who.at.clone());
+        let reads = flags.acc_mode() == OpenAccMode::O_RDONLY && flags.0 & libc::O_TRUNC == 0;
+        if who.again && !who.last && reads && synced && at.is_some() {
+            let who = Asker {
+                at,
+                last: true,
+                ..who.clone()
+            };
+            return self.open_file(id, flags, &who, reply, None);
+        }
+        self.sent_back.note(who.pid);
+        // macos goes back to the path only for a file that is not there and may be made, as one that is emptied to be
+        // saved. any other writer would take it for a missing file
+        reply.error(
+            if cfg!(target_os = "macos") && flags.0 & libc::O_TRUNC != 0 {
+                Errno::ENOENT
+            } else {
+                Errno::ESTALE
+            },
+        )
+    }
+
+    // for an open that finds its file replaced once more after the walk: the version the kernel has the length of, or
+    // what has the name by now
+    fn any_version(&self, id: NodeId, at: &RelPath) -> Result<Version, Errno> {
+        let until = Instant::now() + WAIT;
+        let (sized, own) = {
+            let t = self.core.t();
+            let n = t.get(id).ok_or(Errno::ESTALE)?;
+            let sized = n.kernel_ver().filter(|_| !n.size_pending);
+            (sized, n.meta.version())
+        };
+        let big = |v: &Version| v.size > u64::from(IO_MAX);
+        if let Some(v) = sized.filter(|v| self.core.cache.has_verified(&v.hash)) {
+            return Ok(v);
+        }
+        let mut ver = own.filter(|v| !big(v));
+        loop {
+            let seen = TREE_BELL.epoch();
+            if let Some(v) = ver {
+                match self.core.cache.fetch_whole(&v.hash, at, v.size, until) {
+                    Ok(_) => return Ok(v),
+                    Err(crate::sys::errno::ESTALE) if Instant::now() < until => {}
+                    Err(e) => return Err(en(e)),
+                }
+            }
+            let now = self.core.t().resolve(at).ok_or(Errno::ESTALE)?;
+            let next = self.core.version_or_new(now, until)?.ok_or(Errno::ESTALE)?;
+            // such a file is read piece by piece, by a handle that follows it until the first
+            if big(&next) {
+                return Ok(next);
+            }
+            if ver == Some(next) {
+                tree_wait(seen, until.min(Instant::now() + STALE_BEAT));
+            }
+            ver = Some(next);
+        }
+    }
+
+    fn open_file(
+        &self,
+        id: NodeId,
+        flags: OpenFlags,
+        who: &Asker,
+        reply: ReplyOpen,
+        later: Option<&mut Option<ReplyOpen>>,
+    ) {
+        let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        if write {
+            self.core.ready_rules();
+        }
+        #[cfg(target_os = "linux")]
+        if write && self.core.inj.get().is_some_and(|i| i.lends(id)) {
+            return reply.error(Errno::EACCES);
+        }
+        let trunc = flags.0 & libc::O_TRUNC != 0;
+        let switching = |id| self.core.inval.get().is_some_and(|k| k.switching(id));
+        let (domain, meta, staging, path, parent, settled, seen, mut round) = {
+            let t = self.core.t();
+            // macos goes on finding a name until it is told to drop it, and git fails when stat and open disagree
+            let found = |n: &GNode| {
+                n.vis != Vis::PendingDelete
+                    || cfg!(target_os = "macos")
+                        && !write
+                        && n.domain == GDomain::GitRo
+                        && n.meta
+                            .version()
+                            .is_some_and(|v| self.core.cache.has_verified(&v.hash))
+            };
+            let Some(n) = t.get(id).filter(|n| found(n)) else {
+                return reply.error(Errno::ENOENT);
+            };
+            if n.meta.kind != Kind::File {
+                return reply.error(if n.is_dir() {
+                    Errno::EISDIR
+                } else {
+                    Errno::ELOOP
+                });
+            }
+            // a reopen of the version the page cache already holds changes nothing but the open count
+            let settled = !write
+                && !trunc
+                && n.domain != GDomain::Local
+                && n.staging.is_none()
+                && n.read_ver.is_some()
+                && n.read_ver == n.meta.version()
+                && n.page == n.meta.hash
+                && n.kernel_ver() == n.meta.version()
+                && !n.size_pending
+                && !switching(id)
+                && (n.meta.size > u64::from(IO_MAX)
+                    || n.meta
+                        .version()
+                        .is_some_and(|v| self.core.cache.has_verified(&v.hash)));
+            let round = settled.then(|| {
+                t.add_open(id);
+                n.cached.fetch_add(1, Relaxed);
+                n.round
+            });
+            (
+                n.domain,
+                n.meta.clone(),
+                n.staging,
+                t.rel_path(id),
+                n.parent,
+                settled,
+                n.read_ver.is_some() || n.edited,
+                round,
+            )
+        };
+        let cached = |v: Option<Version>| v.is_some_and(|v| self.core.cache.has_verified(&v.hash));
+        let gone = path.is_none() && who.last;
+        let path = match path.or_else(|| who.at.clone().filter(|_| gone)) {
+            Some(p) => p,
+            // the name was replaced while the kernel opened it: the found inode still reads its own content, as a local file would
+            None if !write
+                && !trunc
+                && matches!(domain, GDomain::Synced | GDomain::GitRo)
+                && staging.is_none()
+                && cached(meta.version()) =>
+            {
+                RelPath::root()
+            }
+            None => {
+                if settled {
+                    self.uncache(id, round);
+                    self.core.drop_open(id);
+                }
+                return self.walk_again(id, flags, who, reply, later);
+            }
+        };
+        if domain == GDomain::GitRo && (write || trunc) {
+            if let Err(e) = self.core.git_busy(domain) {
+                return reply.error(e);
+            }
+            if self.core.change_domain(domain) == GDomain::GitRo {
+                return reply.error(Errno::EROFS);
+            }
+        }
+        // after a refused delete, truncating fails once; reading the file shows what the host kept
+        if trunc && self.core.writer.take_refused_name(&path) {
+            return reply.error(en(REFUSED));
+        }
+        if !write {
+            self.core.writer.take_refused_name(&path);
+        }
+        // the kernel writes at the end it knows of
+        #[cfg(target_os = "linux")]
+        if write
+            && domain == GDomain::Synced
+            && staging.is_none()
+            && later.is_some()
+            && (self.core.appearing(id)
+                || !trunc && (switching(id) || self.core.t().get(id).is_some_and(GNode::behind)))
+        {
+            if let Some(l) = later {
+                *l = Some(reply);
+            }
+            return;
+        }
+        let (mut keep, mut direct) = (true, false);
+        let mut joined = None;
+        if staging.is_some() && !write && !trunc && domain != GDomain::Local {
+            joined = self.join_copy(id);
+            // the copy ended since it was seen
+            if joined.is_none() {
+                return self.open_file(id, flags, who, reply, later);
+            }
+        }
+        let src = if domain == GDomain::Local {
+            match sys::open_beneath(self.core.overlay.as_fd(), &path, Self::local_flags(flags.0)) {
+                Ok(fd) => {
+                    self.core.t().add_open(id);
+                    Src::Local { fd }
+                }
+                Err(e) => return reply.error(eio(&e)),
+            }
+        } else if let Some(joined) = joined {
+            joined
+        } else if write || trunc {
+            // a write that keeps the file starts from the host's bytes, which the guard sees first
+            if !trunc && staging.is_none() && gitguard::guard(&path) != Guard::Free {
+                match self.base_of(id, &meta) {
+                    Ok(Some(v)) => {
+                        if let Err(e) = self.git_guard(&path, v) {
+                            // a writer told there is no such file would make it anew over the host's
+                            let todo = gitguard::guard(&path) == Guard::Todo;
+                            return reply.error(if todo { Errno::EIO } else { e });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) if e == Errno::ESTALE => {
+                        return self.walk_again(id, flags, who, reply, later);
+                    }
+                    Err(e) => return reply.error(e),
+                }
+            }
+            match self.open_staged(
+                id,
+                OpenW {
+                    path: &path,
+                    base: meta.version(),
+                    perm: meta.perm,
+                    trunc,
+                    staging,
+                },
+                later.is_some(),
+            ) {
+                Ok((sid, fd)) => {
+                    #[cfg(target_os = "macos")]
+                    self.core.await_zeroed(id);
+                    // writes land in the page cache under no blob, so the next read-only open drops it
+                    if let Some(n) = self.core.tw().get_mut(id) {
+                        n.page = None;
+                    }
+                    Src::Staged { id: sid, fd }
+                }
+                Err(e) if e == Errno::ESTALE => {
+                    return self.walk_again(id, flags, who, reply, later);
+                }
+                Err(e) => return reply.error(e),
+            }
+        } else {
+            let known = match meta.version() {
+                _ if gone => match self.any_version(id, &path) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        if settled {
+                            self.uncache(id, round);
+                            self.core.drop_open(id);
+                        }
+                        return reply.error(e);
+                    }
+                },
+                Some(v) => Some(v),
+                // resolving inline fills the cache for a small file in the same round trip
+                None => {
+                    if domain == GDomain::Synced
+                        && !settled
+                        && !seen
+                        && meta.size <= INLINE_MAX as u64
+                    {
+                        self.core
+                            .prefetch
+                            .open_batch(parent, id, Instant::now() + WAIT);
+                    }
+                    match self.core.version_or_new(id, Instant::now() + WAIT) {
+                        Ok(v) => v,
+                        Err(e) if e == Errno::ESTALE => {
+                            return self.walk_again(id, flags, who, reply, later);
+                        }
+                        Err(e) => return reply.error(e),
+                    }
+                }
+            };
+            let Some(ver) = known else {
+                if meta.size != 0 {
+                    return reply.error(Errno::EIO);
+                }
+                {
+                    let t = self.core.t();
+                    if let Some(n) = t.get(id) {
+                        let behind = n.behind() || n.kernel_ver().is_some() || switching(id);
+                        if let Some(l) = later.filter(|_| behind && PARKS) {
+                            *l = Some(reply);
+                            return;
+                        }
+                        if !behind {
+                            n.cached.fetch_add(1, Relaxed);
+                            round = Some(n.round);
+                        }
+                    }
+                    t.add_open(id);
+                }
+                let io = match round {
+                    Some(_) => self.choose_io(id, &Src::Empty, &|fd| reply.open_backing(fd)),
+                    // the page cache still holds a blob for readers of it: read around it until it moves
+                    None => {
+                        self.core.kick(vec![Effect::Reshow(id)]);
+                        self.direct_io(id)
+                    }
+                };
+                return self.reply_new(
+                    reply,
+                    Handle {
+                        node: id,
+                        io,
+                        src: Src::Empty,
+                        round,
+                        at: Instant::now(),
+                    },
+                );
+            };
+            let (ver, early) = match domain {
+                GDomain::GitRo if !settled && ver.size > EAGER_GIT_MAX => {
+                    // a cached one is served from its blob below, by the kernel where it can
+                    match cached(Some(ver)) {
+                        true => (ver, None),
+                        false => match self.git_held(id, ver, &path) {
+                            Ok((v, _)) => (v, None),
+                            Err(e) if e == Errno::ESTALE => {
+                                return self.walk_again(id, flags, who, reply, later);
+                            }
+                            Err(e) => return reply.error(e),
+                        },
+                    }
+                }
+                GDomain::GitRo if !settled => {
+                    // git reads a run of small files in one directory, such as refs, so they come in one batch
+                    self.core
+                        .prefetch
+                        .open_batch(parent, id, Instant::now() + WAIT);
+                    match self.git_held(id, ver, &path) {
+                        Ok(r) => r,
+                        Err(e) if e == Errno::ESTALE => {
+                            return self.walk_again(id, flags, who, reply, later);
+                        }
+                        Err(e) => return reply.error(e),
+                    }
+                }
+                _ => (ver, None),
+            };
+            // held whole before the kernel hears of it, so a replacement on the host cannot leave a reader half of each
+            let first = domain == GDomain::Synced && !settled && !cached(Some(ver));
+            let (ver, path) = if first {
+                if !seen && ver.size <= INLINE_MAX as u64 {
+                    self.core
+                        .prefetch
+                        .open_batch(parent, id, Instant::now() + WAIT);
+                }
+                let most = if seen {
+                    u64::from(IO_MAX)
+                } else {
+                    INLINE_MAX as u64
+                };
+                match self.core.fetch_for_open(id, ver, &path, most) {
+                    Ok(r) => r,
+                    Err(e) if e == Errno::ESTALE => {
+                        return self.walk_again(id, flags, who, reply, later);
+                    }
+                    Err(e) => return reply.error(e),
+                }
+            } else {
+                (ver, path)
+            };
+            if let Err(e) = self.git_guard(&path, ver) {
+                if settled {
+                    self.uncache(id, round);
+                    self.core.drop_open(id);
+                }
+                return reply.error(e);
+            }
+            let view = match domain {
+                GDomain::GitRo => self.git_view(ver, &path),
+                _ => None,
+            };
+            let view = view.or(early);
+            let page = view.as_ref().map_or(ver.hash, |b| *b.hash());
+            let pin = match view {
+                Some(_) => None,
+                None => self.core.cache.open_hit(&ver.hash),
+            };
+            let cached = match pin {
+                Some(_) => None,
+                None => view.or_else(|| self.core.cache.get(&ver.hash).filter(|b| b.is_complete())),
+            };
+            let hit = pin.is_some() || cached.is_some();
+            if !hit {
+                self.core.cache.note(&ver.hash, &path, ver.size);
+            }
+            let cold = (first || !hit) && ver.size > 0;
+            let c = if cold {
+                &self.core.ctr.misses
+            } else {
+                &self.core.ctr.hits
+            };
+            c.fetch_add(1, Relaxed);
+            if !cold && pin.is_none() {
+                self.core.cache.note_open(&ver.hash);
+            }
+            // a direct handle can still move to a replacement before its first byte, a page cache cannot
+            direct = gone || !hit && ver.size > 0 && seen && ver.size <= u64::from(IO_MAX);
+            if direct {
+                self.uncache(id, round.take());
+            }
+            if !settled {
+                keep = false;
+                let (mut fresh, mut behind) = (false, false);
+                let mut t = self.core.tw();
+                let replaces = t.replaces() && t.by_injector(domain);
+                if let Some(n) = t.get_mut(id) {
+                    let early = n.behind()
+                        || switching(id)
+                        || n.staging.is_some()
+                        || n.meta.version().is_some_and(|v| v != ver);
+                    // replaced since, so the kernel is never told of this one's length
+                    if PARKS && early && domain == GDomain::Synced && !n.attached() && !gone {
+                        drop(t);
+                        return self.walk_again(id, flags, who, reply, None);
+                    }
+                    if let Some(l) = later.filter(|_| early && domain == GDomain::Synced && PARKS) {
+                        drop(t);
+                        *l = Some(reply);
+                        return;
+                    }
+                    n.read_ver = Some(ver);
+                    match (n.page, n.shown) {
+                        (Some(_), Some(k)) if direct => behind = k != ver,
+                        _ if direct => {}
+                        // the page cache serves open readers another version, so this handle reads its own
+                        (Some(_), Some(k)) if k != ver || switching(id) || n.size_pending => {
+                            (direct, behind) = (true, k != ver);
+                        }
+                        (Some(_), Some(_)) => keep = n.page.replace(page) == Some(page),
+                        _ if n.cached.load(Relaxed) > 0 => direct = true,
+                        // nothing the kernel holds is known to be a blob's: start it on this version
+                        _ => {
+                            n.page = Some(page);
+                            n.shown = Some(ver);
+                            fresh = true;
+                        }
+                    }
+                    if !direct {
+                        n.cached.fetch_add(1, Relaxed);
+                        round = Some(n.round);
+                    }
+                }
+                t.add_open(id);
+                drop(t);
+                // a file on proj's own macos volume never changes, and to have it looked at again could lock the kernel up
+                if fresh
+                    && !replaces
+                    && let Some(k) = self.core.inval.get()
+                {
+                    k.attrs(id);
+                }
+                if behind {
+                    self.core.kick(vec![Effect::Reshow(id)]);
+                }
+            }
+            // a warm open has nothing to prefetch, so it must not wake the prefetch thread
+            if cold {
+                self.core.prefetch.hint(Hint::Open {
+                    dir: parent,
+                    node: id,
+                    cold,
+                });
+            }
+            let blob = OnceLock::new();
+            if let Some(b) = cached {
+                let _ = blob.set(b);
+            }
+            Src::Blob {
+                path,
+                ver,
+                blob,
+                _pin: pin,
+                swap: Mutex::new(None),
+            }
+        };
+        let io = if direct {
+            self.direct_io(id)
+        } else {
+            match self.choose_io(id, &src, &|fd| reply.open_backing(fd)) {
+                Io::Cached if !keep => Io::Fresh,
+                io => io,
+            }
+        };
+        self.reply_new(
+            reply,
+            Handle {
+                node: id,
+                io,
+                src,
+                round,
+                at: Instant::now(),
+            },
+        );
     }
 
     // only staged handles act on flush, so the rest skip the close round trip
@@ -2923,8 +3952,9 @@ impl GuestFs {
     fn reply_open(&self, reply: ReplyOpen, fh: u64, h: &Handle) {
         let nf = self.noflush(&h.src);
         match &h.io {
-            // the kernel fails a passthrough open with EIO for any flag outside its mask, KEEP_CACHE included
-            Io::Pass(b) => reply.opened_passthrough(FileHandle(fh), nf, b),
+            io @ (Io::Pass(b) | Io::Beside(b)) => {
+                reply.opened_passthrough(FileHandle(fh), fopen(io) | nf, b)
+            }
             io => reply.opened(FileHandle(fh), fopen(io) | nf),
         }
     }
@@ -2939,6 +3969,43 @@ impl GuestFs {
         }
     }
 
+    // what the injector asks for is what it sees: it may lend a file the right to be written
+    fn reply_attrs(&self, id: NodeId, fh: Option<FileHandle>, lent: Option<u32>, reply: ReplyAttr) {
+        match self.core.live_attr(id) {
+            Ok((mut a, ttl, _)) => {
+                if let Some(m) = lent {
+                    a.perm = (m & 0o7777) as u16;
+                }
+                self.attr_reply(id, &ttl, &a, reply)
+            }
+            Err(e) => match self.open_local_stat(id, fh) {
+                Some((a, ttl)) => reply.attr(&ttl, &a),
+                None => reply.error(e),
+            },
+        }
+    }
+
+    // a reader does not keep the copy of a file being written: that ends with the last writer
+    fn join_copy(&self, id: NodeId) -> Option<Src> {
+        let sit = || {
+            let mut t = self.core.tw();
+            let fd = self.core.writer.staging_fd(t.get(id)?.staging?)?;
+            let seat = t.sit(id);
+            t.add_open(id);
+            Some(Src::Joined { fd, seat })
+        };
+        sit().or_else(|| {
+            // it is ending, and has once this turn comes
+            let _turn = self.core.stage_turn(id);
+            sit().or_else(|| {
+                let mut fx = Vec::new();
+                self.core.tw().end_copy(id, &mut fx);
+                self.core.kick(fx);
+                None
+            })
+        })
+    }
+
     fn node_staging_fd(&self, id: NodeId) -> Option<Arc<OwnedFd>> {
         let s = self.core.t().get(id)?.staging?;
         self.core.writer.staging_fd(s)
@@ -2950,6 +4017,7 @@ impl GuestFs {
         loop {
             let seen = TREE_BELL.epoch();
             match self.core.t().get(id) {
+                Some(n) if n.held.is_some() || !n.attached() => return None,
                 Some(n) if n.meta.version() != old => return Some(n.meta.clone()),
                 Some(_) => {}
                 None => return None,
@@ -3041,7 +4109,7 @@ impl GuestFs {
                     }
                     Some(p) => {
                         let moved = p != *at;
-                        (id, p, moved, n.meta.version())
+                        (id, p, moved, n.latest().0.version())
                     }
                 }
             };
@@ -3062,23 +4130,59 @@ impl GuestFs {
     // page cache and i_size belong to the inode, so a cached handle must serve the version they describe
     fn moved_on(&self, h: &Handle) -> Option<(Option<Version>, RelPath)> {
         let opened = match (&h.io, &h.src) {
-            (Io::Cached | Io::Fresh, Src::Blob { ver, .. }) => Some(*ver),
-            (Io::Cached | Io::Fresh, Src::Empty) => None,
+            (Io::Cached | Io::Fresh, Src::Blob { ver, .. }) => Some(Some(*ver)),
+            (Io::Cached | Io::Fresh, Src::Empty) => Some(None),
+            // whatever the file is now, once nobody writes the copy it was opened with
+            (_, Src::Joined { seat, .. }) if seat.left() => None,
             _ => return None,
         };
         let t = self.core.t();
         let n = t.get(h.node)?;
         let shown = n.kernel_ver();
-        if n.meta.kind != Kind::File || shown == opened {
+        if n.meta.kind != Kind::File || Some(shown) == opened {
             return None;
         }
         // git replaces its files whole and reads what it opened, so a .git handle that has its bytes keeps them
-        if n.domain == GDomain::GitRo
-            && matches!(&h.src, Src::Blob { blob, .. } if blob.get().is_some())
-        {
+        let whole = match &h.src {
+            Src::Blob { blob, .. } => blob.get().is_some(),
+            src => matches!(src, Src::Joined { .. }),
+        };
+        if n.domain == GDomain::GitRo && whole {
             return None;
         }
         Some((shown, t.rel_path(h.node)?))
+    }
+
+    // fskit has one handle for everyone who has a file open, and the injector's takes the place of theirs
+    fn read_shared(&self, id: NodeId, offset: u64, want: usize, reply: ReplyData) {
+        if let Some(fd) = self.node_staging_fd(id) {
+            return read_into(
+                want,
+                |dst| pread_full(fd.as_fd(), dst, offset).map_err(|e| eio(&e)),
+                reply,
+            );
+        }
+        let (shown, path) = {
+            let t = self.core.t();
+            let Some(n) = t.get(id).filter(|n| n.meta.kind == Kind::File) else {
+                return reply.error(Errno::ESTALE);
+            };
+            let Some(path) = t.rel_path(id) else {
+                return reply.error(Errno::ESTALE);
+            };
+            (n.kernel_ver(), path)
+        };
+        let ver = match shown {
+            Some(v) => Some(v),
+            None => match self.core.version_or_new(id, Instant::now() + WAIT) {
+                Ok(v) => v,
+                Err(e) => return reply.error(e),
+            },
+        };
+        match ver {
+            Some(v) => self.read_version(id, v, &path, offset, want, reply, None),
+            None => reply.data(&[]),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3130,7 +4234,13 @@ impl GuestFs {
         }
     }
 
-    fn open_staged(&self, id: NodeId, o: OpenW<'_>) -> Result<(u32, Arc<OwnedFd>), Errno> {
+    // strict: the caller can wait for the kernel to be told of a newer version and open that
+    fn open_staged(
+        &self,
+        id: NodeId,
+        o: OpenW<'_>,
+        strict: bool,
+    ) -> Result<(u32, Arc<OwnedFd>), Errno> {
         let _turn = self.core.stage_turn(id);
         // a last close may have committed and dropped the copy since the caller looked: join or start from what is there now
         let seen = {
@@ -3160,6 +4270,7 @@ impl GuestFs {
             None => o,
         };
         let (path, trunc, staging, old) = (o.path, o.trunc, o.staging, o.base);
+        let mut from = old;
         let (sid, fd) = match self.core.writer.open_for_write(o) {
             Err(crate::sys::errno::ESTALE) if staging.is_none() => {
                 let m = self.newer_meta(id, old).ok_or(Errno::ESTALE)?;
@@ -3167,6 +4278,7 @@ impl GuestFs {
                     Some(v) => Some(v),
                     None => self.core.version_or_new(id, Instant::now() + WAIT)?,
                 };
+                from = base;
                 self.core
                     .writer
                     .open_for_write(OpenW {
@@ -3182,11 +4294,52 @@ impl GuestFs {
         };
         self.core.writer.bind(sid, id);
         let mut t = self.core.tw();
+        if staging != Some(sid)
+            && let Some(n) = t.get(id)
+            && self.outrun(id, n, from, trunc, strict)
+        {
+            drop(t);
+            self.core.writer.take_back(sid);
+            return Err(Errno::ESTALE);
+        }
         if let Some(n) = t.get_mut(id) {
             n.staging = Some(sid);
         }
         t.add_open(id);
         Ok((sid, fd))
+    }
+
+    // while a copy was fetched to write in, the host changed the file: the kernel would write at the old one's end
+    fn outrun(
+        &self,
+        id: NodeId,
+        n: &GNode,
+        from: Option<Version>,
+        trunc: bool,
+        strict: bool,
+    ) -> bool {
+        if n.unacked.is_some() || cfg!(windows) {
+            return false;
+        }
+        if !n.attached() || n.held.is_some() {
+            return true;
+        }
+        if trunc {
+            return false;
+        }
+        let other = n.meta.version() != from;
+        // the host refuses what no longer fits when this is saved, but the kernel has to write at the end of this copy
+        let end = || n.size_pending || from.is_some_and(|v| v.size != n.kernel_size());
+        if cfg!(target_os = "macos") {
+            return other && end();
+        }
+        if n.domain != GDomain::Synced {
+            return other;
+        }
+        if strict {
+            return other || n.behind() || self.core.inval.get().is_some_and(|k| k.switching(id));
+        }
+        end()
     }
 
     fn local_flags(flags: i32) -> OFlags {
@@ -3438,6 +4591,7 @@ impl GuestFs {
                         trunc: true,
                         staging: None,
                     },
+                    false,
                 ) {
                     Ok((sid, fd)) => Ok((id, Src::Staged { id: sid, fd })),
                     Err(e) => {
@@ -3852,14 +5006,6 @@ impl GuestFs {
         view
     }
 
-    fn src_key<'a>(src: &'a Src) -> Option<(BKey, BorrowedFd<'a>)> {
-        match src {
-            Src::Staged { id, fd } => Some((BKey::Staged(*id), fd.as_fd())),
-            Src::Local { fd } => Some((BKey::Local(true), fd.as_fd())),
-            Src::Blob { .. } | Src::Dir(_) | Src::Empty => None,
-        }
-    }
-
     fn child_path(&self, parent: NodeId, name: &str) -> Option<RelPath> {
         let name = Name::new(name).ok()?;
         self.core.t().rel_path(parent)?.join(&name).ok()
@@ -3906,7 +5052,7 @@ impl GuestFs {
         newparent: NodeId,
         newname: &str,
     ) -> Result<(), Errno> {
-        if self.core.t().lookup(parent, name).is_none() {
+        if self.core.t().named(parent, name).is_none() {
             return Ok(());
         }
         let to = self.child_path(newparent, newname);
@@ -3918,7 +5064,7 @@ impl GuestFs {
         let onto_self = parent == newparent && name == newname;
         if let Some(p) = to
             && !onto_self
-            && self.core.t().lookup(newparent, newname).is_some()
+            && self.core.t().named(newparent, newname).is_some()
             && (self.core.writer.take_refused_name(&p) || deleted)
         {
             return Err(en(REFUSED));
@@ -3941,23 +5087,24 @@ impl GuestFs {
 
     // the errors an unlink or rmdir can tell without asking anyone
     fn doomed(&self, parent: NodeId, name: &str, dir: bool) -> Result<Doomed, Errno> {
-        let (id, domain, kind, mut expect, path, vis, empty, staging) = {
+        let (id, domain, meta, mut expect, path, vis, empty, staging, known) = {
             let t = self.core.t();
-            let (id, n) = t.lookup(parent, name).ok_or(Errno::ENOENT)?;
+            let (id, n) = t.named(parent, name).ok_or(Errno::ENOENT)?;
             let mut l = Vec::new();
             let empty = !n.is_dir() || (t.list(id, &mut l) && l.is_empty());
             (
                 id,
                 n.domain,
-                n.meta.kind,
+                n.meta.clone(),
                 node_expect(n, t.index_id()),
                 name_path(&t, id, n, parent, name).ok_or(Errno::ENOENT)?,
                 n.vis,
                 empty,
                 n.staging,
+                n.read_ver,
             )
         };
-        match (dir, kind == Kind::Dir) {
+        match (dir, meta.kind == Kind::Dir) {
             (true, false) => return Err(Errno::ENOTDIR),
             (false, true) => return Err(Errno::EISDIR),
             _ => {}
@@ -3977,6 +5124,11 @@ impl GuestFs {
         let unheard = !ours.is_empty();
         if unheard {
             expect = Expect::Is(ours.remove(0));
+        } else if let (Expect::Ver(at), Some(v)) = (expect, known)
+            && at.size == v.size
+        {
+            // the host numbers a file anew once it has hashed it, and it may be what was last read or written here
+            ours.push(v);
         }
         Ok(Doomed {
             id,
@@ -3985,6 +5137,7 @@ impl GuestFs {
             ours,
             unheard,
             path,
+            meta,
             queued,
         })
     }
@@ -3993,7 +5146,7 @@ impl GuestFs {
     // yet would hand over what someone else has at the name
     fn await_link(&self, parent: NodeId, name: &str) -> Result<(), Errno> {
         let made = || {
-            let id = self.core.t().lookup(parent, name)?.0;
+            let id = self.core.t().named(parent, name)?.0;
             self.link_made(id)
         };
         self.core.writer.await_settled(made).map_err(en)
@@ -4009,7 +5162,7 @@ impl GuestFs {
         self.core.ready_rules();
         let name = name.to_str().ok_or(Errno::ENOENT)?;
         if dir {
-            let found = self.core.t().lookup(parent, name).map(|(id, _)| id);
+            let found = self.core.t().named(parent, name).map(|(id, _)| id);
             if let Some(id) = found {
                 self.core.load_local(id);
                 // what a rename may have left in it on the host makes it a full one
@@ -4042,10 +5195,10 @@ impl GuestFs {
         };
         if target.waits() {
             let made = self.link_made(target.id);
-            let out = self
-                .core
-                .writer
-                .remove_made(&target.path, target.expect, made.as_slice());
+            let out =
+                self.core
+                    .writer
+                    .remove_made(&target.path, target.expect, None, made.as_slice());
             match out {
                 Ok(_) => {}
                 Err(e) if !e.refused && e.errno == libc::ENOENT => {}
@@ -4090,7 +5243,7 @@ impl GuestFs {
         let _turn = self.core.stage_turn(target.id);
         let held = {
             let t = self.core.t();
-            t.lookup(parent, name)
+            t.named(parent, name)
                 .filter(|(id, _)| *id == target.id)
                 .and_then(|(_, n)| Some((n.meta.kind, n.unacked?, n.staging)))
         };
@@ -4147,6 +5300,7 @@ impl GuestFs {
             path: target.path.clone(),
             expect: target.expect,
             ours: target.ours.clone(),
+            shown: Some(Box::new(target.meta.clone())),
             stand,
             retried: false,
             quiet: false,
@@ -4186,7 +5340,7 @@ impl GuestFs {
             }
             let dst = newname
                 .to_str()
-                .and_then(|n| self.core.t().lookup(newparent, n).map(|(id, _)| id));
+                .and_then(|n| self.core.t().named(newparent, n).map(|(id, _)| id));
             if let Some(d) = dst {
                 drop(self.core.stage_turn(d));
             }
@@ -4228,7 +5382,7 @@ impl GuestFs {
         let existing = self
             .core
             .t()
-            .lookup(newparent, newname.as_str())
+            .named(newparent, newname.as_str())
             .map(|(id, _)| id);
         if let Some(d) = existing {
             self.core.load_local(d);
@@ -4237,7 +5391,7 @@ impl GuestFs {
         let _turn = loop {
             let source = || {
                 let t = self.core.t();
-                let (id, n) = t.lookup(parent, name)?;
+                let (id, n) = t.named(parent, name)?;
                 (n.meta.kind == Kind::File && n.domain != GDomain::Local).then_some(id)
             };
             let Some(id) = source() else { break None };
@@ -4255,16 +5409,19 @@ impl GuestFs {
             staging: Option<u32>,
             link: Option<LinkTarget>,
             smeta: Meta,
+            dmeta: Option<Meta>,
             from: RelPath,
             to: RelPath,
             ddom: GDomain,
             dst: Option<NodeId>,
+            // the number the host last gave what is there
+            dst_ver: Seq,
             over_link: bool,
             to_expect: Expect,
         }
         let plan = {
             let t = self.core.t();
-            let (sid, s) = t.lookup(parent, name).ok_or(Errno::ENOENT)?;
+            let (sid, s) = t.named(parent, name).ok_or(Errno::ENOENT)?;
             let np = t.get(newparent).ok_or(Errno::ENOENT)?;
             if !np.is_dir() {
                 return Err(Errno::ENOTDIR);
@@ -4272,7 +5429,7 @@ impl GuestFs {
             if s.is_dir() && t.is_within(newparent, sid) {
                 return Err(Errno::EINVAL);
             }
-            let dst = t.lookup(newparent, newname.as_str());
+            let dst = t.named(newparent, newname.as_str());
             if let Some((did, d)) = dst {
                 if did == sid {
                     return Ok(());
@@ -4332,10 +5489,12 @@ impl GuestFs {
                 staging: s.staging,
                 link: s.meta.link.clone(),
                 smeta: s.meta.clone(),
+                dmeta: dst.map(|(_, d)| d.meta.clone()),
                 from,
                 to,
                 ddom,
                 dst: dst.map(|(i, _)| i),
+                dst_ver: dst.map_or(0, |(_, d)| d.latest().1),
                 over_link: dst.is_some_and(|(_, d)| d.meta.kind == Kind::Symlink),
                 to_expect: self.replaced(&t, dst.map(|(_, d)| d)),
             }
@@ -4345,7 +5504,21 @@ impl GuestFs {
         let (fdir, fname) = p.from.split_last().ok_or(Errno::EBUSY)?;
         let (tdir, tname) = p.to.split_last().ok_or(Errno::EINVAL)?;
         let (mut unsent_here, mut theirs_left) = (false, false);
-        let mut _moving = None;
+        let mut moving = None;
+        // the copy of what it replaces is busy for as long as a save of it waits for the host
+        let copy = p.dst.and_then(|d| {
+            let sid = self.core.t().get(d).and_then(|n| n.staging);
+            Some((d, sid?))
+        });
+        let mut nameless = None;
+        let settle_replaced = |nameless: Option<u32>| {
+            if let Some(sid) = nameless {
+                self.core.writer.unlinked(sid);
+            }
+            if let Some((d, sid)) = copy {
+                self.core.drop_copy(d, sid);
+            }
+        };
         let new_meta = match (p.sdom, p.ddom) {
             (GDomain::Local, GDomain::Local) => {
                 let sd = self.core.overlay_dir(fdir, false).map_err(|e| eio(&e))?;
@@ -4392,8 +5565,8 @@ impl GuestFs {
                         // an answer that came meanwhile may have changed what is at either name
                         let stands = {
                             let t = self.core.t();
-                            let dst = t.lookup(newparent, newname.as_str());
-                            t.lookup(parent, name).is_some_and(|(id, _)| id == p.sid)
+                            let dst = t.named(newparent, newname.as_str());
+                            t.named(parent, name).is_some_and(|(id, _)| id == p.sid)
                                 && dst.map(|(id, _)| id) == p.dst
                                 && self.replaced(&t, dst.map(|(_, d)| d)) == p.to_expect
                         };
@@ -4403,7 +5576,9 @@ impl GuestFs {
                         drop(settled);
                         let ends = [Some(p.sid), p.dst].into_iter().flatten();
                         let made: Vec<u64> = ends.filter_map(|end| self.link_made(end)).collect();
-                        _moving = Some(self.core.begin_move(&p.from, &p.to));
+                        // a copy sent along may owe the host its mode and times after it
+                        let alone = p.staging.is_none();
+                        moving = Some(self.core.begin_move(Some(p.sid), &p.from, &p.to, alone));
                         self.core.writer.rename(RenameReq {
                             from: &p.from,
                             to: &p.to,
@@ -4413,6 +5588,7 @@ impl GuestFs {
                             local: None,
                             discard: own,
                             meta: Some(&p.smeta),
+                            over: p.dmeta.as_ref(),
                             made: &made,
                         })
                     }
@@ -4425,7 +5601,7 @@ impl GuestFs {
                             self.core.writer.moved(&p.from, &p.to, &inside);
                         }
                         if !unsent_here {
-                            theirs_left = self.renamed_on_host(p.sid, p.dst);
+                            (theirs_left, nameless) = self.renamed_on_host(p.sid, p.dst);
                         }
                         Some(m)
                     }
@@ -4451,6 +5627,22 @@ impl GuestFs {
                             && self.core.follow_landed(&d.0, &d.1)
                         {
                             self.core.writer.settled_doubt(&d);
+                        }
+                        // that the old name is gone was not of this rename then
+                        let mut fx = Vec::new();
+                        let gone = {
+                            let mut t = self.core.tw();
+                            let told = moving.as_mut().map(|m| m.settle(&mut t));
+                            let gone = told == Some(Renaming::Gone);
+                            if gone {
+                                t.remove_told(p.sid, &mut fx);
+                            }
+                            gone
+                        };
+                        self.core.kick(fx);
+                        drop(moving);
+                        if gone {
+                            self.core.look_again(d.0);
                         }
                         return Err(en(e.errno));
                     }
@@ -4494,6 +5686,7 @@ impl GuestFs {
                             local: Some((fd.as_fd(), p.sperm)),
                             discard: false,
                             meta: None,
+                            over: p.dmeta.as_ref(),
                             made: &[],
                         };
                         self.core.writer.rename(rq).map_err(|e| en(e.errno))?
@@ -4530,7 +5723,7 @@ impl GuestFs {
                     Kind::File => p.sexpect,
                     _ => Expect::Any,
                 };
-                match self.core.writer.remove(&p.from, expect) {
+                match self.core.writer.remove(&p.from, expect, Some(&p.smeta)) {
                     Ok(_) => {}
                     Err(e) if !e.refused && e.errno == libc::ENOENT => {}
                     Err(e) => {
@@ -4543,34 +5736,66 @@ impl GuestFs {
             }
             _ => return Err(Errno::EROFS),
         };
-        if let Some(d) = p.dst {
-            self.core.drop_deferred(d);
-        }
         let mut t = self.core.tw();
+        let landed = p.sdom == GDomain::Synced && p.ddom == GDomain::Synced && !unsent_here;
         // a rename that landed on a lost link may already show as the host has it
         let shown = p.sdom == GDomain::Synced && t.get(p.sid).is_none_or(|n| !n.attached());
+        // what the host told of before it answered came before the rename: what has the old name now is what it moved
+        let now = if shown && landed && p.staging.is_none() {
+            t.child(parent, name).unwrap_or(p.sid)
+        } else {
+            p.sid
+        };
+        // the host may have told of a file at the new name after its answer, or an older one just before it
+        let there = t.child(newparent, newname.as_str());
+        let told = landed
+            && !dir
+            && (there != p.dst
+                || there
+                    .and_then(|d| t.get(d))
+                    .is_some_and(|d| d.latest().1 != p.dst_ver));
         // and lists a directory there with the mode it has
-        let listed = t
-            .child(newparent, newname.as_str())
-            .filter(|&id| dir && id != p.sid && t.left(p.sid))
+        let listed = there
+            .filter(|&id| dir && id != p.sid && Some(id) != p.dst && t.left(p.sid))
             .and_then(|id| t.get(id))
             .filter(|n| n.is_dir())
             .map(|n| n.meta.clone());
-        if !t.relink(p.sid, (parent, name), newparent, newname) {
-            if shown && t.resolve(&p.to).is_some() {
-                let name = p.to.split_last().and_then(|(_, n)| Name::new(n).ok());
-                drop(t);
-                // the kernel now has the old inode at the new name
-                self.core.kick(
-                    name.map(|n| Effect::InvalEntry(newparent, n))
-                        .into_iter()
-                        .collect(),
-                );
-                self.core.clear_left();
-                return Ok(());
-            }
-            return Err(Errno::ENOENT);
+        let to_name = newname.clone();
+        let mut fx = Vec::new();
+        if now != p.sid {
+            // the kernel has the entry it knew at the new name
+            fx.push(Effect::InvalEntry(newparent, to_name.clone()));
+            fx.push(Effect::InvalInode(newparent));
         }
+        if !t.relink(now, (parent, name), newparent, newname) {
+            if !landed && !(shown && t.resolve(&p.to).is_some()) {
+                drop(t);
+                settle_replaced(nameless);
+                return Err(Errno::ENOENT);
+            }
+            if landed && t.get(now).is_some_and(GNode::attached) {
+                t.remove(now);
+                fx.extend(Name::new(name).map(|n| Effect::InvalEntry(parent, n)));
+            }
+            if landed && let Some(meta) = new_meta {
+                let path = p.to.clone();
+                t.apply(&Change::Upsert { path, meta, ver: 0 }, &mut fx);
+            }
+            drop(t);
+            drop(moving);
+            // the kernel now has the old inode at the new name
+            fx.push(Effect::InvalEntry(newparent, to_name));
+            self.core.kick(fx);
+            settle_replaced(nameless);
+            self.core.clear_left();
+            return Ok(());
+        }
+        self.core.kick(fx);
+        let state = moving.as_mut().map(|m| m.settle(&mut t));
+        // such a rename can be overtaken by what the host tells after its answer
+        theirs_left |=
+            p.staging.is_some() && matches!(state, Some(Renaming::Told | Renaming::Remade));
+        let unsure = t.take_unsure();
         if unsent_here {
             let mut fx = Vec::new();
             let word = t.get_mut(p.sid).and_then(|n| n.word.take());
@@ -4586,26 +5811,50 @@ impl GuestFs {
             t.prune(parent, &mut fx);
             self.core.kick(fx);
         }
-        let clear = p.sdom == GDomain::Synced && p.ddom == GDomain::Synced;
-        if let Some(n) = t.get_mut(p.sid) {
+        if let Some(n) = t.get_mut(now) {
             n.domain = p.ddom;
             if let Some(m) = listed.or(new_meta) {
                 n.read_ver = m.version();
-                n.meta = m;
+                n.answered(m);
             }
         }
         drop(t);
+        // whoever takes in the host's messages waits for this, so nothing below may need another answer first
+        drop(moving);
+        settle_replaced(nameless);
         if p.ddom == GDomain::Local {
             let _ = self.core.refresh_local(p.sid);
         }
-        if clear {
+        if !unsure.is_empty() {
+            self.confirm(unsure);
+        }
+        if p.sdom == GDomain::Synced && p.ddom == GDomain::Synced {
             self.core.clear_left();
         }
+        if told {
+            self.core.look_again(p.to);
+        }
         if theirs_left {
-            drop(_moving);
             self.core.look_again(p.from);
         }
         Ok(())
+    }
+
+    // the host tells of all it has in a directory it moved right after its answer: what it left out is asked about
+    fn confirm(&self, kids: Vec<Stood>) {
+        let core = Arc::downgrade(&self.core);
+        let ask = move || {
+            std::thread::sleep(TOLD_BY);
+            let Some(core) = core.upgrade() else { return };
+            for k in kids {
+                let path = core.t().still_stands(&k);
+                if let Some(p) = path {
+                    core.look_again(p);
+                }
+            }
+        };
+        let name = "proj-aside".to_owned();
+        let _ = std::thread::Builder::new().name(name).spawn(ask);
     }
 
     // what the host holds of a file is known before a rename names it by its version
@@ -4644,7 +5893,8 @@ impl GuestFs {
 
     // the host answered a rename: it has the file under its new name, and what that replaced is no more.
     // true when it told of something of its own at the old one
-    fn renamed_on_host(&self, id: NodeId, replaced: Option<NodeId>) -> bool {
+    // also the copy of the replaced file, if it is busy now and has yet to hear that it lost its name
+    fn renamed_on_host(&self, id: NodeId, replaced: Option<NodeId>) -> (bool, Option<u32>) {
         let mut theirs = false;
         let replaced = {
             let mut t = self.core.tw();
@@ -4664,10 +5914,8 @@ impl GuestFs {
                 .and_then(|n| n.staging)
         };
         self.core.writer.take_heard(id);
-        if let Some(sid) = replaced {
-            self.core.writer.unlinked(sid);
-        }
-        theirs
+        let busy = replaced.filter(|&sid| !self.core.writer.try_unlinked(sid));
+        (theirs, busy)
     }
 
     // a synced directory's overlay counterpart (its guest-only children) moves with it
@@ -4831,7 +6079,7 @@ impl GuestFs {
     }
 
     fn unhost(&self, p: &RelPath, expect: Expect, meta: &Meta, left: &mut Vec<(RelPath, Meta)>) {
-        match self.core.writer.remove(p, expect) {
+        match self.core.writer.remove(p, expect, Some(meta)) {
             Ok(_) => {}
             Err(e) if !e.refused && e.errno == libc::ENOENT => {}
             Err(e) if e.refused => {
@@ -4882,7 +6130,7 @@ impl GuestFs {
                 }
             }
         }
-        if let Err(e) = res {
+        let undo = || {
             for (p, dir) in made.iter().rev() {
                 if let Some((d, n)) = p.split_last()
                     && let Ok(fd) = self.core.overlay_dir(d, false)
@@ -4904,8 +6152,32 @@ impl GuestFs {
                 }
                 None => {}
             }
+        };
+        if let Err(e) = res {
+            undo();
             return Err(e);
         }
+        let ours =
+            || std::iter::once(mv.sid).chain(items.iter().filter(|m| !m.local).map(|m| m.id));
+        let root = {
+            let mut t = self.core.tw();
+            // something came, went or was written there while it was copied
+            if !copied_whole(&t, mv.sid, &items) {
+                drop(t);
+                undo();
+                return Err(Errno::EAGAIN);
+            }
+            let root = t
+                .get(mv.sid)
+                .map(|n| (n.meta.clone(), node_expect(n, t.index_id())));
+            // the host's word that it is gone comes before the move here is done, and must not take the entries along
+            for id in ours() {
+                if let Some(n) = t.get_mut(id) {
+                    n.unacked.get_or_insert(0);
+                }
+            }
+            root
+        };
         // a held truncate must not recreate a file at the old path
         for m in items.iter().filter(|m| m.staging.is_some()) {
             self.core.drop_deferred(m.id);
@@ -4916,11 +6188,6 @@ impl GuestFs {
                 self.unhost(&p, m.expect, &m.meta, &mut left);
             }
         }
-        let root = {
-            let t = self.core.t();
-            t.get(mv.sid)
-                .map(|n| (n.meta.clone(), node_expect(n, t.index_id())))
-        };
         if let Some((m, expect)) = root {
             self.unhost(mv.from, expect, &m, &mut left);
         }
@@ -4931,31 +6198,28 @@ impl GuestFs {
         let mut fx = vec![Effect::InvalInode(mv.src.0), Effect::InvalInode(mv.dst.0)];
         {
             let mut t = self.core.tw();
-            if !t.relink(mv.sid, mv.src, mv.dst.0, mv.dst.1) {
-                drop(t);
-                self.core.kick(fx);
-                return Err(Errno::ENOENT);
-            }
-            let moved = items
-                .iter()
-                .filter(|m| !m.local)
-                .map(|m| (m.id, m.meta.kind == Kind::Dir));
-            for (id, dir) in std::iter::once((mv.sid, true)).chain(moved) {
-                if let Some(n) = t.get_mut(id) {
-                    n.domain = GDomain::Local;
-                    n.staging = None;
-                    n.unacked = None;
-                    n.page = None;
-                    if *n.open.get_mut() == 0
-                        && let Some(v) = n.read_ver.take()
-                    {
-                        fx.push(Effect::Unpin(v.hash));
-                    }
+            for id in ours() {
+                let Some(n) = t.get_mut(id) else { continue };
+                n.domain = GDomain::Local;
+                t.end_copy(id, &mut fx);
+                let Some(n) = t.get_mut(id) else { continue };
+                (n.unacked, n.word, n.page) = (None, None, None);
+                if *n.open.get_mut() == 0
+                    && let Some(v) = n.read_ver.take()
+                {
+                    fx.push(Effect::Unpin(v.hash));
                 }
-                if dir {
-                    t.set_local_loaded(id);
+                if n.vis == Vis::PendingDelete {
+                    n.vis = Vis::Live;
+                    fx.push(Effect::InvalEntry(n.parent, n.name.clone()));
                 }
+                // what it holds is what was copied, whatever became of the entries here
+                t.unload_local(id);
                 fx.push(Effect::InvalInode(id));
+            }
+            if !t.relink(mv.sid, mv.src, mv.dst.0, mv.dst.1.clone()) {
+                t.unload_local(mv.dst.0);
+                fx.push(Effect::InvalEntry(mv.dst.0, mv.dst.1));
             }
             for (p, m) in left.into_iter().rev() {
                 restore_left(&mut t, &p, m, &mut fx);
@@ -5005,6 +6269,7 @@ impl GuestFs {
                         local: Some((fd.as_fd(), perm)),
                         discard: false,
                         meta: None,
+                        over: None,
                         made: &[],
                     })
                     .map_err(|e| en(e.errno))?
@@ -5035,7 +6300,7 @@ impl GuestFs {
             }
         }
         if mv.replaces.is_some() {
-            match self.core.writer.remove(mv.to, Expect::Dir) {
+            match self.core.writer.remove(mv.to, Expect::Dir, None) {
                 Ok(_) => {}
                 Err(e) if !e.refused && e.errno == libc::ENOENT => {}
                 Err(e) => return Err(en(e.errno)),
@@ -5075,9 +6340,9 @@ impl GuestFs {
             Ok(dd) => dd,
             Err(e) => {
                 for (p, m) in done.iter().rev() {
-                    let _ = self.core.writer.remove(p, expect_of(m));
+                    let _ = self.core.writer.remove(p, expect_of(m), Some(m));
                 }
-                let _ = self.core.writer.remove(mv.to, Expect::Dir);
+                let _ = self.core.writer.remove(mv.to, Expect::Dir, None);
                 return Err(e);
             }
         };
@@ -5112,7 +6377,7 @@ impl GuestFs {
                 if let Some(n) = t.get_mut(id) {
                     n.domain = domain_of(&meta);
                     n.read_ver = meta.version();
-                    n.meta = meta;
+                    n.answered(meta);
                 }
                 fx.push(Effect::InvalInode(id));
             }
@@ -5135,8 +6400,8 @@ impl GuestFs {
         self.core.load_local(newparent);
         let (a, b, from, to) = {
             let t = self.core.t();
-            let (a, na) = t.lookup(parent, name).ok_or(Errno::ENOENT)?;
-            let (b, nb) = t.lookup(newparent, newname.as_str()).ok_or(Errno::ENOENT)?;
+            let (a, na) = t.named(parent, name).ok_or(Errno::ENOENT)?;
+            let (b, nb) = t.named(newparent, newname.as_str()).ok_or(Errno::ENOENT)?;
             if na.domain != GDomain::Local || nb.domain != GDomain::Local {
                 return Err(Errno::EINVAL);
             }
@@ -5514,15 +6779,17 @@ impl GuestFs {
                     if unacked && self.queue_attr(id, queue) == Attr::Queued {
                         return self.core.note_attr(id, None, None, Some(mt));
                     }
-                    let m = match self.core.writer.setattr(&path, Expect::Any, None, Some(mt)) {
+                    let ver = self.core.t().get(id).map_or(0, |n| n.latest().1);
+                    let m = match self
+                        .core
+                        .writer
+                        .setattr(&path, Expect::Any, None, None, Some(mt))
+                    {
                         Ok(m) => m,
                         Err(e) if e.refused => return self.core.finish(id, Err(e)),
                         Err(e) => return Err(en(e.errno)),
                     };
-                    if let Some(n) = self.core.tw().get_mut(id) {
-                        n.meta.mtime_ns = m.mtime_ns;
-                        n.meta.ctime_ns = m.ctime_ns;
-                    }
+                    self.core.attrs_set(id, ver, &m, false);
                     return Ok(());
                 }
                 if mode.is_some() || mtime.is_some() {
@@ -5558,18 +6825,19 @@ impl GuestFs {
                         return self.core.note_attr(id, staging, perm, mt);
                     }
                     // a size change above has committed a newer version than the one read on entry
-                    let expect = {
+                    let (expect, ver, shown) = {
                         let t = self.core.t();
                         let n = t.get(id).ok_or(Errno::ENOENT)?;
-                        node_expect(n, t.index_id())
+                        let expect = node_expect(n, t.index_id());
+                        (expect, n.latest().1, n.meta.clone())
                     };
-                    match self.core.writer.setattr(&path, expect, perm, mt) {
+                    match self
+                        .core
+                        .writer
+                        .setattr(&path, expect, Some(&shown), perm, mt)
+                    {
                         Ok(m) => {
-                            if let Some(n) = self.core.tw().get_mut(id) {
-                                n.meta.perm = m.perm;
-                                n.meta.mtime_ns = m.mtime_ns;
-                                n.meta.ctime_ns = m.ctime_ns;
-                            }
+                            self.core.attrs_set(id, ver, &m, true);
                             // an open file reports its staging copy's mtime, so that copy takes the new one
                             if mtime.is_some()
                                 && let Some(fd) =
@@ -5599,6 +6867,7 @@ impl GuestFs {
 
 impl Filesystem for GuestFs {
     fn init(&mut self, _req: &Request, cfg: &mut KernelConfig) -> io::Result<()> {
+        let fs = Arc::get_mut(&mut self.0).ok_or(io::ErrorKind::ResourceBusy)?;
         let caps = cfg.capabilities();
         #[cfg(target_os = "linux")]
         let base = InitFlags::FUSE_ASYNC_READ
@@ -5621,13 +6890,13 @@ impl Filesystem for GuestFs {
         // passthrough and writeback cache are mutually exclusive in the kernel
         #[cfg(target_os = "linux")]
         {
-            self.pass = caps.contains(InitFlags::FUSE_PASSTHROUGH)
+            fs.pass = caps.contains(InitFlags::FUSE_PASSTHROUGH)
                 && has_cap_sys_admin()
                 && cfg.set_max_stack_depth(1).is_ok()
                 && cfg.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok();
         }
         #[cfg(target_os = "linux")]
-        let wb = !self.pass
+        let wb = !fs.pass
             && caps.contains(InitFlags::FUSE_WRITEBACK_CACHE)
             && cfg
                 .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)
@@ -5635,11 +6904,11 @@ impl Filesystem for GuestFs {
         #[cfg(any(target_os = "macos", windows))]
         let wb = false;
         // without writeback cache a read-only handle never holds dirty pages
-        self.noflush = !wb;
+        fs.noflush = !wb;
         #[cfg(target_os = "linux")]
         {
             super::inject::SIZES_FROM_ATTRS.store(!wb, Relaxed);
-            self.no_opendir = caps.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT);
+            fs.no_opendir = caps.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT);
         }
         // sizes follow attribute replies only once the startup self-test has shown they do
         #[cfg(target_os = "macos")]
@@ -5647,22 +6916,19 @@ impl Filesystem for GuestFs {
         // winfsp takes a file's size from every reply's file info
         #[cfg(windows)]
         super::inject::SIZES_FROM_ATTRS.store(true, Relaxed);
-        self.core.passthrough.store(self.pass, Relaxed);
+        fs.core.passthrough.store(fs.pass, Relaxed);
         let _ = cfg.set_max_write(IO_MAX).or_else(|n| cfg.set_max_write(n));
         let _ = cfg
             .set_max_readahead(IO_MAX)
             .or_else(|n| cfg.set_max_readahead(n));
         let _ = cfg.set_max_background(BACKGROUND_MAX);
+        *lock(&self.core.served) = Arc::downgrade(&self.0);
         Ok(())
     }
 
     // held truncates reach the host before the link closes
     fn destroy(&mut self) {
-        let held = self
-            .hold
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let held = lock(&self.hold).take();
         if let Some(Hold { tx, join }) = held {
             drop(tx);
             let _ = join.join();
@@ -5682,6 +6948,10 @@ impl Filesystem for GuestFs {
         for pass in 0..2 {
             {
                 let t = self.core.t();
+                #[cfg(target_os = "macos")]
+                if !inj {
+                    LOOKED.note(parent.0, name);
+                }
                 // announcements lag the tree, so no host change is seen before one applied with it (a git ref before its object)
                 let found = t
                     .lookup_as(parent.0, name, inj)
@@ -5791,22 +7061,49 @@ impl Filesystem for GuestFs {
         reply: ReplyAttr,
     ) {
         self.core.ctr.op(Op::Setattr);
-        let act = Act::Setattr(ino.0, fh.is_none_or(|f| f.0 == INJ_FH));
+        let ours = fh.is_none_or(|f| f.0 == INJ_FH);
+        let act = match (size, mode) {
+            (Some(s), None) => Act::Truncate(ino.0, ours, s),
+            (None, Some(m)) => Act::Chmod(ino.0, ours, m & 0o7777),
+            _ => Act::Truncate(ino.0, false, 0),
+        };
         #[cfg(any(target_os = "linux", windows))]
         let inj = self.is_inj(req, act);
         // the self-test's truncate is answered as an injected one: the reply, not a truncate, sets the size
         #[cfg(target_os = "macos")]
         let inj = self.is_inj(req, act) || coherence::PROBE.setattr(ino.0);
-        if !inj && let Err(e) = self.do_setattr(ino.0, mode, uid, gid, size, atime, mtime, fh) {
-            return reply.error(e);
+        if inj {
+            // the size in the answer would take with it what a writer has only given the kernel yet
+            if cfg!(target_os = "linux") && size.is_some() && self.core.owe(ino.0) {
+                return reply.error(Errno::EBUSY);
+            }
+            return self.reply_attrs(ino.0, fh, mode, reply);
         }
-        match self.core.live_attr(ino.0) {
-            Ok((a, ttl, _)) => self.attr_reply(ino.0, &ttl, &a, reply),
-            Err(e) => match self.open_local_stat(ino.0, fh) {
-                Some((a, ttl)) => reply.attr(&ttl, &a),
-                None => reply.error(e),
-            },
+        #[cfg(target_os = "macos")]
+        {
+            let at = self.core.t().get(ino.0).map(|n| (n.parent, n.name.clone()));
+            let inj = self.core.inj.get();
+            if inj
+                .zip(at)
+                .is_some_and(|(i, (p, n))| i.strayed((p, &n), size, mode))
+            {
+                return reply.error(Errno::ESTALE);
+            }
         }
+        let set =
+            move |fs: &Served| match fs.do_setattr(ino.0, mode, uid, gid, size, atime, mtime, fh) {
+                Ok(()) => fs.reply_attrs(ino.0, fh, None, reply),
+                Err(e) => reply.error(e),
+            };
+        if size.is_some() && self.core.appearing(ino.0) {
+            return self.aside(move |fs, wait| {
+                if wait {
+                    fs.core.await_made(ino.0, Instant::now() + SHOW_LAG * 2);
+                }
+                set(fs);
+            });
+        }
+        set(self);
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
@@ -5883,12 +7180,9 @@ impl Filesystem for GuestFs {
             Err(e) => return reply.error(e),
         };
         if self.is_inj(req, Act::Mkdir(parent.0, name.as_str().as_bytes())) {
-            let done = self.core.tw().complete_create(parent.0, name.as_str());
+            let done = self.core.complete_create(parent.0, &name, Kind::Dir);
             return match done {
-                Some(id) => {
-                    self.core.tw().add_lookup(id);
-                    self.entry_reply(id, reply)
-                }
+                Some(id) => self.entry_reply(id, reply),
                 None => reply.error(Errno::EEXIST),
             };
         }
@@ -5901,10 +7195,16 @@ impl Filesystem for GuestFs {
 
     fn unlink(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         self.core.ctr.op(Op::Mutate);
+        #[cfg(target_os = "macos")]
+        if self.drops(parent.0, name) {
+            return reply.ok();
+        }
         if self.is_inj(req, Act::Unlink(parent.0, name.as_encoded_bytes())) {
             let ok = name
                 .to_str()
                 .is_some_and(|n| self.core.tw().complete_delete(parent.0, n));
+            #[cfg(target_os = "macos")]
+            LOOKED.settle(parent.0, &name.to_string_lossy());
             return if ok {
                 reply.ok()
             } else {
@@ -5919,10 +7219,16 @@ impl Filesystem for GuestFs {
 
     fn rmdir(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         self.core.ctr.op(Op::Mutate);
+        #[cfg(target_os = "macos")]
+        if self.drops(parent.0, name) {
+            return reply.ok();
+        }
         if self.is_inj(req, Act::Rmdir(parent.0, name.as_encoded_bytes())) {
             let ok = name
                 .to_str()
                 .is_some_and(|n| self.core.tw().complete_delete(parent.0, n));
+            #[cfg(target_os = "macos")]
+            LOOKED.settle(parent.0, &name.to_string_lossy());
             return if ok {
                 reply.ok()
             } else {
@@ -5950,12 +7256,9 @@ impl Filesystem for GuestFs {
             Err(e) => return reply.error(e),
         };
         if self.is_inj(req, Act::Symlink(parent.0, name.as_str().as_bytes())) {
-            let done = self.core.tw().complete_create(parent.0, name.as_str());
+            let done = self.core.complete_create(parent.0, &name, Kind::Symlink);
             return match done {
-                Some(id) => {
-                    self.core.tw().add_lookup(id);
-                    self.entry_reply(id, reply)
-                }
+                Some(id) => self.entry_reply(id, reply),
                 None => reply.error(Errno::EEXIST),
             };
         }
@@ -5992,6 +7295,10 @@ impl Filesystem for GuestFs {
                 (Some(a), Some(b)) => self.core.tw().complete_move(parent.0, a, newparent.0, b),
                 _ => false,
             };
+            #[cfg(target_os = "macos")]
+            for (p, n) in [(parent, name), (newparent, newname)] {
+                LOOKED.settle(p.0, &n.to_string_lossy());
+            }
             return if ok {
                 reply.ok()
             } else {
@@ -6016,350 +7323,24 @@ impl Filesystem for GuestFs {
         let reading = flags.acc_mode() == OpenAccMode::O_RDONLY;
         if self.is_inj(req, Act::Open(ino.0, !reading)) {
             let nf = self.noflush(&Src::Empty);
-            let live = lock(&self.io).get(&ino.0).and_then(|e| e.backing.upgrade());
+            let live = self.backing(ino.0);
+            lock(&self.inj_backing).clone_from(&live);
             return match live {
                 // the kernel takes nothing else while the inode has a backing file
                 Some(b) => reply.opened_passthrough(FileHandle(INJ_FH), nf, &b),
                 None => reply.opened(FileHandle(INJ_FH), FopenFlags::FOPEN_DIRECT_IO | nf),
             };
         }
-        let id = ino.0;
-        let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
-        if write {
-            self.core.ready_rules();
+        let who = self.sent_back.asker(req.pid());
+        if let Some(reply) = self.try_open(ino.0, flags, &who, reply, !PARKS) {
+            self.open_later(ino.0, flags, who, reply);
         }
-        let trunc = flags.0 & libc::O_TRUNC != 0;
-        let switching = |id| self.core.inval.get().is_some_and(|k| k.switching(id));
-        let (domain, meta, staging, path, parent, settled, seen) = {
-            let t = self.core.t();
-            // macos goes on finding a name until it is told to drop it, and git fails when stat and open disagree
-            let found = |n: &GNode| {
-                n.vis != Vis::PendingDelete
-                    || cfg!(target_os = "macos")
-                        && !write
-                        && n.domain == GDomain::GitRo
-                        && n.meta
-                            .version()
-                            .is_some_and(|v| self.core.cache.has_verified(&v.hash))
-            };
-            let Some(n) = t.get(id).filter(|n| found(n)) else {
-                return reply.error(Errno::ENOENT);
-            };
-            if n.meta.kind != Kind::File {
-                return reply.error(if n.is_dir() {
-                    Errno::EISDIR
-                } else {
-                    Errno::ELOOP
-                });
-            }
-            // a reopen of the version the page cache already holds changes nothing but the open count
-            let settled = !write
-                && !trunc
-                && n.domain != GDomain::Local
-                && n.staging.is_none()
-                && n.read_ver.is_some()
-                && n.read_ver == n.meta.version()
-                && n.page == n.meta.hash
-                && n.kernel_ver() == n.meta.version()
-                && !n.size_pending
-                && !switching(id);
-            if settled {
-                t.add_open(id);
-                n.cached.fetch_add(1, Relaxed);
-            }
-            (
-                n.domain,
-                n.meta.clone(),
-                n.staging,
-                t.rel_path(id),
-                n.parent,
-                settled,
-                n.read_ver.is_some() || n.edited,
-            )
-        };
-        let cached = |v: Option<Version>| v.is_some_and(|v| self.core.cache.has_verified(&v.hash));
-        let path = match path {
-            Some(p) => p,
-            // the name was replaced while the kernel opened it: the found inode still reads its own content, as a local file would
-            None if !write
-                && !trunc
-                && matches!(domain, GDomain::Synced | GDomain::GitRo)
-                && staging.is_none()
-                && cached(meta.version()) =>
-            {
-                RelPath::root()
-            }
-            None => {
-                if settled {
-                    self.uncache(id);
-                    self.core.drop_open(id);
-                }
-                // a cached name for an inode the host replaced: ESTALE makes the kernel walk the path again
-                return reply.error(Errno::ESTALE);
-            }
-        };
-        if domain == GDomain::GitRo && (write || trunc) {
-            if let Err(e) = self.core.git_busy(domain) {
-                return reply.error(e);
-            }
-            if self.core.change_domain(domain) == GDomain::GitRo {
-                return reply.error(Errno::EROFS);
-            }
-        }
-        // after a refused delete, truncating fails once; reading the file shows what the host kept
-        if trunc && self.core.writer.take_refused_name(&path) {
-            return reply.error(en(REFUSED));
-        }
-        if !write {
-            self.core.writer.take_refused_name(&path);
-        }
-        let (mut keep, mut direct) = (true, false);
-        let src = if domain == GDomain::Local {
-            match sys::open_beneath(self.core.overlay.as_fd(), &path, Self::local_flags(flags.0)) {
-                Ok(fd) => {
-                    self.core.t().add_open(id);
-                    Src::Local { fd }
-                }
-                Err(e) => return reply.error(eio(&e)),
-            }
-        } else if write || trunc || staging.is_some() {
-            // a write that keeps the file starts from the host's bytes, which the guard sees first
-            if !trunc && staging.is_none() && gitguard::guard(&path) != Guard::Free {
-                match self.base_of(id, &meta) {
-                    Ok(Some(v)) => {
-                        if let Err(e) = self.git_guard(&path, v) {
-                            // a writer told there is no such file would make it anew over the host's
-                            let todo = gitguard::guard(&path) == Guard::Todo;
-                            return reply.error(if todo { Errno::EIO } else { e });
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => return reply.error(e),
-                }
-            }
-            match self.open_staged(
-                id,
-                OpenW {
-                    path: &path,
-                    base: meta.version(),
-                    perm: meta.perm,
-                    trunc,
-                    staging,
-                },
-            ) {
-                Ok((sid, fd)) => {
-                    // writes land in the page cache under no blob, so the next read-only open drops it
-                    if let Some(n) = self.core.tw().get_mut(id) {
-                        n.page = None;
-                    }
-                    Src::Staged { id: sid, fd }
-                }
-                Err(e) => return reply.error(e),
-            }
-        } else {
-            let known = match meta.version() {
-                Some(v) => Some(v),
-                // resolving inline fills the cache for a small file in the same round trip
-                None => {
-                    if domain == GDomain::Synced
-                        && !settled
-                        && !seen
-                        && meta.size <= INLINE_MAX as u64
-                    {
-                        self.core
-                            .prefetch
-                            .open_batch(parent, id, Instant::now() + WAIT);
-                    }
-                    match self.core.version_or_new(id, Instant::now() + WAIT) {
-                        Ok(v) => v,
-                        Err(e) => return reply.error(e),
-                    }
-                }
-            };
-            let Some(ver) = known else {
-                if meta.size != 0 {
-                    return reply.error(Errno::EIO);
-                }
-                // the page cache still holds a blob for readers of it: read around it until it moves
-                let behind = {
-                    let t = self.core.t();
-                    t.add_open(id);
-                    t.get(id).is_some_and(|n| {
-                        let b = n.kernel_ver().is_some() || switching(id);
-                        if !b {
-                            n.cached.fetch_add(1, Relaxed);
-                        }
-                        b
-                    })
-                };
-                let io = if behind {
-                    self.core.kick(vec![Effect::Reshow(id)]);
-                    Io::Direct
-                } else {
-                    // counted like any cached open: the kernel puts the inode in caching mode for it
-                    self.counted(id, self.choose_io(id, None, &|fd| reply.open_backing(fd)))
-                };
-                return self.reply_new(
-                    reply,
-                    Handle {
-                        node: id,
-                        io,
-                        src: Src::Empty,
-                    },
-                );
-            };
-            let (ver, early) = match domain {
-                GDomain::GitRo if !settled && ver.size > EAGER_GIT_MAX => {
-                    // a cached one is served from its blob below, by the kernel where it can
-                    match cached(Some(ver)) {
-                        true => (ver, None),
-                        false => match self.git_held(id, ver, &path) {
-                            Ok((v, _)) => (v, None),
-                            Err(e) => return reply.error(e),
-                        },
-                    }
-                }
-                GDomain::GitRo if !settled => {
-                    // git reads a run of small files in one directory, such as refs, so they come in one batch
-                    self.core
-                        .prefetch
-                        .open_batch(parent, id, Instant::now() + WAIT);
-                    match self.git_held(id, ver, &path) {
-                        Ok(r) => r,
-                        Err(e) => return reply.error(e),
-                    }
-                }
-                _ => (ver, None),
-            };
-            // a file read here before gets a direct handle below, which can still move to a replacement
-            let first = domain == GDomain::Synced && !settled && !seen && !cached(Some(ver));
-            let (ver, path) = if first {
-                if ver.size <= INLINE_MAX as u64 {
-                    self.core
-                        .prefetch
-                        .open_batch(parent, id, Instant::now() + WAIT);
-                }
-                match self.core.fetch_for_open(id, ver, &path) {
-                    Ok(r) => r,
-                    Err(e) => return reply.error(e),
-                }
-            } else {
-                (ver, path)
-            };
-            if let Err(e) = self.git_guard(&path, ver) {
-                if settled {
-                    self.uncache(id);
-                    self.core.drop_open(id);
-                }
-                return reply.error(e);
-            }
-            let view = match domain {
-                GDomain::GitRo => self.git_view(ver, &path),
-                _ => None,
-            };
-            let view = view.or(early);
-            let page = view.as_ref().map_or(ver.hash, |b| *b.hash());
-            let pin = match view {
-                Some(_) => None,
-                None => self.core.cache.open_hit(&ver.hash),
-            };
-            let cached = match pin {
-                Some(_) => None,
-                None => view.or_else(|| self.core.cache.get(&ver.hash).filter(|b| b.is_complete())),
-            };
-            let hit = pin.is_some() || cached.is_some();
-            if !hit {
-                self.core.cache.note(&ver.hash, &path, ver.size);
-            }
-            let cold = (first || !hit) && ver.size > 0;
-            let c = if cold {
-                &self.core.ctr.misses
-            } else {
-                &self.core.ctr.hits
-            };
-            c.fetch_add(1, Relaxed);
-            if !cold && pin.is_none() {
-                self.core.cache.note_open(&ver.hash);
-            }
-            // a direct handle can still move to a replacement before its first byte, a page cache cannot
-            direct = cold && seen && ver.size <= u64::from(IO_MAX);
-            if direct && settled {
-                self.uncache(id);
-            }
-            if !settled {
-                keep = false;
-                let (mut fresh, mut behind) = (false, false);
-                let mut t = self.core.tw();
-                if let Some(n) = t.get_mut(id) {
-                    n.read_ver = Some(ver);
-                    match (n.page, n.shown) {
-                        (Some(_), Some(k)) if direct => behind = k != ver,
-                        _ if direct => {}
-                        // the page cache serves open readers another version, so this handle reads its own
-                        (Some(_), Some(k)) if k != ver || switching(id) || n.size_pending => {
-                            (direct, behind) = (true, k != ver);
-                        }
-                        (Some(_), Some(_)) => keep = n.page.replace(page) == Some(page),
-                        _ if n.cached.load(Relaxed) > 0 => direct = true,
-                        // nothing the kernel holds is known to be a blob's: start it on this version
-                        _ => {
-                            n.page = Some(page);
-                            n.shown = Some(ver);
-                            fresh = true;
-                        }
-                    }
-                    if !direct {
-                        n.cached.fetch_add(1, Relaxed);
-                    }
-                }
-                t.add_open(id);
-                drop(t);
-                if fresh && let Some(k) = self.core.inval.get() {
-                    k.attrs(id);
-                }
-                if behind {
-                    self.core.kick(vec![Effect::Reshow(id)]);
-                }
-            }
-            // a warm open has nothing to prefetch, so it must not wake the prefetch thread
-            if cold {
-                self.core.prefetch.hint(Hint::Open {
-                    dir: parent,
-                    node: id,
-                    cold,
-                });
-            }
-            let blob = OnceLock::new();
-            if let Some(b) = cached {
-                let _ = blob.set(b);
-            }
-            Src::Blob {
-                path,
-                ver,
-                blob,
-                _pin: pin,
-                swap: Mutex::new(None),
-            }
-        };
-        let io = if direct {
-            Io::Direct
-        } else {
-            match self.choose_io(id, Self::src_key(&src), &|fd| reply.open_backing(fd)) {
-                Io::Cached if !keep => Io::Fresh,
-                io => io,
-            }
-        };
-        let io = match src {
-            Src::Blob { .. } if !direct => self.counted(id, io),
-            _ => io,
-        };
-        self.reply_new(reply, Handle { node: id, io, src });
     }
 
     fn read(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        ino: INodeNo,
         fh: FileHandle,
         offset: u64,
         size: u32,
@@ -6368,10 +7349,25 @@ impl Filesystem for GuestFs {
         reply: ReplyData,
     ) {
         self.core.ctr.op(Op::Read);
+        let want = size.min(IO_MAX) as usize;
         let Some(h) = self.handle(fh.0) else {
+            if cfg!(target_os = "macos") && fh.0 == INJ_FH {
+                return self.read_shared(ino.0, offset, want, reply);
+            }
             return reply.error(Errno::EBADF);
         };
-        let want = size.min(IO_MAX) as usize;
+        // one page cache serves the writer and everyone else, whatever they opened
+        #[cfg(target_os = "linux")]
+        if matches!(h.io, Io::Cached | Io::Fresh)
+            && matches!(h.src, Src::Blob { .. } | Src::Joined { .. } | Src::Empty)
+            && let Some(fd) = self.node_staging_fd(h.node)
+        {
+            return read_into(
+                want,
+                |b| crate::sys::fs::pread(&*fd, b, offset).map_err(erx),
+                reply,
+            );
+        }
         if let Some((cur, path)) = self.moved_on(&h) {
             let cur = match cur {
                 Some(v) => Some(v),
@@ -6394,7 +7390,8 @@ impl Filesystem for GuestFs {
                 ..
             } => {
                 // only a direct read from the start has no size or earlier bytes to disagree with
-                let sw = (matches!(h.io, Io::Direct) && offset == 0).then_some(swap);
+                let sw =
+                    (matches!(h.io, Io::Direct | Io::Beside(_)) && offset == 0).then_some(swap);
                 let swapped = lock(swap).as_deref().cloned();
                 if let Some((v, p)) = swapped {
                     return self.read_version(h.node, v, &p, offset, want, reply, sw);
@@ -6435,7 +7432,7 @@ impl Filesystem for GuestFs {
                 };
                 serve_blob(r, offset, len, reply);
             }
-            Src::Staged { fd, .. } => read_into(
+            Src::Staged { fd, .. } | Src::Joined { fd, .. } => read_into(
                 want,
                 |dst| pread_full(fd.as_fd(), dst, offset).map_err(|e| eio(&e)),
                 reply,
@@ -6469,17 +7466,20 @@ impl Filesystem for GuestFs {
         {
             return reply.error(Errno::EFBIG);
         }
-        let Some(h) = self.handle(fh.0) else {
+        let h = self.handle(fh.0);
+        if h.is_none() && !(cfg!(target_os = "linux") && fh.0 == INJ_FH) {
             return reply.error(Errno::EBADF);
-        };
+        }
         // a commit that failed after the last close leaves its error for the next write on the node
-        if let Err(e) = self.core.take_werr(h.node) {
+        if let Some(h) = &h
+            && let Err(e) = self.core.take_werr(h.node)
+        {
             return reply.error(e);
         }
-        let r = match &h.src {
-            Src::Staged { fd, .. } => pwrite_all(fd.as_fd(), data, offset),
-            Src::Local { fd } => pwrite_all(fd.as_fd(), data, offset),
-            // writeback cache may flush pages through any handle of the inode
+        let r = match h.as_ref().map(|h| &h.src) {
+            Some(Src::Staged { fd, .. }) => pwrite_all(fd.as_fd(), data, offset),
+            Some(Src::Local { fd }) => pwrite_all(fd.as_fd(), data, offset),
+            // writeback cache may flush pages through any handle of the inode, the injector's too
             _ => match self.node_staging_fd(ino.0) {
                 Some(fd) => pwrite_all(fd.as_fd(), data, offset),
                 None => return reply.error(Errno::EBADF),
@@ -6529,6 +7529,9 @@ impl Filesystem for GuestFs {
     ) {
         self.core.ctr.op(Op::Release);
         let Some(h) = lock(&self.handles).remove(&fh.0) else {
+            if fh.0 == INJ_FH {
+                *lock(&self.inj_backing) = None;
+            }
             return reply.ok();
         };
         if let Src::Staged { id, .. } = &h.src {
@@ -6596,6 +7599,8 @@ impl Filesystem for GuestFs {
         let fh = self.add_handle(Handle {
             node: ino.0,
             io: Io::None,
+            round: None,
+            at: Instant::now(),
             src: Src::Dir(Snap::new(list)),
         });
         // a kernel-cached .git listing lags the lookups, hiding a new pack after its loose objects are gone
@@ -6818,7 +7823,7 @@ impl Filesystem for GuestFs {
         name: &OsStr,
         mode: u32,
         umask: u32,
-        _flags: i32,
+        flags: i32,
         _kill_suid_gid: bool,
         _owner: Owner,
         reply: ReplyCreate,
@@ -6829,15 +7834,14 @@ impl Filesystem for GuestFs {
             Err(e) => return reply.error(e),
         };
         if self.is_inj(req, Act::Create(parent.0, name.as_str().as_bytes())) {
+            let done = self.core.complete_create(parent.0, &name, Kind::File);
             let mut t = self.core.tw();
-            let done = t.complete_create(parent.0, name.as_str());
             return match done.and_then(|id| {
                 t.get(id)
                     .filter(|n| n.meta.kind == Kind::File)
                     .map(|n| (id, ttl_of(n), self.core.attr(id, n), n.r#gen))
             }) {
-                Some((id, ttl, a, g)) => {
-                    t.add_lookup(id);
+                Some((_, ttl, a, g)) => {
                     // a day for a name in .git would outlive its removal: stat finds the file, open does not
                     reply.created(
                         &ttl,
@@ -6847,19 +7851,39 @@ impl Filesystem for GuestFs {
                         FopenFlags::FOPEN_DIRECT_IO,
                     )
                 }
-                None => reply.error(Errno::EEXIST),
+                None => {
+                    if let Some(id) = done {
+                        t.forget(id, 1);
+                    }
+                    reply.error(Errno::EEXIST)
+                }
             };
         }
         let perm = (mode & !umask & 0o7777) as u16;
         self.core.ready_rules();
         let (id, src) = match self.new_file(parent.0, &name, perm) {
             Ok(x) => x,
+            // one that appeared since the kernel looked is the one to open: linux looks again when its answer is stale
+            Err(e)
+                if e == Errno::EEXIST
+                    && flags & libc::O_EXCL == 0
+                    && cfg!(target_os = "linux")
+                    && self.core.t().child(parent.0, name.as_str()).is_some() =>
+            {
+                return reply.error(Errno::ESTALE);
+            }
             Err(e) => return reply.error(e),
         };
         #[cfg(target_os = "macos")]
         coherence::PROBE.created(name.as_str(), parent.0, id, req.pid(), req.uid(), req.gid());
-        let io = self.choose_io(id, Self::src_key(&src), &|fd| reply.open_backing(fd));
-        let fh = self.add_handle(Handle { node: id, io, src });
+        let io = self.choose_io(id, &src, &|fd| reply.open_backing(fd));
+        let fh = self.add_handle(Handle {
+            node: id,
+            io,
+            src,
+            round: None,
+            at: Instant::now(),
+        });
         let (a, ttl, g) = match self.core.live_attr(id) {
             Ok(x) => x,
             Err(e) => return reply.error(e),
@@ -6961,7 +7985,7 @@ impl Filesystem for GuestFs {
         let held;
         let (src, end) = match &hi.src {
             Src::Local { fd } => (fd.as_fd(), None),
-            Src::Staged { fd, .. } => (fd.as_fd(), None),
+            Src::Staged { fd, .. } | Src::Joined { fd, .. } => (fd.as_fd(), None),
             Src::Blob { ver, blob, .. } => {
                 held = blob
                     .get()
@@ -7109,16 +8133,48 @@ impl Inval {
 impl Core {
     // replies naming the new size wait until the invalidation has dropped every old page
     pub fn reshow(&self, k: &Inval, id: NodeId) {
-        let moved = self
-            .t()
-            .get(id)
-            .is_some_and(|n| n.kernel_ver() != n.meta.version());
-        if moved {
-            self.reload(k, id, false);
+        let moves = |n: &&GNode| n.kernel_ver() != n.meta.version();
+        let Some(size) = self.t().get(id).filter(moves).map(GNode::kernel_size) else {
+            return;
+        };
+        let read_by = (PARKS && size <= u64::from(IO_MAX))
+            .then(|| self.last_reader(id).map(|at| at + READ_LAG))
+            .flatten();
+        self.reload(k, id, read_by.is_some_and(|t| t <= Instant::now()));
+        if let Some(t) = read_by
+            && let Some(due) = lock(&k.1.waiting).get_mut(&id)
+        {
+            *due = (*due).min(t);
         }
     }
 
+    // when the last of those who read the version the kernel shows opened it; none while another one is about to
+    fn last_reader(&self, id: NodeId) -> Option<Instant> {
+        let fs = lock(&self.served).upgrade()?;
+        let (round, cached) = {
+            let t = self.t();
+            let n = t.get(id)?;
+            (n.round, n.cached.load(Relaxed) as usize)
+        };
+        let handles = lock(&fs.handles);
+        let ats: Vec<Instant> = handles
+            .values()
+            .filter(|h| {
+                h.node == id
+                    && match &h.src {
+                        Src::Joined { seat, .. } => seat.round(),
+                        _ => h.round,
+                    } == Some(round)
+            })
+            .map(|h| h.at)
+            .collect();
+        ats.iter().max().copied().filter(|_| ats.len() >= cached)
+    }
+
     pub fn reload(&self, k: &Inval, id: NodeId, force: bool) {
+        if cfg!(target_os = "linux") && self.owe(id) {
+            return;
+        }
         let (moved, busy) = self.t().get(id).map_or((false, false), |n| {
             (
                 n.kernel_ver() != n.meta.version(),
@@ -7148,11 +8204,15 @@ impl Core {
                 k.1.node.store(0, SeqCst);
                 return self.reload(k, id, false);
             }
-            if !super::inject::SIZES_FROM_ATTRS.load(Relaxed) {
-                n.size_pending = true;
+            if cfg!(target_os = "linux") || !super::inject::SIZES_FROM_ATTRS.load(Relaxed) {
+                n.size_pending |= n.kernel_size() != n.meta.size;
                 n.size_gen = n.size_gen.wrapping_add(1);
             }
             n.show_current();
+            if force {
+                *n.cached.get_mut() = 0;
+                n.round = n.round.wrapping_add(1);
+            }
         }
         lock(&k.1.waiting).remove(&id);
         k.inode(id);
@@ -7161,6 +8221,7 @@ impl Core {
             k.1.node.store(0, SeqCst);
             std::mem::take(&mut *g)
         };
+        TREE_BELL.ring();
         for r in held {
             match self.live_attr(id) {
                 Ok((a, ttl, _)) => r.attr(&ttl, &a),
@@ -7433,12 +8494,16 @@ mod tests {
         Instant::now() + Duration::from_secs(5)
     }
 
+    fn no_word(_: &RelPath, _: Seq) -> bool {
+        false
+    }
+
     #[test]
     fn version_of_a_known_hash_asks_nobody() {
         let mut m = pending_meta(7);
         m.hash = Some([3; 32]);
         let (tree, id) = tree_with(m, 5);
-        let got = resolve_node(&tree, id, soon(), |_, _, _, _| {
+        let got = resolve_node(&tree, id, soon(), no_word, |_, _, _, _| {
             panic!("resolved a known hash")
         });
         assert_eq!(got, Ok(version(3, 7)));
@@ -7448,7 +8513,7 @@ mod tests {
     fn version_of_a_pending_file_resolves_then_learns() {
         let (tree, id) = tree_with(pending_meta(7), 5);
         let mut asked = Vec::new();
-        let got = resolve_node(&tree, id, soon(), |p, key, inline, _| {
+        let got = resolve_node(&tree, id, soon(), no_word, |p, key, inline, _| {
             asked.push((p.clone(), key, inline));
             Ok(version(4, 7))
         });
@@ -7460,7 +8525,9 @@ mod tests {
         };
         assert_eq!(asked, vec![(path(), key, true)]);
         assert_eq!(learned(&tree, id), Some([4; 32]));
-        let again = resolve_node(&tree, id, soon(), |_, _, _, _| panic!("asked twice"));
+        let again = resolve_node(&tree, id, soon(), no_word, |_, _, _, _| {
+            panic!("asked twice")
+        });
         assert_eq!(again, Ok(version(4, 7)));
     }
 
@@ -7469,7 +8536,7 @@ mod tests {
         let size = INLINE_MAX as u64 + 1;
         let (tree, id) = tree_with(pending_meta(size), 5);
         let mut inline = None;
-        let got = resolve_node(&tree, id, soon(), |_, _, i, _| {
+        let got = resolve_node(&tree, id, soon(), no_word, |_, _, i, _| {
             inline = Some(i);
             Ok(version(4, size))
         });
@@ -7481,7 +8548,7 @@ mod tests {
     fn version_of_retries_when_the_host_entry_changes_meanwhile() {
         let (tree, id) = tree_with(pending_meta(7), 5);
         let mut asked = Vec::new();
-        let got = resolve_node(&tree, id, soon(), |_, key, _, _| {
+        let got = resolve_node(&tree, id, soon(), no_word, |_, key, _, _| {
             asked.push(key.ver);
             if key.ver == 5 {
                 host_entry(&tree, pending_meta(8), 6);
@@ -7498,7 +8565,7 @@ mod tests {
     fn version_of_gives_up_after_its_retry_bound() {
         let (tree, id) = tree_with(pending_meta(7), 5);
         let mut calls = 0;
-        let got = resolve_node(&tree, id, soon(), |_, key, _, _| {
+        let got = resolve_node(&tree, id, soon(), no_word, |_, key, _, _| {
             calls += 1;
             host_entry(&tree, pending_meta(7), key.ver + 1);
             Ok(version(4, 7))
@@ -7511,13 +8578,13 @@ mod tests {
     #[test]
     fn a_gone_answer_is_stale_unless_a_newer_entry_arrives() {
         let (tree, id) = tree_with(pending_meta(7), 5);
-        let got = resolve_node(&tree, id, Instant::now(), |_, _, _, _| {
+        let got = resolve_node(&tree, id, Instant::now(), no_word, |_, _, _, _| {
             Err(crate::sys::errno::ESTALE)
         });
         assert_eq!(got, Err(Errno::ESTALE));
 
         let mut asked = Vec::new();
-        let got = resolve_node(&tree, id, soon(), |_, key, _, _| {
+        let got = resolve_node(&tree, id, soon(), no_word, |_, key, _, _| {
             asked.push(key.ver);
             if key.ver == 5 {
                 host_entry(&tree, pending_meta(8), 6);
@@ -7532,7 +8599,7 @@ mod tests {
     #[test]
     fn other_resolve_errors_pass_through() {
         let (tree, id) = tree_with(pending_meta(7), 5);
-        let got = resolve_node(&tree, id, soon(), |_, _, _, _| Err(libc::EIO));
+        let got = resolve_node(&tree, id, soon(), no_word, |_, _, _, _| Err(libc::EIO));
         assert_eq!(got, Err(Errno::EIO));
         assert_eq!(learned(&tree, id), None);
     }
@@ -7540,14 +8607,18 @@ mod tests {
     #[test]
     fn a_file_the_host_has_not_reported_has_no_version_to_resolve() {
         let (tree, id) = tree_with(pending_meta(0), 0);
-        let got = resolve_node(&tree, id, soon(), |_, _, _, _| panic!("asked the host"));
+        let got = resolve_node(&tree, id, soon(), no_word, |_, _, _, _| {
+            panic!("asked the host")
+        });
         assert_eq!(got, Err(Errno::ENOENT));
     }
 
     #[test]
     fn a_directory_has_no_version() {
         let (tree, id) = tree_with(dir_meta(0o755), 5);
-        let got = resolve_node(&tree, id, soon(), |_, _, _, _| panic!("asked the host"));
+        let got = resolve_node(&tree, id, soon(), no_word, |_, _, _, _| {
+            panic!("asked the host")
+        });
         assert_eq!(got, Err(Errno::EINVAL));
     }
 
@@ -7609,6 +8680,96 @@ mod tests {
             waiter.join().unwrap()
         });
         assert!(got);
+    }
+
+    #[test]
+    fn a_version_kept_back_ends_the_wait_for_another_one() {
+        let (tree, id) = tree_with(pending_meta(7), 5);
+        {
+            let mut t = tree_write(&tree);
+            t.replace_files(true);
+            t.set_mounted(true);
+            t.add_lookup(id);
+            t.get(id).unwrap().turn.store(true, Relaxed);
+            let up = Change::Upsert {
+                path: path(),
+                meta: pending_meta(8),
+                ver: 6,
+            };
+            t.apply(&up, &mut Vec::new());
+            assert!(t.get(id).unwrap().held.is_some());
+        }
+        let t0 = Instant::now();
+        assert!(await_ver_change(&tree, id, 5, soon()));
+        let asked = |_: &RelPath, _, _, _| unreachable!("nobody has the old one any more");
+        let got = resolve_node(&tree, id, soon(), |_, _| unreachable!(), asked);
+        assert_eq!(got, Err(Errno::ESTALE));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn only_the_open_right_after_one_that_was_sent_back_is_the_last_try() {
+        let back = SentBack::default();
+        let again = |pid| back.asker(pid).again;
+        assert_eq!(again(7), cfg!(windows));
+        back.note(7);
+        assert_eq!(again(8), cfg!(windows), "another thread");
+        let who = back.asker(7);
+        assert_eq!((who.again, who.at, who.last), (true, None, false));
+        assert_eq!(again(7), cfg!(windows), "that open is over");
+        assert!(!back.any.load(SeqCst), "and nobody looks for one again");
+        // threads of other containers cannot be told apart
+        back.note(0);
+        assert!(again(0) && again(0));
+    }
+
+    #[test]
+    fn a_reader_is_known_by_when_it_opened_the_version_shown() {
+        let r = rig("last-reader");
+        let gfs = GuestFs::new(r.core.clone());
+        host_file(&r.core.tree, "a.rs", 3);
+        let id = r.core.t().resolve(&rp("a.rs")).unwrap();
+        assert_eq!(r.core.last_reader(id), None, "nothing is served yet");
+        *lock(&r.core.served) = Arc::downgrade(&gfs.0);
+        assert_eq!(r.core.last_reader(id), None);
+        let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        let open = |round, at| {
+            r.core.t().get(id).unwrap().cached.fetch_add(1, Relaxed);
+            gfs.add_handle(Handle {
+                node: id,
+                io: Io::Cached,
+                src: Src::Empty,
+                round,
+                at,
+            });
+        };
+        let (old, late) = (ago(9), ago(4));
+        open(Some(0), late);
+        open(Some(0), old);
+        assert_eq!(r.core.last_reader(id), Some(late));
+        r.core.t().get(id).unwrap().cached.fetch_add(1, Relaxed);
+        assert_eq!(r.core.last_reader(id), None, "one more is about to read");
+        {
+            let mut t = r.core.tw();
+            let n = t.get_mut(id).unwrap();
+            (n.round, *n.cached.get_mut()) = (1, 0);
+        }
+        assert_eq!(r.core.last_reader(id), None, "those are left behind");
+    }
+
+    #[test]
+    fn the_kernel_is_sent_back_to_a_path_only_while_it_still_asks() {
+        let (mut r, t0) = (Redrives::default(), Instant::now());
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // when a kernel asks that finds the old file each time
+        let asks = [0, 0, 1, 1, 1, 61, 131, 211, 301];
+        assert!(asks.iter().all(|&ms| r.again(7, 1, at(ms))));
+        assert!(r.again(7, 2, at(360)), "another program's first try");
+        assert!(!r.again(7, 1, at(401)), "the program would get this answer");
+        assert!(!r.again(7, 1, at(402)), "or the thread is one of several");
+        assert!(r.again(8, 1, at(403)), "another file");
+        assert!(r.again(7, 1, at(1_002)), "long after");
+        assert_eq!(r.0.len(), 3);
     }
 
     #[test]
@@ -7898,6 +9059,9 @@ mod tests {
             moves: Mutex::default(),
             moved: Condvar::new(),
             git: GitView::default(),
+            #[cfg(target_os = "macos")]
+            redrives: Mutex::default(),
+            served: Mutex::default(),
         });
         Rig {
             core,
@@ -8046,7 +9210,7 @@ mod tests {
         lock(&r.fake.blobs).insert(v2.hash, Some(new.clone()));
         let opener = {
             let core = r.core.clone();
-            std::thread::spawn(move || core.fetch_for_open(id, v1, &path()))
+            std::thread::spawn(move || core.fetch_for_open(id, v1, &path(), INLINE_MAX as u64))
         };
         wait_for("the fetch of the old version", || {
             r.fake.sent().contains(&"fetch a.rs".to_owned())
@@ -8068,6 +9232,8 @@ mod tests {
         let fh = gfs.add_handle(Handle {
             node: ROOT,
             io: Io::None,
+            round: None,
+            at: Instant::now(),
             src: Src::Dir(opened),
         });
         host_file(&r.core.tree, "b.rs", 2);
@@ -8116,7 +9282,7 @@ mod tests {
         git_entry(&r.core.tree, ".git/HEAD", false, 2);
         host_file(&r.core.tree, "a.rs", 3);
         let mut gfs = GuestFs::new(r.core.clone());
-        gfs.no_opendir = true;
+        Arc::get_mut(&mut gfs.0).unwrap().no_opendir = true;
         let git = r.core.t().resolve(&rp(".git")).unwrap();
         let first = gfs.dir_pass(git, INJ_FH, 0).unwrap();
         assert_ne!(first.tag, 0, "a .git pass is tagged");
@@ -8158,7 +9324,7 @@ mod tests {
             (0, 0),
             "other listings keep plain offsets"
         );
-        gfs.no_opendir = false;
+        Arc::get_mut(&mut gfs.0).unwrap().no_opendir = false;
         assert_eq!(gfs.dir_pass(git, INJ_FH, 0).unwrap().tag, 0);
     }
 
@@ -8605,6 +9771,464 @@ mod tests {
         assert!(r.core.writer.drain(Instant::now()));
     }
 
+    // a file of the host's whose bytes are in the cache
+    fn cached_file(r: &Rig, name: &str, data: &[u8], ver: Seq) {
+        let hash = *blake3::hash(data).as_bytes();
+        r.core.cache.insert_bytes(&hash, data, None).unwrap();
+        let meta = Meta {
+            hash: Some(hash),
+            ..pending_meta(data.len() as u64)
+        };
+        let up = Change::Upsert {
+            path: rp(name),
+            meta,
+            ver,
+        };
+        r.core.tw().apply(&up, &mut Vec::new());
+    }
+
+    #[test]
+    fn a_folder_moved_onto_an_ignored_name_keeps_its_files_though_the_host_says_they_went() {
+        let r = rig("mv-out");
+        r.core
+            .rules_mut()
+            .update_rule_file(&rp(".gitignore"), Some(&b"build/\n"[..]));
+        host_dir(&r.core.tree, "tmp", 1);
+        host_dir(&r.core.tree, "tmp/s", 2);
+        cached_file(&r, "tmp/f", b"one", 3);
+        cached_file(&r, "tmp/s/g", b"two", 4);
+        r.core.tw().set_mounted(true);
+        r.fake.plan("rm tmp", Ans::Hold);
+        let gfs = GuestFs::new(r.core.clone());
+        std::thread::scope(|s| {
+            let h = s.spawn(|| rename(&gfs, "tmp", "build"));
+            wait_for("the last delete", || {
+                r.fake.sent().last().is_some_and(|l| l == "rm tmp")
+            });
+            // the host's word of its deletes comes before its answer to the last of them
+            let mut t = r.core.tw();
+            for gone in ["tmp/s/g", "tmp/s", "tmp/f", "tmp"] {
+                t.apply(&Change::Remove { path: rp(gone) }, &mut Vec::new());
+            }
+            drop(t);
+            r.fake.answer(host_done(0o755));
+            assert_eq!(h.join().unwrap(), Ok(()));
+        });
+        assert!(!there(&r, "tmp"));
+        for (path, data) in [("build/f", &b"one"[..]), ("build/s/g", b"two")] {
+            let dir = rp(path).parent().unwrap();
+            let dir = r.core.t().resolve(&dir).unwrap();
+            r.core.load_local(dir);
+            let t = r.core.t();
+            let n = t.get(t.resolve(&rp(path)).expect(path)).unwrap();
+            assert_eq!((n.domain, n.vis), (GDomain::Local, Vis::Live), "{path}");
+            let held = std::fs::read(r.scratch.0.join("overlay").join(path)).unwrap();
+            assert_eq!(held, data);
+        }
+        assert!(refused(&r).is_empty());
+    }
+
+    #[test]
+    fn a_folder_written_in_while_it_is_copied_is_not_moved_as_it_was() {
+        let r = rig("mv-out-busy");
+        host_dir(&r.core.tree, "tmp", 1);
+        cached_file(&r, "tmp/f", b"one", 2);
+        let gfs = GuestFs::new(r.core.clone());
+        let root = r.core.t().resolve(&rp("tmp")).unwrap();
+        let items = gfs.scan_moved(root).unwrap();
+        assert!(copied_whole(&r.core.t(), root, &items));
+        cached_file(&r, "tmp/new", b"new", 3);
+        assert!(!copied_whole(&r.core.t(), root, &items), "one more file");
+        let items = gfs.scan_moved(root).unwrap();
+        cached_file(&r, "tmp/f", b"two", 4);
+        assert!(!copied_whole(&r.core.t(), root, &items), "another content");
+        let items = gfs.scan_moved(root).unwrap();
+        r.core
+            .tw()
+            .apply(&Change::Remove { path: rp("tmp/f") }, &mut Vec::new());
+        assert!(!copied_whole(&r.core.t(), root, &items), "a file less");
+    }
+
+    #[test]
+    fn a_file_the_host_has_numbered_anew_since_is_deleted_as_what_was_last_read_here() {
+        let r = rig("rm-renumbered");
+        held_file(&r, "f", 1);
+        let last = Version {
+            hash: [7; 32],
+            size: 1,
+        };
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        r.core.tw().get_mut(f).unwrap().read_ver = Some(last);
+        let gfs = GuestFs::new(r.core.clone());
+        unlink(&gfs, ROOT, "f").unwrap();
+        wait_for("the delete", || r.fake.sent().len() == 1);
+        r.fake.answer(refused_with(1));
+        pump(&r.core);
+        wait_for("the delete by its content", || r.fake.sent().len() == 2);
+        r.fake.answer(host_done(0o644));
+        pump(&r.core);
+        assert!(!there(&r, "f") && refused(&r).is_empty());
+
+        held_file(&r, "g", 2);
+        let g = r.core.t().resolve(&rp("g")).unwrap();
+        r.core.tw().get_mut(g).unwrap().read_ver = Some(Version {
+            hash: [8; 32],
+            size: 1,
+        });
+        unlink(&gfs, ROOT, "g").unwrap();
+        wait_for("the delete", || r.fake.sent().len() == 3);
+        r.fake.answer(kept(timed(2, Some([7; 32]))));
+        pump(&r.core);
+        assert_eq!(refused(&r), [rp("g")], "never seen here, so it stays");
+    }
+
+    // the host's file with its times, before and after it was hashed there
+    fn timed(ctime_ns: i64, hash: Option<Hash32>) -> Meta {
+        Meta {
+            hash,
+            mtime_ns: 5,
+            ctime_ns,
+            ..pending_meta(1)
+        }
+    }
+
+    fn kept(meta: Meta) -> Result<Reply, RpcError> {
+        Ok(Reply::Conflict {
+            current: Some(meta),
+            inline: None,
+        })
+    }
+
+    #[test]
+    fn a_change_of_a_file_the_host_has_hashed_meanwhile_is_sent_again_by_its_content() {
+        let r = rig("renumbered-same");
+        let gfs = GuestFs::new(r.core.clone());
+        let on_host = |name: &str, ver| {
+            let up = Change::Upsert {
+                path: rp(name),
+                meta: timed(7, None),
+                ver,
+            };
+            r.core.tw().apply(&up, &mut Vec::new());
+            r.core.t().resolve(&rp(name)).unwrap()
+        };
+        let hashed = || kept(timed(7, Some([7; 32])));
+        for (i, n) in ["a", "b", "c", "d", "e"].iter().enumerate() {
+            on_host(n, 1 + i as Seq);
+        }
+        for op in ["rm a", "mv b z", "mv z c", "attr d", "mv e y"] {
+            r.fake.plan(op, Ans::Hold);
+        }
+        unlink(&gfs, ROOT, "a").unwrap();
+        wait_for("the delete", || r.fake.sent().len() == 1);
+        r.fake.answer(hashed());
+        pump(&r.core);
+        wait_for("the delete by its content", || r.fake.sent().len() == 2);
+        r.fake.answer(host_done(0o644));
+        pump(&r.core);
+        assert!(!there(&r, "a") && refused(&r).is_empty());
+
+        // the ones that wait for the answer: moved, moved over another, and given a mode
+        let done = || {
+            Ok(Reply::Done {
+                meta: timed(8, Some([7; 32])),
+            })
+        };
+        let twice = |f: &(dyn Fn() -> Result<(), Errno> + Sync), first: Result<Reply, RpcError>| {
+            let n = r.fake.sent().len();
+            std::thread::scope(|s| {
+                let h = s.spawn(f);
+                wait_for("the change", || r.fake.sent().len() == n + 1);
+                r.fake.answer(first);
+                wait_for("it by its content", || {
+                    h.is_finished() || r.fake.sent().len() == n + 2
+                });
+                if r.fake.sent().len() == n + 2 {
+                    r.fake.answer(done());
+                }
+                h.join().unwrap()
+            })
+        };
+        let to = |from: &'static str, to: &'static str| {
+            let gfs = &gfs;
+            move || {
+                gfs.do_rename(
+                    ROOT,
+                    OsStr::new(from),
+                    ROOT,
+                    OsStr::new(to),
+                    RenameFlags::empty(),
+                )
+            }
+        };
+        assert_eq!(twice(&to("b", "z"), hashed()), Ok(()));
+        assert!(there(&r, "z") && !there(&r, "b"));
+        assert_eq!(twice(&to("z", "c"), hashed()), Ok(()), "over one");
+        assert!(there(&r, "c") && !there(&r, "z"));
+        let d = r.core.t().resolve(&rp("d")).unwrap();
+        let mode = || gfs.do_setattr(d, Some(0o600), None, None, None, None, None, None);
+        assert_eq!(twice(&mode, hashed()), Ok(()));
+        assert!(refused(&r).is_empty());
+
+        let other = kept(timed(9, Some([9; 32])));
+        assert_eq!(
+            twice(&to("e", "y"), other),
+            Err(en(REFUSED)),
+            "another file"
+        );
+    }
+
+    #[test]
+    fn what_the_host_told_of_a_name_during_its_rename_is_settled_by_the_answer() {
+        let tell = |r: &Rig, c: Change| r.core.tw().apply(&c, &mut Vec::new());
+        let gone = |p: &str| Change::Remove { path: rp(p) };
+        let has = |p: &str, meta, ver| Change::Upsert {
+            path: rp(p),
+            meta,
+            ver,
+        };
+        let during = |r: &Rig,
+                      gfs: &GuestFs,
+                      (from, to): (&str, &str),
+                      tell: &dyn Fn(),
+                      answer: Result<Reply, RpcError>| {
+            r.fake.plan(&format!("mv {from} {to}"), Ans::Hold);
+            let n = r.fake.sent().len();
+            std::thread::scope(|s| {
+                let h = s.spawn(|| rename(gfs, from, to));
+                wait_for("the rename", || r.fake.sent().len() == n + 1);
+                tell();
+                r.fake.answer(answer);
+                h.join().unwrap()
+            })
+        };
+        let no = || Err(RpcError::Wire(WireErr::NotFound));
+
+        // removed there before the rename came: that stands once the rename has failed
+        let r = rig("told-gone");
+        let gfs = GuestFs::new(r.core.clone());
+        tell(&r, has("s", dir_meta(0o755), 1));
+        host_file(&r.core.tree, "s/old", 1);
+        r.fake.holds("s", Err(WireErr::NotFound));
+        let told = || {
+            tell(&r, gone("s"));
+            assert!(there(&r, "s/old"), "it may be the rename that is told of");
+        };
+        assert_eq!(
+            during(&r, &gfs, ("s", "t"), &told, no()),
+            Err(Errno::ENOENT)
+        );
+        assert!(!there(&r, "s") && !there(&r, "t"));
+
+        // and made again, so it is another one that was renamed, or not
+        for (tag, answer) in [("remade-done", Some(host_done(0o755))), ("remade-no", None)] {
+            let r = rig(tag);
+            let gfs = GuestFs::new(r.core.clone());
+            tell(&r, has("s", dir_meta(0o755), 1));
+            host_file(&r.core.tree, "s/old", 1);
+            r.fake.holds("s", Err(WireErr::NotFound));
+            let done = answer.is_some();
+            let told = || {
+                tell(&r, gone("s"));
+                tell(&r, has("s", dir_meta(0o755), 2));
+                tell(&r, has("s/new", pending_meta(1), 3));
+            };
+            let out = during(&r, &gfs, ("s", "t"), &told, answer.unwrap_or_else(no));
+            assert_eq!(out.is_ok(), done);
+            let at = if done { "t" } else { "s" };
+            assert!(there(&r, &format!("{at}/new")), "{tag}");
+            assert!(!there(&r, &format!("{at}/old")), "{tag}");
+        }
+
+        // a file someone saved under the old name since is still there
+        let r = rig("told-file");
+        let gfs = GuestFs::new(r.core.clone());
+        host_file(&r.core.tree, "f", 1);
+        r.fake.holds("f", Ok(timed(9, Some([9; 32]))));
+        let told = || tell(&r, has("f", timed(9, Some([9; 32])), 2));
+        let moved = Ok(Reply::Done {
+            meta: timed(3, Some([3; 32])),
+        });
+        assert_eq!(during(&r, &gfs, ("f", "g"), &told, moved), Ok(()));
+        let hash = |p: &str| {
+            let t = r.core.t();
+            t.resolve(&rp(p)).and_then(|id| t.get(id)?.meta.hash)
+        };
+        assert_eq!((hash("g"), hash("f")), (Some([3; 32]), Some([9; 32])));
+
+        // all of it went away after the rename, which was done all the same
+        let r = rig("told-parent");
+        let gfs = GuestFs::new(r.core.clone());
+        host_file(&r.core.tree, "a", 1);
+        tell(&r, has("d", dir_meta(0o755), 1));
+        host_file(&r.core.tree, "d/x", 2);
+        r.fake.holds("a", Err(WireErr::NotFound));
+        r.fake.holds("d/b", Err(WireErr::NotFound));
+        let d = r.core.t().resolve(&rp("d")).unwrap();
+        r.fake.plan("mv a d/b", Ans::Hold);
+        let out = std::thread::scope(|s| {
+            let into = || {
+                let flags = RenameFlags::empty();
+                gfs.do_rename(ROOT, OsStr::new("a"), d, OsStr::new("b"), flags)
+            };
+            let h = s.spawn(into);
+            wait_for("the rename", || r.fake.sent().len() == 1);
+            tell(&r, gone("a"));
+            tell(&r, gone("d"));
+            r.fake.answer(Ok(Reply::Done {
+                meta: timed(3, Some([3; 32])),
+            }));
+            h.join().unwrap()
+        });
+        assert_eq!(out, Ok(()), "it was done, and then all of it went");
+        assert!(!there(&r, "d") && !there(&r, "a"));
+
+        // gone and not made again, by all that was told: what was in it is asked about where it is now
+        let r = rig("gone-done");
+        let gfs = GuestFs::new(r.core.clone());
+        tell(&r, has("s", dir_meta(0o755), 1));
+        for n in ["old", "kept", "again"] {
+            host_file(&r.core.tree, &format!("s/{n}"), 1);
+        }
+        r.fake.holds("t/old", Err(WireErr::NotFound));
+        r.fake.holds("t/kept", Ok(pending_meta(1)));
+        r.fake.holds("t/again", Err(WireErr::NotFound));
+        let told = || tell(&r, gone("s"));
+        let out = during(&r, &gfs, ("s", "t"), &told, host_done(0o755));
+        assert_eq!(out, Ok(()));
+        tell(&r, has("t/again", pending_meta(2), 9));
+        assert!(there(&r, "t/old"), "the host has yet to tell of it");
+        wait_for("the question", || !there(&r, "t/old"));
+        assert!(there(&r, "t/kept") && there(&r, "t/again"));
+
+        // the folder it went to was made again meanwhile
+        let r = rig("told-parent-again");
+        let gfs = GuestFs::new(r.core.clone());
+        host_file(&r.core.tree, "a", 1);
+        tell(&r, has("d", dir_meta(0o755), 1));
+        let d = r.core.t().resolve(&rp("d")).unwrap();
+        r.fake.plan("mv a d/b", Ans::Hold);
+        let out = std::thread::scope(|s| {
+            let h = s.spawn(|| {
+                let flags = RenameFlags::empty();
+                gfs.do_rename(ROOT, OsStr::new("a"), d, OsStr::new("b"), flags)
+            });
+            wait_for("the rename", || r.fake.sent().len() == 1);
+            tell(&r, gone("d"));
+            tell(&r, has("d", dir_meta(0o755), 2));
+            r.fake.answer(Ok(Reply::Done {
+                meta: timed(3, Some([3; 32])),
+            }));
+            h.join().unwrap()
+        });
+        assert_eq!(out, Ok(()));
+        assert!(there(&r, "d/b") && !there(&r, "a"));
+    }
+
+    #[test]
+    fn a_rename_is_made_here_while_a_save_of_what_it_replaced_waits_for_the_host() {
+        let r = rig("over-saving");
+        let gfs = GuestFs::new(r.core.clone());
+        let (_, src) = gfs.new_file(ROOT, &nm("b"), 0o644).unwrap();
+        let Src::Staged { id: sid, fd } = src else {
+            panic!("a synced file is staged");
+        };
+        pwrite_all(fd.as_fd(), b"x", 0).unwrap();
+        assert!(r.core.writer.flush(sid, true).is_ok());
+        host_file(&r.core.tree, "a", 1);
+        let a = r.core.t().resolve(&rp("a")).unwrap();
+        r.fake.plan("mv a b", Ans::Hold);
+        r.fake.plan("commit b", Ans::Hold);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| rename(&gfs, "a", "b"));
+            wait_for("the rename", || r.fake.sent().last().unwrap() == "mv a b");
+            pwrite_all(fd.as_fd(), b"later", 0).unwrap();
+            s.spawn(|| r.core.writer.flush(sid, true));
+            wait_for("the save", || r.fake.sent().last().unwrap() == "commit b");
+            let any = r.core.moves_answered(&(rp("a"), rp("b")));
+            assert_eq!(any.len(), 1);
+            r.fake.answer(host_done(0o644));
+            // whoever hands out the answers waits for this, the one to the save too
+            let core = &r.core;
+            let waits = s.spawn(move || core.await_move(&any));
+            wait_for("the move", || waits.is_finished());
+            assert_eq!(r.core.t().resolve(&rp("b")), Some(a));
+            r.fake.answer(refused_with(1));
+            assert_eq!(h.join().unwrap(), Ok(()));
+        });
+    }
+
+    #[test]
+    fn whoever_hands_out_an_answer_waits_for_the_move_it_is_for_alone() {
+        let r = rig("await-move");
+        let ends = (rp("a"), rp("b"));
+        let begin = |alone| r.core.begin_move(None, &ends.0, &ends.1, alone);
+        r.core.await_move(&r.core.moves_answered(&ends));
+        let with_copy = begin(false);
+        assert!(
+            r.core.moves_answered(&ends).is_empty(),
+            "it has more to ask"
+        );
+        let (one, two) = (begin(true), begin(true));
+        let both = r.core.moves_answered(&ends);
+        assert_eq!(both.len(), 2);
+        drop(two);
+        r.core.await_move(&both);
+        std::thread::scope(|s| {
+            let left = r.core.moves_answered(&ends);
+            let core = &r.core;
+            let h = s.spawn(move || core.await_move(&left));
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!h.is_finished());
+            drop(one);
+        });
+        drop(with_copy);
+    }
+
+    #[test]
+    fn a_file_the_host_made_is_deleted_and_moved_before_its_making_was_shown() {
+        let r = rig("unshown");
+        let gfs = GuestFs::new(r.core.clone());
+        r.core.tw().set_mounted(true);
+        for (n, v) in [("a", 1), ("b", 2)] {
+            host_file(&r.core.tree, n, v);
+            let t = r.core.t();
+            assert!(t.lookup(ROOT, n).is_none() && t.named(ROOT, n).is_some());
+        }
+        unlink(&gfs, ROOT, "a").unwrap();
+        assert!(!there(&r, "a"));
+        gfs.do_rename(
+            ROOT,
+            OsStr::new("b"),
+            ROOT,
+            OsStr::new("c"),
+            RenameFlags::empty(),
+        )
+        .unwrap();
+        assert!(r.core.t().lookup(ROOT, "c").is_some(), "nothing is to come");
+    }
+
+    #[test]
+    fn a_file_whose_number_the_host_no_longer_knows_is_asked_for_again() {
+        let r = rig("renumbered");
+        host_file(&r.core.tree, "f", 5);
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        let now = Meta {
+            hash: Some([9; 32]),
+            ..pending_meta(4)
+        };
+        r.fake.holds("f", Ok(now.clone()));
+        assert!(!r.core.ask_anew(f, &rp("g"), 5), "nobody knows of it");
+        assert!(
+            r.core.ask_anew(f, &rp("f"), 4),
+            "told of a newer one meanwhile"
+        );
+        assert_eq!(r.core.t().get(f).unwrap().meta.hash, None);
+        assert!(r.core.ask_anew(f, &rp("f"), 5));
+        assert_eq!(r.core.t().get(f).unwrap().meta.version(), now.version());
+        assert_eq!(r.core.version_of(f, soon()), Ok(now.version().unwrap()));
+    }
+
     #[test]
     fn an_ignored_answer_the_guests_rules_do_not_share_is_a_refusal() {
         let r = rig("mk-ignored-refused");
@@ -8928,7 +10552,7 @@ mod tests {
             t.apply_snapshot_part(&all, true, &mut Vec::new()).unwrap();
         }
         std::thread::scope(|s| {
-            let moving = r.core.begin_move(&rp("a"), &rp("b"));
+            let moving = r.core.begin_move(None, &rp("a"), &rp("b"), true);
             let h = s.spawn(|| pump(&r.core));
             wait_for("the answer to be dealt with", || {
                 r.core.t().get(a).unwrap().unacked.is_none()
@@ -9278,7 +10902,7 @@ mod tests {
             trunc: true,
             staging,
         };
-        let (sid, fd) = gfs.open_staged(node, o).unwrap();
+        let (sid, fd) = gfs.open_staged(node, o, false).unwrap();
         put(r, node, sid, &fd, data);
     }
 
@@ -9399,7 +11023,98 @@ mod tests {
     }
 
     #[test]
-    fn the_text_of_a_rule_file_being_saved_is_waited_for_without_the_tree() {
+    fn nobody_waits_for_the_kernel_to_learn_the_length_of_a_file_that_is_gone() {
+        let r = rig("gone-length");
+        host_file(&r.core.tree, "f", 1);
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        r.core.t().add_lookup(f);
+        r.core.tw().get_mut(f).unwrap().size_pending = true;
+        let waits = |most| {
+            let began = Instant::now();
+            r.core.await_shown(f, began + Duration::from_millis(most));
+            began.elapsed()
+        };
+        assert!(waits(100) >= Duration::from_millis(100));
+        std::thread::scope(|s| {
+            let h = s.spawn(|| waits(5_000));
+            std::thread::sleep(Duration::from_millis(50));
+            r.core.tw().remove(f);
+            assert!(h.join().unwrap() < Duration::from_secs(2));
+        });
+    }
+
+    #[test]
+    fn a_copy_to_write_in_is_given_back_when_the_host_has_changed_the_file_meanwhile() {
+        for moved_over in [false, true] {
+            let r = rig("outrun");
+            let gfs = GuestFs::new(r.core.clone());
+            let (one, two) = (b"one\n".as_slice(), b"two, longer\n".as_slice());
+            let held = |b: &[u8]| Version {
+                hash: *blake3::hash(b).as_bytes(),
+                size: b.len() as u64,
+            };
+            for b in [one, two] {
+                lock(&r.fake.blobs).insert(held(b).hash, Some(b.to_vec()));
+            }
+            let on_host = |b: &[u8], ver| {
+                let up = Change::Upsert {
+                    path: rp("f"),
+                    meta: Meta {
+                        hash: Some(held(b).hash),
+                        ..pending_meta(b.len() as u64)
+                    },
+                    ver,
+                };
+                r.core.tw().apply(&up, &mut Vec::new());
+            };
+            if moved_over {
+                r.core.tw().replace_files(true);
+            }
+            on_host(one, 1);
+            r.core.tw().set_mounted(true);
+            let f = r.core.t().resolve(&rp("f")).unwrap();
+            r.core.t().add_lookup(f);
+            let path = rp("f");
+            let open = |trunc| {
+                let base = r.core.t().get(f).unwrap().meta.version();
+                let o = OpenW {
+                    path: &path,
+                    base,
+                    perm: 0o644,
+                    trunc,
+                    staging: None,
+                };
+                gfs.open_staged(f, o, false).map(|(sid, _)| sid)
+            };
+            std::thread::scope(|s| {
+                // the fetch cannot end while the blobs are held here
+                let blobs = lock(&r.fake.blobs);
+                let h = s.spawn(|| open(false));
+                wait_for("the open to begin", || {
+                    r.core.t().get(f).unwrap().turn.load(Relaxed)
+                });
+                on_host(two, 2);
+                assert_eq!(r.core.t().resolve(&path), Some(f), "gone from under it");
+                drop(blobs);
+                assert_eq!(h.join().unwrap(), Err(Errno::ESTALE));
+            });
+            let now = r.core.t().resolve(&path).unwrap();
+            assert_eq!(now != f, moved_over);
+            let t = r.core.t();
+            assert_eq!(t.get(now).unwrap().meta.version(), Some(held(two)));
+            assert_eq!(t.get(f).unwrap().staging, None);
+            drop(t);
+            assert!(r.core.writer.staging_fd(1).is_none(), "the copy is kept");
+            assert_eq!(r.core.writer.unanswered(), 0);
+            if !moved_over {
+                let sid = open(false).unwrap();
+                assert_eq!(r.core.t().get(f).unwrap().staging, Some(sid));
+            }
+        }
+    }
+
+    #[test]
+    fn the_text_of_a_rule_file_being_saved_is_read_without_waiting_for_the_host() {
         let r = rig("rule-order");
         let gfs = GuestFs::new(r.core.clone());
         r.fake.plan("commit .gitignore", Ans::Hold);
@@ -9415,11 +11130,13 @@ mod tests {
             s.spawn(|| r.core.writer.flush(sid, true));
             std::thread::sleep(Duration::from_millis(100));
             let h = s.spawn(|| r.core.own_rule(f, Some(unknown)));
-            std::thread::sleep(Duration::from_millis(100));
-            assert!(!h.is_finished(), "it needs the copy");
-            let free = r.core.tree.try_write().is_ok();
+            let by = Instant::now() + Duration::from_secs(5);
+            while !h.is_finished() && Instant::now() < by {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let read = h.is_finished();
             r.fake.answer(host_done(0o644));
-            assert!(free, "the tree was kept while waiting for the copy");
+            assert!(read, "it waited for the host");
         });
     }
 
@@ -10495,7 +12212,7 @@ mod tests {
                             staging,
                         };
                         self.seen.extend(base.map(|v| v.hash));
-                        let opened = self.gfs.open_staged(node, o);
+                        let opened = self.gfs.open_staged(node, o, false);
                         let now = self.core().t().get(node).and_then(|n| n.meta.hash);
                         self.seen.extend(now);
                         let Ok((sid, fd)) = opened else {

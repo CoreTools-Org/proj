@@ -226,6 +226,12 @@ impl Errno {
 
     pub const NO_XATTR: Errno = Self::ENOATTR;
 
+    // the kernel's own code for an open that lost a race: it walks the path again, for up to ten times
+    pub const REDRIVE: Errno = Errno(match NonZeroI32::new(-6) {
+        Some(v) => v,
+        None => panic!(),
+    });
+
     // a value that is not a positive errno becomes eio
     pub fn from_i32(err: i32) -> Errno {
         NonZeroI32::new(err)

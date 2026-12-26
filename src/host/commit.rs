@@ -6,10 +6,7 @@ use super::{
 };
 use crate::delta;
 use crate::ignore::rules::{Class, Rules};
-use crate::index::{
-    scan,
-    tree::{Domain, Entry, Observed, ROOT, StatKey},
-};
+use crate::index::tree::{Domain, Entry, Observed, ROOT, StatKey};
 use crate::proto::{
     Bytes, Change, DeltaOp, Expect, FILE_MAX, Hash32, INLINE_MAX, IndexId, Kind, LinkTarget, Meta,
     Mk, Op, RelPath, Reply, ReqId, Seq, Version, WireErr,
@@ -21,12 +18,14 @@ use crate::sys::{self, Swap, WatchEvent, wflag};
 use crossbeam_channel::Receiver;
 use std::{
     cell::Cell,
+    collections::VecDeque,
     io,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
 const COPY_BUF: usize = 1 << 20;
+const GIVE_WAY: Duration = Duration::from_millis(200);
 
 // a temp file in the destination directory, unlinked on drop unless the commit consumed its name
 pub(crate) struct Staged {
@@ -308,6 +307,91 @@ impl<'a> Asker<'a> {
     }
 }
 
+// who a change is made for: the guest is not told of it but answered, in its place among what it is told
+#[derive(Clone, Copy)]
+struct By<'a> {
+    asker: Option<&'a Asker<'a>>,
+    origin: Option<u64>,
+}
+
+impl<'a> By<'a> {
+    fn new(asker: Option<&'a Asker<'a>>) -> Self {
+        let origin = asker.map(|a| a.guest.id);
+        Self { asker, origin }
+    }
+
+    // one step of several, which are answered together
+    fn part(self) -> Self {
+        Self {
+            asker: None,
+            ..self
+        }
+    }
+
+    // the guest has to be told of this one as well
+    fn told(self, foreign: bool) -> Self {
+        Self {
+            origin: self.origin.filter(|_| !foreign),
+            ..self
+        }
+    }
+
+    // called with the tree locked, so nothing newer is on its way yet. a journal replay is never older than this
+    fn done(self, meta: &Meta) {
+        if let Some(a) = self.asker {
+            let r = Reply::Done { meta: meta.clone() };
+            a.answered.set(a.guest.reply_now(a.id, r));
+        }
+    }
+}
+
+// the paths guests' changes are at, and the latest they were done with
+#[derive(Default)]
+pub(crate) struct Swaps {
+    held: Vec<RelPath>,
+    done: VecDeque<RelPath>,
+    ended: u64,
+    // what the applier has lost to guests' changes again and again: the next one waits until it has been told of
+    pub(crate) wanted: Vec<RelPath>,
+}
+
+impl Swaps {
+    const DONE_MAX: usize = 1024;
+
+    // what is being changed in a directory
+    pub(crate) fn inside(&self, d: &RelPath) -> Vec<RelPath> {
+        let below = |h: &&RelPath| *h != d && h.starts_with(d);
+        self.held.iter().filter(below).cloned().collect()
+    }
+
+    // taken before a path is sampled, for `touched` to tell whether the sample may be out of date
+    pub(crate) fn mark(&self) -> u64 {
+        self.ended
+    }
+
+    pub(crate) fn busy(&self, p: &RelPath) -> bool {
+        self.held.iter().any(|h| p.starts_with(h))
+    }
+
+    // an entry made and gone again between the two looks untouched to its sequence number. true as well when more has
+    // ended since than is remembered
+    pub(crate) fn touched(&self, p: &RelPath, mark: u64) -> bool {
+        let since = usize::try_from(self.ended - mark).unwrap_or(usize::MAX);
+        since > self.done.len() || self.done.iter().rev().take(since).any(|h| p.starts_with(h))
+    }
+
+    fn end(&mut self, p: &RelPath) {
+        if let Some(i) = self.held.iter().position(|q| q == p) {
+            let p = self.held.swap_remove(i);
+            if self.done.len() == Self::DONE_MAX {
+                self.done.pop_front();
+            }
+            self.done.push_back(p);
+            self.ended += 1;
+        }
+    }
+}
+
 // marks paths in flight until dropped, so the applier never publishes a half-done swap it sampled
 pub(crate) struct Hold<'a> {
     core: &'a Core,
@@ -317,20 +401,33 @@ pub(crate) struct Hold<'a> {
 impl<'a> Hold<'a> {
     pub(crate) fn new(core: &'a Core, paths: [Option<&RelPath>; 2]) -> Self {
         let paths = paths.map(|p| p.filter(|p| !p.is_root()).cloned());
+        let ours = |w: &RelPath| paths.iter().flatten().any(|p| w.starts_with(p));
+        let swaps = super::lock(&core.inflight);
+        if swaps.wanted.iter().any(ours) {
+            let (mut swaps, late) = core
+                .told
+                .wait_timeout_while(swaps, GIVE_WAY, |s| s.wanted.iter().any(ours))
+                .unwrap_or_else(|e| e.into_inner());
+            if late.timed_out() {
+                swaps.wanted.retain(|w| !ours(w));
+            }
+        } else {
+            drop(swaps);
+        }
         // taken under the tree lock so no hold can start while the applier rescans a subtree
         let _tree = core.tree();
-        super::lock(&core.inflight).extend(paths.iter().flatten().cloned());
+        let mut swaps = super::lock(&core.inflight);
+        swaps.held.extend(paths.iter().flatten().cloned());
+        drop(swaps);
         Self { core, paths }
     }
 }
 
 impl Drop for Hold<'_> {
     fn drop(&mut self) {
-        let mut v = super::lock(&self.core.inflight);
+        let mut swaps = super::lock(&self.core.inflight);
         for p in self.paths.iter().flatten() {
-            if let Some(i) = v.iter().position(|q| q == p) {
-                v.swap_remove(i);
-            }
+            swaps.end(p);
         }
     }
 }
@@ -354,7 +451,7 @@ pub(crate) fn exec_admitted(
     adm: &mut Option<Admission>,
 ) -> Result<Reply, WireErr> {
     let _mutation = Content::hold_mutation(core);
-    let origin = asker.map(|a| a.guest.id);
+    let by = By::new(asker);
     let _hold = match &op {
         Op::Commit { path, .. }
         | Op::Mk { path, .. }
@@ -373,10 +470,10 @@ pub(crate) fn exec_admitted(
             sync,
             mtime_ns,
         } => commit(
-            core, &path, base, new, perm, mtime_ns, payload, sync, origin, adm,
+            core, &path, base, new, perm, mtime_ns, payload, sync, by, adm,
         ),
-        Op::Mk { path, what } => mk(core, &path, &what, origin, adm),
-        Op::Remove { path, expect } => remove(core, &path, expect, origin),
+        Op::Mk { path, what } => mk(core, &path, &what, by, adm),
+        Op::Remove { path, expect } => remove(core, &path, expect, by),
         Op::Rename {
             from,
             to,
@@ -392,7 +489,7 @@ pub(crate) fn exec_admitted(
             expect,
             perm,
             mtime_ns,
-        } => set_attr(core, &path, expect, perm, mtime_ns, origin),
+        } => set_attr(core, &path, expect, perm, mtime_ns, by),
         Op::Fetch { .. } | Op::FetchMany { .. } | Op::Resolve { .. } | Op::Hashes { .. } => {
             Err(WireErr::Invalid)
         }
@@ -954,28 +1051,29 @@ fn domain_at(rules: &Rules, path: &RelPath) -> Domain {
     }
 }
 
-fn record(
-    core: &Core,
-    path: &RelPath,
-    mut obs: Observed,
-    mut changes: Vec<Change>,
-    origin: Option<u64>,
-) {
+fn record(core: &Core, path: &RelPath, mut obs: Observed, meta: &Meta, by: By<'_>) {
     if let Observed::Present { domain, .. } = &mut obs {
         *domain = domain_at(&core.rules_r(), path);
     }
     let mut tree = core.tree();
-    changes.extend(tree.observe(path, obs));
-    core.publish_locked(&tree, changes, origin);
+    let change = tree.observe(path, obs);
+    core.publish_locked(&tree, change.into_iter().collect(), by.origin);
+    by.done(meta);
 }
 
 // a swap the watcher was told to skip that then went unrecorded is handed to the applier instead
 fn reindex(core: &Core, path: &RelPath) {
-    let _ = core.events.send(vec![WatchEvent {
-        path: path.clone(),
-        flags: wflag::MODIFIED,
+    look_later(core, vec![(path.clone(), wflag::MODIFIED)]);
+}
+
+// called with no locks held: the applier may need them before it takes more
+fn look_later(core: &Core, paths: Vec<(RelPath, u32)>) {
+    let ev = |(path, flags)| WatchEvent {
+        path,
+        flags,
         cookie: 0,
-    }]);
+    };
+    let _ = core.events.send(paths.into_iter().map(ev).collect());
 }
 
 fn chmod(fd: BorrowedFd<'_>, perm: u32) -> Result<(), WireErr> {
@@ -1029,7 +1127,7 @@ fn commit(
     mtime_ns: Option<i64>,
     payload: Payload,
     sync: bool,
-    origin: Option<u64>,
+    by: By<'_>,
     adm: &mut Option<Admission>,
 ) -> Result<Reply, WireErr> {
     if new.size > FILE_MAX {
@@ -1061,7 +1159,7 @@ fn commit(
         && c.hash == Some(new.hash)
         && c.stat.size == new.size
     {
-        return settle_same(core, path, c, perm, mtime_ns, origin);
+        return settle_same(core, path, c, perm, mtime_ns, by);
     }
     let lost = lost.filter(|_| cur.is_none());
     let held = cur.as_ref().or(lost.as_ref());
@@ -1197,8 +1295,8 @@ fn commit(
             stat: post,
             domain: Domain::Synced,
         },
-        Vec::new(),
-        origin,
+        &meta,
+        by,
     );
     if lost.is_some() {
         Content::replaced_lost(core);
@@ -1213,7 +1311,7 @@ fn settle_same(
     c: &Cur,
     perm: Option<u16>,
     mtime_ns: Option<i64>,
-    origin: Option<u64>,
+    by: By<'_>,
 ) -> Result<Reply, WireErr> {
     let fd = c.fd.as_ref().ok_or(WireErr::Busy)?;
     let mut st = c.stat;
@@ -1243,8 +1341,8 @@ fn settle_same(
             stat: st,
             domain: Domain::Synced,
         },
-        Vec::new(),
-        origin,
+        &meta,
+        by,
     );
     Ok(Reply::Done { meta })
 }
@@ -1310,7 +1408,7 @@ fn mk(
     core: &Core,
     path: &RelPath,
     what: &Mk,
-    origin: Option<u64>,
+    by: By<'_>,
     adm: &mut Option<Admission>,
 ) -> Result<Reply, WireErr> {
     let is_dir = matches!(what, Mk::Dir { .. });
@@ -1384,18 +1482,13 @@ fn mk(
             stat,
             domain: Domain::Synced,
         },
-        Vec::new(),
-        origin,
+        &meta,
+        by,
     );
     Ok(Reply::Done { meta })
 }
 
-fn remove(
-    core: &Core,
-    path: &RelPath,
-    expect: Expect,
-    origin: Option<u64>,
-) -> Result<Reply, WireErr> {
+fn remove(core: &Core, path: &RelPath, expect: Expect, by: By<'_>) -> Result<Reply, WireErr> {
     let gate = Gate::new(&core.rules_r(), path)?;
     let (dir, name) = open_parent(core, path)?;
     if core.tree().get(path).is_some_and(|e| e.is_unmaterialised()) {
@@ -1409,7 +1502,7 @@ fn remove(
             }
             let meta = c.meta().ok_or(WireErr::Busy)?;
             note_rule(core, path, &[None]);
-            record(core, path, Observed::Absent, Vec::new(), origin);
+            record(core, path, Observed::Absent, &meta, by);
             Content::replaced_lost(core);
             return Ok(Reply::Done { meta });
         }
@@ -1455,7 +1548,7 @@ fn remove(
             wire_errno(e)
         })?;
     }
-    record(core, path, Observed::Absent, Vec::new(), origin);
+    record(core, path, Observed::Absent, &meta, by);
     Ok(Reply::Done { meta })
 }
 
@@ -1549,7 +1642,7 @@ fn set_attr(
     expect: Expect,
     perm: Option<u16>,
     mtime_ns: Option<i64>,
-    origin: Option<u64>,
+    by: By<'_>,
 ) -> Result<Reply, WireErr> {
     let gate = Gate::new(&core.rules_r(), path)?;
     let (dir, name) = open_parent(core, path)?;
@@ -1590,8 +1683,8 @@ fn set_attr(
                 stat: post,
                 domain: Domain::Synced,
             },
-            Vec::new(),
-            origin,
+            &meta,
+            by,
         );
         return Ok(Reply::Done { meta });
     }
@@ -1632,7 +1725,7 @@ fn set_attr(
     };
     // the origin only applies attributes from the reply, so content a host write slipped in must reach it as a change
     let foreign = c.kind == Kind::File && (meta.hash != c.hash || meta.size != c.stat.size);
-    let origin = origin.filter(|_| !foreign);
+    let by = by.told(foreign);
     record(
         core,
         path,
@@ -1641,8 +1734,8 @@ fn set_attr(
             stat: post,
             domain: Domain::Synced,
         },
-        Vec::new(),
-        origin,
+        &meta,
+        by,
     );
     Ok(Reply::Done { meta })
 }
@@ -1658,19 +1751,30 @@ fn rename(
     asker: Option<&Asker<'_>>,
     adm: &mut Option<Admission>,
 ) -> Result<Reply, WireErr> {
-    let origin = asker.map(|a| a.guest.id);
+    let by = By::new(asker);
     if from == to || from.is_root() || to.is_root() || to.starts_with(from) {
         return Err(WireErr::Invalid);
     }
     if let Some((ver, payload)) = body {
         // the guest never sent `from`, so its bytes ride along and land directly at `to`
-        let r = commit(core, to, te, ver, None, None, payload, false, origin, adm)?;
+        let r = commit(
+            core,
+            to,
+            te,
+            ver,
+            None,
+            None,
+            payload,
+            false,
+            by.part(),
+            adm,
+        )?;
         if matches!(r, Reply::Done { .. })
             && fe != Expect::Absent
             && let Ok((d, n)) = open_parent(core, from)
             && (core.tree().get(from).is_some() || sys::stat_key_at(d.as_fd(), n).is_ok())
         {
-            let _ = remove(core, from, fe, origin);
+            let _ = remove(core, from, fe, by.part());
         }
         return Ok(r);
     }
@@ -1847,16 +1951,19 @@ fn rename(
         if let Some(r) = record.as_mut() {
             r.indexed();
         }
-        core.publish_locked(&tree, changes, origin);
+        core.publish_locked(&tree, changes, by.origin);
         // the origin moves its copy on this reply, so it must precede every push naming the new path
         if let Some(a) = asker {
             a.answer(tree.seq(), Reply::Done { meta: meta.clone() });
         }
         // rule files and repos moved too, so the new location is reconciled against disk and the origin told what it finds
-        let _ = scan::scan_subtree(&core.root_path, to, &mut rules, &mut tree, &mut found);
+        let later = super::apply::scan_around(core, to, &mut rules, &mut tree, &mut found);
         drop(rules);
         core.publish_locked(&tree, found, None);
         drop(tree);
+        if !later.is_empty() {
+            look_later(core, later);
+        }
         // saves an index holding the move before the record goes
         drop(record);
     } else {
@@ -1864,7 +1971,8 @@ fn rename(
         changes.extend(tree.observe(to, present));
         changes.extend(tree.observe(from, Observed::Absent));
         let foreign = fc.kind == Kind::File && meta.hash != fc.hash;
-        core.publish_locked(&tree, changes, origin.filter(|_| !foreign));
+        core.publish_locked(&tree, changes, by.told(foreign).origin);
+        by.done(&meta);
         drop(tree);
         if lost.is_some() {
             Content::replaced_lost(core);
@@ -1910,7 +2018,7 @@ mod tests {
 
     fn core_at(root: &Path) -> (Core, crossbeam_channel::Receiver<Vec<sys::WatchEvent>>) {
         let mut rules = Rules::new(&[]);
-        let tree: Tree = scan::scan(root, &mut rules).unwrap();
+        let tree: Tree = crate::index::scan::scan(root, &mut rules).unwrap();
         let (tx, rx) = crossbeam_channel::bounded(64);
         let core = Core::new(
             root.to_path_buf(),
@@ -1972,6 +2080,29 @@ mod tests {
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .filter(|n| n.starts_with(crate::proto::path::TMP_PREFIX))
             .collect()
+    }
+
+    #[test]
+    fn a_path_a_guest_was_done_with_since_the_mark_counts_as_touched() {
+        let mut s = Swaps::default();
+        let begin = |s: &mut Swaps, p: &str| s.held.push(rp(p));
+        begin(&mut s, "a");
+        let mark = s.mark();
+        assert!(s.busy(&rp("a/f")) && !s.busy(&rp("b")));
+        assert!(!s.touched(&rp("a/f"), mark));
+        s.end(&rp("a"));
+        assert!(!s.busy(&rp("a/f")));
+        assert!(s.touched(&rp("a/f"), mark), "done since");
+        assert!(!s.touched(&rp("b"), mark));
+        assert!(!s.touched(&rp("a/f"), s.mark()), "done before");
+        let mark = s.mark();
+        for i in 0..=Swaps::DONE_MAX {
+            let p = format!("n{i}");
+            begin(&mut s, &p);
+            s.end(&rp(&p));
+        }
+        assert!(s.touched(&rp("b"), mark), "more than is remembered");
+        assert!(!s.touched(&rp("b"), mark + 1));
     }
 
     #[test]

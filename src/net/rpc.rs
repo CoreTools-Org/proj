@@ -1,5 +1,5 @@
 use crate::net::conn::{In, Link};
-use crate::proto::{Body, Expect, FILE_MAX, INFLIGHT_MAX, Msg, Op, RelPath, Reply, ReqId, WireErr};
+use crate::proto::{Body, FILE_MAX, INFLIGHT_MAX, Msg, Op, RelPath, Reply, ReqId, WireErr};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
 use rustc_hash::FxHashMap;
 use std::{
@@ -48,22 +48,34 @@ struct Pending {
     last: bool,
     next_off: Option<u64>,
     cancelled: bool,
-    // a directory move, answered in order with the pushes around it
+    // a move, answered in order with the pushes around it
     moves: Option<Box<(RelPath, RelPath)>>,
+    changes: bool,
     queued: bool,
 }
 
-// the guest moves a directory only on the reply, so the reply keeps its place: earlier pushes name the old path, later ones the new
+// the guest moves an entry only on the reply, so the reply keeps its place: earlier pushes name the old path, later ones the new
 fn ordered(op: &Op) -> Option<Box<(RelPath, RelPath)>> {
     match op {
         Op::Rename {
             from,
             to,
-            from_expect: Expect::Dir,
             body: None,
             ..
         } => Some(Box::new((from.clone(), to.clone()))),
         _ => None,
+    }
+}
+
+// what a push said of an entry before the host changed it must not be taken for news after the answer
+fn changes(op: &Op) -> bool {
+    match op {
+        Op::Commit { .. }
+        | Op::Mk { .. }
+        | Op::Remove { .. }
+        | Op::Rename { .. }
+        | Op::SetAttr { .. } => true,
+        Op::Fetch { .. } | Op::FetchMany { .. } | Op::Resolve { .. } | Op::Hashes { .. } => false,
     }
 }
 
@@ -150,7 +162,7 @@ impl Rpc {
         waiter: Waiter,
         sink: Option<Box<dyn ChunkSink>>,
         deadline: Option<Instant>,
-        moves: Option<Box<(RelPath, RelPath)>>,
+        op: &Op,
     ) -> Result<ReqId, RpcError> {
         let mut t = self.lock();
         loop {
@@ -193,7 +205,8 @@ impl Rpc {
                 last: false,
                 next_off: None,
                 cancelled: false,
-                moves,
+                moves: ordered(op),
+                changes: changes(op),
                 queued: false,
             },
         );
@@ -207,7 +220,7 @@ impl Rpc {
         sink: Option<Box<dyn ChunkSink>>,
         deadline: Option<Instant>,
     ) -> Result<ReqId, RpcError> {
-        let id = self.register(waiter, sink, deadline, ordered(&op))?;
+        let id = self.register(waiter, sink, deadline, &op)?;
         if self.link.send(Msg::Req { id, op }).is_err() {
             let mut t = self.lock();
             // absent means fail_all already fired the waiter with Closed
@@ -305,7 +318,7 @@ impl Rpc {
         {
             let mut t = self.lock();
             if let Some(p) = t.map.get_mut(&id)
-                && p.moves.is_some()
+                && (p.moves.is_some() || p.changes && self.link.pushes_waiting())
                 && !p.resp
                 && !p.queued
             {
@@ -317,12 +330,14 @@ impl Rpc {
         None
     }
 
-    // routes a reply taken from the inbox; returns the move it confirmed to a caller still waiting
-    pub fn route_ordered(
+    // routes a reply taken from the inbox; returns what `before` made of the move it confirmed to a caller still
+    // waiting, asked before that caller can know of it
+    pub fn route_ordered<T>(
         &self,
         id: ReqId,
         res: Result<Reply, WireErr>,
-    ) -> Option<(RelPath, RelPath)> {
+        before: impl FnOnce(&(RelPath, RelPath)) -> T,
+    ) -> Option<T> {
         let moved = if matches!(res, Ok(Reply::Done { .. })) {
             let t = self.lock();
             t.map
@@ -332,6 +347,7 @@ impl Rpc {
         } else {
             None
         };
+        let moved = moved.as_ref().map(before);
         self.route_resp(id, res);
         moved
     }
@@ -636,6 +652,26 @@ mod tests {
     }
 
     #[test]
+    fn a_move_is_ordered_whatever_it_moves_unless_a_copy_goes_with_it() {
+        let ver = crate::proto::Version {
+            hash: [1; 32],
+            size: 0,
+        };
+        let mv = |from_expect, body| Op::Rename {
+            from: RelPath::new("a").unwrap(),
+            to: RelPath::new("b").unwrap(),
+            from_expect,
+            to_expect: Expect::Any,
+            body,
+        };
+        for e in [Expect::Dir, Expect::Is(ver), Expect::Any] {
+            assert!(ordered(&mv(e, None)).is_some(), "{e:?}");
+        }
+        assert!(ordered(&mv(Expect::Is(ver), Some((ver, Body::Empty)))).is_none());
+        assert!(ordered(&op()).is_none());
+    }
+
+    #[test]
     fn a_dir_move_reply_keeps_its_place_among_the_pushes() {
         let (g, h) = test_pair();
         let rpc = Rpc::new(g.link.clone());
@@ -698,9 +734,66 @@ mod tests {
         ) {}
         assert!(rx.try_recv().is_err());
         assert_eq!(
-            rpc.route_ordered(id, res),
+            rpc.route_ordered(id, res, Clone::clone),
             Some((RelPath::new("d1").unwrap(), RelPath::new("m2").unwrap()))
         );
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(("mv", true)));
+    }
+
+    #[test]
+    fn the_answer_to_a_change_waits_for_the_pushes_sent_before_it() {
+        let (g, h) = test_pair();
+        let rpc = Rpc::new(g.link.clone());
+        g.link.keep_in_step();
+        let (tx, rx) = bounded(4);
+        let ask = |op: Op, tag: &'static str| {
+            let tx = tx.clone();
+            let id = rpc
+                .submit(
+                    op,
+                    Box::new(move |_: Result<Reply, RpcError>| tx.send(tag).unwrap()),
+                )
+                .unwrap();
+            assert_eq!(next_req(&h), id);
+            id
+        };
+        let look = Op::Fetch {
+            path: RelPath::new("f").unwrap(),
+            want: None,
+            have: None,
+            range: Some((0, 0)),
+        };
+        let answer = |id| {
+            let res = Err(WireErr::NotFound);
+            h.link.send(Msg::Resp { id, res }).unwrap();
+        };
+        let (a, b, c) = (ask(op(), "a"), ask(look, "look"), ask(op(), "c"));
+        let push = crate::proto::Push::Changes {
+            seq: 5,
+            changes: Vec::new(),
+        };
+        h.link.send(Msg::Push(push)).unwrap();
+        answer(a);
+        answer(b);
+        let wait = Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(wait), Ok("look"), "nothing was changed");
+        assert!(matches!(
+            g.inbox.recv_timeout(wait),
+            Ok(In::Msg(Msg::Push(_)))
+        ));
+        assert!(rx.try_recv().is_err(), "the push is still being dealt with");
+        g.link.push_applied();
+        let Ok(In::Msg(Msg::Resp { id, res })) = g.inbox.recv_timeout(wait) else {
+            panic!("the answer keeps its place in the inbox");
+        };
+        assert_eq!(rpc.route_ordered(id, res, Clone::clone), None);
+        assert_eq!(rx.recv_timeout(wait), Ok("a"));
+        answer(c);
+        assert_eq!(
+            rx.recv_timeout(wait),
+            Ok("c"),
+            "with none waiting it goes straight through"
+        );
+        assert!(g.inbox.is_empty());
     }
 }

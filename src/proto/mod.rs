@@ -61,6 +61,12 @@ impl Meta {
             size: self.size,
         })
     }
+
+    // the host's times and size of a file tell whether it changed, whether or not it has hashed it by now
+    pub fn same_file(&self, other: &Meta) -> bool {
+        let stat = |m: &Meta| (m.kind, m.size, m.mtime_ns, m.ctime_ns);
+        self.kind == Kind::File && self.ctime_ns != 0 && stat(self) == stat(other)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]

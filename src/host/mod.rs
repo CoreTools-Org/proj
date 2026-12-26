@@ -57,7 +57,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
@@ -707,6 +707,11 @@ impl Guest {
         let _ = self.link.send(Msg::Resp { id, res });
     }
 
+    // under a lock, so false when it would have had to wait
+    pub(crate) fn reply_now(&self, id: ReqId, r: Reply) -> bool {
+        self.link.send_now(Msg::Resp { id, res: Ok(r) })
+    }
+
     // a reply the guest must see after every change up to seq, and before any later one
     pub(crate) fn reply_after(&self, seq: Seq, id: ReqId, r: Reply) {
         let mut f = lock(&self.feed);
@@ -868,7 +873,8 @@ pub(crate) struct Core {
     pub(crate) events: Sender<Vec<WatchEvent>>,
     pub(crate) echoes: Arc<sys::Echoes>,
     // paths the committer is changing on disk right now; it records them in the tree before letting go
-    pub(crate) inflight: Mutex<Vec<RelPath>>,
+    pub(crate) inflight: Mutex<commit::Swaps>,
+    pub(crate) told: Condvar,
     pub(crate) dirty: AtomicBool,
     pub(crate) stats: Counters,
     pub(crate) kept: serve::Kept,
@@ -928,7 +934,8 @@ impl Core {
             hub: Hub::default(),
             events,
             echoes: Arc::default(),
-            inflight: Mutex::new(Vec::new()),
+            inflight: Mutex::default(),
+            told: Condvar::new(),
             dirty: AtomicBool::new(true),
             stats: Counters::default(),
             kept: serve::Kept::default(),
@@ -1677,7 +1684,11 @@ pub fn run(mut cfg: HostCfg, ui: Arc<UiBus>, cmds: Receiver<UiCmd>) -> io::Resul
             recv(ui_tick) -> _ => {
                 ui_due = core.stats_to_ui().then(|| Instant::now() + UI_EVERY);
             },
-            recv(renew) -> _ => host.renew_boxes(),
+            recv(renew) -> _ => {
+                host.renew_boxes();
+                // with no guest there is no ping to do it
+                core.kept.prune();
+            }
         }
     }
 
@@ -2746,14 +2757,7 @@ impl SessionCtx {
         self.uploads.clear();
         let id = self.g.id;
         let freed = self.core.git_claim.release(id);
-        let last = {
-            let mut guests = lock(&self.core.hub.guests);
-            guests.retain(|x| x.id != id);
-            guests.is_empty()
-        };
-        if last {
-            self.core.kept.clear();
-        }
+        lock(&self.core.hub.guests).retain(|x| x.id != id);
         if freed {
             self.core.git_freed();
         }
@@ -6063,7 +6067,8 @@ mod online_tests {
     ) -> io::Result<()> {
         let (r, rx) = bounded(1);
         tx.send(make(r)).unwrap();
-        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        // the first one also waits for the host to start, which a busy fseventsd can hold up for long
+        rx.recv_timeout(Duration::from_secs(60)).unwrap()
     }
 
     // true while the session still answers pings

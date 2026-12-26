@@ -44,6 +44,7 @@ const HEARD_MAX: usize = 4096;
 const LOOK_WAIT: Duration = Duration::from_secs(5);
 // unanswered content remembered as this guest's own
 const UNHEARD_MAX: usize = 64;
+const DELETED_MAX: usize = 1024;
 
 // what came back for an op, and whether a send of it that got no answer may have landed
 type Heard = (Result<Reply, i32>, bool);
@@ -87,6 +88,8 @@ pub struct Unlink {
     pub expect: Expect,
     // other content of this guest's the host may hold there, from sends it never answered
     pub ours: Vec<Version>,
+    // what it was here, for a host that has numbered it anew since
+    pub shown: Option<Box<Meta>>,
     pub stand: (NodeId, u64),
     pub retried: bool,
     // no program asked for it, so nobody is told when something else is there by now
@@ -197,7 +200,8 @@ impl Drop for DeleteSlot<'_> {
 // what the host said to an op sent without waiting, as far as the settler cares
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Landing {
-    Done,
+    // with the host's time of the change
+    Done(i64),
     // the host's entry is not what the op expected
     Conflict(Option<Meta>),
     // the host's rules say the path is ignored
@@ -209,7 +213,7 @@ pub enum Landing {
 impl Landing {
     fn of(r: Result<Reply, RpcError>) -> Self {
         match r {
-            Ok(Reply::Done { .. }) => Self::Done,
+            Ok(Reply::Done { meta }) => Self::Done(meta.ctime_ns),
             Ok(Reply::Conflict { current, .. }) => Self::Conflict(current),
             Ok(_) => Self::Failed(libc::EIO),
             Err(RpcError::Wire(WireErr::Ignored)) => Self::Ignored,
@@ -278,6 +282,7 @@ pub struct OpenW<'a> {
 }
 
 // local: the source is a Local overlay file being moved into the synced domain, with its perm
+#[derive(Clone, Copy)]
 pub struct RenameReq<'a> {
     pub from: &'a RelPath,
     pub to: &'a RelPath,
@@ -289,7 +294,25 @@ pub struct RenameReq<'a> {
     pub discard: bool,
     // what the source is, for a rename that turns out to have landed and whose reply is lost
     pub meta: Option<&'a Meta>,
+    // what it goes over
+    pub over: Option<&'a Meta>,
     pub made: &'a [Ticket],
+}
+
+// the host numbers a file anew once it has hashed it, and refuses the number it had: the same file is then named by
+// its content
+pub fn numbered_anew(
+    expect: Expect,
+    shown: Option<&Meta>,
+    current: Option<&Meta>,
+) -> Option<Expect> {
+    let (Expect::Ver(_), Some(was), Some(now)) = (expect, shown, current) else {
+        return None;
+    };
+    was.same_file(now)
+        .then(|| now.version())
+        .flatten()
+        .map(Expect::Is)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -509,7 +532,7 @@ impl Staged {
     }
 }
 
-type Placed = (Arc<Mutex<Staged>>, Arc<Mutex<Place>>);
+type Placed = (Arc<Mutex<Staged>>, Arc<Mutex<Place>>, Arc<OwnedFd>);
 
 #[derive(Default)]
 struct Table {
@@ -532,6 +555,13 @@ enum Target<'a> {
     Commit {
         perm: Option<u16>,
     },
+}
+
+// what is shown here of the two files of a change
+#[derive(Clone, Copy, Default)]
+struct Shown<'a> {
+    from: Option<&'a Meta>,
+    to: Option<&'a Meta>,
 }
 
 struct Written {
@@ -597,6 +627,8 @@ pub struct Writer {
     doubts: Mutex<Vec<(RelPath, RelPath)>>,
     // content sent and not answered for, the latest last: found on the host, it is this guest's own
     unheard: Mutex<VecDeque<Version>>,
+    // the latest files deleted from here that the host took, as they were
+    deleted: Mutex<VecDeque<(RelPath, Version)>>,
     read_only: bool,
     // edits that failed after their program was told they were done; only ever rises
     lost: AtomicU64,
@@ -642,6 +674,7 @@ impl Writer {
             unsure: Mutex::default(),
             doubts: Mutex::default(),
             unheard: Mutex::default(),
+            deleted: Mutex::default(),
             left: Mutex::default(),
             read_only: false,
             lost: AtomicU64::new(0),
@@ -831,7 +864,7 @@ impl Writer {
     }
 
     fn entry(&self, id: u32) -> Option<Arc<Mutex<Staged>>> {
-        lock(&self.table).map.get(&id).map(|(e, _)| e.clone())
+        lock(&self.table).map.get(&id).map(|(e, ..)| e.clone())
     }
 
     pub fn linked(&self) -> bool {
@@ -839,7 +872,7 @@ impl Writer {
     }
 
     pub fn bind(&self, id: u32, node: NodeId) {
-        let at = lock(&self.table).map.get(&id).map(|(_, at)| at.clone());
+        let at = lock(&self.table).map.get(&id).map(|(_, at, _)| at.clone());
         if let Some(at) = at {
             lock(&at).node = Some(node);
         }
@@ -849,7 +882,7 @@ impl Writer {
     pub fn copies(&self) -> Vec<(NodeId, u32)> {
         let entries: Vec<_> = {
             let t = lock(&self.table);
-            t.map.values().map(|(e, _)| e.clone()).collect()
+            t.map.values().map(|(e, ..)| e.clone()).collect()
         };
         let of =
             |e: &Arc<Mutex<Staged>>| e.try_lock().ok().and_then(|st| Some((st.node()?, st.id)));
@@ -870,7 +903,7 @@ impl Writer {
     pub fn moved(&self, from: &RelPath, to: &RelPath, inside: &dyn Fn(NodeId) -> bool) {
         let places: Vec<_> = {
             let t = lock(&self.table);
-            t.map.values().map(|(_, at)| at.clone()).collect()
+            t.map.values().map(|(_, at, _)| at.clone()).collect()
         };
         for at in places {
             let node = Some(lock(&at))
@@ -975,11 +1008,24 @@ impl Writer {
         (self.feed)(e);
     }
 
+    // the entry itself is busy for as long as the host takes to answer a commit
     pub fn staging_fd(&self, id: u32) -> Option<Arc<OwnedFd>> {
-        self.entry(id).map(|e| lock(&e).fd.clone())
+        lock(&self.table).map.get(&id).map(|(.., fd)| fd.clone())
     }
 
     // base is the host version the handle opened (None for a new file); the staging copy is a reflink of it
+    // a copy opened for a writer who was not let in after all: nobody has written to it
+    pub fn take_back(&self, id: u32) {
+        let Some(e) = self.entry(id) else { return };
+        let mut st = lock(&e);
+        st.handles = st.handles.saturating_sub(1);
+        if st.handles == 0 {
+            st.closed = true;
+            drop(st);
+            lock(&self.table).map.remove(&id);
+        }
+    }
+
     pub fn open_for_write(&self, o: OpenW<'_>) -> Result<(u32, Arc<OwnedFd>), i32> {
         if let Some(id) = o.staging
             && let Some(e) = self.entry(id)
@@ -1057,7 +1103,7 @@ impl Writer {
             }
         };
         st.id = id;
-        t.map.insert(id, (Arc::new(Mutex::new(st)), at));
+        t.map.insert(id, (Arc::new(Mutex::new(st)), at, fd.clone()));
         Ok((id, fd))
     }
 
@@ -1298,6 +1344,13 @@ impl Writer {
         }
     }
 
+    // false when it is busy, and was not told
+    pub fn try_unlinked(&self, id: u32) -> bool {
+        let Some(e) = self.entry(id) else { return true };
+        let free = e.try_lock();
+        free.map(|mut st| st.unlinked = true).is_ok()
+    }
+
     // the file was removed or replaced: a truncate nobody adopted is dropped unsent
     pub fn cancel_deferred(&self, id: u32) {
         let Some(e) = self.entry(id) else { return };
@@ -1500,6 +1553,18 @@ impl Writer {
     // the host took a delete: it reaches the feed as one that was waited for does
     pub fn removed(&self, path: &RelPath, expect: Expect) {
         self.log(peek::remove_row(path, expect, now_ms()));
+        if let Expect::Is(v) = expect {
+            let mut q = lock(&self.deleted);
+            if q.len() >= DELETED_MAX {
+                q.pop_front();
+            }
+            q.push_back((path.clone(), v));
+        }
+    }
+
+    fn deleted_here(&self, path: &RelPath, v: Version) -> bool {
+        let q = lock(&self.deleted);
+        q.iter().rev().any(|(p, was)| *was == v && p == path)
     }
 
     // the host kept what a delete named: the user is told as for any refused change
@@ -1998,6 +2063,12 @@ impl Writer {
                     self.log(peek::commit_row(&st.path(), old, ver, merged, now_ms()));
                     return Ok(Flushed::Committed { meta, merged });
                 }
+                // late word of a file deleted from here brought it back for a moment, and a program wrote over that
+                Reply::Conflict { current: None, .. }
+                    if st.base.is_some_and(|v| self.deleted_here(&st.path(), v)) =>
+                {
+                    (st.base, st.base_ref) = (None, None);
+                }
                 Reply::Conflict { current, inline } => {
                     let base = st.base.map_or(Expect::Absent, Expect::Is);
                     match self.merge_next(
@@ -2190,11 +2261,11 @@ impl Writer {
     fn cas_write(
         &self,
         to: &RelPath,
-        target: Target<'_>,
+        mut target: Target<'_>,
         ours_ver: Option<Version>,
         mut to_expect: Expect,
         mut content: Option<(TmpBlob, Version)>,
-        was: Option<&Meta>,
+        shown: Shown<'_>,
     ) -> Result<Written, Refusal> {
         let mut conflicts = 0;
         let mut merged = None;
@@ -2240,7 +2311,7 @@ impl Writer {
             }
             let reply = match reply {
                 Err(libc::ENOENT) if resent && content.is_none() => {
-                    match self.moved_before(to, target, te, ours_ver, was) {
+                    match self.moved_before(to, target, te, ours_ver, shown.from) {
                         Some(meta) => Reply::Done { meta },
                         None => return Err(Refusal::err(libc::ENOENT)),
                     }
@@ -2262,6 +2333,17 @@ impl Writer {
                     return Ok(Written { meta, ver, merged });
                 }
                 Reply::Conflict { current, inline } => {
+                    let now = current.as_ref();
+                    if let Target::Rename { from_expect, .. } = &mut target
+                        && let Some(e) = numbered_anew(*from_expect, shown.from, now)
+                    {
+                        *from_expect = e;
+                        continue;
+                    }
+                    if let Some(e) = numbered_anew(to_expect, shown.to, now) {
+                        to_expect = e;
+                        continue;
+                    }
                     // the host has this very content there, as after a send that landed and was answered
                     // on a lost link: only the source its replay made anew is left to clear
                     if content.is_none()
@@ -2341,6 +2423,10 @@ impl Writer {
         if let Some(st) = guard.as_deref_mut() {
             return self.rename_staged(st, &r);
         }
+        let shown = Shown {
+            from: r.meta,
+            to: r.over,
+        };
         if let Some((fd, perm)) = r.local {
             let (t, v) = self.cache.snapshot(fd).map_err(Refusal::err)?;
             let perm = (r.to_expect == Expect::Absent).then_some(perm);
@@ -2351,7 +2437,7 @@ impl Writer {
                     None,
                     r.to_expect,
                     Some((t, v)),
-                    None,
+                    shown,
                 )
                 .map(|w| w.meta);
         }
@@ -2369,7 +2455,7 @@ impl Writer {
             ours,
             r.to_expect,
             None,
-            r.meta,
+            shown,
         );
         if let (Err(e), true, Some(v)) = (&out, r.discard, ours)
             && e.refused
@@ -2416,7 +2502,10 @@ impl Writer {
             host_ver,
             r.to_expect,
             content,
-            r.meta,
+            Shown {
+                from: r.meta,
+                to: r.over,
+            },
         );
         // the host refused the create this rename relied on: send the content inside the rename
         if out.is_err() && st.pending.as_ref().is_some_and(|p| p.cell.failed()) {
@@ -2435,7 +2524,10 @@ impl Writer {
                 None,
                 r.to_expect,
                 Some((t, v)),
-                None,
+                Shown {
+                    from: None,
+                    to: r.over,
+                },
             );
         }
         // answered by the host, so the create before it landed and must not be sent again; one that got
@@ -2512,23 +2604,46 @@ impl Writer {
     }
 
     fn simple(&self, path: &RelPath, op: Op) -> Result<Meta, Refusal> {
-        self.simple_behind(path, op, &[])
+        self.simple_behind(path, op, None, &[])
     }
 
-    fn simple_behind(&self, path: &RelPath, op: Op, made: &[Ticket]) -> Result<Meta, Refusal> {
-        let mk = move |_: Option<Body>| Some(op.clone());
-        let sent = self.send_told(&mk, None, self.commit_deadline(0), made);
-        match sent.and_then(|(r, _)| r).map_err(Refusal::err)? {
-            Reply::Done { meta } => Ok(meta),
-            Reply::Conflict { current, inline } => Err(self.refuse_path(path, current, inline)),
-            Reply::Blob { .. } | Reply::Blobs { .. } | Reply::Hashes { .. } => {
-                Err(Refusal::err(libc::EIO))
+    fn simple_behind(
+        &self,
+        path: &RelPath,
+        mut op: Op,
+        shown: Option<&Meta>,
+        mut made: &[Ticket],
+    ) -> Result<Meta, Refusal> {
+        loop {
+            let sending = op.clone();
+            let mk = move |_: Option<Body>| Some(sending.clone());
+            let limit = self.commit_deadline(0);
+            let sent = self.send_told(&mk, None, limit, std::mem::take(&mut made));
+            match sent.and_then(|(r, _)| r).map_err(Refusal::err)? {
+                Reply::Done { meta } => return Ok(meta),
+                Reply::Conflict { current, inline } => {
+                    if let Op::Remove { expect, .. } | Op::SetAttr { expect, .. } = &mut op
+                        && let Some(e) = numbered_anew(*expect, shown, current.as_ref())
+                    {
+                        *expect = e;
+                        continue;
+                    }
+                    return Err(self.refuse_path(path, current, inline));
+                }
+                Reply::Blob { .. } | Reply::Blobs { .. } | Reply::Hashes { .. } => {
+                    return Err(Refusal::err(libc::EIO));
+                }
             }
         }
     }
 
-    pub fn remove(&self, path: &RelPath, expect: Expect) -> Result<Meta, Refusal> {
-        self.remove_made(path, expect, &[])
+    pub fn remove(
+        &self,
+        path: &RelPath,
+        expect: Expect,
+        shown: Option<&Meta>,
+    ) -> Result<Meta, Refusal> {
+        self.remove_made(path, expect, shown, &[])
     }
 
     // `made`: the unanswered creation of the link it takes away
@@ -2536,15 +2651,16 @@ impl Writer {
         &self,
         path: &RelPath,
         expect: Expect,
+        shown: Option<&Meta>,
         made: &[Ticket],
     ) -> Result<Meta, Refusal> {
         let op = Op::Remove {
             path: path.clone(),
             expect,
         };
-        let out = self.simple_behind(path, op, made);
+        let out = self.simple_behind(path, op, shown, made);
         if out.is_ok() {
-            self.log(peek::remove_row(path, expect, now_ms()));
+            self.removed(path, expect);
         }
         out
     }
@@ -2553,18 +2669,17 @@ impl Writer {
         &self,
         path: &RelPath,
         expect: Expect,
+        shown: Option<&Meta>,
         perm: Option<u16>,
         mtime_ns: Option<i64>,
     ) -> Result<Meta, Refusal> {
-        self.simple(
-            path,
-            Op::SetAttr {
-                path: path.clone(),
-                expect,
-                perm,
-                mtime_ns,
-            },
-        )
+        let op = Op::SetAttr {
+            path: path.clone(),
+            expect,
+            perm,
+            mtime_ns,
+        };
+        self.simple_behind(path, op, shown, &[])
     }
 
     pub fn mkdir(&self, path: &RelPath, perm: u16) -> Result<Meta, i32> {
@@ -3233,8 +3348,9 @@ mod tests {
         }
         r.w.mkdir(&d, 0o755).unwrap();
         r.w.symlink(&l, &LinkTarget::new("d").unwrap()).unwrap();
-        r.w.setattr(&f, Expect::Any, Some(0o600), None).unwrap();
-        r.w.remove(&f, Expect::Any).unwrap();
+        r.w.setattr(&f, Expect::Any, None, Some(0o600), None)
+            .unwrap();
+        r.w.remove(&f, Expect::Any, None).unwrap();
         match &lock(&r.script.ops)[..] {
             [
                 Op::Mk {
@@ -3264,7 +3380,7 @@ mod tests {
             }));
         }
         r.w.mkdir(&d, 0o755).unwrap();
-        r.w.remove(&f, Expect::Any).unwrap();
+        r.w.remove(&f, Expect::Any, None).unwrap();
         match &lock(&r.script.ops)[..] {
             [Op::Mk { .. }, Op::Mk { .. }, Op::Remove { .. }] => {}
             o => panic!("unexpected {o:?}"),
@@ -3662,7 +3778,7 @@ mod tests {
             node: 7,
             born: 3,
             mk: false,
-            what: Landing::Done,
+            what: Landing::Done(meta(v).ctime_ns),
         };
         assert_eq!(jobs.recv_timeout(JOB_WAIT), Ok(landed));
         assert_eq!(r.w.settle_parked(id), attrs(v, 0o600, 1));
@@ -3722,7 +3838,8 @@ mod tests {
     #[test]
     fn landing_says_what_the_host_said() {
         let wire = |w| Err(RpcError::Wire(w));
-        assert_eq!(Landing::of(done_for(ver(b""))), Landing::Done);
+        let v = ver(b"");
+        assert_eq!(Landing::of(done_for(v)), Landing::Done(meta(v).ctime_ns));
         let conflict = Ok(Reply::Conflict {
             current: None,
             inline: None,
@@ -3782,6 +3899,7 @@ mod tests {
             path: p.clone(),
             expect: Expect::Any,
             ours: Vec::new(),
+            shown: None,
             stand: (9, 1),
             retried: false,
             quiet: false,
@@ -4024,6 +4142,34 @@ mod tests {
     }
 
     #[test]
+    fn a_save_over_a_file_deleted_from_here_makes_it_anew() {
+        let gone = || {
+            Ok(Reply::Conflict {
+                current: None,
+                inline: None,
+            })
+        };
+        let (base, ours) = (b"one\n", b"two\n");
+        for ours_gone in [true, false] {
+            let r = rig("deleted-here");
+            let p = RelPath::new("notes.txt").unwrap();
+            if ours_gone {
+                lock(&r.script.replies).push_back(Ok(Reply::Done {
+                    meta: meta(ver(base)),
+                }));
+                r.w.remove(&p, Expect::Is(ver(base)), None).unwrap();
+            }
+            let (id, _fd) = open_edit(&r, &p, base, ours);
+            lock(&r.script.replies).push_back(gone());
+            lock(&r.script.replies).push_back(Ok(Reply::Done {
+                meta: meta(ver(ours)),
+            }));
+            // deleted by someone on the host, the edit loses as before
+            assert_eq!(r.w.flush(id, false).is_ok(), ours_gone);
+        }
+    }
+
+    #[test]
     fn a_remove_and_a_rename_reach_the_feed_only_when_the_host_agreed() {
         let r = rig("feed-rm");
         let f = RelPath::new("f").unwrap();
@@ -4032,11 +4178,11 @@ mod tests {
             current: None,
             inline: None,
         }));
-        assert!(r.w.remove(&f, Expect::Is(v)).is_err());
+        assert!(r.w.remove(&f, Expect::Is(v), None).is_err());
         assert!(lock(&r.rows).is_empty());
 
         lock(&r.script.replies).push_back(Ok(Reply::Done { meta: meta(v) }));
-        r.w.remove(&f, Expect::Is(v)).unwrap();
+        r.w.remove(&f, Expect::Is(v), None).unwrap();
         lock(&r.script.replies).push_back(Ok(Reply::Done { meta: meta(v) }));
         let to = RelPath::new("g").unwrap();
         r.w.rename(RenameReq {
@@ -4048,6 +4194,7 @@ mod tests {
             local: None,
             discard: false,
             meta: None,
+            over: None,
             made: &[],
         })
         .unwrap();

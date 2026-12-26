@@ -522,6 +522,25 @@ pub fn extend_allocated(fd: BorrowedFd<'_>, offset: u64, len: u64) -> io::Result
     Ok(rustix::fs::ftruncate(fd, end.unsigned_abs())?)
 }
 
+// sets a file's size without opening it. truncate follows a link and would cut a file outside `root`; under this prefix
+// macos refuses any path with a link in it
+#[cfg(target_os = "macos")]
+pub fn resize_nofollow(root: BorrowedFd<'_>, rel: &str, size: u64) -> io::Result<()> {
+    use std::ffi::CString;
+    let mut at = b"/.nofollow".to_vec();
+    at.extend_from_slice(rustix::fs::getpath(root)?.as_bytes());
+    at.push(b'/');
+    at.extend_from_slice(rel.as_bytes());
+    let at = CString::new(at).map_err(|_| invalid("nul in path"))?;
+    let size = libc::off_t::try_from(size).map_err(|_| invalid("size out of range"))?;
+    // safety: the path is a valid nul-terminated string for the length of the call.
+    if unsafe { libc::truncate(at.as_ptr(), size) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 // rustix has no mknodat on apple targets; mode carries the file type bits
 #[cfg(target_os = "macos")]
 pub fn mknod_at(dir: BorrowedFd<'_>, name: &str, mode: u32) -> io::Result<()> {
@@ -704,6 +723,31 @@ mod tests {
     }
     fn rel(s: &str) -> RelPath {
         RelPath::new(s).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_resize_by_path_never_leaves_the_root_through_a_link() {
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        let name = format!("proj-resize-{:016x}", u64::from_le_bytes(r));
+        let base = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(base.join("root/sub")).unwrap();
+        let out = base.join("outside.txt");
+        std::fs::write(&out, "keep all of this").unwrap();
+        std::fs::write(base.join("root/sub/in.txt"), "inside").unwrap();
+        std::os::unix::fs::symlink(&out, base.join("root/link.txt")).unwrap();
+        std::os::unix::fs::symlink(&base, base.join("root/up")).unwrap();
+        let root = std::fs::File::open(base.join("root")).unwrap();
+        resize_nofollow(root.as_fd(), "sub/in.txt", 6).unwrap();
+        resize_nofollow(root.as_fd(), "sub/in.txt", 2).unwrap();
+        let read = |p: &str| std::fs::read_to_string(base.join(p)).unwrap();
+        assert_eq!(read("root/sub/in.txt"), "in");
+        for through in ["link.txt", "up/outside.txt"] {
+            assert!(resize_nofollow(root.as_fd(), through, 0).is_err());
+        }
+        assert_eq!(read("outside.txt"), "keep all of this");
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

@@ -404,6 +404,202 @@ mod linux {
         assert_no_strays(mnt);
     }
 
+    // the length comes first, so a version cut short or padded shows
+    fn sized(i: usize) -> String {
+        let body = format!("{i:06}\n").repeat(1 + i * 37 % 900);
+        format!("{:06} {body}", body.len())
+    }
+
+    fn whole(b: &[u8]) -> bool {
+        let len = b.get(..6).and_then(|l| std::str::from_utf8(l).ok());
+        len.and_then(|l| l.parse::<usize>().ok()) == b.len().checked_sub(7)
+            && b[7..].chunks(7).all(|c| c == &b[7..14])
+    }
+
+    fn save_over(at: &Path, data: &str, mode: u32) {
+        let tmp = at.with_extension("saving");
+        fs::write(&tmp, data).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)).unwrap();
+        fs::rename(&tmp, at).unwrap();
+    }
+
+    // a file the host replaces is read whole, whoever reads it at the time and whether or not it may be written
+    fn whole_files(proj: &Path, mnt: &Path) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering::Relaxed},
+        };
+        for mode in [0o644, 0o444] {
+            let name = format!("whole-{mode:o}.txt");
+            let (h, g) = (proj.join(&name), mnt.join(&name));
+            save_over(&h, &sized(1), mode);
+            eventually("the first version", SYNC, || {
+                read(&g).is_some_and(|s| s == sized(1))
+            });
+            for i in [900, 2] {
+                save_over(&h, &sized(i), mode);
+                let end = Instant::now() + SYNC;
+                loop {
+                    let got = fs::read(&g).unwrap();
+                    assert!(whole(&got), "{name}: {} bytes of version {i}", got.len());
+                    if got == sized(i).as_bytes() {
+                        break;
+                    }
+                    assert!(Instant::now() < end, "{name}: version {i} never showed");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(fs::metadata(&g).unwrap().len(), sized(i).len() as u64);
+            }
+        }
+        let (h, g) = (proj.join("whole-644.txt"), mnt.join("whole-644.txt"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (stop, g) = (stop.clone(), g.clone());
+                thread::spawn(move || {
+                    let (mut reads, mut torn) = (0, 0);
+                    while !stop.load(Relaxed) {
+                        let mut f = fs::File::open(&g).unwrap();
+                        let len = f.metadata().unwrap().len();
+                        let mut b = Vec::new();
+                        f.read_to_end(&mut b).unwrap();
+                        reads += 1;
+                        torn += u32::from(!whole(&b) || b.len() as u64 != len);
+                    }
+                    (reads, torn)
+                })
+            })
+            .collect();
+        for i in 3..70 {
+            save_over(&h, &sized(i), 0o644);
+            thread::sleep(Duration::from_millis(30));
+        }
+        stop.store(true, Relaxed);
+        let seen: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+        assert!(
+            seen.iter().all(|&(reads, torn)| reads > 20 && torn == 0),
+            "(reads, torn): {seen:?}"
+        );
+    }
+
+    // cargo makes target/ this way: the host hears of the folder and then that it is gone while it moves here
+    fn quick_moves(proj: &Path, mnt: &Path) {
+        for i in 0..150 {
+            let d = mnt.join(format!("quick/{i}"));
+            fs::create_dir_all(d.join("tmp")).unwrap();
+            fs::write(d.join("tmp/TAG"), "tag\n").unwrap();
+            fs::rename(d.join("tmp"), d.join("target")).unwrap();
+            assert_eq!(read(&d.join("target/TAG")).as_deref(), Some("tag\n"), "{i}");
+
+            fs::create_dir(d.join("a")).unwrap();
+            fs::write(d.join("a/f"), sized(i)).unwrap();
+            fs::rename(d.join("a"), d.join("b")).unwrap();
+            assert_eq!(read(&d.join("b/f")), Some(sized(i)), "{i}");
+            fs::remove_file(d.join("b/f")).unwrap();
+            fs::write(d.join("b/f"), "again\n").unwrap();
+        }
+        eventually("the moved folders on the host", SYNC, || {
+            (0..150).all(|i| {
+                let d = proj.join(format!("quick/{i}"));
+                read(&d.join("b/f")).is_some_and(|s| s == "again\n") && !d.join("target").exists()
+            })
+        });
+        fs::remove_dir_all(mnt.join("quick")).unwrap();
+    }
+
+    // someone here writes, or goes on reading, a file at the very moment a change of the host's to it shows
+    fn met_half_way(proj: &Path, mnt: &Path) {
+        let add = |g: &Path, more: &str| {
+            let mut f = fs::OpenOptions::new().append(true).open(g).unwrap();
+            f.write_all(more.as_bytes()).unwrap();
+        };
+        let same = |i: usize, h: &Path, g: &Path, want: &str| {
+            assert_eq!(read(g).as_deref(), Some(want), "{i}: here");
+            eventually("the host to have it", SYNC, || {
+                read(h).as_deref() == Some(want)
+            });
+        };
+        for i in 0..60 {
+            let at = |n: &str| (proj.join("half").join(n), mnt.join("half").join(n));
+            let (hd, gd) = at(&i.to_string());
+            let [(hb, gb), (hg, gg), (hr, gr)] = ["born", "grown", "read"].map(|n| {
+                let p = format!("{i}/{n}");
+                at(&p)
+            });
+            fs::create_dir_all(&gd).unwrap();
+            fs::write(&gg, "x").unwrap();
+            fs::write(&gr, "old").unwrap();
+            eventually("the folder on the host", SYNC, || {
+                read(&hg).as_deref() == Some("x") && read(&hr).as_deref() == Some("old")
+            });
+
+            // made there, and written over here as soon as it can be seen
+            save_over(&hb, "from the host", 0o644);
+            eventually("the host's file", SYNC, || gb.exists());
+            fs::write(&gb, "mine").unwrap();
+            same(i, &hb, &gb, "mine");
+
+            // made longer there, and added to here
+            save_over(&hg, "longer from the host ", 0o644);
+            eventually("its new length", SYNC, || {
+                fs::metadata(&gg).is_ok_and(|m| m.len() == 21)
+            });
+            add(&gg, "and here");
+            same(i, &hg, &gg, "longer from the host and here");
+
+            // replaced there while someone here has it open, which must not hold back anybody else
+            let mut held = fs::File::open(&gr).unwrap();
+            held.read_exact(&mut [0]).unwrap();
+            save_over(&hr, "newer than the open one ", 0o644);
+            eventually("the new version", SYNC, || {
+                fs::metadata(&gr).is_ok_and(|m| m.len() == 24)
+            });
+            assert_eq!(read(&gr).as_deref(), Some("newer than the open one "));
+            add(&gr, "+");
+            same(i, &hr, &gr, "newer than the open one +");
+            drop(held);
+            assert!(hd.is_dir());
+        }
+        fs::remove_dir_all(mnt.join("half")).unwrap();
+    }
+
+    // the kernel resizes no file that is being run, so a new build of it must not be read at the old one's length
+    fn rebuilt_while_it_runs(proj: &Path, mnt: &Path) {
+        let (h, g) = (proj.join("tool"), mnt.join("tool"));
+        let bash = fs::read("/bin/bash").unwrap();
+        let build = |extra: usize| {
+            let tmp = h.with_extension("building");
+            let mut b = bash.clone();
+            b.resize(bash.len() + extra, 7);
+            fs::write(&tmp, &b).unwrap();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::rename(&tmp, &h).unwrap();
+            b
+        };
+        let first = build(0);
+        eventually("the tool", SYNC, || fs::read(&g).is_ok_and(|b| b == first));
+        let mut old = Command::new(&g)
+            .args(["-c", "read x"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        for extra in [70_000, 3] {
+            let new = build(extra);
+            eventually("the new build", SYNC, || {
+                fs::metadata(&g).is_ok_and(|m| m.len() == new.len() as u64)
+                    && fs::read(&g).is_ok_and(|b| b == new)
+            });
+            let ran = Command::new(&g).args(["-c", "exit 7"]).status().unwrap();
+            assert_eq!(ran.code(), Some(7));
+        }
+        assert!(old.try_wait().unwrap().is_none(), "the old one stopped");
+        drop(old.stdin.take());
+        old.wait().unwrap();
+        fs::remove_file(&g).unwrap();
+        eventually("the tool to go", SYNC, || !h.exists());
+    }
+
     fn write_project(proj: &Path) {
         fs::create_dir_all(proj.join("src")).unwrap();
         fs::create_dir_all(proj.join(".git/objects")).unwrap();
@@ -682,6 +878,10 @@ mod linux {
         });
 
         contention(&proj, &mnt);
+        whole_files(&proj, &mnt);
+        quick_moves(&proj, &mnt);
+        met_half_way(&proj, &mnt);
+        rebuilt_while_it_runs(&proj, &mnt);
 
         // host restart: cached reads keep working, then the guest reconnects and catches up
         host.quit(SYNC);

@@ -82,10 +82,6 @@ impl Kept {
         Some((meta, stat, fd))
     }
 
-    pub(crate) fn clear(&self) {
-        super::lock(&self.0).clear();
-    }
-
     pub(crate) fn prune(&self) {
         let now = Instant::now();
         super::lock(&self.0).retain(|k| now.duration_since(k.used) < KEEP_TTL);
@@ -1333,7 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_pack_is_held_for_guests_until_the_last_has_left() {
+    fn a_new_pack_is_held_for_guests_told_of_it_even_while_their_link_is_down() {
         let (t, core, _rx) = fixture();
         fs::create_dir_all(t.0.join(".git/objects/pack")).unwrap();
         let ask = |name: &str, b: &[u8]| source(&core, &rp(name), Some(Want::Hash(h(b))));
@@ -1365,8 +1361,9 @@ mod tests {
         let (meta, stat) = write("a.txt", b"any other file");
         assert!(hold_pack(&core, &rp("a.txt"), &meta, &stat));
         assert!(core.kept.find(&h(b"any other file")).is_none());
-        core.kept.clear();
-        assert!(ask(new, b"told of").is_err());
+        crate::host::lock(&core.hub.guests).clear();
+        core.kept.prune();
+        assert!(ask(new, b"told of").is_ok());
     }
 
     #[test]
