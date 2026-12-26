@@ -759,15 +759,15 @@ impl GTree {
 
     // the kernel has a file at a length it no longer has: it knows none of the same file under another number
     #[cfg(any(target_os = "macos", test))]
-    pub fn show_anew(&mut self, id: NodeId, fx: &mut Vec<Effect>) {
+    pub fn show_anew(&mut self, id: NodeId, fx: &mut Vec<Effect>) -> Option<NodeId> {
         let meta = self.get(id).map(|n| n.meta.clone());
         if self.replaceable(id)
             && let Some(meta) = meta
         {
-            self.replace(id, meta, fx);
-        } else {
-            fx.push(Effect::Synth(Synth::Modify { node: id }));
+            return self.replace(id, meta, fx);
         }
+        fx.push(Effect::Synth(Synth::Modify { node: id }));
+        None
     }
 
     // the kernel shows something else where this is
@@ -2611,8 +2611,10 @@ impl GTree {
             fx.push(Effect::Synth(Synth::Delete { parent, name, dir }));
             return;
         }
+        // one still to be announced can have been looked up by name
+        let known = vis != Vis::PendingCreate || n.nlookup.load(Relaxed) > 0;
         self.detach(id, fx);
-        if self.mounted && vis != Vis::PendingCreate {
+        if self.mounted && known {
             fx.push(Effect::InvalEntry(parent, name));
             fx.push(Effect::InvalInode(parent));
         }
@@ -3883,6 +3885,14 @@ mod tests {
             assert_eq!(t.named(src, "x").unwrap().0, x, "found at once");
             assert_eq!(t.complete_create(src, "x"), Some(x));
 
+            // and one that goes before it is shown can have been found too
+            up(&mut t, "src/w", file(1));
+            t.add_lookup(t.pending_create(src, "w").unwrap());
+            let mut fx = Vec::new();
+            t.apply(&Change::Remove { path: rp("src/w") }, &mut fx);
+            assert!(fx.contains(&Effect::InvalEntry(src, nm("w"))), "{fx:?}");
+            assert_eq!(t.pending_create(src, "w"), None);
+
             // over one that has yet to be shown itself
             up(&mut t, "src/y", file(1));
             up(&mut t, "src/y.t", file(2));
@@ -3970,11 +3980,12 @@ mod tests {
 
         // at a wrong length it becomes another file, once the kernel has asked for it
         fx.clear();
-        t.show_anew(new, &mut fx);
+        assert_eq!(t.show_anew(new, &mut fx), None);
         assert_eq!(fx, [Effect::Synth(Synth::Modify { node: new })]);
         t.add_lookup(new);
-        t.show_anew(new, &mut fx);
+        let anew = t.show_anew(new, &mut fx);
         let (old, new) = (new, t.resolve(&rp("src/a.rs")).unwrap());
+        assert_eq!(anew, Some(new));
         assert!(new != old && t.taken_by(old) == Some(new));
         assert_eq!(t.get(new).unwrap().meta, file(8));
         let shows = Showing { id: new, ..shows };

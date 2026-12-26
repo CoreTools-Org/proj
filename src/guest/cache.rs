@@ -33,6 +33,8 @@ const RECENT_PIN: Duration = Duration::from_secs(15 * 60);
 pub const WAIT: Duration = Duration::from_secs(5);
 // a host restart can take the container's whole stop timeout, then a reconnect and reopen
 const REDIAL_WAIT: Duration = Duration::from_secs(30);
+// how long links that drop one after another are each given a request the host takes long over
+const RELINKS: Duration = Duration::from_secs(5 * 60);
 pub(crate) const DELTA_CAP: u64 = 32 << 20;
 const BUSY_STEP: Duration = Duration::from_millis(50);
 const IO_BUF: usize = 256 << 10;
@@ -233,6 +235,14 @@ fn fill_errno(e: &RpcError) -> i32 {
 // a request that lost its link gets a fresh wait for the next one, so a host restart is not a read error
 fn redial(deadline: Instant) -> Instant {
     deadline.max(Instant::now() + REDIAL_WAIT)
+}
+
+// until when the next link is waited for once one has dropped, None once there have been enough
+fn relink(now: Instant, by: Instant, first: bool, anew: Option<Instant>) -> Option<Instant> {
+    if first || anew.is_some_and(|t| now < t) {
+        return Some(by.max(now + REDIAL_WAIT));
+    }
+    (now < by).then_some(by)
 }
 
 pub fn rpc_errno(e: &RpcError) -> i32 {
@@ -1526,12 +1536,13 @@ impl Shared {
 
     // one request on the live link, repeated on each fresh link while one dropped under it; a version or file the host no longer has is ESTALE, anything else EIO
     fn call(&self, op: Op, deadline: Instant) -> Result<Reply, i32> {
-        self.call_by(op, deadline, false, |r, op, by| r.call(op, by))
+        self.call_by(op, deadline, None, |r, op, by| r.call(op, by))
     }
 
     // what takes the host `more` counts from when a link has it, and is given up as the session ends
     fn call_long(&self, op: Op, deadline: Instant, more: Duration) -> Result<Reply, i32> {
-        self.call_by(op, deadline, true, |remote, op, by| {
+        let anew = Instant::now() + RELINKS;
+        self.call_by(op, deadline, Some(anew), |remote, op, by| {
             let (tx, rx) = bounded(1);
             let id = loop {
                 let tx = tx.clone();
@@ -1563,8 +1574,8 @@ impl Shared {
         &self,
         op: Op,
         deadline: Instant,
-        // each link may have the request for long, so each that drops is waited for anew
-        long: bool,
+        // a link may have the request for long, so each that drops before this is waited for anew
+        anew: Option<Instant>,
         ask: impl Fn(&dyn Remote, Op, Instant) -> Result<Reply, RpcError>,
     ) -> Result<Reply, i32> {
         let mut deadline = deadline;
@@ -1574,10 +1585,9 @@ impl Shared {
             match ask(&*remote, op.clone(), deadline) {
                 Ok(reply) => return Ok(reply),
                 Err(RpcError::Closed) => {
-                    if long || !redialed {
-                        deadline = redial(deadline);
-                        redialed = true;
-                    }
+                    deadline =
+                        relink(Instant::now(), deadline, !redialed, anew).ok_or(libc::EIO)?;
+                    redialed = true;
                     (gen_seen, remote) = self.remote.newer(gen_seen, deadline)?;
                 }
                 Err(RpcError::Wire(WireErr::Gone | WireErr::NotFound)) => {
@@ -4391,6 +4401,21 @@ mod tests {
         fn cancel(&self, _id: ReqId) {
             self.cancelled.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn links_that_keep_dropping_are_not_waited_for_without_end() {
+        let t = Instant::now();
+        let s = |n| t + Duration::from_secs(n);
+        let (by, after) = (s(5), |n| s(n) + REDIAL_WAIT);
+        assert_eq!(relink(s(1), by, true, None), Some(after(1)));
+        assert_eq!(relink(s(1), after(9), true, None), Some(after(9)));
+        assert_eq!(relink(s(2), after(1), false, None), Some(after(1)));
+        assert_eq!(relink(after(1), after(1), false, None), None);
+        let anew = Some(s(300));
+        assert_eq!(relink(s(299), after(1), false, anew), Some(after(299)));
+        assert_eq!(relink(s(300), after(299), false, anew), Some(after(299)));
+        assert_eq!(relink(after(299), after(299), false, anew), None);
     }
 
     #[test]
