@@ -7084,7 +7084,7 @@ impl Filesystem for GuestFs {
             let inj = self.core.inj.get();
             if inj
                 .zip(at)
-                .is_some_and(|(i, (p, n))| i.strayed((p, &n), size, mode))
+                .is_some_and(|(i, (p, n))| i.strayed(ino.0, (p, &n), size, mode))
             {
                 return reply.error(Errno::ESTALE);
             }
