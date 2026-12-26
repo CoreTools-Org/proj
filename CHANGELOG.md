@@ -30,6 +30,10 @@
   suggests the update.
 * File watchers on a macOS guest hear of every change on the host. Most changes to a file that was already open or
   known went unnoticed, so a dev server did not reload.
+* On a macOS guest, a file that one program opens to read in the instant another starts to save it is saved whole. The
+  host could get it half written first, and the reader a mix of the old text and the new.
+* On a macOS guest with macFUSE, a host change shown to programs can no longer land in another file when a folder is
+  renamed in that instant.
 * A Linux guest reads a file at its right length while the host replaces it. Under constant reading, a new version could
   be cut off or padded at the length of the one before, and stay so for as long as somebody kept the old one open.
 * A file made or changed on the host and saved on a guest in the same instant keeps what the guest saved. The guest

@@ -61,6 +61,8 @@ const LANES: usize = 8;
 const LANES: usize = 1;
 #[cfg(unix)]
 const BATCH_MAX: usize = 64;
+#[cfg(target_os = "macos")]
+const RENAMED: Duration = Duration::from_millis(5);
 #[cfg(unix)]
 // fskit cannot drop the root's cached names, so only a create through the mount clears a negative entry there
 const FAST_ROOT: bool = cfg!(target_os = "macos");
@@ -1166,14 +1168,18 @@ impl Worker {
         id: NodeId,
         path: &mut String,
     ) -> io::Result<Option<Arc<OwnedFd>>> {
-        if id == ROOT || !super::coherence::native_module() {
+        if id == ROOT {
             return Ok(None);
         }
         let last = lock(&self.last_dir).clone();
         let fd = match last.filter(|(d, _)| *d == id) {
             Some((_, fd)) => fd,
             None => {
-                let fd = Arc::new(open_dir(root, id, path)?);
+                let fd = Arc::new(if super::coherence::native_module() {
+                    open_dir(root, id, path)?
+                } else {
+                    self.open_dir_still_at(root, id, path)?
+                });
                 *lock(&self.last_dir) = Some((id, fd.clone()));
                 fd
             }
@@ -1289,13 +1295,55 @@ impl Worker {
         Ok(resized.and(back)?)
     }
 
+    #[cfg(target_os = "linux")]
     fn replay(&self, root: &OwnedFd, s: &Synth, a: &mut String, b: &mut String) -> io::Result<()> {
-        let done = self.inject(root, s, a, b);
-        #[cfg(target_os = "macos")]
-        if done.is_err() {
+        self.inject(root, s, a, b)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn replay(&self, root: &OwnedFd, s: &Synth, a: &mut String, b: &mut String) -> io::Result<()> {
+        loop {
+            let was = self.place(s);
+            let done = self.inject(root, s, a, b);
+            if done.is_ok() {
+                return done;
+            }
             *lock(&self.last_dir) = None;
+            let now = self.place(s);
+            if now.is_none() || now == was {
+                return done;
+            }
+            // a program renamed it meanwhile, and may still have to hear that it did
+            thread::sleep(RENAMED);
         }
-        done
+    }
+
+    // where a changed file is to be found. proj's own module is asked by number as well, and has its names checked
+    #[cfg(target_os = "macos")]
+    fn place(&self, s: &Synth) -> Option<String> {
+        let (Synth::Modify { node } | Synth::Attrib { node }) = s else {
+            return None;
+        };
+        if super::coherence::native_module() {
+            return None;
+        }
+        let mut at = String::new();
+        let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+        t.visible_path_of(*node, &mut at).then_some(at)
+    }
+
+    // as `open_dir`, where the numbers are another module's: a rename is known here before the kernel makes it
+    #[cfg(target_os = "macos")]
+    fn open_dir_still_at(&self, root: &OwnedFd, id: NodeId, path: &str) -> io::Result<OwnedFd> {
+        let at = crate::proto::RelPath::new(path).map_err(|_| io::Error::from(Errno::INVAL))?;
+        let fd = crate::sys::open_beneath(root.as_fd(), &at, ROOT_FLAGS)?;
+        let mut now = String::new();
+        let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+        if t.visible_path_of(id, &mut now) && now == path {
+            Ok(fd)
+        } else {
+            Err(Errno::STALE.into())
+        }
     }
 
     // paths are computed under the read lock, the syscalls run with no lock held
@@ -1444,11 +1492,8 @@ impl Worker {
                             #[cfg(target_os = "macos")]
                             {
                                 let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
-                                let now = t.visible_at(*node);
-                                drop(t);
-                                if now != at {
-                                    drop(fd);
-                                    return self.inject(root, s, a, b);
+                                if t.visible_at(*node) != at {
+                                    return Err(Errno::STALE.into());
                                 }
                             }
                             let _w = self.arm(&[Act::Truncate(*node, true, size)]);
@@ -2281,6 +2326,56 @@ mod tests {
                 turns.normal.as_ref().map(|q| &q.1),
                 Some(&create(sub, "inner", false))
             );
+        }
+
+        // the open for writing waits at a fifo for its reader, which is when everything is renamed
+        #[test]
+        fn a_file_renamed_during_its_replay_is_found_again_and_no_other_is_touched() {
+            let dir =
+                std::env::temp_dir().join(format!("proj-inject-moved-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join("d")).unwrap();
+            let fifo = dir.join("d/f");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(made.unwrap().success());
+
+            let mut t = GTree::new();
+            let d = live(&mut t, ROOT, "d", true);
+            let node = live(&mut t, d, "f", false);
+            t.get_mut(node).unwrap().meta.size = 5;
+            let (w, _feeds) = worker_at(t, dir.clone());
+            let root = open_root(&dir).unwrap();
+            thread::scope(|sc| {
+                let run = sc.spawn(|| {
+                    let (mut a, mut b) = (String::new(), String::new());
+                    w.replay(&root, &Synth::Modify { node }, &mut a, &mut b)
+                });
+                let end = Instant::now() + Duration::from_secs(10);
+                while w.sh.window.armed.load(Ordering::Acquire) == 0 && Instant::now() < end {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                for (from, to) in [("d", "old"), ("old/f", "old/g")] {
+                    let path = |p| crate::proto::RelPath::new(p).unwrap();
+                    let (from, to) = (path(from), path(to));
+                    let mut t = w.tree.write().unwrap();
+                    t.apply(&crate::proto::Change::Rename { from, to }, &mut Vec::new());
+                }
+                std::fs::rename(dir.join("d"), dir.join("old")).unwrap();
+                std::fs::write(dir.join("old/g"), b"new").unwrap();
+                std::fs::create_dir(dir.join("d")).unwrap();
+                std::fs::write(&fifo, b"another").unwrap();
+                let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+                let reader = crate::sys::fs::open(dir.join("old/f"), flags, Mode::empty());
+                run.join().unwrap().unwrap();
+                drop(reader);
+            });
+            assert_eq!(std::fs::metadata(dir.join("old/g")).unwrap().len(), 5);
+            assert_eq!(std::fs::read(&fifo).unwrap(), b"another");
+
+            let gone = w.open_dir_still_at(&root, d, "d").unwrap_err();
+            assert_eq!(gone.raw_os_error(), Some(libc::ESTALE));
+            assert!(w.open_dir_still_at(&root, d, "old").is_ok());
+            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         #[test]

@@ -4005,6 +4005,14 @@ impl Served {
         })
     }
 
+    // one page cache serves the writer and everyone else, whatever they opened
+    #[cfg(unix)]
+    fn being_saved(&self, h: &Handle) -> Option<Arc<OwnedFd>> {
+        let theirs = matches!(h.src, Src::Blob { .. } | Src::Joined { .. } | Src::Empty);
+        let shared = theirs && matches!(h.io, Io::Cached | Io::Fresh);
+        shared.then(|| self.node_staging_fd(h.node))?
+    }
+
     fn node_staging_fd(&self, id: NodeId) -> Option<Arc<OwnedFd>> {
         let s = self.core.t().get(id)?.staging?;
         self.core.writer.staging_fd(s)
@@ -7355,12 +7363,8 @@ impl Filesystem for GuestFs {
             }
             return reply.error(Errno::EBADF);
         };
-        // one page cache serves the writer and everyone else, whatever they opened
-        #[cfg(target_os = "linux")]
-        if matches!(h.io, Io::Cached | Io::Fresh)
-            && matches!(h.src, Src::Blob { .. } | Src::Joined { .. } | Src::Empty)
-            && let Some(fd) = self.node_staging_fd(h.node)
-        {
+        #[cfg(unix)]
+        if let Some(fd) = self.being_saved(&h) {
             return read_into(
                 want,
                 |b| crate::sys::fs::pread(&*fd, b, offset).map_err(erx),
@@ -11042,6 +11046,52 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn whoever_opened_a_file_before_it_was_written_here_reads_what_is_written() {
+        let r = rig("reader-first");
+        let gfs = GuestFs::new(r.core.clone());
+        let v = Version {
+            hash: *blake3::hash(b"old").as_bytes(),
+            size: 3,
+        };
+        lock(&r.fake.blobs).insert(v.hash, Some(b"old".to_vec()));
+        let up = Change::Upsert {
+            path: rp("f"),
+            meta: Meta {
+                hash: Some(v.hash),
+                ..pending_meta(3)
+            },
+            ver: 1,
+        };
+        r.core.tw().apply(&up, &mut Vec::new());
+        let node = r.core.t().resolve(&rp("f")).unwrap();
+        let opened = |io| Handle {
+            node,
+            io,
+            src: Src::Empty,
+            round: None,
+            at: Instant::now(),
+        };
+        assert!(gfs.being_saved(&opened(Io::Cached)).is_none());
+        let o = OpenW {
+            path: &rp("f"),
+            base: Some(v),
+            perm: 0o644,
+            trunc: true,
+            staging: None,
+        };
+        let (_, copy) = gfs.open_staged(node, o, false).unwrap();
+        pwrite_all(copy.as_fd(), b"written here", 0).unwrap();
+        let fd = gfs.being_saved(&opened(Io::Cached)).expect("the copy");
+        let mut got = [0; 12];
+        assert_eq!(pread_full(fd.as_fd(), &mut got, 0).unwrap(), 12);
+        assert_eq!(&got, b"written here");
+        // what goes round the page cache keeps the version it was opened with
+        assert!(gfs.being_saved(&opened(Io::Direct)).is_none());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_copy_to_write_in_is_given_back_when_the_host_has_changed_the_file_meanwhile() {
         for moved_over in [false, true] {
@@ -11106,6 +11156,8 @@ mod tests {
             assert!(r.core.writer.staging_fd(1).is_none(), "the copy is kept");
             assert_eq!(r.core.writer.unanswered(), 0);
             if !moved_over {
+                // as the replay leaves it, which has the kernel take the new length
+                r.core.tw().get_mut(f).unwrap().size_pending = false;
                 let sid = open(false).unwrap();
                 assert_eq!(r.core.t().get(f).unwrap().staging, Some(sid));
             }

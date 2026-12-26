@@ -98,15 +98,20 @@ final class ProjItem: FSItem, @unchecked Sendable {
         }
     }
 
-    // installs a freshly opened handle with a use taken; the replaced handle is returned when it can be released now
-    func install(_ new: OpenFile) -> OpenFile? {
+    // installs a freshly opened handle and returns the one to use, with a use taken, and one to release now. a reader's
+    // open that ends after a writer's leaves the writer's in place, for its release would end the save
+    func install(_ new: OpenFile) -> (use: OpenFile, spare: OpenFile?) {
         lock.withLock {
+            if let held = file, held.writable, !new.writable {
+                held.users += 1
+                return (held, new)
+            }
             new.users = 1
             let old = file
             file = new
-            guard let old else { return nil }
+            guard let old else { return (new, nil) }
             old.retired = true
-            return old.takeRelease() ? old : nil
+            return (new, old.takeRelease() ? old : nil)
         }
     }
 
