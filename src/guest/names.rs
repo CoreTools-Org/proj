@@ -71,7 +71,7 @@ impl Looked {
 struct State {
     // when, and whether it is looked at once more after that
     due: FxHashMap<At, (Instant, bool)>,
-    // names put right that have not been seen right since: what they were to show, and how often
+    // names put right that have not been seen right since: what they are to show, and how often
     tried: FxHashMap<At, (Option<NodeId>, u32)>,
     over: bool,
 }
@@ -134,6 +134,13 @@ impl Queue {
         }
         t.1 += 1;
         t.1 <= TRIES
+    }
+
+    // what a name is to show got a new number to put it right, and is the same version still
+    fn renumbered(&self, at: &At, new: NodeId) {
+        if let Some(t) = self.lock().tried.get_mut(at) {
+            t.0 = Some(new);
+        }
     }
 
     fn right(&self, at: &At) {
@@ -235,9 +242,7 @@ impl Checker {
         if self.wanted(&at, &mut String::new()) != Some(want) {
             return self.q.put(at, AFTER, false);
         }
-        // a file at a wrong size gets a new number each time, which is no other version of it
-        let of = if fix == Fix::Resize { None } else { id };
-        if !self.q.try_again(&at, of) {
+        if !self.q.try_again(&at, id) {
             return;
         }
         if let Fix::Drop { dir: is_dir } = fix {
@@ -248,7 +253,11 @@ impl Checker {
             let mut t = super::fs::tree_write(&self.tree);
             if t.showing(at.0, &at.1) == Some(want) {
                 match fix {
-                    Fix::Resize => t.show_anew(w.id, &mut fx),
+                    Fix::Resize => {
+                        if let Some(new) = t.show_anew(w.id, &mut fx) {
+                            self.q.renumbered(&at, new);
+                        }
+                    }
                     _ => t.show_again(w.id, &mut fx),
                 }
             }
@@ -396,6 +405,18 @@ mod tests {
         q.right(&at);
         assert!((0..TRIES).all(|_| q.try_again(&at, Some(8))));
         assert!(!q.try_again(&at, Some(8)));
+        // each try at a wrong size renumbers the file, and one that shows the old number is moved
+        q.right(&at);
+        for id in 8..8 + u64::from(TRIES) {
+            assert!(q.try_again(&at, Some(id)));
+            q.renumbered(&at, id + 1);
+        }
+        let last = 8 + u64::from(TRIES);
+        assert!(!q.try_again(&at, Some(last)), "no other version of it");
+        assert!(q.try_again(&at, Some(last + 1)), "another version of it");
+        assert!((1..TRIES).all(|_| q.try_again(&at, Some(last + 1))));
+        assert!(!q.try_again(&at, Some(last + 1)));
+        assert!(q.try_again(&at, None), "it is to be gone now");
     }
 
     #[test]

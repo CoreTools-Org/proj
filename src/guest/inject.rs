@@ -1401,12 +1401,8 @@ impl Worker {
                 };
                 #[cfg(target_os = "macos")]
                 let root = dir.as_deref().unwrap_or(root);
-                // elsewhere the path goes from the root, and names no entry of a directory
                 #[cfg(target_os = "macos")]
-                let parent = at
-                    .as_ref()
-                    .filter(|_| super::coherence::native_module())
-                    .map_or(0, |(p, _)| *p);
+                let (parent, name) = at.as_ref().map_or((0, ""), |(p, n)| (*p, n.as_str()));
                 let (modify, writable) = (
                     matches!(s, Synth::Modify { .. }) && kind == Kind::File,
                     perm & 0o200 != 0,
@@ -1418,7 +1414,7 @@ impl Worker {
                 if modify && writable {
                     #[cfg(target_os = "macos")]
                     if self.resizes_by_path() {
-                        return self.resize(root, (parent, a), (*node, size));
+                        return self.resize(root, (parent, name), (*node, size));
                     }
                     // truncating to the current size raises IN_MODIFY without touching content
                     let opened = {
@@ -1438,6 +1434,16 @@ impl Worker {
                             return Ok(rustix::fs::fallocate(&fd, keep, 0, 1)?);
                         }
                         Ok(fd) => {
+                            // what was opened can be another file, put there since: a length is a user's to give it
+                            #[cfg(target_os = "macos")]
+                            {
+                                let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+                                if t.get(*node).is_none_or(|n| n.vis != Vis::Live)
+                                    || t.visible_at(*node) != at
+                                {
+                                    return Err(Errno::STALE.into());
+                                }
+                            }
                             let _w = self.arm(&[Act::Truncate(*node, true, size)]);
                             crate::sys::fs::ftruncate(&fd, size)?;
                             // fskit keeps its cached pages across a same-size truncate: zero and back drops them
@@ -1466,7 +1472,7 @@ impl Worker {
                 let _w = self.arm(&[
                     Act::Chmod(*node, true, u32::from(perm) & 0o7777),
                     #[cfg(target_os = "macos")]
-                    Act::ModeAt(parent, a.as_bytes(), u32::from(perm) & 0o7777),
+                    Act::ModeAt(parent, name.as_bytes(), u32::from(perm) & 0o7777),
                 ]);
                 rustix::fs::chmodat(root, a.as_str(), mode(perm), AtFlags::empty())?;
             }
