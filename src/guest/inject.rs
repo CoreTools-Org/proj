@@ -5,6 +5,8 @@ use super::mount_mac;
 use super::tree::NodeId;
 #[cfg(unix)]
 use super::tree::{Effect, GTree, ROOT, Synth, Vis};
+#[cfg(target_os = "linux")]
+use crate::proto::RelPath;
 #[cfg(unix)]
 use crate::proto::{Kind, Name};
 #[cfg(unix)]
@@ -120,6 +122,10 @@ struct Shared {
     seq: AtomicU64,
     // offer order of the priority events not yet taken by the worker, oldest first
     fast_seqs: Mutex<VecDeque<u64>>,
+    #[cfg(target_os = "linux")]
+    hurried: Mutex<FxHashSet<NodeId>>,
+    #[cfg(target_os = "linux")]
+    lent: AtomicU64,
 }
 
 #[cfg(unix)]
@@ -142,6 +148,10 @@ impl Shared {
             named: Mutex::new(FxHashMap::default()),
             seq: AtomicU64::new(0),
             fast_seqs: Mutex::new(VecDeque::new()),
+            #[cfg(target_os = "linux")]
+            hurried: Mutex::new(FxHashSet::default()),
+            #[cfg(target_os = "linux")]
+            lent: AtomicU64::new(0),
         }
     }
 }
@@ -418,6 +428,8 @@ pub struct Injector {
     fast: Sender<Queued>,
     sh: Arc<Shared>,
     tree: Arc<RwLock<GTree>>,
+    #[cfg(target_os = "linux")]
+    mount: PathBuf,
 }
 
 #[cfg(unix)]
@@ -500,6 +512,8 @@ impl Injector {
                 fast: fast_tx,
                 sh,
                 tree,
+                #[cfg(target_os = "linux")]
+                mount: mount.to_path_buf(),
             }),
             InjectorThread {
                 stop: stop_tx,
@@ -553,6 +567,43 @@ impl Injector {
                 self.unqueue(key, &e.into_inner().1)
             }
         }
+    }
+
+    // ahead of the queue, for an open that waits until the kernel has this file's size
+    #[cfg(target_os = "linux")]
+    pub fn hurry(&self, node: NodeId) {
+        if !lock(&self.sh.hurried).insert(node) {
+            return;
+        }
+        let q = (
+            self.sh.seq.fetch_add(1, Ordering::Relaxed),
+            Synth::Modify { node },
+        );
+        let mut seqs = lock(&self.sh.fast_seqs);
+        seqs.push_back(q.0);
+        if self.fast.try_send(q).is_err() {
+            seqs.pop_back();
+            lock(&self.sh.hurried).remove(&node);
+        }
+    }
+
+    // has the kernel ask for this file's attributes; not for a thread that serves requests
+    #[cfg(target_os = "linux")]
+    pub fn look(&self, rel: &RelPath) {
+        let at = self.mount.join(rel.as_str());
+        let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::STATX_FORCE_SYNC;
+        let _ = rustix::fs::statx(
+            rustix::fs::CWD,
+            &at,
+            flags,
+            rustix::fs::StatxFlags::BASIC_STATS,
+        );
+    }
+
+    // a read-only file is open to a write only while the injector raises its event
+    #[cfg(target_os = "linux")]
+    pub fn lends(&self, node: NodeId) -> bool {
+        self.sh.lent.load(Ordering::Acquire) == node
     }
 
     fn unqueue(&self, key: Option<(bool, NodeId)>, s: &Synth) -> bool {
@@ -730,6 +781,8 @@ impl Worker {
             if let Synth::Modify { node } | Synth::Attrib { node } = &batch[0] {
                 let modify = matches!(batch[0], Synth::Modify { .. });
                 lock(&self.sh.queued).remove(&(modify, *node));
+                #[cfg(target_os = "linux")]
+                lock(&self.sh.hurried).remove(node);
             }
             #[cfg(target_os = "linux")]
             if root.is_none() {
@@ -938,6 +991,36 @@ impl Worker {
         false
     }
 
+    // the kernel takes a size only from a truncate and lets nobody truncate a read-only file, so it is told for the
+    // moment that this one is not; the truncate's reply takes that back
+    #[cfg(target_os = "linux")]
+    fn resize_read_only(
+        &self,
+        root: &OwnedFd,
+        node: NodeId,
+        rel: &str,
+        perm: u16,
+        size: u64,
+    ) -> io::Result<()> {
+        self.sh.lent.store(node, Ordering::Release);
+        let resized = rustix::fs::chmodat(root, rel, mode(perm | 0o200), AtFlags::empty())
+            .and_then(|()| {
+                crate::sys::fs::openat(
+                    root,
+                    rel,
+                    OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            })
+            .and_then(|fd| crate::sys::fs::ftruncate(&fd, size));
+        let back = match resized {
+            Ok(()) => Ok(()),
+            Err(_) => rustix::fs::chmodat(root, rel, mode(perm), AtFlags::empty()),
+        };
+        self.sh.lent.store(0, Ordering::Release);
+        Ok(resized.and(back)?)
+    }
+
     // paths are computed under the read lock, the syscalls run with no lock held
     fn inject(&self, root: &OwnedFd, s: &Synth, a: &mut String, b: &mut String) -> io::Result<()> {
         match s {
@@ -1015,7 +1098,15 @@ impl Worker {
                 if kind == Kind::Symlink {
                     return Ok(());
                 }
-                if matches!(s, Synth::Modify { .. }) && kind == Kind::File && perm & 0o200 != 0 {
+                let (modify, writable) = (
+                    matches!(s, Synth::Modify { .. }) && kind == Kind::File,
+                    perm & 0o200 != 0,
+                );
+                #[cfg(target_os = "linux")]
+                if modify && !writable && !SIZES_FROM_ATTRS.load(Ordering::Relaxed) {
+                    return self.resize_read_only(root, *node, a, perm, size);
+                }
+                if modify && writable {
                     #[cfg(target_os = "macos")]
                     if self.resizes_by_path() {
                         let _w = self.arm(&[Act::Truncate(*node, true, size)]);
@@ -1252,6 +1343,8 @@ mod tests {
                 fast,
                 sh: Arc::new(Shared::new()),
                 tree: Arc::new(RwLock::new(t)),
+                #[cfg(target_os = "linux")]
+                mount: PathBuf::new(),
             };
             (inj, rx, fast_rx)
         }

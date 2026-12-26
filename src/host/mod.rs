@@ -6063,7 +6063,8 @@ mod online_tests {
     ) -> io::Result<()> {
         let (r, rx) = bounded(1);
         tx.send(make(r)).unwrap();
-        rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        // the first one also waits for the host to start, which a busy fseventsd can hold up for long
+        rx.recv_timeout(Duration::from_secs(60)).unwrap()
     }
 
     // true while the session still answers pings

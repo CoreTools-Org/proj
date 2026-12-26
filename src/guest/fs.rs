@@ -771,10 +771,11 @@ impl Core {
         id: NodeId,
         ver: Version,
         path: &RelPath,
+        most: u64,
     ) -> Result<(Version, RelPath), Errno> {
         let start = Instant::now();
         let (mut v, mut at) = (ver, path.clone());
-        while v.size > 0 && v.size <= INLINE_MAX as u64 {
+        while v.size > 0 && v.size <= most {
             let deadline = start + WAIT + Duration::from_millis(v.size >> 12);
             match self.cache.fetch_whole(&v.hash, &at, v.size, deadline) {
                 Ok(_) => break,
@@ -785,6 +786,59 @@ impl Core {
             }
         }
         Ok((v, at))
+    }
+
+    // returns once the kernel shows the file as the host last had it, or at the deadline
+    fn await_shown(&self, id: NodeId, until: Instant) {
+        let mut asked = false;
+        loop {
+            let seen = TREE_BELL.epoch();
+            let (moving, sized) = self
+                .t()
+                .get(id)
+                .filter(|n| n.domain == GDomain::Synced && n.staging.is_none())
+                .map_or((false, None), |n| {
+                    let moving = n.kernel_ver() != n.meta.version();
+                    (moving, n.size_pending.then_some(n.size_gen))
+                });
+            let moving = moving || self.inval.get().is_some_and(|k| k.switching(id));
+            if !moving && sized.is_none() || Instant::now() >= until {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if !moving
+                && super::inject::SIZES_FROM_ATTRS.load(Relaxed)
+                && let Some(gen_) = sized
+            {
+                self.learn_size(id, gen_);
+                continue;
+            }
+            if !std::mem::replace(&mut asked, true) {
+                self.kick(vec![Effect::Reshow(id)]);
+                #[cfg(target_os = "linux")]
+                if sized.is_some()
+                    && let Some(i) = self.inj.get()
+                {
+                    i.hurry(id);
+                }
+            }
+            tree_wait(seen, until);
+        }
+    }
+
+    // linux marks new attributes valid just before it writes the size, so whoever asks at that instant gets the old one:
+    // the size is asked for here, while every open of the file still waits
+    #[cfg(target_os = "linux")]
+    fn learn_size(&self, id: NodeId, gen_: u32) {
+        let path = self.t().rel_path(id);
+        if let (Some(p), Some(i)) = (path, self.inj.get()) {
+            i.look(&p);
+        }
+        if let Some(n) = self.tw().get_mut(id)
+            && n.size_gen == gen_
+        {
+            n.size_pending = false;
+        }
     }
 
     // the host's change that made a fetch of old gone is on its way: the version that replaced it
@@ -2348,6 +2402,8 @@ struct Handle {
     node: NodeId,
     io: Io,
     src: Src,
+    // the round of readers it was counted in: see GNode::cached
+    round: Option<u32>,
 }
 
 // past these bounds a directory rename between tree and overlay gets EXDEV and mv copies itself
@@ -2375,6 +2431,26 @@ struct Moved {
     special: Special,
     local: bool,
     open: bool,
+}
+
+// whether a directory still holds what was copied of it, no more and no less
+fn copied_whole(t: &GTree, root: NodeId, items: &[Moved]) -> bool {
+    let live = |id: &NodeId| t.get(*id).is_some_and(|n| n.vis != Vis::PendingDelete);
+    let dirs = items.iter().filter(|m| m.meta.kind == Kind::Dir);
+    let held: usize = std::iter::once(root)
+        .chain(dirs.map(|m| m.id))
+        .filter_map(|d| t.get(d)?.children.as_ref())
+        .map(|kids| kids.values().filter(|id| live(id)).count())
+        .sum();
+    held == items.len()
+        && items.iter().all(|m| {
+            let up = m.up.and_then(|i| items.get(i)).map_or(root, |u| u.id);
+            t.get(m.id).filter(|_| live(&m.id)).is_some_and(|n| {
+                n.parent == up
+                    && m.rel.rsplit('/').next() == Some(n.name.as_str())
+                    && (m.local || n.is_dir() || n.staging == m.staging && n.meta == m.meta)
+            })
+        })
 }
 
 // what an unlink or rmdir names, once nothing this side knows stands against it
@@ -2492,7 +2568,44 @@ fn restore_left(t: &mut GTree, p: &RelPath, meta: Meta, fx: &mut Vec<Effect>) {
     fx.push(Effect::InvalInode(cur));
 }
 
-pub struct GuestFs {
+// shared, so an open that has to wait leaves the thread that serves requests and is answered from its own
+pub struct GuestFs(Arc<Served>);
+
+impl GuestFs {
+    pub fn new(core: Arc<Core>) -> Self {
+        GuestFs(Arc::new(Served::new(core)))
+    }
+}
+
+impl GuestFs {
+    // the thread that serves requests must stay free: what the open waits for may be a request itself
+    fn open_later(&self, id: NodeId, flags: OpenFlags, reply: ReplyOpen) {
+        let held = Arc::new(Mutex::new(Some(reply)));
+        let (fs, theirs) = (self.0.clone(), held.clone());
+        let begun = std::thread::Builder::new()
+            .name("proj-open".into())
+            .spawn(move || {
+                if let Some(r) = lock(&theirs).take() {
+                    fs.open_waiting(id, flags, r);
+                }
+            });
+        if begun.is_err()
+            && let Some(r) = lock(&held).take()
+        {
+            self.try_open(id, flags, r, true);
+        }
+    }
+}
+
+impl Deref for GuestFs {
+    type Target = Served;
+
+    fn deref(&self) -> &Served {
+        &self.0
+    }
+}
+
+pub struct Served {
     core: Arc<Core>,
     handles: Mutex<FxHashMap<u64, Arc<Handle>>>,
     next: AtomicU64,
@@ -2566,8 +2679,8 @@ fn fopen(io: &Io) -> FopenFlags {
     }
 }
 
-impl GuestFs {
-    pub fn new(core: Arc<Core>) -> Self {
+impl Served {
+    fn new(core: Arc<Core>) -> Self {
         Self {
             core,
             handles: Mutex::new(FxHashMap::default()),
@@ -2856,14 +2969,11 @@ impl GuestFs {
     }
 
     fn close_handle(&self, h: Arc<Handle>) {
-        let node = h.node;
+        let (node, round) = (h.node, h.round);
         let cached = matches!(h.io, Io::Cached | Io::Fresh);
         let dir = matches!(h.src, Src::Dir(_));
-        let blob = matches!(h.src, Src::Blob { .. } | Src::Empty);
         drop(h);
-        if cached && blob {
-            self.uncache(node);
-        }
+        self.uncache(node, round);
         if !dir {
             let mut m = lock(&self.io);
             if let Some(e) = m.get_mut(&node) {
@@ -2879,29 +2989,415 @@ impl GuestFs {
         }
     }
 
-    // the last reader of a page cache another version waits behind lets the notify thread move it
-    fn uncache(&self, id: NodeId) {
+    // the last reader of a version another one waits behind lets the notify thread move the kernel on
+    fn uncache(&self, id: NodeId, round: Option<u32>) {
+        let Some(round) = round else { return };
         let moved = self.core.t().get(id).is_some_and(|n| {
-            let mut c = n.cached.load(Relaxed);
-            while c > 0 {
-                match n.cached.compare_exchange_weak(c, c - 1, Relaxed, Relaxed) {
-                    Ok(_) => break,
-                    Err(now) => c = now,
-                }
-            }
-            c == 1 && n.kernel_ver() != n.meta.version()
+            // a round only ends under the write lock, so no reader of it is counted down twice
+            n.round == round
+                && n.cached.fetch_sub(1, Relaxed) == 1
+                && n.kernel_ver() != n.meta.version()
         });
         if moved {
             self.core.kick(vec![Effect::Reshow(id)]);
         }
     }
 
-    // a blob open counted as cached before its io was known gives the count back if it is not
-    fn counted(&self, id: NodeId, io: Io) -> Io {
-        if !matches!(io, Io::Cached | Io::Fresh) {
-            self.uncache(id);
+    // answers an open, or hands it back while the kernel cannot show the version it would read
+    fn try_open(
+        &self,
+        id: NodeId,
+        flags: OpenFlags,
+        reply: ReplyOpen,
+        last: bool,
+    ) -> Option<ReplyOpen> {
+        let mut later = None;
+        self.open_file(id, flags, reply, (!last).then_some(&mut later));
+        later
+    }
+
+    fn open_waiting(&self, id: NodeId, flags: OpenFlags, mut reply: ReplyOpen) {
+        let until = Instant::now() + SHOW_LAG * 2;
+        loop {
+            self.core.await_shown(id, until);
+            match self.try_open(id, flags, reply, Instant::now() >= until) {
+                Some(r) => reply = r,
+                None => return,
+            }
         }
-        io
+    }
+
+    fn open_file(
+        &self,
+        id: NodeId,
+        flags: OpenFlags,
+        reply: ReplyOpen,
+        later: Option<&mut Option<ReplyOpen>>,
+    ) {
+        let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
+        if write {
+            self.core.ready_rules();
+        }
+        #[cfg(target_os = "linux")]
+        if write && self.core.inj.get().is_some_and(|i| i.lends(id)) {
+            return reply.error(Errno::EACCES);
+        }
+        let trunc = flags.0 & libc::O_TRUNC != 0;
+        let switching = |id| self.core.inval.get().is_some_and(|k| k.switching(id));
+        let (domain, meta, staging, path, parent, settled, seen, mut round) = {
+            let t = self.core.t();
+            // macos goes on finding a name until it is told to drop it, and git fails when stat and open disagree
+            let found = |n: &GNode| {
+                n.vis != Vis::PendingDelete
+                    || cfg!(target_os = "macos")
+                        && !write
+                        && n.domain == GDomain::GitRo
+                        && n.meta
+                            .version()
+                            .is_some_and(|v| self.core.cache.has_verified(&v.hash))
+            };
+            let Some(n) = t.get(id).filter(|n| found(n)) else {
+                return reply.error(Errno::ENOENT);
+            };
+            if n.meta.kind != Kind::File {
+                return reply.error(if n.is_dir() {
+                    Errno::EISDIR
+                } else {
+                    Errno::ELOOP
+                });
+            }
+            // a reopen of the version the page cache already holds changes nothing but the open count
+            let settled = !write
+                && !trunc
+                && n.domain != GDomain::Local
+                && n.staging.is_none()
+                && n.read_ver.is_some()
+                && n.read_ver == n.meta.version()
+                && n.page == n.meta.hash
+                && n.kernel_ver() == n.meta.version()
+                && !n.size_pending
+                && !switching(id)
+                && (n.meta.size > u64::from(IO_MAX)
+                    || n.meta
+                        .version()
+                        .is_some_and(|v| self.core.cache.has_verified(&v.hash)));
+            let round = settled.then(|| {
+                t.add_open(id);
+                n.cached.fetch_add(1, Relaxed);
+                n.round
+            });
+            (
+                n.domain,
+                n.meta.clone(),
+                n.staging,
+                t.rel_path(id),
+                n.parent,
+                settled,
+                n.read_ver.is_some() || n.edited,
+                round,
+            )
+        };
+        let cached = |v: Option<Version>| v.is_some_and(|v| self.core.cache.has_verified(&v.hash));
+        let path = match path {
+            Some(p) => p,
+            // the name was replaced while the kernel opened it: the found inode still reads its own content, as a local file would
+            None if !write
+                && !trunc
+                && matches!(domain, GDomain::Synced | GDomain::GitRo)
+                && staging.is_none()
+                && cached(meta.version()) =>
+            {
+                RelPath::root()
+            }
+            None => {
+                if settled {
+                    self.uncache(id, round);
+                    self.core.drop_open(id);
+                }
+                // a cached name for an inode the host replaced: ESTALE makes the kernel walk the path again
+                return reply.error(Errno::ESTALE);
+            }
+        };
+        if domain == GDomain::GitRo && (write || trunc) {
+            if let Err(e) = self.core.git_busy(domain) {
+                return reply.error(e);
+            }
+            if self.core.change_domain(domain) == GDomain::GitRo {
+                return reply.error(Errno::EROFS);
+            }
+        }
+        // after a refused delete, truncating fails once; reading the file shows what the host kept
+        if trunc && self.core.writer.take_refused_name(&path) {
+            return reply.error(en(REFUSED));
+        }
+        if !write {
+            self.core.writer.take_refused_name(&path);
+        }
+        let (mut keep, mut direct) = (true, false);
+        let src = if domain == GDomain::Local {
+            match sys::open_beneath(self.core.overlay.as_fd(), &path, Self::local_flags(flags.0)) {
+                Ok(fd) => {
+                    self.core.t().add_open(id);
+                    Src::Local { fd }
+                }
+                Err(e) => return reply.error(eio(&e)),
+            }
+        } else if write || trunc || staging.is_some() {
+            // a write that keeps the file starts from the host's bytes, which the guard sees first
+            if !trunc && staging.is_none() && gitguard::guard(&path) != Guard::Free {
+                match self.base_of(id, &meta) {
+                    Ok(Some(v)) => {
+                        if let Err(e) = self.git_guard(&path, v) {
+                            // a writer told there is no such file would make it anew over the host's
+                            let todo = gitguard::guard(&path) == Guard::Todo;
+                            return reply.error(if todo { Errno::EIO } else { e });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => return reply.error(e),
+                }
+            }
+            match self.open_staged(
+                id,
+                OpenW {
+                    path: &path,
+                    base: meta.version(),
+                    perm: meta.perm,
+                    trunc,
+                    staging,
+                },
+            ) {
+                Ok((sid, fd)) => {
+                    // writes land in the page cache under no blob, so the next read-only open drops it
+                    if let Some(n) = self.core.tw().get_mut(id) {
+                        n.page = None;
+                    }
+                    Src::Staged { id: sid, fd }
+                }
+                Err(e) => return reply.error(e),
+            }
+        } else {
+            let known = match meta.version() {
+                Some(v) => Some(v),
+                // resolving inline fills the cache for a small file in the same round trip
+                None => {
+                    if domain == GDomain::Synced
+                        && !settled
+                        && !seen
+                        && meta.size <= INLINE_MAX as u64
+                    {
+                        self.core
+                            .prefetch
+                            .open_batch(parent, id, Instant::now() + WAIT);
+                    }
+                    match self.core.version_or_new(id, Instant::now() + WAIT) {
+                        Ok(v) => v,
+                        Err(e) => return reply.error(e),
+                    }
+                }
+            };
+            let Some(ver) = known else {
+                if meta.size != 0 {
+                    return reply.error(Errno::EIO);
+                }
+                {
+                    let t = self.core.t();
+                    if let Some(n) = t.get(id) {
+                        let behind = n.behind() || n.kernel_ver().is_some() || switching(id);
+                        if let Some(l) = later.filter(|_| behind) {
+                            *l = Some(reply);
+                            return;
+                        }
+                        if !behind {
+                            n.cached.fetch_add(1, Relaxed);
+                            round = Some(n.round);
+                        }
+                    }
+                    t.add_open(id);
+                }
+                let io = match round {
+                    Some(_) => self.choose_io(id, None, &|fd| reply.open_backing(fd)),
+                    // the page cache still holds a blob for readers of it: read around it until it moves
+                    None => {
+                        self.core.kick(vec![Effect::Reshow(id)]);
+                        Io::Direct
+                    }
+                };
+                return self.reply_new(
+                    reply,
+                    Handle {
+                        node: id,
+                        io,
+                        src: Src::Empty,
+                        round,
+                    },
+                );
+            };
+            let (ver, early) = match domain {
+                GDomain::GitRo if !settled && ver.size > EAGER_GIT_MAX => {
+                    // a cached one is served from its blob below, by the kernel where it can
+                    match cached(Some(ver)) {
+                        true => (ver, None),
+                        false => match self.git_held(id, ver, &path) {
+                            Ok((v, _)) => (v, None),
+                            Err(e) => return reply.error(e),
+                        },
+                    }
+                }
+                GDomain::GitRo if !settled => {
+                    // git reads a run of small files in one directory, such as refs, so they come in one batch
+                    self.core
+                        .prefetch
+                        .open_batch(parent, id, Instant::now() + WAIT);
+                    match self.git_held(id, ver, &path) {
+                        Ok(r) => r,
+                        Err(e) => return reply.error(e),
+                    }
+                }
+                _ => (ver, None),
+            };
+            // held whole before the kernel hears of it, so a replacement on the host cannot leave a reader half of each
+            let first = domain == GDomain::Synced && !settled && !cached(Some(ver));
+            let (ver, path) = if first {
+                if !seen && ver.size <= INLINE_MAX as u64 {
+                    self.core
+                        .prefetch
+                        .open_batch(parent, id, Instant::now() + WAIT);
+                }
+                let most = if seen {
+                    u64::from(IO_MAX)
+                } else {
+                    INLINE_MAX as u64
+                };
+                match self.core.fetch_for_open(id, ver, &path, most) {
+                    Ok(r) => r,
+                    Err(e) => return reply.error(e),
+                }
+            } else {
+                (ver, path)
+            };
+            if let Err(e) = self.git_guard(&path, ver) {
+                if settled {
+                    self.uncache(id, round);
+                    self.core.drop_open(id);
+                }
+                return reply.error(e);
+            }
+            let view = match domain {
+                GDomain::GitRo => self.git_view(ver, &path),
+                _ => None,
+            };
+            let view = view.or(early);
+            let page = view.as_ref().map_or(ver.hash, |b| *b.hash());
+            let pin = match view {
+                Some(_) => None,
+                None => self.core.cache.open_hit(&ver.hash),
+            };
+            let cached = match pin {
+                Some(_) => None,
+                None => view.or_else(|| self.core.cache.get(&ver.hash).filter(|b| b.is_complete())),
+            };
+            let hit = pin.is_some() || cached.is_some();
+            if !hit {
+                self.core.cache.note(&ver.hash, &path, ver.size);
+            }
+            let cold = (first || !hit) && ver.size > 0;
+            let c = if cold {
+                &self.core.ctr.misses
+            } else {
+                &self.core.ctr.hits
+            };
+            c.fetch_add(1, Relaxed);
+            if !cold && pin.is_none() {
+                self.core.cache.note_open(&ver.hash);
+            }
+            // a direct handle can still move to a replacement before its first byte, a page cache cannot
+            direct = !hit && ver.size > 0 && seen && ver.size <= u64::from(IO_MAX);
+            if direct {
+                self.uncache(id, round.take());
+            }
+            if !settled {
+                keep = false;
+                let (mut fresh, mut behind) = (false, false);
+                let mut t = self.core.tw();
+                if let Some(n) = t.get_mut(id) {
+                    let early = n.behind()
+                        || switching(id)
+                        || n.staging.is_some()
+                        || n.meta.version().is_some_and(|v| v != ver);
+                    if let Some(l) = later.filter(|_| early && domain == GDomain::Synced) {
+                        drop(t);
+                        *l = Some(reply);
+                        return;
+                    }
+                    n.read_ver = Some(ver);
+                    match (n.page, n.shown) {
+                        (Some(_), Some(k)) if direct => behind = k != ver,
+                        _ if direct => {}
+                        // the page cache serves open readers another version, so this handle reads its own
+                        (Some(_), Some(k)) if k != ver || switching(id) || n.size_pending => {
+                            (direct, behind) = (true, k != ver);
+                        }
+                        (Some(_), Some(_)) => keep = n.page.replace(page) == Some(page),
+                        _ if n.cached.load(Relaxed) > 0 => direct = true,
+                        // nothing the kernel holds is known to be a blob's: start it on this version
+                        _ => {
+                            n.page = Some(page);
+                            n.shown = Some(ver);
+                            fresh = true;
+                        }
+                    }
+                    if !direct {
+                        n.cached.fetch_add(1, Relaxed);
+                        round = Some(n.round);
+                    }
+                }
+                t.add_open(id);
+                drop(t);
+                if fresh && let Some(k) = self.core.inval.get() {
+                    k.attrs(id);
+                }
+                if behind {
+                    self.core.kick(vec![Effect::Reshow(id)]);
+                }
+            }
+            // a warm open has nothing to prefetch, so it must not wake the prefetch thread
+            if cold {
+                self.core.prefetch.hint(Hint::Open {
+                    dir: parent,
+                    node: id,
+                    cold,
+                });
+            }
+            let blob = OnceLock::new();
+            if let Some(b) = cached {
+                let _ = blob.set(b);
+            }
+            Src::Blob {
+                path,
+                ver,
+                blob,
+                _pin: pin,
+                swap: Mutex::new(None),
+            }
+        };
+        let io = if direct {
+            Io::Direct
+        } else {
+            match self.choose_io(id, Self::src_key(&src), &|fd| reply.open_backing(fd)) {
+                Io::Cached if !keep => Io::Fresh,
+                io => io,
+            }
+        };
+        self.reply_new(
+            reply,
+            Handle {
+                node: id,
+                io,
+                src,
+                round,
+            },
+        );
     }
 
     // only staged handles act on flush, so the rest skip the close round trip
@@ -4914,7 +5410,7 @@ impl GuestFs {
                 }
             }
         }
-        if let Err(e) = res {
+        let undo = || {
             for (p, dir) in made.iter().rev() {
                 if let Some((d, n)) = p.split_last()
                     && let Ok(fd) = self.core.overlay_dir(d, false)
@@ -4936,8 +5432,32 @@ impl GuestFs {
                 }
                 None => {}
             }
+        };
+        if let Err(e) = res {
+            undo();
             return Err(e);
         }
+        let ours =
+            || std::iter::once(mv.sid).chain(items.iter().filter(|m| !m.local).map(|m| m.id));
+        let root = {
+            let mut t = self.core.tw();
+            // something came, went or was written there while it was copied
+            if !copied_whole(&t, mv.sid, &items) {
+                drop(t);
+                undo();
+                return Err(Errno::EAGAIN);
+            }
+            let root = t
+                .get(mv.sid)
+                .map(|n| (n.meta.clone(), node_expect(n, t.index_id())));
+            // the host's word that it is gone comes before the move here is done, and must not take the entries along
+            for id in ours() {
+                if let Some(n) = t.get_mut(id) {
+                    n.unacked.get_or_insert(0);
+                }
+            }
+            root
+        };
         // a held truncate must not recreate a file at the old path
         for m in items.iter().filter(|m| m.staging.is_some()) {
             self.core.drop_deferred(m.id);
@@ -4948,11 +5468,6 @@ impl GuestFs {
                 self.unhost(&p, m.expect, &m.meta, &mut left);
             }
         }
-        let root = {
-            let t = self.core.t();
-            t.get(mv.sid)
-                .map(|n| (n.meta.clone(), node_expect(n, t.index_id())))
-        };
         if let Some((m, expect)) = root {
             self.unhost(mv.from, expect, &m, &mut left);
         }
@@ -4963,31 +5478,26 @@ impl GuestFs {
         let mut fx = vec![Effect::InvalInode(mv.src.0), Effect::InvalInode(mv.dst.0)];
         {
             let mut t = self.core.tw();
-            if !t.relink(mv.sid, mv.src, mv.dst.0, mv.dst.1) {
-                drop(t);
-                self.core.kick(fx);
-                return Err(Errno::ENOENT);
-            }
-            let moved = items
-                .iter()
-                .filter(|m| !m.local)
-                .map(|m| (m.id, m.meta.kind == Kind::Dir));
-            for (id, dir) in std::iter::once((mv.sid, true)).chain(moved) {
-                if let Some(n) = t.get_mut(id) {
-                    n.domain = GDomain::Local;
-                    n.staging = None;
-                    n.unacked = None;
-                    n.page = None;
-                    if *n.open.get_mut() == 0
-                        && let Some(v) = n.read_ver.take()
-                    {
-                        fx.push(Effect::Unpin(v.hash));
-                    }
+            for id in ours() {
+                let Some(n) = t.get_mut(id) else { continue };
+                n.domain = GDomain::Local;
+                (n.staging, n.unacked, n.word, n.page) = (None, None, None, None);
+                if *n.open.get_mut() == 0
+                    && let Some(v) = n.read_ver.take()
+                {
+                    fx.push(Effect::Unpin(v.hash));
                 }
-                if dir {
-                    t.set_local_loaded(id);
+                if n.vis == Vis::PendingDelete {
+                    n.vis = Vis::Live;
+                    fx.push(Effect::InvalEntry(n.parent, n.name.clone()));
                 }
+                // what it holds is what was copied, whatever became of the entries here
+                t.unload_local(id);
                 fx.push(Effect::InvalInode(id));
+            }
+            if !t.relink(mv.sid, mv.src, mv.dst.0, mv.dst.1.clone()) {
+                t.unload_local(mv.dst.0);
+                fx.push(Effect::InvalEntry(mv.dst.0, mv.dst.1));
             }
             for (p, m) in left.into_iter().rev() {
                 restore_left(&mut t, &p, m, &mut fx);
@@ -5631,6 +6141,7 @@ impl GuestFs {
 
 impl Filesystem for GuestFs {
     fn init(&mut self, _req: &Request, cfg: &mut KernelConfig) -> io::Result<()> {
+        let fs = Arc::get_mut(&mut self.0).ok_or(io::ErrorKind::ResourceBusy)?;
         let caps = cfg.capabilities();
         #[cfg(target_os = "linux")]
         let base = InitFlags::FUSE_ASYNC_READ
@@ -5653,13 +6164,13 @@ impl Filesystem for GuestFs {
         // passthrough and writeback cache are mutually exclusive in the kernel
         #[cfg(target_os = "linux")]
         {
-            self.pass = caps.contains(InitFlags::FUSE_PASSTHROUGH)
+            fs.pass = caps.contains(InitFlags::FUSE_PASSTHROUGH)
                 && has_cap_sys_admin()
                 && cfg.set_max_stack_depth(1).is_ok()
                 && cfg.add_capabilities(InitFlags::FUSE_PASSTHROUGH).is_ok();
         }
         #[cfg(target_os = "linux")]
-        let wb = !self.pass
+        let wb = !fs.pass
             && caps.contains(InitFlags::FUSE_WRITEBACK_CACHE)
             && cfg
                 .add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE)
@@ -5667,11 +6178,11 @@ impl Filesystem for GuestFs {
         #[cfg(any(target_os = "macos", windows))]
         let wb = false;
         // without writeback cache a read-only handle never holds dirty pages
-        self.noflush = !wb;
+        fs.noflush = !wb;
         #[cfg(target_os = "linux")]
         {
             super::inject::SIZES_FROM_ATTRS.store(!wb, Relaxed);
-            self.no_opendir = caps.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT);
+            fs.no_opendir = caps.contains(InitFlags::FUSE_NO_OPENDIR_SUPPORT);
         }
         // sizes follow attribute replies only once the startup self-test has shown they do
         #[cfg(target_os = "macos")]
@@ -5679,7 +6190,7 @@ impl Filesystem for GuestFs {
         // winfsp takes a file's size from every reply's file info
         #[cfg(windows)]
         super::inject::SIZES_FROM_ATTRS.store(true, Relaxed);
-        self.core.passthrough.store(self.pass, Relaxed);
+        fs.core.passthrough.store(fs.pass, Relaxed);
         let _ = cfg.set_max_write(IO_MAX).or_else(|n| cfg.set_max_write(n));
         let _ = cfg
             .set_max_readahead(IO_MAX)
@@ -5690,11 +6201,7 @@ impl Filesystem for GuestFs {
 
     // held truncates reach the host before the link closes
     fn destroy(&mut self) {
-        let held = self
-            .hold
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let held = lock(&self.hold).take();
         if let Some(Hold { tx, join }) = held {
             drop(tx);
             let _ = join.join();
@@ -5838,7 +6345,13 @@ impl Filesystem for GuestFs {
             return reply.error(e);
         }
         match self.core.live_attr(ino.0) {
-            Ok((a, ttl, _)) => self.attr_reply(ino.0, &ttl, &a, reply),
+            Ok((mut a, ttl, _)) => {
+                // what the injector asks for is what it sees: it may lend a file the right to be written
+                if inj && let Some(m) = mode {
+                    a.perm = (m & 0o7777) as u16;
+                }
+                self.attr_reply(ino.0, &ttl, &a, reply)
+            }
             Err(e) => match self.open_local_stat(ino.0, fh) {
                 Some((a, ttl)) => reply.attr(&ttl, &a),
                 None => reply.error(e),
@@ -6060,337 +6573,10 @@ impl Filesystem for GuestFs {
                 None => reply.opened(FileHandle(INJ_FH), FopenFlags::FOPEN_DIRECT_IO | nf),
             };
         }
-        let id = ino.0;
-        let write = flags.acc_mode() != OpenAccMode::O_RDONLY;
-        if write {
-            self.core.ready_rules();
+        // a macos volume shares one handle between all who have a file open, so waiting for them to let go gains nothing
+        if let Some(reply) = self.try_open(ino.0, flags, reply, cfg!(target_os = "macos")) {
+            self.open_later(ino.0, flags, reply);
         }
-        let trunc = flags.0 & libc::O_TRUNC != 0;
-        let switching = |id| self.core.inval.get().is_some_and(|k| k.switching(id));
-        let (domain, meta, staging, path, parent, settled, seen) = {
-            let t = self.core.t();
-            // macos goes on finding a name until it is told to drop it, and git fails when stat and open disagree
-            let found = |n: &GNode| {
-                n.vis != Vis::PendingDelete
-                    || cfg!(target_os = "macos")
-                        && !write
-                        && n.domain == GDomain::GitRo
-                        && n.meta
-                            .version()
-                            .is_some_and(|v| self.core.cache.has_verified(&v.hash))
-            };
-            let Some(n) = t.get(id).filter(|n| found(n)) else {
-                return reply.error(Errno::ENOENT);
-            };
-            if n.meta.kind != Kind::File {
-                return reply.error(if n.is_dir() {
-                    Errno::EISDIR
-                } else {
-                    Errno::ELOOP
-                });
-            }
-            // a reopen of the version the page cache already holds changes nothing but the open count
-            let settled = !write
-                && !trunc
-                && n.domain != GDomain::Local
-                && n.staging.is_none()
-                && n.read_ver.is_some()
-                && n.read_ver == n.meta.version()
-                && n.page == n.meta.hash
-                && n.kernel_ver() == n.meta.version()
-                && !n.size_pending
-                && !switching(id);
-            if settled {
-                t.add_open(id);
-                n.cached.fetch_add(1, Relaxed);
-            }
-            (
-                n.domain,
-                n.meta.clone(),
-                n.staging,
-                t.rel_path(id),
-                n.parent,
-                settled,
-                n.read_ver.is_some() || n.edited,
-            )
-        };
-        let cached = |v: Option<Version>| v.is_some_and(|v| self.core.cache.has_verified(&v.hash));
-        let path = match path {
-            Some(p) => p,
-            // the name was replaced while the kernel opened it: the found inode still reads its own content, as a local file would
-            None if !write
-                && !trunc
-                && matches!(domain, GDomain::Synced | GDomain::GitRo)
-                && staging.is_none()
-                && cached(meta.version()) =>
-            {
-                RelPath::root()
-            }
-            None => {
-                if settled {
-                    self.uncache(id);
-                    self.core.drop_open(id);
-                }
-                // a cached name for an inode the host replaced: ESTALE makes the kernel walk the path again
-                return reply.error(Errno::ESTALE);
-            }
-        };
-        if domain == GDomain::GitRo && (write || trunc) {
-            if let Err(e) = self.core.git_busy(domain) {
-                return reply.error(e);
-            }
-            if self.core.change_domain(domain) == GDomain::GitRo {
-                return reply.error(Errno::EROFS);
-            }
-        }
-        // after a refused delete, truncating fails once; reading the file shows what the host kept
-        if trunc && self.core.writer.take_refused_name(&path) {
-            return reply.error(en(REFUSED));
-        }
-        if !write {
-            self.core.writer.take_refused_name(&path);
-        }
-        let (mut keep, mut direct) = (true, false);
-        let src = if domain == GDomain::Local {
-            match sys::open_beneath(self.core.overlay.as_fd(), &path, Self::local_flags(flags.0)) {
-                Ok(fd) => {
-                    self.core.t().add_open(id);
-                    Src::Local { fd }
-                }
-                Err(e) => return reply.error(eio(&e)),
-            }
-        } else if write || trunc || staging.is_some() {
-            // a write that keeps the file starts from the host's bytes, which the guard sees first
-            if !trunc && staging.is_none() && gitguard::guard(&path) != Guard::Free {
-                match self.base_of(id, &meta) {
-                    Ok(Some(v)) => {
-                        if let Err(e) = self.git_guard(&path, v) {
-                            // a writer told there is no such file would make it anew over the host's
-                            let todo = gitguard::guard(&path) == Guard::Todo;
-                            return reply.error(if todo { Errno::EIO } else { e });
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(e) => return reply.error(e),
-                }
-            }
-            match self.open_staged(
-                id,
-                OpenW {
-                    path: &path,
-                    base: meta.version(),
-                    perm: meta.perm,
-                    trunc,
-                    staging,
-                },
-            ) {
-                Ok((sid, fd)) => {
-                    // writes land in the page cache under no blob, so the next read-only open drops it
-                    if let Some(n) = self.core.tw().get_mut(id) {
-                        n.page = None;
-                    }
-                    Src::Staged { id: sid, fd }
-                }
-                Err(e) => return reply.error(e),
-            }
-        } else {
-            let known = match meta.version() {
-                Some(v) => Some(v),
-                // resolving inline fills the cache for a small file in the same round trip
-                None => {
-                    if domain == GDomain::Synced
-                        && !settled
-                        && !seen
-                        && meta.size <= INLINE_MAX as u64
-                    {
-                        self.core
-                            .prefetch
-                            .open_batch(parent, id, Instant::now() + WAIT);
-                    }
-                    match self.core.version_or_new(id, Instant::now() + WAIT) {
-                        Ok(v) => v,
-                        Err(e) => return reply.error(e),
-                    }
-                }
-            };
-            let Some(ver) = known else {
-                if meta.size != 0 {
-                    return reply.error(Errno::EIO);
-                }
-                // the page cache still holds a blob for readers of it: read around it until it moves
-                let behind = {
-                    let t = self.core.t();
-                    t.add_open(id);
-                    t.get(id).is_some_and(|n| {
-                        let b = n.kernel_ver().is_some() || switching(id);
-                        if !b {
-                            n.cached.fetch_add(1, Relaxed);
-                        }
-                        b
-                    })
-                };
-                let io = if behind {
-                    self.core.kick(vec![Effect::Reshow(id)]);
-                    Io::Direct
-                } else {
-                    // counted like any cached open: the kernel puts the inode in caching mode for it
-                    self.counted(id, self.choose_io(id, None, &|fd| reply.open_backing(fd)))
-                };
-                return self.reply_new(
-                    reply,
-                    Handle {
-                        node: id,
-                        io,
-                        src: Src::Empty,
-                    },
-                );
-            };
-            let (ver, early) = match domain {
-                GDomain::GitRo if !settled && ver.size > EAGER_GIT_MAX => {
-                    // a cached one is served from its blob below, by the kernel where it can
-                    match cached(Some(ver)) {
-                        true => (ver, None),
-                        false => match self.git_held(id, ver, &path) {
-                            Ok((v, _)) => (v, None),
-                            Err(e) => return reply.error(e),
-                        },
-                    }
-                }
-                GDomain::GitRo if !settled => {
-                    // git reads a run of small files in one directory, such as refs, so they come in one batch
-                    self.core
-                        .prefetch
-                        .open_batch(parent, id, Instant::now() + WAIT);
-                    match self.git_held(id, ver, &path) {
-                        Ok(r) => r,
-                        Err(e) => return reply.error(e),
-                    }
-                }
-                _ => (ver, None),
-            };
-            // a file read here before gets a direct handle below, which can still move to a replacement
-            let first = domain == GDomain::Synced && !settled && !seen && !cached(Some(ver));
-            let (ver, path) = if first {
-                if ver.size <= INLINE_MAX as u64 {
-                    self.core
-                        .prefetch
-                        .open_batch(parent, id, Instant::now() + WAIT);
-                }
-                match self.core.fetch_for_open(id, ver, &path) {
-                    Ok(r) => r,
-                    Err(e) => return reply.error(e),
-                }
-            } else {
-                (ver, path)
-            };
-            if let Err(e) = self.git_guard(&path, ver) {
-                if settled {
-                    self.uncache(id);
-                    self.core.drop_open(id);
-                }
-                return reply.error(e);
-            }
-            let view = match domain {
-                GDomain::GitRo => self.git_view(ver, &path),
-                _ => None,
-            };
-            let view = view.or(early);
-            let page = view.as_ref().map_or(ver.hash, |b| *b.hash());
-            let pin = match view {
-                Some(_) => None,
-                None => self.core.cache.open_hit(&ver.hash),
-            };
-            let cached = match pin {
-                Some(_) => None,
-                None => view.or_else(|| self.core.cache.get(&ver.hash).filter(|b| b.is_complete())),
-            };
-            let hit = pin.is_some() || cached.is_some();
-            if !hit {
-                self.core.cache.note(&ver.hash, &path, ver.size);
-            }
-            let cold = (first || !hit) && ver.size > 0;
-            let c = if cold {
-                &self.core.ctr.misses
-            } else {
-                &self.core.ctr.hits
-            };
-            c.fetch_add(1, Relaxed);
-            if !cold && pin.is_none() {
-                self.core.cache.note_open(&ver.hash);
-            }
-            // a direct handle can still move to a replacement before its first byte, a page cache cannot
-            direct = cold && seen && ver.size <= u64::from(IO_MAX);
-            if direct && settled {
-                self.uncache(id);
-            }
-            if !settled {
-                keep = false;
-                let (mut fresh, mut behind) = (false, false);
-                let mut t = self.core.tw();
-                if let Some(n) = t.get_mut(id) {
-                    n.read_ver = Some(ver);
-                    match (n.page, n.shown) {
-                        (Some(_), Some(k)) if direct => behind = k != ver,
-                        _ if direct => {}
-                        // the page cache serves open readers another version, so this handle reads its own
-                        (Some(_), Some(k)) if k != ver || switching(id) || n.size_pending => {
-                            (direct, behind) = (true, k != ver);
-                        }
-                        (Some(_), Some(_)) => keep = n.page.replace(page) == Some(page),
-                        _ if n.cached.load(Relaxed) > 0 => direct = true,
-                        // nothing the kernel holds is known to be a blob's: start it on this version
-                        _ => {
-                            n.page = Some(page);
-                            n.shown = Some(ver);
-                            fresh = true;
-                        }
-                    }
-                    if !direct {
-                        n.cached.fetch_add(1, Relaxed);
-                    }
-                }
-                t.add_open(id);
-                drop(t);
-                if fresh && let Some(k) = self.core.inval.get() {
-                    k.attrs(id);
-                }
-                if behind {
-                    self.core.kick(vec![Effect::Reshow(id)]);
-                }
-            }
-            // a warm open has nothing to prefetch, so it must not wake the prefetch thread
-            if cold {
-                self.core.prefetch.hint(Hint::Open {
-                    dir: parent,
-                    node: id,
-                    cold,
-                });
-            }
-            let blob = OnceLock::new();
-            if let Some(b) = cached {
-                let _ = blob.set(b);
-            }
-            Src::Blob {
-                path,
-                ver,
-                blob,
-                _pin: pin,
-                swap: Mutex::new(None),
-            }
-        };
-        let io = if direct {
-            Io::Direct
-        } else {
-            match self.choose_io(id, Self::src_key(&src), &|fd| reply.open_backing(fd)) {
-                Io::Cached if !keep => Io::Fresh,
-                io => io,
-            }
-        };
-        let io = match src {
-            Src::Blob { .. } if !direct => self.counted(id, io),
-            _ => io,
-        };
-        self.reply_new(reply, Handle { node: id, io, src });
     }
 
     fn read(
@@ -6636,6 +6822,7 @@ impl Filesystem for GuestFs {
         let fh = self.add_handle(Handle {
             node: ino.0,
             io: Io::None,
+            round: None,
             src: Src::Dir(Snap::new(list)),
         });
         // a kernel-cached .git listing lags the lookups, hiding a new pack after its loose objects are gone
@@ -6898,8 +7085,13 @@ impl Filesystem for GuestFs {
         };
         #[cfg(target_os = "macos")]
         coherence::PROBE.created(name.as_str(), parent.0, id, req.pid(), req.uid(), req.gid());
-        let io = self.choose_io(id, Self::src_key(&src), &|fd| reply.open_backing(fd));
-        let fh = self.add_handle(Handle { node: id, io, src });
+        let io = self.choose_io(id, Served::src_key(&src), &|fd| reply.open_backing(fd));
+        let fh = self.add_handle(Handle {
+            node: id,
+            io,
+            src,
+            round: None,
+        });
         let (a, ttl, g) = match self.core.live_attr(id) {
             Ok(x) => x,
             Err(e) => return reply.error(e),
@@ -7188,11 +7380,15 @@ impl Core {
                 k.1.node.store(0, SeqCst);
                 return self.reload(k, id, false);
             }
-            if !super::inject::SIZES_FROM_ATTRS.load(Relaxed) {
-                n.size_pending = true;
+            if cfg!(target_os = "linux") || !super::inject::SIZES_FROM_ATTRS.load(Relaxed) {
+                n.size_pending |= n.kernel_size() != n.meta.size;
                 n.size_gen = n.size_gen.wrapping_add(1);
             }
             n.show_current();
+            if force {
+                *n.cached.get_mut() = 0;
+                n.round = n.round.wrapping_add(1);
+            }
         }
         lock(&k.1.waiting).remove(&id);
         k.inode(id);
@@ -7201,6 +7397,7 @@ impl Core {
             k.1.node.store(0, SeqCst);
             std::mem::take(&mut *g)
         };
+        TREE_BELL.ring();
         for r in held {
             match self.live_attr(id) {
                 Ok((a, ttl, _)) => r.attr(&ttl, &a),
@@ -8086,7 +8283,7 @@ mod tests {
         lock(&r.fake.blobs).insert(v2.hash, Some(new.clone()));
         let opener = {
             let core = r.core.clone();
-            std::thread::spawn(move || core.fetch_for_open(id, v1, &path()))
+            std::thread::spawn(move || core.fetch_for_open(id, v1, &path(), INLINE_MAX as u64))
         };
         wait_for("the fetch of the old version", || {
             r.fake.sent().contains(&"fetch a.rs".to_owned())
@@ -8108,6 +8305,7 @@ mod tests {
         let fh = gfs.add_handle(Handle {
             node: ROOT,
             io: Io::None,
+            round: None,
             src: Src::Dir(opened),
         });
         host_file(&r.core.tree, "b.rs", 2);
@@ -8156,7 +8354,7 @@ mod tests {
         git_entry(&r.core.tree, ".git/HEAD", false, 2);
         host_file(&r.core.tree, "a.rs", 3);
         let mut gfs = GuestFs::new(r.core.clone());
-        gfs.no_opendir = true;
+        Arc::get_mut(&mut gfs.0).unwrap().no_opendir = true;
         let git = r.core.t().resolve(&rp(".git")).unwrap();
         let first = gfs.dir_pass(git, INJ_FH, 0).unwrap();
         assert_ne!(first.tag, 0, "a .git pass is tagged");
@@ -8198,7 +8396,7 @@ mod tests {
             (0, 0),
             "other listings keep plain offsets"
         );
-        gfs.no_opendir = false;
+        Arc::get_mut(&mut gfs.0).unwrap().no_opendir = false;
         assert_eq!(gfs.dir_pass(git, INJ_FH, 0).unwrap().tag, 0);
     }
 

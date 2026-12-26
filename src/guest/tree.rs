@@ -48,8 +48,10 @@ pub struct GNode {
     // bumped under the read lock so lookups and readdirplus never take the write lock
     pub nlookup: AtomicU64,
     pub open: AtomicU32,
-    // read-only opens served from the page cache; only with none left may it move to another version
+    // read-only opens of the version the kernel shows; only with none left may it move to another one
     pub cached: AtomicU32,
+    // counts the times it moved without waiting for them: the ones left behind hold back no later version
+    pub round: u32,
     // the host changed this file while mounted, so a version of it may be replaced before it is fetched
     pub edited: bool,
     pub read_ver: Option<Version>,
@@ -57,7 +59,8 @@ pub struct GNode {
     pub page: Option<Hash32>,
     // the version that page cache was loaded for; sizes and cached reads come from it until the kernel drops it
     pub shown: Option<Version>,
-    // writeback cache only: the kernel's size lacks the version just shown until a truncate begun after it returns
+    // the kernel may still have the size of the version before: with a writeback cache until a truncate begun after this
+    // one was shown returns, elsewhere on linux until the size has been asked for once
     pub size_gen: u32,
     pub size_pending: bool,
     pub staging: Option<u32>,
@@ -121,6 +124,7 @@ impl GNode {
             nlookup: AtomicU64::new(0),
             open: AtomicU32::new(0),
             cached: AtomicU32::new(0),
+            round: 0,
             edited: false,
             read_ver: None,
             page: None,
@@ -152,6 +156,12 @@ impl GNode {
             (Some(_), Some(v)) if self.meta.kind == Kind::File => Some(v),
             _ => self.meta.version(),
         }
+    }
+
+    // the kernel has yet to take over the size and content of the host's latest version
+    pub fn behind(&self) -> bool {
+        self.meta.kind == Kind::File
+            && (self.size_pending || self.kernel_ver() != self.meta.version())
     }
 
     // only just before the kernel drops this inode's attributes and pages
@@ -422,6 +432,7 @@ impl GTree {
             nlookup: AtomicU64::new(1),
             open: AtomicU32::new(0),
             cached: AtomicU32::new(0),
+            round: 0,
             edited: false,
             read_ver: None,
             page: None,
@@ -956,6 +967,13 @@ impl GTree {
     pub fn set_local_loaded(&self, id: NodeId) {
         if let Some(s) = idx(id).and_then(|i| self.slots.get(i)) {
             s.local_loaded.store(true, Relaxed);
+        }
+    }
+
+    // the next look at the directory reads its guest-only entries anew
+    pub fn unload_local(&self, id: NodeId) {
+        if let Some(s) = idx(id).and_then(|i| self.slots.get(i)) {
+            s.local_loaded.store(false, Relaxed);
         }
     }
 
@@ -1939,10 +1957,20 @@ impl GTree {
         let domain = self.place(parent, name, domain_of(&meta));
         let n = self.get_mut(id)?;
         n.domain = domain;
+        if cfg!(target_os = "linux")
+            && on
+            && kind == Kind::File
+            && n.kernel_size() != meta.size
+            && *n.nlookup.get_mut() > 0
+        {
+            n.size_pending = true;
+            n.size_gen = n.size_gen.wrapping_add(1);
+        }
         n.meta = meta;
         // a kernel that forgot the inode has no pages of it, and the next lookup must not get the size they had
         if *n.nlookup.get_mut() == 0 && *n.open.get_mut() == 0 {
             (n.page, n.shown) = (None, None);
+            n.size_pending = false;
         }
         if n.unacked.is_none() {
             // told of while a copy is being written here: what becomes of the copy decides whether it matters
