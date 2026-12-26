@@ -31,6 +31,7 @@ const RESCAN_MAX: Duration = Duration::from_secs(5);
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 const EXC_DEBOUNCE: Duration = Duration::from_millis(200);
 const LOOK_TRIES: usize = 3;
+const LOSSES: u32 = 3;
 const MTIME_SETTLE: i64 = 50_000_000;
 const RULE_SETTLE: Duration = Duration::from_millis(100);
 const PATHS_MAX: usize = 1 << 18;
@@ -289,6 +290,31 @@ enum Seen {
     },
 }
 
+impl Seen {
+    fn stands(&self, root: BorrowedFd<'_>, p: &RelPath) -> bool {
+        match self {
+            Seen::Absent => still(root, p, None),
+            Seen::Present { stat, .. } => still(root, p, Some(stat)),
+            Seen::Skip | Seen::Raced => false,
+        }
+    }
+}
+
+// whether a path is as it was sampled. a guest's change that is refused leaves it so, and one that tries again and again
+// would otherwise keep it from ever hearing what it is refused for
+fn still(root: BorrowedFd<'_>, p: &RelPath, was: Option<&StatKey>) -> bool {
+    let now = p.split_last().and_then(|(dir, name)| {
+        let dir = RelPath::new(dir).ok()?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY;
+        Some(sys::open_beneath(root, &dir, flags).and_then(|d| sys::stat_key_at(d.as_fd(), name)))
+    });
+    match (now, was) {
+        (Some(Ok(now)), Some(was)) => now == *was,
+        (Some(Err(e)), None) => gone_err(&e),
+        _ => false,
+    }
+}
+
 fn gone_err(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -490,6 +516,13 @@ impl Kin {
     }
 }
 
+// a directory that is new to the watcher is walked, whichever look at it is the one that counts
+fn again(p: &Probe) -> (RelPath, u32) {
+    let new = p.flags & (wflag::CREATED | wflag::RENAMED) != 0;
+    let flags = if new { wflag::CREATED } else { wflag::MODIFIED };
+    (p.path.clone(), flags)
+}
+
 fn is_dir(tree: &Tree, p: &RelPath) -> bool {
     tree.get(p).is_some_and(|e| e.meta.kind == Kind::Dir)
 }
@@ -624,6 +657,33 @@ fn look(dfd: BorrowedFd<'_>, p: &Probe) -> Seen {
     }
 }
 
+// walks a directory but for what guests are changing in it, which is given back to be looked at later
+pub(crate) fn scan_around(
+    core: &Core,
+    dir: &RelPath,
+    rules: &mut Rules,
+    tree: &mut Tree,
+    out: &mut Vec<Change>,
+) -> Vec<(RelPath, u32)> {
+    let held = super::lock(&core.inflight).inside(dir);
+    let _ = scan::scan_subtree(&core.root_path, dir, &held, rules, tree, out);
+    held.into_iter().map(|h| (h, wflag::CREATED)).collect()
+}
+
+// the same, unless a guest is changing the directory itself or one it is in: the disk is ahead of what is told of it
+fn scan_unheld(
+    core: &Core,
+    dir: &RelPath,
+    rules: &mut Rules,
+    tree: &mut Tree,
+    out: &mut Vec<Change>,
+) -> Vec<(RelPath, u32)> {
+    if super::lock(&core.inflight).busy(dir) {
+        return vec![(dir.clone(), wflag::RESCAN)];
+    }
+    scan_around(core, dir, rules, tree, out)
+}
+
 pub(crate) struct Applier {
     core: Arc<Core>,
     watcher: Box<dyn Watcher>,
@@ -637,6 +697,8 @@ pub(crate) struct Applier {
     rule_seen: FxHashMap<RelPath, (Option<StatKey>, Instant)>,
     retry: Vec<(RelPath, u32)>,
     retry_due: Option<Instant>,
+    // how often in a row a guest changed a path between its sample and its turn
+    lost: FxHashMap<RelPath, u32>,
     last_save: Instant,
     writer: persist::IndexWriter,
 }
@@ -667,6 +729,7 @@ impl Applier {
             rule_seen: FxHashMap::default(),
             retry: Vec::new(),
             retry_due: None,
+            lost: FxHashMap::default(),
             last_save: Instant::now(),
             writer,
         }
@@ -784,13 +847,39 @@ impl Applier {
     }
 
     // kept here rather than sent through the bounded event channel, where a full queue would drop them
-    fn requeue(&mut self, paths: Vec<RelPath>) {
-        if paths.is_empty() {
+    fn look_later(&mut self, paths: Vec<(RelPath, u32)>) {
+        if !paths.is_empty() {
+            self.retry.extend(paths);
+            self.retry_due.get_or_insert(Instant::now() + RETRY_DELAY);
+        }
+    }
+
+    // what guests keep changing is left to the applier for once, or nobody would be told what the host did to it
+    fn count_losses(&mut self, probes: &[Probe], lost: Vec<RelPath>) {
+        if lost.is_empty() && self.lost.is_empty() {
             return;
         }
-        self.retry
-            .extend(paths.into_iter().map(|p| (p, wflag::MODIFIED)));
-        self.retry_due.get_or_insert(Instant::now() + RETRY_DELAY);
+        self.count_told(probes.iter().map(|p| &p.path), &lost);
+    }
+
+    fn count_told<'a>(&mut self, all: impl Iterator<Item = &'a RelPath>, lost: &[RelPath]) {
+        let lost: FxHashSet<&RelPath> = lost.iter().collect();
+        let mut swaps = super::lock(&self.core.inflight);
+        for p in all {
+            if !lost.contains(p) {
+                if self.lost.remove(p).is_some() {
+                    swaps.wanted.retain(|w| w != p);
+                }
+                continue;
+            }
+            let n = self.lost.entry(p.clone()).or_default();
+            *n += 1;
+            if *n >= LOSSES && !swaps.wanted.contains(p) {
+                swaps.wanted.push(p.clone());
+            }
+        }
+        drop(swaps);
+        self.core.told.notify_all();
     }
 
     fn take_retries(&mut self) -> Vec<WatchEvent> {
@@ -805,8 +894,8 @@ impl Applier {
             .collect()
     }
 
-    fn rescan_dirs(&mut self, dirs: Vec<RelPath>) {
-        let mut dirs = outermost(dirs);
+    fn rescan_dirs(&mut self, asked: Vec<RelPath>) {
+        let dirs = outermost(asked.clone());
         if dirs.is_empty() {
             return;
         }
@@ -818,27 +907,23 @@ impl Applier {
         let mut rules = core.rules_w();
         let mut tree = core.tree();
         // a committer mid-rename has moved the disk but not the index yet; holds only begin under the tree lock
-        {
-            let held = super::lock(&core.inflight);
-            let before = self.retry.len();
-            dirs.retain(|d| {
-                let busy = held.iter().any(|h| h.starts_with(d) || d.starts_with(h));
-                if busy {
-                    self.retry.push((d.clone(), wflag::RESCAN));
-                }
-                !busy
-            });
-            if self.retry.len() > before {
-                self.retry_due.get_or_insert(Instant::now() + RETRY_DELAY);
-            }
-        }
-        let mut out = Vec::new();
+        let (mut out, mut later) = (Vec::new(), Vec::new());
         for d in &dirs {
-            let _ = scan::scan_subtree(&core.root_path, d, &mut rules, &mut tree, &mut out);
+            later.extend(scan_unheld(&core, d, &mut rules, &mut tree, &mut out));
         }
-        Self::scan_kin(&core, &mut rules, &mut tree, 0, &mut out);
+        let busy = |d: &&RelPath| {
+            let mut left = later.iter().filter(|(_, f)| *f == wflag::RESCAN);
+            left.any(|(l, _)| d.starts_with(l))
+        };
+        let lost: Vec<RelPath> = asked.iter().filter(busy).cloned().collect();
+        later.extend(Self::scan_kin(&core, &mut rules, &mut tree, 0, &mut out));
         drop(rules);
         core.publish_locked(&tree, out, None);
+        drop(tree);
+        if !lost.is_empty() || !self.lost.is_empty() {
+            self.count_told(asked.iter(), &lost);
+        }
+        self.look_later(later);
     }
 
     // tells what `kin` names as it is on disk now; false when some of it is changing, so what depends on it must wait
@@ -848,6 +933,7 @@ impl Applier {
         }
         let core = self.core.clone();
         let root = core.root.as_fd();
+        let mark = super::lock(&core.inflight).mark();
         let probe = |paths: Vec<RelPath>| -> Vec<Probe> {
             let tree = core.tree();
             let new = |p| Probe::new(&tree, p, 0);
@@ -891,7 +977,7 @@ impl Applier {
 
         let rules = core.rules_w();
         let mut tree = core.tree();
-        let held = super::lock(&core.inflight);
+        let swaps = super::lock(&core.inflight);
         let (mut out, mut settled) = (Vec::new(), true);
         for (p, s) in dirs.into_iter().chain(files).chain(packed) {
             let (kind, stat, hash) = match s {
@@ -905,7 +991,8 @@ impl Applier {
                 Seen::Absent | Seen::Skip => continue,
             };
             if p.prior.as_ref().map(|x| x.3) != tree.get(&p.path).map(|e| e.seq)
-                || held.iter().any(|h| p.path.starts_with(h))
+                || swaps.busy(&p.path)
+                || swaps.touched(&p.path, mark) && !still(root, &p.path, Some(&stat))
             {
                 settled = false;
                 continue;
@@ -931,7 +1018,7 @@ impl Applier {
             out.extend(tree.observe(&p.path, Observed::Present { meta, stat, domain }));
             kin.told.insert(p.path);
         }
-        drop(held);
+        drop(swaps);
         drop(rules);
         core.publish_locked(&tree, out, None);
         settled
@@ -944,8 +1031,9 @@ impl Applier {
         tree: &mut Tree,
         from: usize,
         out: &mut Vec<Change>,
-    ) {
+    ) -> Vec<(RelPath, u32)> {
         let mut kin = Kin::default();
+        let mut later = Vec::new();
         kin.note_all(tree, &out[from..]);
         for path in kin.packed.drain() {
             let probe = Probe::new(tree, path, 0);
@@ -969,9 +1057,10 @@ impl Applier {
         }
         for s in kin.stores.drain() {
             for d in moved_dirs(core, tree, &s) {
-                let _ = scan::scan_subtree(&core.root_path, &d, rules, tree, out);
+                later.extend(scan_unheld(core, &d, rules, tree, out));
             }
         }
+        later
     }
 
     pub(crate) fn process(&mut self, b: Batch) {
@@ -1012,6 +1101,7 @@ impl Applier {
             self.rescan_dirs(dirs);
         }
 
+        let mark = super::lock(&core.inflight).mark();
         let probes: Vec<Probe> = {
             let tree = core.tree();
             paths
@@ -1039,11 +1129,12 @@ impl Applier {
         let settled = self.tell_first(&mut kin);
 
         let mut retry = Vec::new();
+        let mut lost = Vec::new();
         let mut points = Vec::new();
         {
             let mut rules = core.rules_w();
             let mut tree = core.tree();
-            let held = super::lock(&core.inflight);
+            let swaps = super::lock(&core.inflight);
             let mut out = Vec::new();
             for ((p, s), bound) in probes.iter().zip(seen).zip(bound) {
                 // looked at again since; a new directory is still walked for what came before its watch
@@ -1054,19 +1145,21 @@ impl Applier {
                     continue;
                 }
                 if bound && !settled {
-                    retry.push(p.path.clone());
+                    retry.push(again(p));
                     continue;
                 }
-                // the committer touched this entry after we sampled it, or is still swapping it, so sample again
+                // the committer changed this entry after we sampled it, or is still swapping it, so sample again
                 if p.prior.as_ref().map(|x| x.3) != tree.get(&p.path).map(|e| e.seq)
-                    || held.iter().any(|h| p.path.starts_with(h))
+                    || swaps.busy(&p.path)
+                    || swaps.touched(&p.path, mark) && !s.stands(core.root.as_fd(), &p.path)
                 {
-                    retry.push(p.path.clone());
+                    lost.push(p.path.clone());
+                    retry.push(again(p));
                     continue;
                 }
                 match s {
                     Seen::Skip => {}
-                    Seen::Raced => retry.push(p.path.clone()),
+                    Seen::Raced => retry.push(again(p)),
                     Seen::Absent if tree.get(&p.path).is_some_and(Entry::is_unmaterialised) => {}
                     Seen::Absent => out.extend(tree.observe(&p.path, Observed::Absent)),
                     Seen::Present {
@@ -1093,7 +1186,7 @@ impl Applier {
                         if domain == Domain::GitRo
                             && !super::serve::hold_pack(&core, &p.path, &meta, &stat)
                         {
-                            retry.push(p.path.clone());
+                            retry.push(again(p));
                             continue;
                         }
                         out.extend(tree.observe(&p.path, Observed::Present { meta, stat, domain }));
@@ -1111,17 +1204,23 @@ impl Applier {
                     }
                 }
             }
-            drop(held);
+            drop(swaps);
             // new directories go out in the same batch, so a guest never sees a ref before the object it names
             let probed = out.len();
+            let mut later = Vec::new();
             for d in outermost(points) {
-                let _ = scan::scan_subtree(&core.root_path, &d, &mut rules, &mut tree, &mut out);
+                later.extend(scan_unheld(&core, &d, &mut rules, &mut tree, &mut out));
             }
-            Self::scan_kin(&core, &mut rules, &mut tree, probed, &mut out);
+            later.extend(Self::scan_kin(
+                &core, &mut rules, &mut tree, probed, &mut out,
+            ));
             drop(rules);
             core.publish_locked(&tree, out, None);
+            drop(tree);
+            self.look_later(later);
         }
-        self.requeue(retry);
+        self.count_losses(&probes, lost);
+        self.look_later(retry);
 
         for n in notices.drain(..) {
             core.notice(n, true);
@@ -1271,17 +1370,21 @@ impl Applier {
             let st = sys::stat_key_at(dfd.as_fd(), n).ok()?;
             (!folds || sys::spelled_at(dfd.as_fd(), n).unwrap_or(true)).then_some(st)
         };
+        let mark = super::lock(&core.inflight).mark();
         if lstat(from).is_some() {
             return false;
         }
         let Some(st) = lstat(to) else { return false };
         let mut rules = core.rules_w();
         let mut tree = core.tree();
-        if super::lock(&core.inflight)
-            .iter()
-            .any(|h| from.starts_with(h) || to.starts_with(h))
         {
-            return false;
+            let swaps = super::lock(&core.inflight);
+            if [from, to]
+                .iter()
+                .any(|p| swaps.busy(p) || swaps.touched(p, mark))
+            {
+                return false;
+            }
         }
         let Some(fe) = tree.get(from).cloned() else {
             return false;
@@ -1329,11 +1432,14 @@ impl Applier {
             copy_subtree(&mut tree, &rules, from, to, &mut changes);
         }
         changes.extend(tree.observe(from, Observed::Absent));
+        let mut later = Vec::new();
         if kind == Kind::Dir {
-            let _ = scan::scan_subtree(&core.root_path, to, &mut rules, &mut tree, &mut changes);
+            later = scan_around(&core, to, &mut rules, &mut tree, &mut changes);
         }
         drop(rules);
         core.publish_locked(&tree, changes, None);
+        drop(tree);
+        self.look_later(later);
         true
     }
 
@@ -1767,7 +1873,10 @@ mod tests {
     // a sample taken mid-swap must not reach a guest the committer then leaves out of its own record
     #[test]
     fn applier_retries_paths_the_committer_holds() {
-        use crate::host::commit::Hold;
+        use crate::{
+            host::commit::{Hold, Payload, exec},
+            proto::{Expect, Op, Reply, Version},
+        };
         use std::fs;
         struct NoWatch;
         impl Watcher for NoWatch {
@@ -1865,6 +1974,152 @@ mod tests {
             again.iter().map(|e| (&e.path, e.flags)).collect::<Vec<_>>(),
             [(&tests, wflag::RESCAN)]
         );
+
+        // a new directory is walked at its first event, which can come in the middle of a guest's rename in it
+        let (made, a, b) = (rp("d/new"), rp("d/new/a"), rp("d/new/b"));
+        fs::create_dir_all(root.join("d/new/a")).unwrap();
+        fs::write(root.join("d/new/a/f"), "f\n").unwrap();
+        let first = |app: &mut Applier| {
+            app.process(Batch {
+                paths: vec![(made.clone(), wflag::CREATED)],
+                ..batch(Vec::new())
+            });
+        };
+        first(&mut app);
+        assert!(core.tree().get(&rp("d/new/a/f")).is_some());
+        {
+            let _hold = Hold::new(&core, [Some(&a), Some(&b)]);
+            fs::rename(root.join("d/new/a"), root.join("d/new/b")).unwrap();
+            first(&mut app);
+            let tree = core.tree();
+            assert!(
+                tree.get(&a).is_some() && tree.get(&b).is_none(),
+                "the rename was told of before its answer"
+            );
+            drop(tree);
+            fs::write(root.join("d/new/c"), "c\n").unwrap();
+            app.process(Batch {
+                rescan_all: true,
+                ..batch(Vec::new())
+            });
+            assert!(
+                core.tree().get(&rp("d/new/c")).is_some(),
+                "all but the two names is told of meanwhile"
+            );
+        }
+        let left = |app: &mut Applier| {
+            let mut again = app.take_retries();
+            again.sort_by(|x, y| x.path.cmp(&y.path));
+            again.dedup_by(|x, y| x.path == y.path);
+            again
+        };
+        let again = left(&mut app);
+        assert_eq!(
+            again.iter().map(|e| (&e.path, e.flags)).collect::<Vec<_>>(),
+            [(&a, wflag::CREATED), (&b, wflag::CREATED)]
+        );
+        let mut again: Vec<_> = again.into_iter().map(|e| (e.path, e.flags)).collect();
+        {
+            // held once more as its turn comes
+            let _hold = Hold::new(&core, [Some(&b), None]);
+            app.process(Batch {
+                paths: again,
+                ..batch(Vec::new())
+            });
+            assert!(core.tree().get(&a).is_none() && core.tree().get(&b).is_none());
+            again = left(&mut app)
+                .into_iter()
+                .map(|e| (e.path, e.flags))
+                .collect();
+            // the guest itself has told of the directory meanwhile, not of what the host put in it
+            assert_eq!(again, [(b.clone(), wflag::CREATED)]);
+            let made = Op::SetAttr {
+                path: b.clone(),
+                expect: Expect::Any,
+                perm: Some(0o700),
+                mtime_ns: None,
+            };
+            drop(exec(&core, made, Payload::None, None));
+        }
+        app.process(Batch {
+            paths: again,
+            ..batch(Vec::new())
+        });
+        assert!(
+            core.tree().get(&rp("d/new/b/f")).is_some(),
+            "what was in it is told of once the guest is done"
+        );
+
+        // guests that never stop changing the directory itself let the applier have its turn
+        fs::create_dir_all(root.join("d/busy")).unwrap();
+        fs::write(root.join("d/busy/h"), "h\n").unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let walked = std::thread::scope(|s| {
+            for i in 0..3 {
+                let (core, stop, x) = (&core, &stop, rp(&format!("d/other{i}")));
+                s.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _hold = Hold::new(core, [Some(&rp("d/busy")), Some(&x)]);
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
+                });
+            }
+            while !super::super::lock(&core.inflight).busy(&rp("d/busy")) {
+                std::thread::yield_now();
+            }
+            app.process(Batch {
+                paths: vec![(rp("d/busy"), wflag::CREATED)],
+                ..batch(Vec::new())
+            });
+            let mut rounds = 1;
+            while core.tree().get(&rp("d/busy/h")).is_none() && rounds < 200 {
+                rounds += 1;
+                std::thread::sleep(Duration::from_millis(5));
+                let again = app.take_retries().into_iter().map(|e| e.path).collect();
+                app.process(Batch {
+                    rescans: again,
+                    ..batch(Vec::new())
+                });
+            }
+            stop.store(true, Ordering::Relaxed);
+            rounds
+        });
+        assert!(walked < 50, "told after {walked} rounds");
+        assert_eq!(app.take_retries().len(), 0);
+
+        // a guest that saves over it again and again is refused each time, and must still get to hear of the host's
+        fs::write(root.join("d/f.txt"), "host\n").unwrap();
+        let body = |b: &[u8]| Version {
+            hash: *blake3::hash(b).as_bytes(),
+            size: b.len() as u64,
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let rounds = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let op = Op::Commit {
+                        path: f.clone(),
+                        base: Expect::Is(body(b"long gone\n")),
+                        new: body(b"guest\n"),
+                        perm: None,
+                        body: crate::proto::Body::Empty,
+                        sync: false,
+                        mtime_ns: None,
+                    };
+                    let r = exec(&core, op, Payload::Bytes(b"guest\n".to_vec()), None);
+                    assert!(matches!(r, Ok(Reply::Conflict { .. })), "{r:?}");
+                }
+            });
+            let host = Some(body(b"host\n").hash);
+            let n = (1..=500).find(|_| {
+                app.process(batch(vec![f.clone()]));
+                app.take_retries();
+                hash(&f) == host
+            });
+            stop.store(true, Ordering::Relaxed);
+            n
+        });
+        assert!(rounds.is_some_and(|n| n < 20), "{rounds:?}");
     }
 
     // git packs a ref or an object and then deletes the loose file; a guest told only of the deletion has neither

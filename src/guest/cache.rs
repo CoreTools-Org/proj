@@ -15,6 +15,7 @@ use crate::sys;
 use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
 use crate::sys::fs::Errno;
 use crate::sys::fs::{AtFlags, Mode, OFlags};
+use crossbeam_channel::{RecvTimeoutError, bounded};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -23,6 +24,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 const CAP_MAX: u64 = 10 << 30;
@@ -32,6 +34,7 @@ pub const WAIT: Duration = Duration::from_secs(5);
 // a host restart can take the container's whole stop timeout, then a reconnect and reopen
 const REDIAL_WAIT: Duration = Duration::from_secs(30);
 pub(crate) const DELTA_CAP: u64 = 32 << 20;
+const BUSY_STEP: Duration = Duration::from_millis(50);
 const IO_BUF: usize = 256 << 10;
 const PAR_BUF: usize = 4 << 20;
 const PAR_HASH_MIN: u64 = 1 << 20;
@@ -1523,14 +1526,55 @@ impl Shared {
 
     // one request on the live link, repeated on each fresh link while one dropped under it; a version or file the host no longer has is ESTALE, anything else EIO
     fn call(&self, op: Op, deadline: Instant) -> Result<Reply, i32> {
+        self.call_by(op, deadline, false, |r, op, by| r.call(op, by))
+    }
+
+    // what takes the host `more` counts from when a link has it, and is given up as the session ends
+    fn call_long(&self, op: Op, deadline: Instant, more: Duration) -> Result<Reply, i32> {
+        self.call_by(op, deadline, true, |remote, op, by| {
+            let (tx, rx) = bounded(1);
+            let id = loop {
+                let tx = tx.clone();
+                let done = Box::new(move |r| drop(tx.send(r)));
+                match remote.submit(op.clone(), done) {
+                    Err(RpcError::Busy) if Instant::now() < by && !self.remote.is_closed() => {
+                        thread::sleep(BUSY_STEP / 10);
+                    }
+                    r => break r?,
+                }
+            };
+            drop(tx);
+            let limit = by.max(Instant::now()) + more;
+            loop {
+                match rx.recv_timeout(BUSY_STEP) {
+                    Ok(r) => return r,
+                    Err(RecvTimeoutError::Disconnected) => return Err(RpcError::Closed),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                if Instant::now() >= limit || self.remote.is_closed() {
+                    remote.cancel(id);
+                    return rx.try_recv().unwrap_or(Err(RpcError::Timeout));
+                }
+            }
+        })
+    }
+
+    fn call_by(
+        &self,
+        op: Op,
+        deadline: Instant,
+        // each link may have the request for long, so each that drops is waited for anew
+        long: bool,
+        ask: impl Fn(&dyn Remote, Op, Instant) -> Result<Reply, RpcError>,
+    ) -> Result<Reply, i32> {
         let mut deadline = deadline;
         let (mut gen_seen, mut remote) = self.remote.get(deadline)?;
         let mut redialed = false;
         loop {
-            match remote.call(op.clone(), deadline) {
+            match ask(&*remote, op.clone(), deadline) {
                 Ok(reply) => return Ok(reply),
                 Err(RpcError::Closed) => {
-                    if !redialed {
+                    if long || !redialed {
                         deadline = redial(deadline);
                         redialed = true;
                     }
@@ -3113,7 +3157,14 @@ impl BlobCache {
             at,
             inline,
         };
-        let Reply::Blob { meta, body } = self.s.call(op, deadline)? else {
+        // the host reads all of a file before it can name its content
+        let read = Duration::from_millis(at.size >> 15);
+        let reply = if read < Duration::from_secs(1) {
+            self.s.call(op, deadline)
+        } else {
+            self.s.call_long(op, deadline, read)
+        };
+        let Reply::Blob { meta, body } = reply? else {
             return Err(libc::EIO);
         };
         let hash = meta.hash.ok_or(libc::EIO)?;
@@ -4301,6 +4352,91 @@ mod tests {
         let f = host_file("a", 1, b"x");
         let end = Instant::now() + Duration::from_millis(30);
         assert_eq!(c.resolve(&f.path, key_of(&f), true, end), Err(libc::EIO));
+    }
+
+    // a host that is still reading the file: it answers when told to
+    #[derive(Default)]
+    struct Slow {
+        asked: Mutex<Option<Done>>,
+        cancelled: AtomicBool,
+    }
+
+    impl Remote for Slow {
+        fn call(&self, op: Op, _d: Instant) -> Result<Reply, RpcError> {
+            panic!("{op:?} was not given longer")
+        }
+        fn call_stream(
+            &self,
+            _op: Op,
+            _s: Box<dyn ChunkSink>,
+            _d: Instant,
+        ) -> Result<Reply, RpcError> {
+            Err(RpcError::Closed)
+        }
+        fn submit(&self, _op: Op, done: Done) -> Result<ReqId, RpcError> {
+            *lock(&self.asked) = Some(done);
+            Ok(1)
+        }
+        fn submit_stream(
+            &self,
+            _op: Op,
+            _s: Box<dyn ChunkSink>,
+            _done: Done,
+        ) -> Result<ReqId, RpcError> {
+            Err(RpcError::Closed)
+        }
+        fn send_chunk(&self, _: ReqId, _: u64, _: bool, _: Vec<u8>) -> Result<(), RpcError> {
+            Ok(())
+        }
+        fn cancel(&self, _id: ReqId) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_huge_file_is_given_the_time_the_host_needs_to_read_it_but_no_longer_without_a_link() {
+        let d = tmpdir("huge");
+        let c = open(&d, 1 << 30, &Arc::new(Fake::default()));
+        let (path, size) = (RelPath::new("image").unwrap(), 4 << 30);
+        let at = VerKey {
+            index: 1,
+            ver: 2,
+            size,
+        };
+        let soon = || Instant::now() + Duration::from_millis(60);
+        let ask = |c: &BlobCache| c.resolve(&path, at, false, soon());
+        let named = Reply::Blob {
+            meta: Meta {
+                hash: Some([7; 32]),
+                ..file_meta(size)
+            },
+            body: Body::Empty,
+        };
+        let slow = Arc::new(Slow::default());
+        c.remote().set(Some(slow.clone() as Arc<dyn Remote>));
+        thread::scope(|s| {
+            let h = s.spawn(|| ask(&c));
+            thread::sleep(Duration::from_millis(250));
+            assert!(!h.is_finished(), "gave up while the host was reading it");
+            let done = lock(&slow.asked).take().unwrap();
+            done(Ok(named));
+            let hash = [7; 32];
+            assert_eq!(h.join().unwrap(), Ok(Version { hash, size }));
+
+            c.remote().set(None);
+            let t = Instant::now();
+            assert_eq!(ask(&c), Err(libc::EIO));
+            assert!(t.elapsed() < Duration::from_secs(2), "waited for a link");
+
+            c.remote().set(Some(slow.clone() as Arc<dyn Remote>));
+            let h = s.spawn(|| ask(&c));
+            while lock(&slow.asked).is_none() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            c.remote().close();
+            assert_eq!(h.join().unwrap(), Err(libc::EIO));
+            assert!(slow.cancelled.load(Ordering::SeqCst));
+        });
     }
 
     #[test]

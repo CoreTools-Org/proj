@@ -86,6 +86,8 @@ struct Item {
 struct Cooked {
     ok: bool,
     items: Vec<Item>,
+    // left out of `items`, and as they are in the tree
+    spared: Vec<Name>,
 }
 
 impl Cooked {
@@ -93,6 +95,7 @@ impl Cooked {
         Self {
             ok: false,
             items: Vec::new(),
+            spared: Vec::new(),
         }
     }
 }
@@ -107,31 +110,33 @@ pub fn new_index_id() -> io::Result<IndexId> {
 pub fn scan(root: &Path, rules: &mut Rules) -> io::Result<Tree> {
     let mut tree = Tree::new(new_index_id()?);
     tree.set_journaling(false);
-    walk(root, &RelPath::root(), rules, &mut tree, None)?;
+    walk(root, &RelPath::root(), &[], rules, &mut tree, None)?;
     tree.set_journaling(true);
     Ok(tree)
 }
 
 // a warm rescan over a persisted tree: unchanged stat keys reuse hashes, differences are journaled
 pub fn rescan(root: &Path, rules: &mut Rules, mut prev: Tree) -> io::Result<Tree> {
-    walk(root, &RelPath::root(), rules, &mut prev, None)?;
+    walk(root, &RelPath::root(), &[], rules, &mut prev, None)?;
     Ok(prev)
 }
 
-// reconciles one subtree against disk, e.g. after a rule change or watcher overflow
+// reconciles one subtree against disk, e.g. after a rule change or watcher overflow, but for the entries in `held`
 pub fn scan_subtree(
     root: &Path,
     dir: &RelPath,
+    held: &[RelPath],
     rules: &mut Rules,
     tree: &mut Tree,
     out: &mut Vec<Change>,
 ) -> io::Result<()> {
-    walk(root, dir, rules, tree, Some(out))
+    walk(root, dir, held, rules, tree, Some(out))
 }
 
 fn walk(
     root: &Path,
     dir: &RelPath,
+    held: &[RelPath],
     rules: &mut Rules,
     tree: &mut Tree,
     mut out: Option<&mut Vec<Change>>,
@@ -170,6 +175,7 @@ fn walk(
             dev,
             rules: RwLock::new(&mut *rules),
             tree: &*tree,
+            held,
             queue: Queue::default(),
             ids: AtomicUsize::new(1),
             done: Mutex::new(Vec::new()),
@@ -273,6 +279,7 @@ struct Walk<'a> {
     rules: RwLock<&'a mut Rules>,
     // read only for the whole parallel phase; results are merged into it afterwards
     tree: &'a Tree,
+    held: &'a [RelPath],
     queue: Queue,
     ids: AtomicUsize,
     done: Mutex<Vec<(usize, Cooked)>>,
@@ -340,10 +347,18 @@ impl Walk<'_> {
             self.store(id, Cooked::failed());
             return Vec::new();
         };
-        let raw = read_one(fd.as_fd(), self.dev, class);
+        let mut raw = read_one(fd.as_fd(), self.dev, class);
         SCANNED_DIRS.fetch_add(1, Ordering::Relaxed);
         SCANNED_ENTRIES.fetch_add(raw.ents.len() as u64, Ordering::Relaxed);
         self.enroll(&path, class, &raw);
+        let here = self.held.iter().filter_map(RelPath::split_last);
+        let spared: Vec<Name> = here
+            .filter(|(dir, _)| *dir == path.as_str())
+            .filter_map(|(_, name)| Name::new(name).ok())
+            .collect();
+        if !spared.is_empty() {
+            raw.ents.retain(|e| !spared.contains(&e.name));
+        }
         let mut cooked = if raw.ok {
             let kept = {
                 let g = self.rules.read().unwrap_or_else(PoisonError::into_inner);
@@ -352,6 +367,7 @@ impl Walk<'_> {
             Cooked {
                 ok: true,
                 items: cook(self.tree, node, kept),
+                spared,
             }
         } else {
             Cooked::failed()
@@ -446,6 +462,14 @@ fn enter(
     }
     let fd = match sys::open_beneath(rfd, dir, DIR_FLAGS) {
         Ok(fd) => fd,
+        // a file that took the directory's place, and that the tree has already
+        Err(e)
+            if is_gone(&e)
+                && e.kind() != io::ErrorKind::NotFound
+                && tree.get(dir).is_some_and(|x| x.meta.kind != Kind::Dir) =>
+        {
+            return Ok(None);
+        }
         Err(e) if is_gone(&e) => {
             tree.remove_subtree(dir, &mut removed);
             emit(out, removed);
@@ -676,7 +700,8 @@ fn apply(
     }
     let want = out.is_some();
     if tree.has_children(node) {
-        let present: FxHashSet<&str> = c.items.iter().map(|i| i.name.as_str()).collect();
+        let present = c.items.iter().map(|i| &i.name).chain(&c.spared);
+        let present: FxHashSet<&str> = present.map(Name::as_str).collect();
         let mut stale = Vec::new();
         tree.children(node, &mut |n, name, entry| {
             if !present.contains(name.as_str()) && !entry.is_unmaterialised() {
@@ -952,13 +977,50 @@ mod tests {
 
         fs::write(root.join("src/deep/.gitignore"), "").unwrap();
         let mut out = Vec::new();
-        scan_subtree(&root, &rp("src/deep"), &mut rules, &mut tree, &mut out).unwrap();
+        scan_subtree(&root, &rp("src/deep"), &[], &mut rules, &mut tree, &mut out).unwrap();
         assert!(out.iter().any(
             |c| matches!(c, Change::Upsert { path, .. } if path.as_str() == "src/deep/x.tmp")
         ));
         learn_all(&root, &mut tree);
         assert_matches_fs(&root, &rules, &tree, true);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_rescan_leaves_what_is_held_as_the_tree_has_it() {
+        let root = std::env::temp_dir().join(format!("proj-scan-held-{}", std::process::id()));
+        fs::create_dir_all(root.join("d/from")).unwrap();
+        for f in ["d/from/x", "d/swapped", "d/gone", "d/file"] {
+            fs::write(root.join(f), f).unwrap();
+        }
+        let mut rules = Rules::new(&[]);
+        let mut tree = scan(&root, &mut rules).unwrap();
+        let was = tree.get(&rp("d/swapped")).unwrap().stat;
+        fs::rename(root.join("d/from"), root.join("d/to")).unwrap();
+        fs::write(root.join("d/swapped"), "half done").unwrap();
+        fs::remove_file(root.join("d/gone")).unwrap();
+        fs::write(root.join("d/new"), "new").unwrap();
+        let held = [rp("d/from"), rp("d/to"), rp("d/swapped")];
+        let mut out = Vec::new();
+        for dir in [rp("d"), RelPath::root()] {
+            scan_subtree(&root, &dir, &held, &mut rules, &mut tree, &mut out).unwrap();
+            assert!(tree.get(&rp("d/from/x")).is_some() && tree.get(&rp("d/to")).is_none());
+            assert_eq!(tree.get(&rp("d/swapped")).unwrap().stat, was);
+            assert!(tree.get(&rp("d/gone")).is_none() && tree.get(&rp("d/new")).is_some());
+        }
+        scan_subtree(&root, &rp("d"), &[], &mut rules, &mut tree, &mut out).unwrap();
+        assert_matches_fs(&root, &rules, &tree, false);
+
+        // asked for when it was still a directory
+        out.clear();
+        symlink("to", root.join("d/link")).unwrap();
+        scan_subtree(&root, &rp("d"), &[], &mut rules, &mut tree, &mut out).unwrap();
+        out.clear();
+        for p in [rp("d/file"), rp("d/link")] {
+            scan_subtree(&root, &p, &[], &mut rules, &mut tree, &mut out).unwrap();
+            assert!(out.is_empty() && tree.get(&p).is_some());
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

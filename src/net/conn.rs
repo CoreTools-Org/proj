@@ -19,7 +19,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, TryLockError, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -164,6 +164,10 @@ struct Shared {
     router: OnceLock<Weak<Rpc>>,
     // a lan sync session whose ends run peer nodes carries their signalling; every other one refuses it
     signals: AtomicBool,
+    // pushes put in the inbox, and how many of them its owner has dealt with if it says so
+    pushed: AtomicU64,
+    applied: AtomicU64,
+    in_step: AtomicBool,
 }
 
 impl Shared {
@@ -369,6 +373,40 @@ impl Link {
     // from now on `Msg::Signal` reaches the inbox instead of ending the session
     pub fn accept_signals(&self) {
         self.inner.sig.shared.signals.store(true, Ordering::Release);
+    }
+
+    // the inbox's owner counts each push it has dealt with, so the answer to a change never overtakes one sent before it
+    pub fn keep_in_step(&self) {
+        self.inner.sig.shared.in_step.store(true, Ordering::Release);
+    }
+
+    pub fn push_applied(&self) {
+        let sh = &self.inner.sig.shared;
+        sh.applied.fetch_add(1, Ordering::Release);
+    }
+
+    // asked by the reader alone, which counts them in
+    pub(crate) fn pushes_waiting(&self) -> bool {
+        let sh = &self.inner.sig.shared;
+        sh.in_step.load(Ordering::Acquire)
+            && sh.applied.load(Ordering::Acquire) != sh.pushed.load(Ordering::Relaxed)
+    }
+
+    // for a caller that holds a lock: sent or queued in its place at once, and false when the queue has no room for it
+    pub(crate) fn send_now(&self, m: Msg) -> bool {
+        if self.is_closed() {
+            return true;
+        }
+        let (inner, o) = (&*self.inner, Out::Msg(Prio::Ctl, m));
+        if inner.sig.ctl.is_empty()
+            && let Some(g) = try_lock(&inner.tx)
+            && g.spill.is_empty()
+            && inner.sig.ctl.is_empty()
+        {
+            let _ = inner.direct(g, o);
+            return true;
+        }
+        inner.sig.ctl.try_send(o).is_ok()
     }
 
     // a control message that never waits: Err when the control queue is full or the link is closed
@@ -657,6 +695,9 @@ fn start(stream: impl Into<Sock>, est: Established, hello: HsHello) -> io::Resul
         unacked: Mutex::new(VecDeque::new()),
         router: OnceLock::new(),
         signals: AtomicBool::new(false),
+        pushed: AtomicU64::new(0),
+        applied: AtomicU64::new(0),
+        in_step: AtomicBool::new(false),
     });
     let sig = Signal {
         ctl: ctl_tx,
@@ -1173,6 +1214,9 @@ fn on_msg(msg: Msg, opener: &mut Opener, inbox: &Sender<In>, sig: &Signal) -> Op
             });
         }
         m => {
+            if matches!(m, Msg::Push(_)) {
+                sh.pushed.fetch_add(1, Ordering::Relaxed);
+            }
             let _ = inbox.send(In::Msg(m));
         }
     }

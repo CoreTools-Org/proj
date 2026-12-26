@@ -23,6 +23,8 @@ pub mod gitindex;
 pub mod inject;
 #[cfg(target_os = "macos")]
 mod mount_mac;
+#[cfg(target_os = "macos")]
+mod names;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod peek;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -918,6 +920,9 @@ mod live {
             moves: Mutex::default(),
             moved: Condvar::new(),
             git: fs::GitView::default(),
+            #[cfg(target_os = "macos")]
+            redrives: Mutex::default(),
+            served: Mutex::default(),
         });
         bus.set_outbox(Arc::new(Undelivered(Arc::downgrade(&core))));
         let rules = Arc::new(RuleState::default());
@@ -1134,6 +1139,9 @@ mod live {
                 }
                 None => coherence::run_unverified(backend),
             };
+            if backend == BackendKind::Native {
+                core.tw().replace_files(done.entries);
+            }
             done.ident
         })
     }
@@ -1193,6 +1201,10 @@ mod live {
                 Effect::InvalEntry(p, n) => {
                     if let Some(k) = inval {
                         k.entry(p, &n);
+                    }
+                    #[cfg(target_os = "macos")]
+                    if let Some(i) = core.inj.get() {
+                        i.forgets(p, &n);
                     }
                 }
                 Effect::Synth(s) => {
@@ -1341,6 +1353,7 @@ mod live {
                 });
             }
             let rpc = Rpc::new(link.clone());
+            link.keep_in_step();
             // what is queued goes out once the host's view of the tree is in
             self.core.writer.pause();
             self.core.tw().catch_up(true);
@@ -1610,10 +1623,11 @@ mod live {
                 other => other,
             };
             let m = match (&self.rpc, i) {
-                // only directory move replies come this way; later pushes name the new path, so the move lands first
+                // later pushes name a moved entry's new path, so the move lands first
                 (Some(r), In::Msg(Msg::Resp { id, res })) => {
-                    if let Some(m) = r.route_ordered(id, res) {
-                        self.core.await_dir_move(&m);
+                    let moves = |m: &_| self.core.moves_answered(m);
+                    if let Some(any) = r.route_ordered(id, res, moves) {
+                        self.core.await_move(&any);
                     }
                     None
                 }
@@ -1624,7 +1638,13 @@ mod live {
                 },
             };
             match m {
-                Some(Msg::Push(p)) => self.on_push(p)?,
+                Some(Msg::Push(p)) => {
+                    let done = self.on_push(p);
+                    if let Some(l) = &self.link {
+                        l.push_applied();
+                    }
+                    done?
+                }
                 Some(Msg::Pong { t_ns, host_ns }) => {
                     let now = now_ns();
                     let rtt = now.saturating_sub(t_ns);
@@ -2084,9 +2104,36 @@ mod live {
             });
         }
 
+        // answers kept in order with the pushes come through the inbox, which the loop has stopped reading
+        fn answers(&self) -> Option<(Sender<()>, JoinHandle<()>)> {
+            let (r, inbox) = (self.rpc.clone()?, self.inbox.clone());
+            let (stop, stopped) = bounded(0);
+            let run = move || {
+                loop {
+                    select! {
+                        recv(inbox) -> i => match i {
+                            Ok(In::Msg(Msg::Resp { id, res })) => {
+                                r.route_ordered(id, res, |_| ());
+                            }
+                            Ok(i) => {
+                                r.dispatch(i);
+                            }
+                            Err(_) => return,
+                        },
+                        recv(stopped) -> _ => return,
+                    }
+                }
+            };
+            let j = thread::Builder::new()
+                .name("proj-answers".into())
+                .spawn(run);
+            Some((stop, j.ok()?))
+        }
+
         // order matters: injector, unmount, pending closes, write pipe and link (so final commits land), then settler
         fn shutdown(mut self) -> Option<&'static str> {
             self.dial_stop.store(true, Relaxed);
+            let answers = self.answers();
             // handlers the unmount waits on must not wait for a link the stopped dialer never brings
             self.remote.close();
             self.core.writer.resume();
@@ -2117,6 +2164,10 @@ mod live {
             }
             if let Some(l) = self.link.take() {
                 l.close(self.bye.clone());
+            }
+            if let Some((stop, j)) = answers {
+                drop(stop);
+                let _ = j.join();
             }
             *lock(&self.link_slot) = None;
             self.remote.set(None);

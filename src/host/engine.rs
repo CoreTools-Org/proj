@@ -2778,7 +2778,7 @@ pub(crate) mod tests {
         ));
         e.stop().unwrap();
         crate::sys::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
-        drop(lock);
+        crate::sys::fs::flock(&lock, FlockOperation::Unlock).unwrap();
         Engine::start(cfg(&t, None)).unwrap().stop().unwrap();
     }
 

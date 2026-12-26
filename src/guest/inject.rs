@@ -2,9 +2,13 @@
 use super::coherence::Ident;
 #[cfg(target_os = "macos")]
 use super::mount_mac;
+#[cfg(target_os = "macos")]
+use super::tree::NEW_PREFIX;
 use super::tree::NodeId;
 #[cfg(unix)]
 use super::tree::{Effect, GTree, ROOT, Synth, Vis};
+#[cfg(target_os = "linux")]
+use crate::proto::RelPath;
 #[cfg(unix)]
 use crate::proto::{Kind, Name};
 #[cfg(unix)]
@@ -13,6 +17,8 @@ use crate::sys::fd::OwnedFd;
 use crate::sys::fs::Errno;
 #[cfg(unix)]
 use crate::sys::fs::{AtFlags, Mode, OFlags};
+#[cfg(target_os = "macos")]
+use crate::sys::{fd::AsFd, fs_unix::resize_nofollow};
 #[cfg(target_os = "macos")]
 use crossbeam_channel::RecvTimeoutError;
 #[cfg(unix)]
@@ -76,6 +82,12 @@ const ROOT_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 
 #[cfg(target_os = "macos")]
+const REPLACE_WAITS: [Duration; 3] = [
+    Duration::from_millis(1),
+    Duration::from_millis(3),
+    Duration::from_millis(9),
+];
+#[cfg(target_os = "macos")]
 const ROOT_POLL: Duration = Duration::from_millis(20);
 #[cfg(target_os = "macos")]
 const ROOT_WAIT: Duration = Duration::from_secs(30);
@@ -83,6 +95,8 @@ const ROOT_WAIT: Duration = Duration::from_secs(30);
 const FAULT_UNSEEN: u8 = 1;
 #[cfg(target_os = "macos")]
 const FAULT_ROOT: u8 = 2;
+#[cfg(target_os = "macos")]
+const FAULT_DEAF: u8 = 3;
 #[cfg(target_os = "macos")]
 const IDENT_PID: u8 = 1;
 #[cfg(target_os = "macos")]
@@ -94,12 +108,15 @@ pub const UNSEEN_HINT: &str = "host changes are not replayed through the mount: 
 pub const ROOT_HINT: &str =
     "some host changes were not replayed through the mount because its root could not be verified";
 
+#[cfg(target_os = "macos")]
+pub const DEAF_HINT: &str = "this version of macOS can show an old file or name for a moment after the host changed it: macOS 27.2 or later does not";
+
 // the decided identification is how handlers recognise requests; Claim means events must not be replayed
 #[cfg(target_os = "macos")]
 pub type Boot = Box<dyn FnOnce(Option<&OwnedFd>) -> Ident + Send>;
 
 #[cfg(unix)]
-struct Shared {
+pub(super) struct Shared {
     tid: AtomicI32,
     stalled: AtomicBool,
     #[cfg(target_os = "macos")]
@@ -107,7 +124,10 @@ struct Shared {
     #[cfg(target_os = "macos")]
     ident: AtomicU8,
     #[cfg(target_os = "macos")]
-    window: Window,
+    pub(super) window: Window,
+    // set once the kernel is known to keep the names it is told to forget
+    #[cfg(target_os = "macos")]
+    pub(super) names: std::sync::OnceLock<Arc<super::names::Queue>>,
     #[cfg(target_os = "macos")]
     fault: AtomicU8,
     #[cfg(target_os = "macos")]
@@ -118,6 +138,10 @@ struct Shared {
     seq: AtomicU64,
     // offer order of the priority events not yet taken by the worker, oldest first
     fast_seqs: Mutex<VecDeque<u64>>,
+    #[cfg(target_os = "linux")]
+    hurried: Mutex<FxHashSet<NodeId>>,
+    #[cfg(target_os = "linux")]
+    lent: AtomicU64,
 }
 
 #[cfg(unix)]
@@ -133,6 +157,8 @@ impl Shared {
             #[cfg(target_os = "macos")]
             window: Window::new(),
             #[cfg(target_os = "macos")]
+            names: std::sync::OnceLock::new(),
+            #[cfg(target_os = "macos")]
             fault: AtomicU8::new(0),
             #[cfg(target_os = "macos")]
             skipped: AtomicU64::new(0),
@@ -140,6 +166,10 @@ impl Shared {
             named: Mutex::new(FxHashMap::default()),
             seq: AtomicU64::new(0),
             fast_seqs: Mutex::new(VecDeque::new()),
+            #[cfg(target_os = "linux")]
+            hurried: Mutex::new(FxHashSet::default()),
+            #[cfg(target_os = "linux")]
+            lent: AtomicU64::new(0),
         }
     }
 }
@@ -198,14 +228,24 @@ pub enum Act<'a> {
     Symlink(NodeId, &'a [u8]),
     Unlink(NodeId, &'a [u8]),
     Rmdir(NodeId, &'a [u8]),
+    // a delete of either kind that takes nothing from the tree
+    #[cfg(target_os = "macos")]
+    Drop(NodeId, &'a [u8]),
     // source parent and name, then target parent and name; both must match
     Rename(NodeId, &'a [u8], NodeId, &'a [u8]),
     // the new parent and the new name
     Link(NodeId, &'a [u8]),
-    // false when the open is for reading only: the injector always opens for writing
+    // whether the open is for writing
     Open(NodeId, bool),
-    // false when the request carries a file handle that is not an injected one
-    Setattr(NodeId, bool),
+    // false when the request carries a file handle that is not an injected one. the size and the mode are those it asks
+    // for: a save that empties the file first must never pass for the injector's
+    Truncate(NodeId, bool, u64),
+    Chmod(NodeId, bool, u32),
+    // the same by the directory and name it goes to: it must reach no other file that is there by then
+    #[cfg(target_os = "macos")]
+    SizeAt(NodeId, &'a [u8], u64),
+    #[cfg(target_os = "macos")]
+    ModeAt(NodeId, &'a [u8], u32),
     // false when the handle is not an injected one
     Fallocate(NodeId, bool),
 }
@@ -220,10 +260,17 @@ enum Class {
     Symlink,
     Unlink,
     Rmdir,
+    #[cfg(target_os = "macos")]
+    Drop,
     Rename,
     Link,
     Open,
-    Setattr,
+    Truncate,
+    Chmod,
+    #[cfg(target_os = "macos")]
+    SizeAt,
+    #[cfg(target_os = "macos")]
+    ModeAt,
     Fallocate,
 }
 
@@ -244,10 +291,21 @@ impl<'a> Act<'a> {
             Act::Symlink(p, n) => (Class::Symlink, p, n, 0, NO),
             Act::Unlink(p, n) => (Class::Unlink, p, n, 0, NO),
             Act::Rmdir(p, n) => (Class::Rmdir, p, n, 0, NO),
+            #[cfg(target_os = "macos")]
+            Act::Drop(p, n) => (Class::Drop, p, n, 0, NO),
             Act::Rename(p, n, q, m) => (Class::Rename, p, n, q, m),
             Act::Link(q, m) => (Class::Link, q, m, 0, NO),
-            Act::Open(i, ours) => return ours.then_some((Class::Open, i, NO, 0, NO)),
-            Act::Setattr(i, ours) => return ours.then_some((Class::Setattr, i, NO, 0, NO)),
+            Act::Open(i, write) => (Class::Open, i, NO, u64::from(write), NO),
+            Act::Truncate(i, ours, size) => {
+                return ours.then_some((Class::Truncate, i, NO, size, NO));
+            }
+            Act::Chmod(i, ours, mode) => {
+                return ours.then_some((Class::Chmod, i, NO, u64::from(mode), NO));
+            }
+            #[cfg(target_os = "macos")]
+            Act::SizeAt(p, n, size) => (Class::SizeAt, p, n, size, NO),
+            #[cfg(target_os = "macos")]
+            Act::ModeAt(p, n, mode) => (Class::ModeAt, p, n, u64::from(mode), NO),
             Act::Fallocate(i, ours) => return ours.then_some((Class::Fallocate, i, NO, 0, NO)),
         })
     }
@@ -293,14 +351,31 @@ impl Window {
     }
 
     pub fn matches(&self, act: &Act<'_>) -> bool {
+        self.find(act, |_, _| ())
+    }
+
+    // for one request alone: of two alike the other is a user's, whichever comes first
+    #[cfg(target_os = "macos")]
+    pub fn takes(&self, act: &Act<'_>) -> bool {
+        self.find(act, |held, i| {
+            held.swap_remove(i);
+        })
+    }
+
+    fn find(&self, act: &Act<'_>, then: impl FnOnce(&mut Vec<(u64, Held)>, usize)) -> bool {
         if self.armed.load(Ordering::Acquire) == 0 {
             return false;
         }
         let Some((c, a, n, b, m)) = act.key() else {
             return false;
         };
-        lock(&self.held).iter().any(|(_, h)| {
+        let mut held = lock(&self.held);
+        let at = held.iter().position(|(_, h)| {
             h.0 == c && h.1 == a && h.2.as_slice() == n && h.3 == b && h.4.as_slice() == m
+        });
+        at.is_some_and(|i| {
+            then(&mut held, i);
+            true
         })
     }
 }
@@ -408,6 +483,8 @@ pub struct Injector {
     fast: Sender<Queued>,
     sh: Arc<Shared>,
     tree: Arc<RwLock<GTree>>,
+    #[cfg(target_os = "linux")]
+    mount: PathBuf,
 }
 
 #[cfg(unix)]
@@ -476,6 +553,8 @@ impl Injector {
             before,
             tree: tree.clone(),
             back: back_tx,
+            #[cfg(target_os = "macos")]
+            last_dir: Mutex::new(None),
         };
         #[cfg(target_os = "linux")]
         let job = move || w.run();
@@ -490,6 +569,8 @@ impl Injector {
                 fast: fast_tx,
                 sh,
                 tree,
+                #[cfg(target_os = "linux")]
+                mount: mount.to_path_buf(),
             }),
             InjectorThread {
                 stop: stop_tx,
@@ -543,6 +624,60 @@ impl Injector {
                 self.unqueue(key, &e.into_inner().1)
             }
         }
+    }
+
+    // ahead of the queue, for an open that waits until the kernel has this file's size
+    #[cfg(target_os = "linux")]
+    pub fn hurry(&self, node: NodeId) {
+        if !lock(&self.sh.hurried).insert(node) {
+            return;
+        }
+        let q = (
+            self.sh.seq.fetch_add(1, Ordering::Relaxed),
+            Synth::Modify { node },
+        );
+        let mut seqs = lock(&self.sh.fast_seqs);
+        seqs.push_back(q.0);
+        if self.fast.try_send(q).is_err() {
+            seqs.pop_back();
+            lock(&self.sh.hurried).remove(&node);
+        }
+    }
+
+    // ahead of the queue, for an open that found the file this move takes the place of. made twice it does nothing
+    #[cfg(target_os = "macos")]
+    pub fn hurry_move(&self, m: Synth) {
+        if self.sh.off.load(Ordering::Acquire) {
+            return;
+        }
+        self.sh.hold(&m);
+        let q = (self.sh.seq.fetch_add(1, Ordering::Relaxed), m);
+        let mut seqs = lock(&self.sh.fast_seqs);
+        seqs.push_back(q.0);
+        if let Err(e) = self.fast.try_send(q) {
+            seqs.pop_back();
+            drop(seqs);
+            self.sh.release(&e.into_inner().1);
+        }
+    }
+
+    // has the kernel ask for this file's attributes; not for a thread that serves requests
+    #[cfg(target_os = "linux")]
+    pub fn look(&self, rel: &RelPath) {
+        let at = self.mount.join(rel.as_str());
+        let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::STATX_FORCE_SYNC;
+        let _ = rustix::fs::statx(
+            rustix::fs::CWD,
+            &at,
+            flags,
+            rustix::fs::StatxFlags::BASIC_STATS,
+        );
+    }
+
+    // a read-only file is open to a write only while the injector raises its event
+    #[cfg(target_os = "linux")]
+    pub fn lends(&self, node: NodeId) -> bool {
+        self.sh.lent.load(Ordering::Acquire) == node
     }
 
     fn unqueue(&self, key: Option<(bool, NodeId)>, s: &Synth) -> bool {
@@ -605,12 +740,45 @@ impl Injector {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn drops(&self, act: &Act<'_>) -> bool {
+        self.sh.window.takes(act)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn forgets(&self, parent: NodeId, name: &Name) {
+        if let Some(q) = self.sh.names.get() {
+            q.changed(parent, name.clone());
+        }
+    }
+
+    // whether a size or mode meant for another file came to the one that has taken its place since
+    #[cfg(target_os = "macos")]
+    pub fn strayed(
+        &self,
+        (parent, name): (NodeId, &Name),
+        size: Option<u64>,
+        mode: Option<u32>,
+    ) -> bool {
+        let n = name.as_str().as_bytes();
+        let armed = |a: Act<'_>| self.sh.window.matches(&a);
+        size.is_some_and(|s| armed(Act::SizeAt(parent, n, s)))
+            || mode.is_some_and(|m| armed(Act::ModeAt(parent, n, m & 0o7777)))
+    }
+
+    // whether it is emptying the file for a moment
+    #[cfg(target_os = "macos")]
+    pub fn zeroing(&self, id: NodeId) -> bool {
+        self.sh.window.matches(&Act::Truncate(id, true, 0))
+    }
+
     // why host changes are, or were, not replayed through the mount, for the status line
     #[cfg(target_os = "macos")]
     pub fn fault(&self) -> Option<&'static str> {
         match self.sh.fault.load(Ordering::Acquire) {
             FAULT_UNSEEN => Some(UNSEEN_HINT),
             FAULT_ROOT => Some(ROOT_HINT),
+            FAULT_DEAF => Some(DEAF_HINT),
             _ => None,
         }
     }
@@ -642,10 +810,45 @@ struct Worker {
     before: Option<u64>,
     tree: Arc<RwLock<GTree>>,
     back: Sender<Vec<Effect>>,
+    #[cfg(target_os = "macos")]
+    last_dir: Mutex<Option<(NodeId, Arc<OwnedFd>)>>,
+}
+
+// proj's own module numbers a file by its node, with the root's number moved out of the way
+#[cfg(target_os = "macos")]
+pub(super) fn ino_of(id: NodeId) -> u64 {
+    match id {
+        1 => 2,
+        2 => 1 << 63 | 2,
+        n => n,
+    }
+}
+
+// the directory at a path, if it is the one meant: the kernel can still have another there, and what is done in that
+// one would pass for a user's change
+#[cfg(target_os = "macos")]
+pub(super) fn open_dir(root: &OwnedFd, id: NodeId, path: &str) -> io::Result<OwnedFd> {
+    let at = crate::proto::RelPath::new(path).map_err(|_| io::Error::from(Errno::INVAL))?;
+    let fd = crate::sys::open_beneath(root.as_fd(), &at, ROOT_FLAGS)?;
+    if rustix::fs::fstat(&fd)?.st_ino == ino_of(id) {
+        Ok(fd)
+    } else {
+        Err(Errno::STALE.into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_at(dir: &OwnedFd, name: &str, id: NodeId) -> io::Result<()> {
+    let st = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if st.st_ino == ino_of(id) {
+        Ok(())
+    } else {
+        Err(Errno::STALE.into())
+    }
 }
 
 #[cfg(unix)]
-fn push_name(path: &mut String, name: &Name) {
+pub(super) fn push_name(path: &mut String, name: &Name) {
     if !path.is_empty() {
         path.push('/');
     }
@@ -707,6 +910,17 @@ impl Worker {
         if !replay {
             self.sh.off.store(true, Ordering::Release);
         }
+        #[cfg(target_os = "macos")]
+        let names = super::coherence::deaf()
+            .then(|| {
+                if super::coherence::keeps_names() {
+                    self.sh.fault.store(FAULT_DEAF, Ordering::Release);
+                }
+                let root = root.as_ref()?.fd.as_ref()?.try_clone().ok()?;
+                let (tree, back) = (self.tree.clone(), self.back.clone());
+                super::names::Names::start(root, tree, self.sh.clone(), back).ok()
+            })
+            .flatten();
         let (mut a, mut b) = (String::new(), String::new());
         let mut turns = Turns::default();
         let mut batch = Vec::new();
@@ -720,6 +934,8 @@ impl Worker {
             if let Synth::Modify { node } | Synth::Attrib { node } = &batch[0] {
                 let modify = matches!(batch[0], Synth::Modify { .. });
                 lock(&self.sh.queued).remove(&(modify, *node));
+                #[cfg(target_os = "linux")]
+                lock(&self.sh.hurried).remove(node);
             }
             #[cfg(target_os = "linux")]
             if root.is_none() {
@@ -748,10 +964,18 @@ impl Worker {
                     .fetch_add(batch.len() as u64, Ordering::Relaxed);
                 self.sh.fault.store(FAULT_ROOT, Ordering::Release);
             }
+            let mut told = false;
+            #[cfg(target_os = "linux")]
+            let mut running = None;
             if let Some(r) = target {
                 match &batch[..] {
                     [s] => {
-                        let _ = self.inject(r, s, &mut a, &mut b);
+                        let r = self.replay(r, s, &mut a, &mut b);
+                        told = r.is_ok();
+                        #[cfg(target_os = "linux")]
+                        if r.is_err_and(|e| e.raw_os_error() == Some(libc::ETXTBSY)) {
+                            running = begun.map(|(node, _)| node);
+                        }
                     }
                     all => self.inject_parallel(r, all),
                 }
@@ -759,7 +983,8 @@ impl Worker {
             let mut fx = Vec::new();
             let mut t = super::fs::tree_write(&self.tree);
             // a truncate begun after the version was shown has returned: the kernel's size is that version's
-            if let Some((node, gen_)) = begun
+            if told
+                && let Some((node, gen_)) = begun
                 && let Some(n) = t.get_mut(node)
                 && n.size_gen == gen_
                 && n.kernel_ver() == n.meta.version()
@@ -768,6 +993,14 @@ impl Worker {
             }
             for s in &batch {
                 t.settle(s, &mut fx);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(id) = running {
+                t.leave_running(id, &mut fx);
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(names) = &names {
+                batch.iter().for_each(|s| names.shown(s, &t));
             }
             drop(t);
             for s in &batch {
@@ -890,7 +1123,7 @@ impl Worker {
         let lane = || {
             let (mut a, mut b) = (String::new(), String::new());
             while let Some(s) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let _ = self.inject(root, s, &mut a, &mut b);
+                let _ = self.replay(root, s, &mut a, &mut b);
             }
         };
         thread::scope(|sc| {
@@ -918,6 +1151,147 @@ impl Worker {
         Idle
     }
 
+    // what `path` is relative to for a replay in the directory `id`, which `path` names; it is then left empty. None when
+    // it stays the path from the root
+    #[cfg(target_os = "macos")]
+    fn dir(
+        &self,
+        root: &OwnedFd,
+        id: NodeId,
+        path: &mut String,
+    ) -> io::Result<Option<Arc<OwnedFd>>> {
+        if id == ROOT || !super::coherence::native_module() {
+            return Ok(None);
+        }
+        let last = lock(&self.last_dir).clone();
+        let fd = match last.filter(|(d, _)| *d == id) {
+            Some((_, fd)) => fd,
+            None => {
+                let fd = Arc::new(open_dir(root, id, path)?);
+                *lock(&self.last_dir) = Some((id, fd.clone()));
+                fd
+            }
+        };
+        path.clear();
+        Ok(Some(fd))
+    }
+
+    // the same for an entry by its node, with `path` then naming it; fails if the kernel has another there
+    #[cfg(target_os = "macos")]
+    fn entry(
+        &self,
+        root: &OwnedFd,
+        (id, parent, name): (NodeId, NodeId, &Name),
+        path: &mut String,
+    ) -> io::Result<Option<Arc<OwnedFd>>> {
+        let dir = self.dir(root, parent, path)?;
+        push_name(path, name);
+        if super::coherence::native_module() {
+            is_at(dir.as_deref().unwrap_or(root), path, id)?;
+        }
+        Ok(dir)
+    }
+
+    // proj's own module gives everyone who has a file open one handle, so an open for writing here would take the place of
+    // theirs, and against a cache drop and a reader of the same file it can lock the kernel up. there a file is told of
+    // as changed by its path alone
+    fn resizes_by_path(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return super::coherence::native_module();
+        #[cfg(target_os = "linux")]
+        false
+    }
+
+    // someone who looked the name up since has the new file under it already, and the kernel does nothing to move a file
+    // onto itself: its names are dropped for another try, and what is left then is to say the file changed
+    #[cfg(target_os = "macos")]
+    fn show_replaced(
+        &self,
+        root: &OwnedFd,
+        from: (NodeId, &Name),
+        to: &str,
+        rename: impl Fn() -> Result<(), Errno>,
+    ) -> io::Result<()> {
+        let missed = || {
+            let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+            let id = t.ghost(from.0, from.1)?;
+            t.get(id).map(|n| (id, n.meta.size))
+        };
+        for wait in REPLACE_WAITS {
+            if missed().is_none() {
+                return Ok(());
+            }
+            let _ = self.back.send(vec![Effect::InvalInode(from.0)]);
+            thread::sleep(wait);
+            rename()?;
+        }
+        let Some((id, size)) = missed() else {
+            return Ok(());
+        };
+        self.resize(root, (from.0, to), (id, size))
+    }
+
+    // by its path, as `resizes_by_path` has it, which is looked at just before
+    #[cfg(target_os = "macos")]
+    fn resize(
+        &self,
+        dir: &OwnedFd,
+        (parent, name): (NodeId, &str),
+        (id, size): (NodeId, u64),
+    ) -> io::Result<()> {
+        is_at(dir, name, id)?;
+        let path = rustix::fs::getpath(dir)?;
+        let there = crate::sys::fs::open(path.as_c_str(), ROOT_FLAGS, Mode::empty())?;
+        let ino = |d| rustix::fs::fstat(d).map(|s| (s.st_dev, s.st_ino));
+        if ino(&there)? != ino(dir)? {
+            return Err(Errno::STALE.into());
+        }
+        let _w = self.arm(&[
+            Act::Truncate(id, true, size),
+            Act::SizeAt(parent, name.as_bytes(), size),
+        ]);
+        resize_nofollow(dir.as_fd(), name, size)
+    }
+
+    // the kernel takes a size only from a truncate and lets nobody truncate a read-only file, so it is told for the
+    // moment that this one is not; the truncate's reply takes that back
+    #[cfg(target_os = "linux")]
+    fn resize_read_only(
+        &self,
+        root: &OwnedFd,
+        node: NodeId,
+        rel: &str,
+        perm: u16,
+        size: u64,
+    ) -> io::Result<()> {
+        self.sh.lent.store(node, Ordering::Release);
+        let resized = rustix::fs::chmodat(root, rel, mode(perm | 0o200), AtFlags::empty())
+            .and_then(|()| {
+                crate::sys::fs::openat(
+                    root,
+                    rel,
+                    OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+            })
+            .and_then(|fd| crate::sys::fs::ftruncate(&fd, size));
+        let back = match resized {
+            Ok(()) => Ok(()),
+            Err(_) => rustix::fs::chmodat(root, rel, mode(perm), AtFlags::empty()),
+        };
+        self.sh.lent.store(0, Ordering::Release);
+        Ok(resized.and(back)?)
+    }
+
+    fn replay(&self, root: &OwnedFd, s: &Synth, a: &mut String, b: &mut String) -> io::Result<()> {
+        let done = self.inject(root, s, a, b);
+        #[cfg(target_os = "macos")]
+        if done.is_err() {
+            *lock(&self.last_dir) = None;
+        }
+        done
+    }
+
     // paths are computed under the read lock, the syscalls run with no lock held
     fn inject(&self, root: &OwnedFd, s: &Synth, a: &mut String, b: &mut String) -> io::Result<()> {
         match s {
@@ -939,6 +1313,10 @@ impl Worker {
                         n.meta.size,
                     )
                 };
+                #[cfg(target_os = "macos")]
+                let dir = self.dir(root, *parent, a)?;
+                #[cfg(target_os = "macos")]
+                let root = dir.as_deref().unwrap_or(root);
                 push_name(a, name);
                 let nm = name.as_str().as_bytes();
                 match kind {
@@ -952,40 +1330,96 @@ impl Worker {
                         crate::sys::fs::symlinkat(l.as_str(), root, a.as_str())?
                     }
                     Kind::File => {
+                        let by_path = self.resizes_by_path();
+                        let access = if by_path {
+                            OFlags::RDONLY
+                        } else {
+                            OFlags::WRONLY
+                        };
                         let flags = OFlags::CREATE
                             | OFlags::EXCL
-                            | OFlags::WRONLY
+                            | access
                             | OFlags::NOFOLLOW
                             | OFlags::CLOEXEC;
                         let fd = {
                             let _w = self.arm(&[
                                 Act::Lookup(*parent, nm),
                                 Act::Create(*parent, nm),
-                                Act::Open(id, true),
+                                Act::Open(id, !by_path),
                             ]);
                             crate::sys::fs::openat(root, a.as_str(), flags, mode(perm))?
                         };
+                        // whoever waited to write to it may hold the lock the truncate needs
+                        if let Some(n) = super::fs::tree_write(&self.tree).get_mut(id) {
+                            n.making = false;
+                        }
                         // a file born with content also shows IN_MODIFY before its close, as natively
                         if size > 0 {
-                            let _w = self.arm(&[Act::Setattr(id, true)]);
+                            // the host can have put another in its place meanwhile, which the size is not of
+                            #[cfg(target_os = "macos")]
+                            {
+                                let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+                                if t.child(*parent, name.as_str()) != Some(id) {
+                                    return Ok(());
+                                }
+                            }
+                            #[cfg(target_os = "macos")]
+                            if by_path {
+                                return self.resize(root, (*parent, a), (id, size));
+                            }
+                            let _w = self.arm(&[Act::Truncate(id, true, size)]);
                             crate::sys::fs::ftruncate(&fd, size)?;
                         }
                     }
                 }
             }
             Synth::Modify { node } | Synth::Attrib { node } => {
+                #[cfg(target_os = "macos")]
+                let at;
                 let (kind, perm, size) = {
                     let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
                     let Some(n) = t.get(*node) else { return Ok(()) };
-                    if n.vis != Vis::Live || !t.visible_path_of(*node, a) {
-                        return Ok(());
+                    #[cfg(target_os = "linux")]
+                    let seen = t.visible_path_of(*node, a);
+                    #[cfg(target_os = "macos")]
+                    let seen = {
+                        at = t.visible_at(*node).filter(|_| *node != ROOT);
+                        at.as_ref().is_some_and(|(p, _)| t.visible_path_of(*p, a))
+                    };
+                    if n.vis != Vis::Live || !seen {
+                        return Err(Errno::NOENT.into());
                     }
                     (n.meta.kind, n.meta.perm, n.meta.size)
                 };
                 if kind == Kind::Symlink {
                     return Ok(());
                 }
-                if matches!(s, Synth::Modify { .. }) && kind == Kind::File && perm & 0o200 != 0 {
+                #[cfg(target_os = "macos")]
+                let dir = match &at {
+                    Some((parent, name)) => self.entry(root, (*node, *parent, name), a)?,
+                    None => None,
+                };
+                #[cfg(target_os = "macos")]
+                let root = dir.as_deref().unwrap_or(root);
+                // elsewhere the path goes from the root, and names no entry of a directory
+                #[cfg(target_os = "macos")]
+                let parent = at
+                    .as_ref()
+                    .filter(|_| super::coherence::native_module())
+                    .map_or(0, |(p, _)| *p);
+                let (modify, writable) = (
+                    matches!(s, Synth::Modify { .. }) && kind == Kind::File,
+                    perm & 0o200 != 0,
+                );
+                #[cfg(target_os = "linux")]
+                if modify && !writable && !SIZES_FROM_ATTRS.load(Ordering::Relaxed) {
+                    return self.resize_read_only(root, *node, a, perm, size);
+                }
+                if modify && writable {
+                    #[cfg(target_os = "macos")]
+                    if self.resizes_by_path() {
+                        return self.resize(root, (parent, a), (*node, size));
+                    }
                     // truncating to the current size raises IN_MODIFY without touching content
                     let opened = {
                         let _w = self.arm(&[Act::Open(*node, true)]);
@@ -1004,21 +1438,36 @@ impl Worker {
                             return Ok(rustix::fs::fallocate(&fd, keep, 0, 1)?);
                         }
                         Ok(fd) => {
-                            let _w = self.arm(&[Act::Setattr(*node, true)]);
+                            let _w = self.arm(&[Act::Truncate(*node, true, size)]);
                             crate::sys::fs::ftruncate(&fd, size)?;
                             // fskit keeps its cached pages across a same-size truncate: zero and back drops them
                             #[cfg(target_os = "macos")]
                             if size > 0 {
-                                crate::sys::fs::ftruncate(&fd, 0)?;
-                                crate::sys::fs::ftruncate(&fd, size)?;
+                                let _w = self.arm(&[Act::Truncate(*node, true, 0)]);
+                                let written = {
+                                    let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+                                    t.get(*node).is_none_or(|n| n.staging.is_some())
+                                };
+                                if !written {
+                                    crate::sys::fs::ftruncate(&fd, 0)?;
+                                    crate::sys::fs::ftruncate(&fd, size)?;
+                                }
                             }
                             return Ok(());
                         }
-                        Err(Errno::ACCESS | Errno::PERM | Errno::ROFS | Errno::TXTBSY) => {}
+                        #[cfg(target_os = "linux")]
+                        Err(Errno::TXTBSY) => return Err(Errno::TXTBSY.into()),
+                        #[cfg(target_os = "macos")]
+                        Err(Errno::TXTBSY) => {}
+                        Err(Errno::ACCESS | Errno::PERM | Errno::ROFS) => {}
                         Err(e) => return Err(e.into()),
                     }
                 }
-                let _w = self.arm(&[Act::Setattr(*node, true)]);
+                let _w = self.arm(&[
+                    Act::Chmod(*node, true, u32::from(perm) & 0o7777),
+                    #[cfg(target_os = "macos")]
+                    Act::ModeAt(parent, a.as_bytes(), u32::from(perm) & 0o7777),
+                ]);
                 rustix::fs::chmodat(root, a.as_str(), mode(perm), AtFlags::empty())?;
             }
             Synth::Delete { parent, name, dir } => {
@@ -1032,6 +1481,10 @@ impl Worker {
                         return Ok(());
                     }
                 }
+                #[cfg(target_os = "macos")]
+                let at = self.dir(root, *parent, a)?;
+                #[cfg(target_os = "macos")]
+                let root = at.as_deref().unwrap_or(root);
                 push_name(a, name);
                 let nm = name.as_str().as_bytes();
                 let (flags, last) = if *dir {
@@ -1050,19 +1503,41 @@ impl Worker {
             } => {
                 {
                     let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+                    #[cfg(target_os = "macos")]
+                    if t.ghost(*from_parent, from).is_none() {
+                        return Ok(());
+                    }
                     if !t.visible_path_of(*from_parent, a) || !t.visible_path_of(*to_parent, b) {
                         return Ok(());
                     }
                 }
+                let (out, into) = (root, root);
+                #[cfg(target_os = "macos")]
+                let (left, entered) = (
+                    self.dir(root, *from_parent, a)?,
+                    self.dir(root, *to_parent, b)?,
+                );
+                #[cfg(target_os = "macos")]
+                let (out, into) = (
+                    left.as_deref().unwrap_or(out),
+                    entered.as_deref().unwrap_or(into),
+                );
                 push_name(a, from);
                 push_name(b, to);
                 let (src, dst) = (from.as_str().as_bytes(), to.as_str().as_bytes());
-                let _w = self.arm(&[
-                    Act::Lookup(*from_parent, src),
-                    Act::Lookup(*to_parent, dst),
-                    Act::Rename(*from_parent, src, *to_parent, dst),
-                ]);
-                crate::sys::fs::renameat(root, a.as_str(), root, b.as_str())?;
+                let rename = || {
+                    let _w = self.arm(&[
+                        Act::Lookup(*from_parent, src),
+                        Act::Lookup(*to_parent, dst),
+                        Act::Rename(*from_parent, src, *to_parent, dst),
+                    ]);
+                    crate::sys::fs::renameat(out, a.as_str(), into, b.as_str())
+                };
+                rename()?;
+                #[cfg(target_os = "macos")]
+                if from.as_str().starts_with(NEW_PREFIX) {
+                    return self.show_replaced(into, (*from_parent, from), b, rename);
+                }
             }
         }
         Ok(())
@@ -1117,13 +1592,41 @@ mod tests {
         assert!(!w.matches(&Act::Create(5, b"b")));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_size_or_mode_meant_for_another_file_of_the_name_is_known() {
+        let (w, n) = (Window::new(), b"out.o".as_slice());
+        let armed = w.arm(&[Act::Truncate(7, true, 40), Act::SizeAt(3, n, 40)]);
+        assert!(w.matches(&Act::SizeAt(3, n, 40)) && !w.matches(&Act::Truncate(8, true, 40)));
+        assert!(!w.matches(&Act::SizeAt(3, n, 41)) && !w.matches(&Act::SizeAt(3, b"o", 40)));
+        assert!(!w.matches(&Act::ModeAt(3, n, 40)) && !w.matches(&Act::SizeAt(4, n, 40)));
+        drop(armed);
+        assert!(!w.matches(&Act::SizeAt(3, n, 40)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_name_dropped_for_the_kernel_takes_one_request_and_leaves_a_users() {
+        let w = Window::new();
+        let act = Act::Drop(1, b"f");
+        assert!(!w.takes(&act));
+        let armed = w.arm(&[act]);
+        assert!(!w.takes(&Act::Drop(1, b"g")) && !w.matches(&Act::Unlink(1, b"f")));
+        assert!(w.takes(&act));
+        assert!(!w.takes(&act), "that one is a user's");
+        drop(armed);
+        drop(w.arm(&[act]));
+        assert!(!w.takes(&act));
+    }
+
     #[test]
     fn a_disarmed_window_matches_nothing() {
         let w = Window::new();
         let acts = [
             Act::Lookup(1, b"a"),
             Act::Open(2, true),
-            Act::Setattr(2, true),
+            Act::Truncate(2, true, 5),
+            Act::Chmod(2, true, 0o644),
             Act::Rename(1, b"a", 1, b"b"),
         ];
         for a in &acts {
@@ -1163,11 +1666,22 @@ mod tests {
     #[test]
     fn inode_operations_need_the_injector_s_kind_of_handle_and_open() {
         let w = Window::new();
-        let _g = w.arm(&[Act::Open(9, true), Act::Setattr(9, true)]);
+        let _g = w.arm(&[
+            Act::Open(9, true),
+            Act::Truncate(9, true, 7),
+            Act::Chmod(9, true, 0o600),
+        ]);
         assert!(w.matches(&Act::Open(9, true)));
-        assert!(w.matches(&Act::Setattr(9, true)));
+        assert!(w.matches(&Act::Truncate(9, true, 7)));
+        assert!(w.matches(&Act::Chmod(9, true, 0o600)));
         assert!(!w.matches(&Act::Open(9, false)));
-        assert!(!w.matches(&Act::Setattr(9, false)));
+        assert!(!w.matches(&Act::Truncate(9, false, 7)));
+        assert!(!w.matches(&Act::Chmod(9, false, 0o600)));
+        assert!(
+            !w.matches(&Act::Truncate(9, true, 0)),
+            "a save that empties the file is not the injector's"
+        );
+        assert!(!w.matches(&Act::Chmod(9, true, 0o644)));
         assert!(!w.matches(&Act::Open(10, true)));
         assert!(!w.matches(&Act::Fallocate(9, true)));
         assert!(!w.matches(&Act::Link(9, b"n")));
@@ -1177,10 +1691,10 @@ mod tests {
     #[test]
     fn an_operation_that_can_never_be_the_injector_s_is_not_held() {
         let w = Window::new();
-        let _g = w.arm(&[Act::Setattr(4, false), Act::Open(4, false)]);
-        assert!(!w.matches(&Act::Setattr(4, true)));
-        assert!(!w.matches(&Act::Open(4, true)));
-        assert!(!w.matches(&Act::Setattr(4, false)));
+        let _g = w.arm(&[Act::Truncate(4, false, 3), Act::Chmod(4, false, 0o644)]);
+        assert!(!w.matches(&Act::Truncate(4, true, 3)));
+        assert!(!w.matches(&Act::Chmod(4, true, 0o644)));
+        assert!(!w.matches(&Act::Truncate(4, false, 3)));
     }
 
     #[cfg(target_os = "macos")]
@@ -1202,6 +1716,8 @@ mod tests {
                 fast,
                 sh: Arc::new(Shared::new()),
                 tree: Arc::new(RwLock::new(t)),
+                #[cfg(target_os = "linux")]
+                mount: PathBuf::new(),
             };
             (inj, rx, fast_rx)
         }
@@ -1274,6 +1790,8 @@ mod tests {
                 before: None,
                 tree: Arc::new(RwLock::new(t)),
                 back,
+                #[cfg(target_os = "macos")]
+                last_dir: Mutex::new(None),
             };
             let feeds = Feeds {
                 sh,

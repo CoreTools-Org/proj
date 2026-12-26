@@ -184,6 +184,8 @@ impl ProbeObs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Coherence {
+    // it was seen to keep a name it was told to forget
+    pub keeps_names: bool,
     pub attrs: bool,
     pub entries: bool,
     pub data: bool,
@@ -218,6 +220,7 @@ pub fn decide(obs: &ProbeObs, backend: BackendKind) -> Coherence {
         _ => Ident::Claim,
     };
     Coherence {
+        keeps_names: obs.timely && obs.entries.held && !obs.entries.fresh,
         attrs,
         entries,
         data,
@@ -240,6 +243,28 @@ static LIVE: Live = Live {
     via: AtomicU8::new(0),
 };
 
+// whether a name the kernel has seen stays until something is done to it, whatever the kernel is told
+static DEAF: AtomicBool = AtomicBool::new(false);
+static KEEPS_NAMES: AtomicBool = AtomicBool::new(false);
+
+pub fn deaf() -> bool {
+    DEAF.load(Relaxed)
+}
+
+// the same, but only if that was seen: where it could not be found out it is taken for one
+pub fn keeps_names() -> bool {
+    KEEPS_NAMES.load(Relaxed)
+}
+
+// also while it is still to be found out: such a kernel keeps what it is shown until then
+pub fn may_be_deaf() -> bool {
+    deaf() || native_module() && LIVE.via.load(Relaxed) == 0
+}
+
+pub fn native_module() -> bool {
+    LIVE.backend.load(Relaxed) == BackendKind::Native.code()
+}
+
 // the policy in force until the self-test has spoken: short lifetimes, truncate-driven sizes
 pub fn begin(backend: BackendKind) {
     LIVE.ttl_ms.store(SHORT_TTL_MS, Relaxed);
@@ -249,6 +274,8 @@ pub fn begin(backend: BackendKind) {
 }
 
 pub fn apply(c: &Coherence, backend: BackendKind) {
+    DEAF.store(backend == BackendKind::Native && !c.entries, Relaxed);
+    KEEPS_NAMES.store(backend == BackendKind::Native && c.keeps_names, Relaxed);
     let ms = u64::try_from(c.synced_ttl.as_millis()).unwrap_or(u64::MAX);
     LIVE.ttl_ms.store(ms, Relaxed);
     SIZES_FROM_ATTRS.store(false, Relaxed);

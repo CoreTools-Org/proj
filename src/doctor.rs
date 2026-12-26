@@ -19,6 +19,11 @@ const MACFUSE_MIN: (u32, u32) = (5, 5);
 // darwin 24.4 is macos 15.4
 #[cfg(target_os = "macos")]
 const FSKIT_DARWIN_MIN: (u32, u32) = (24, 4);
+// proj's own module, and the first kernel seen to forget the names it is told to
+#[cfg(target_os = "macos")]
+const NATIVE_DARWIN_MIN: (u32, u32) = (27, 0);
+#[cfg(target_os = "macos")]
+const NATIVE_DARWIN_GOOD: (u32, u32) = (27, 2);
 #[cfg(target_os = "macos")]
 const FSKIT_MODULE_ID: &str = "io.macfuse.app.fsmodule.macfuse";
 #[cfg(target_os = "macos")]
@@ -1173,6 +1178,15 @@ fn macos_version() -> Check {
                 v.0, v.1
             ),
             Some("upgrade to macOS 15.4 or later".into()),
+        ),
+        Some(v) if (NATIVE_DARWIN_MIN..NATIVE_DARWIN_GOOD).contains(&v) => check(
+            N,
+            Level::Warn,
+            format!(
+                "Darwin {}.{}: a mount can show an old file or name for a moment after the host changed it",
+                v.0, v.1
+            ),
+            Some("upgrade to macOS 27.2 or later to join projects on this Mac".into()),
         ),
         Some(v) => check(N, Level::Pass, format!("Darwin {}.{}", v.0, v.1), None),
     }

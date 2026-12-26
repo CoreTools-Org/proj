@@ -695,6 +695,34 @@ fn on_reply(g: &mut State, b: Back, now: Instant, fires: &mut Vec<Fire>) -> Opti
     None
 }
 
+// whoever hands out the answer to a move waits until it is made here, and the worker may be busy with an upload or a
+// new link meanwhile. gives back any other answer
+fn move_landed(g: &mut State, b: Back, fires: &mut Vec<Fire>) -> Option<Back> {
+    let is_move = |i: &Item| matches!(i.op, Op::Rename { body: None, .. });
+    if !matches!(b.res, Ok(Reply::Done { .. })) || !g.item(b.ticket).is_some_and(is_move) {
+        return Some(b);
+    }
+    if g.flight.contains_key(&b.ticket) {
+        on_reply(g, b, Instant::now(), fires);
+        return None;
+    }
+    // its link has dropped since, and it was to go again on the next
+    let Some(it) = g.find(b.ticket).and_then(|i| g.queue.remove(i)) else {
+        return Some(b);
+    };
+    if let Op::Rename {
+        from,
+        to,
+        from_expect: Expect::Dir,
+        ..
+    } = &it.op
+    {
+        g.queue.iter_mut().for_each(|i| i.rebase(from, to));
+    }
+    complete_sent(g, fires, b.ticket, it.sink, b.res, (true, b.at));
+    None
+}
+
 // an op the host already answered busy surfaces busy when its deadline passes, not a timeout
 fn expiry_error(it: &Item) -> RpcError {
     if it.not_before.is_some() {
@@ -1020,7 +1048,15 @@ impl Worker {
                     res,
                     at,
                 };
-                lock(&sh.st).replies.push_back(back);
+                let mut fires = Vec::new();
+                let mut g = lock(&sh.st);
+                let other = move_landed(&mut g, back, &mut fires);
+                let landed = other.is_none();
+                g.replies.extend(other);
+                drop(g);
+                if landed {
+                    sh.fire(fires);
+                }
                 sh.wake.notify_all();
             }
         })
@@ -1599,6 +1635,9 @@ mod tests {
         log: Mutex<Vec<Op>>,
         held: Mutex<VecDeque<Done>>,
         dead: AtomicBool,
+        // an upload on a slow link: a chunk waits until this is unset
+        slow: AtomicBool,
+        chunks: AtomicBool,
     }
 
     impl Fake {
@@ -1615,6 +1654,7 @@ mod tests {
                     Op::Remove { path, .. }
                     | Op::Commit { path, .. }
                     | Op::Mk { path, .. }
+                    | Op::Rename { to: path, .. }
                     | Op::SetAttr { path, .. } => path.as_str().to_string(),
                     o => panic!("unexpected {o:?}"),
                 })
@@ -1685,6 +1725,10 @@ mod tests {
             _last: bool,
             _data: Vec<u8>,
         ) -> Result<(), RpcError> {
+            self.chunks.store(true, Ordering::SeqCst);
+            while self.slow.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(1));
+            }
             Ok(())
         }
         fn cancel(&self, _id: ReqId) {}
@@ -1783,6 +1827,51 @@ mod tests {
 
     fn is_done(r: Result<Reply, RpcError>) -> bool {
         matches!(r, Ok(Reply::Done { .. }))
+    }
+
+    #[test]
+    fn the_answer_to_a_move_is_heard_while_an_upload_holds_the_link() {
+        let fake = Arc::new(Fake::default());
+        fake.slow.store(true, Ordering::SeqCst);
+        let (_slot, pipe, _rx) = rig(&fake);
+        let m = pipe
+            .push(mv("a", "b", Expect::Any), Payload::None, Tag::Sync, later())
+            .unwrap();
+        until("the move to be sent", || fake.sent() == 1);
+        let (op, body) = upload("big");
+        let up = pipe.push(op, body, Tag::Sync, later()).unwrap();
+        until("the upload", || fake.chunks.load(Ordering::SeqCst));
+        fake.answer(done());
+        let soon = Instant::now() + Duration::from_secs(2);
+        assert!(is_done(pipe.wait(m, soon)));
+        fake.slow.store(false, Ordering::SeqCst);
+        fake.answer(done());
+        assert!(is_done(pipe.wait(up, later())));
+    }
+
+    #[test]
+    fn a_move_whose_answer_was_read_after_its_link_dropped_does_not_go_again() {
+        let fake = Arc::new(Fake::default());
+        let (slot, pipe, _rx) = rig(&fake);
+        let m = pipe
+            .push(mv("a", "b", Expect::Any), Payload::None, Tag::Sync, later())
+            .unwrap();
+        let other = push(&pipe, "f");
+        until("both to be sent", || fake.sent() == 2);
+        // its answer is in the inbox, so only the other one fails with the link
+        let answer = lock(&fake.held).pop_front().unwrap();
+        slot.set(None);
+        fake.drop_link();
+        until("both to wait for a link", || {
+            lock(&pipe.sh.st).flight.is_empty()
+        });
+        answer(done());
+        let soon = Instant::now() + Duration::from_secs(2);
+        assert!(is_done(pipe.wait(m, soon)));
+        let next = Fake::scripted(vec![done()]);
+        slot.set(Some(next.clone() as Arc<dyn Remote>));
+        assert!(is_done(pipe.wait(other, later())));
+        assert_eq!(next.names(), ["f"]);
     }
 
     #[test]

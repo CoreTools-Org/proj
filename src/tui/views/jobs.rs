@@ -1313,10 +1313,10 @@ mod tests {
         }
         let s = text(&render(&mut v, &u, 120, 36));
         assert!(s.contains("send to a1b2c3d4 sleep 30: yes please"), "{s}");
-        send(&mut v, &u, press(KeyCode::Enter));
-        let seen = settle(&mut v, &e, &snap, &mut clock, |v| {
+        let mut seen = toasts(&send(&mut v, &u, press(KeyCode::Enter)).1);
+        seen.extend(settle(&mut v, &e, &snap, &mut clock, |v| {
             v.acting == 0 && w.last("jobs.input").is_some()
-        });
+        }));
         let (req, follow) = w.last("jobs.input").unwrap();
         assert_eq!(
             req,
@@ -1374,10 +1374,10 @@ mod tests {
             "a held key answers nothing"
         );
         assert!(w.last("jobs.signal").is_none());
-        send(&mut v, &u, ch('t'));
-        let seen = settle(&mut v, &e, &snap, &mut clock, |v| {
+        let mut seen = toasts(&send(&mut v, &u, ch('t')).1);
+        seen.extend(settle(&mut v, &e, &snap, &mut clock, |v| {
             v.acting == 0 && w.last("jobs.signal").is_some()
-        });
+        }));
         assert_eq!(
             w.last("jobs.signal").unwrap().0,
             json!({"op": "jobs.signal", "job": "m1:a1b2c3d4e5f60718", "signal": "TERM"})
@@ -1408,10 +1408,10 @@ mod tests {
         send(&mut v, &u, ch('n'));
         assert!(w.last("jobs.kill").is_none());
         send(&mut v, &u, ch('x'));
-        send(&mut v, &u, ch('y'));
-        let seen = settle(&mut v, &e, &snap, &mut clock, |v| {
+        let mut seen = toasts(&send(&mut v, &u, ch('y')).1);
+        seen.extend(settle(&mut v, &e, &snap, &mut clock, |v| {
             v.acting == 0 && w.last("jobs.kill").is_some()
-        });
+        }));
         assert_eq!(
             w.last("jobs.kill").unwrap().0,
             json!({"op": "jobs.kill", "job": "m1:a1b2c3d4e5f60718"})
@@ -1426,10 +1426,10 @@ mod tests {
         send(&mut v, &u, ch('n'));
         assert!(w.last("jobs.forget").is_none());
         send(&mut v, &u, ch('D'));
-        send(&mut v, &u, ch('y'));
-        let seen = settle(&mut v, &e, &snap, &mut clock, |v| {
+        let mut seen = toasts(&send(&mut v, &u, ch('y')).1);
+        seen.extend(settle(&mut v, &e, &snap, &mut clock, |v| {
             v.acting == 0 && w.last("jobs.forget").is_some()
-        });
+        }));
         assert_eq!(
             w.last("jobs.forget").unwrap().0,
             json!({"op": "jobs.forget", "job": "m1:c3d4e5f607182930"})
@@ -1447,10 +1447,10 @@ mod tests {
         let mut clock = e.epoch;
         let u = ui_at(&e, Some(&snap), area(), clock);
         send(&mut v, &u, ch('s'));
-        send(&mut v, &u, ch('h'));
-        let seen = settle(&mut v, &e, &snap, &mut clock, |v| {
+        let mut seen = toasts(&send(&mut v, &u, ch('h')).1);
+        seen.extend(settle(&mut v, &e, &snap, &mut clock, |v| {
             v.acting == 0 && w.last("jobs.signal").is_some()
-        });
+        }));
         assert!(seen.contains(&"err: no job matches".to_owned()), "{seen:?}");
 
         *w.down.lock().unwrap() = true;

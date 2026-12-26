@@ -20,6 +20,33 @@
   button is in one, so nothing happened until the app was quit by hand. "Quit Proj" in the menu bar had the same fault.
 * A file whose time moved but whose content did not, after `touch` or when git would write an object it already has, is
   served at once. A guest opening it just then could wait up to five seconds or fail.
+* A macOS guest no longer locks up when a file it is editing changes on the host. Every program that touched the file
+  then hung until the Mac was restarted. The host's version of a file is now a new file under the same name, as when an
+  editor saves it, and never a change to one that is being read.
+* On a macOS guest, a program that reads a file while the host replaces it gets one whole version of it. It could fail
+  with `Bad file descriptor`, read a mix of two versions or crash.
+* A guest on macOS 27.0 no longer shows an old file for good. That system keeps names and lengths it is told to forget,
+  so proj now looks at each changed name again and puts it right. macOS 27.2 does not have the fault, and `proj doctor`
+  suggests the update.
+* File watchers on a macOS guest hear of every change on the host. Most changes to a file that was already open or
+  known went unnoticed, so a dev server did not reload.
+* A Linux guest reads a file at its right length while the host replaces it. Under constant reading, a new version could
+  be cut off or padded at the length of the one before, and stay so for as long as somebody kept the old one open.
+* A file made or changed on the host and saved on a guest in the same instant keeps what the guest saved. The guest
+  could go on showing a wrong length, lose the end of the save, or show the older version until the next change.
+* A folder made on a guest and renamed at once, as cargo does with `target`, keeps what is in it. The host's word of the
+  first name could arrive late and take files with it, or have the next change in the folder refused.
+* A file the host has only just made can be deleted, renamed, replaced or given another mode on a guest right away. About
+  one in two thousand such changes failed with `No such file or directory` or `Operation canceled`.
+* A very large file the host has only just made can be read on a guest right away. The host reads all of it once before it
+  hands it out, and a guest gave up with `Input/output error` when that took more than five seconds.
+* A new build of a program that is still running on a Linux guest is read at its own length, not at the old one's.
+
+### Changed
+
+* On a Linux guest run as root, synced files are no longer handed to the kernel to read and write directly, which is
+  what let wrong lengths through. Ignored folders keep the shortcut, so builds are as fast as before. Writing 50,000
+  single lines to a synced file takes 1.2 seconds instead of 0.02.
 
 ## 0.5.0
 

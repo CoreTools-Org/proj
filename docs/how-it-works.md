@@ -567,17 +567,24 @@ Read this before you adopt proj. Items are grouped by the machine they apply to.
 - `O_TMPFILE` fails with `EOPNOTSUPP`, `ioctl` with `ENOTTY`, `cp --reflink=always` fails, and `RENAME_EXCHANGE` works
   only between ignored files.
 - Kernel passthrough needs Linux 6.9 or later, `CAP_SYS_ADMIN` and a suitable cache file system. It applies only to
-  ignored files and to synced files while a guest writes them.
+  ignored files. Synced files go through proj, so as root a program that writes a synced file in very many tiny pieces
+  is slower than it is in an ignored folder.
 - A process that opened an uncached file just before the host replaced it can get `EIO`. Opening it again works; files
   up to 48 KiB are not affected.
-- While a reader holds an old version of a synced file open, a new open can see the old size with new bytes. It has
-  shown up as a rare short read.
-- While the host commits and repacks, resolving `HEAD` on a guest has failed about once in 100 test runs.
+- Whoever opens a synced file the host has just changed waits for a program that opened it shortly before and still has
+  it open: for 0.3 seconds at most, or a second if the file is over 1 MiB.
+- Opening a file to write in it can fail with `ESTALE` if the host changes its length more often than one round trip
+  takes.
 
 ### macOS guests (experimental)
 
 - Needs macOS 27 or later with proj's module enabled under System Settings > General > Login Items & Extensions > File
   System Extensions, or macFUSE 5.5 or later with its FSKit extension.
+- Use macOS 27.2 or later. macOS 27.0 keeps names and lengths it is told to forget. proj looks at each changed name again
+  and puts it right, usually within a second, but until then a program can find an old file or one that is gone. While
+  the host commits and packs without a pause, git on such a guest can report an old branch or a missing object.
+- `tail -f` on a guest does not follow a file the host writes to: each version is a new file under the same name. Use
+  `tail -F`.
 - The macFUSE paths have run only in CI, not on real mounts. Cache coherence with files open during host edits, and
   whether watchers see replayed events, are unmeasured there.
 - No passthrough, writeback cache or `readdirplus`, so it is slower than Linux.

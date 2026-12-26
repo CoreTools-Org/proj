@@ -938,6 +938,11 @@ mod tests {
         assert!(sum.is_clean() && sum.removed == 0);
     }
 
+    // a program another test is starting has a copy of every descriptor for a moment, and closing one frees no lock then
+    fn let_go(held: std::os::fd::OwnedFd) {
+        flock(&held, FlockOperation::Unlock).unwrap();
+    }
+
     #[test]
     fn a_directory_another_process_holds_locked_is_refused_untouched() {
         let t = Tmp::new();
@@ -956,7 +961,7 @@ mod tests {
         assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
         assert!(target.join("keep").is_file());
 
-        drop(held);
+        let_go(held);
         let sum = wipe_host_dir(&root, FPR, &target).unwrap();
         assert!(sum.is_clean(), "{sum:?}");
         assert!(gone(&target));
@@ -1201,7 +1206,8 @@ mod tests {
         assert_eq!(slot_of(&new), format!("{}-2", KEY.fpr_hex()));
         assert!(old.state().join(MARKER).is_file());
         assert!(old.cache().join("blobs/ab/blob").is_file());
-        drop((held, new));
+        let_go(held);
+        drop(new);
 
         // the other way round: the older one wipes the plain folder first, and is refused while it is taken
         let new = HostPaths::claim(&dirs, &KEY).unwrap();
