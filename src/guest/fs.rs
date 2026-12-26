@@ -5823,7 +5823,12 @@ impl Filesystem for GuestFs {
         reply: ReplyAttr,
     ) {
         self.core.ctr.op(Op::Setattr);
-        let act = Act::Setattr(ino.0, fh.is_none_or(|f| f.0 == INJ_FH));
+        let ours = fh.is_none_or(|f| f.0 == INJ_FH);
+        let act = match (size, mode) {
+            (Some(s), None) => Act::Truncate(ino.0, ours, s),
+            (None, Some(m)) => Act::Chmod(ino.0, ours, m & 0o7777),
+            _ => Act::Truncate(ino.0, false, 0),
+        };
         #[cfg(any(target_os = "linux", windows))]
         let inj = self.is_inj(req, act);
         // the self-test's truncate is answered as an injected one: the reply, not a truncate, sets the size

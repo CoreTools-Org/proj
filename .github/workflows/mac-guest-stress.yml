@@ -1,0 +1,97 @@
+name: mac guest stress
+on:
+  push:
+    branches: [fix/mac-guest-files]
+permissions:
+  contents: read
+concurrency:
+  group: mac-guest-stress
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo build --locked --release --bin proj
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proj-new
+          path: target/release/proj
+          retention-days: 1
+  stress:
+    needs: build
+    name: ${{ matrix.bin }} ${{ matrix.mode }}
+    runs-on: xcode-27
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        bin: [released, new]
+        mode: [light, heavy, save]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: proj-new
+          path: new
+      - name: install 0.5.0 and enable its module
+        shell: bash
+        run: |
+          sw_vers -productVersion; sysctl -n hw.ncpu
+          curl -fsSL https://proj.sh/install.sh | sh
+          export PATH="$HOME/.local/bin:$PATH"; proj --version
+          id=app.coretools.proj.fskit
+          plist="$HOME/Library/Group Containers/group.com.apple.fskit.settings/enabledModules.plist"
+          appex="$(find "$HOME/Applications" /Applications -maxdepth 5 -name ProjFS.appex 2>/dev/null | sed -n 1p)"; echo "module at $appex"
+          for attempt in 1 2 3 4 5 6; do
+            sudo killall fskit_agent fskitd 2>/dev/null || true
+            sleep 2
+            pluginkit -a "$appex"; pluginkit -e use -i "$id"
+            mkdir -p "$(dirname "$plist")"
+            python3 - "$plist" "$id" <<'PY'
+          import os, plistlib, sys
+          path, i = sys.argv[1:]
+          mods = plistlib.load(open(path, "rb")) if os.path.exists(path) else []
+          if i not in mods: mods.append(i)
+          plistlib.dump(mods, open(path, "wb"), fmt=plistlib.FMT_BINARY)
+          PY
+            sleep 3
+            proj doctor | tee doctor.txt | grep -i fskit
+            if grep -q '^PASS  FSKit module' doctor.txt; then exit 0; fi
+          done
+          cat doctor.txt; exit 1
+      - name: stress
+        shell: bash
+        env:
+          TORN: /plain.txt
+          SPIN: "0"
+          SPIN_OUT: ${{ github.workspace }}/spindump.txt
+        run: |
+          chmod +x new/proj
+          case "${{ matrix.bin }}" in released) bin="$HOME/.local/bin/proj";; new) bin="$PWD/new/proj";; esac
+          case "${{ matrix.mode }}" in
+            light) export READERS=2 NAP=.2; pause=.5;;
+            heavy) export READERS=6 NAP=.05; pause=.2;;
+            save) export READERS=2 NAP=.2 WRITERS=1; pause=.6;;
+          esac
+          for n in 1 2 3 4 5 6 7 8; do
+            python3 tests/torn.py "${{ matrix.bin }}-${{ matrix.mode }}-$n" "$bin" 45 "$pause" "$((7800 + n))" "$RUNNER_TEMP/w$n" 2>&1 | cut -c1-260 | tee out.txt
+            sed -n '/^{/p' out.txt >> "$GITHUB_STEP_SUMMARY"
+            if grep -q STUCK out.txt; then echo "locked up in run $n"; break; fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spin-${{ matrix.bin }}-${{ matrix.mode }}
+          path: spindump.txt
+          if-no-files-found: ignore
+          retention-days: 2

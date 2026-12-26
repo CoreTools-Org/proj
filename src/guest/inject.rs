@@ -14,6 +14,8 @@ use crate::sys::fs::Errno;
 #[cfg(unix)]
 use crate::sys::fs::{AtFlags, Mode, OFlags};
 #[cfg(target_os = "macos")]
+use crate::sys::{fd::AsFd, fs_unix::resize_nofollow};
+#[cfg(target_os = "macos")]
 use crossbeam_channel::RecvTimeoutError;
 #[cfg(unix)]
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, select_biased};
@@ -202,10 +204,12 @@ pub enum Act<'a> {
     Rename(NodeId, &'a [u8], NodeId, &'a [u8]),
     // the new parent and the new name
     Link(NodeId, &'a [u8]),
-    // false when the open is for reading only: the injector always opens for writing
+    // whether the open is for writing
     Open(NodeId, bool),
-    // false when the request carries a file handle that is not an injected one
-    Setattr(NodeId, bool),
+    // false when the request carries a file handle that is not an injected one. the size and the mode are those it asks
+    // for: a save that empties the file first must never pass for the injector's
+    Truncate(NodeId, bool, u64),
+    Chmod(NodeId, bool, u32),
     // false when the handle is not an injected one
     Fallocate(NodeId, bool),
 }
@@ -223,7 +227,8 @@ enum Class {
     Rename,
     Link,
     Open,
-    Setattr,
+    Truncate,
+    Chmod,
     Fallocate,
 }
 
@@ -246,8 +251,13 @@ impl<'a> Act<'a> {
             Act::Rmdir(p, n) => (Class::Rmdir, p, n, 0, NO),
             Act::Rename(p, n, q, m) => (Class::Rename, p, n, q, m),
             Act::Link(q, m) => (Class::Link, q, m, 0, NO),
-            Act::Open(i, ours) => return ours.then_some((Class::Open, i, NO, 0, NO)),
-            Act::Setattr(i, ours) => return ours.then_some((Class::Setattr, i, NO, 0, NO)),
+            Act::Open(i, write) => (Class::Open, i, NO, u64::from(write), NO),
+            Act::Truncate(i, ours, size) => {
+                return ours.then_some((Class::Truncate, i, NO, size, NO));
+            }
+            Act::Chmod(i, ours, mode) => {
+                return ours.then_some((Class::Chmod, i, NO, u64::from(mode), NO));
+            }
             Act::Fallocate(i, ours) => return ours.then_some((Class::Fallocate, i, NO, 0, NO)),
         })
     }
@@ -918,6 +928,16 @@ impl Worker {
         Idle
     }
 
+    // proj's own module gives everyone who has a file open one handle, so an open for writing here would take the place of
+    // theirs, and against a cache drop and a reader of the same file it can lock the kernel up. there a file is told of
+    // as changed by its path alone
+    fn resizes_by_path(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return super::coherence::native_module();
+        #[cfg(target_os = "linux")]
+        false
+    }
+
     // paths are computed under the read lock, the syscalls run with no lock held
     fn inject(&self, root: &OwnedFd, s: &Synth, a: &mut String, b: &mut String) -> io::Result<()> {
         match s {
@@ -952,22 +972,32 @@ impl Worker {
                         crate::sys::fs::symlinkat(l.as_str(), root, a.as_str())?
                     }
                     Kind::File => {
+                        let by_path = self.resizes_by_path();
+                        let access = if by_path {
+                            OFlags::RDONLY
+                        } else {
+                            OFlags::WRONLY
+                        };
                         let flags = OFlags::CREATE
                             | OFlags::EXCL
-                            | OFlags::WRONLY
+                            | access
                             | OFlags::NOFOLLOW
                             | OFlags::CLOEXEC;
                         let fd = {
                             let _w = self.arm(&[
                                 Act::Lookup(*parent, nm),
                                 Act::Create(*parent, nm),
-                                Act::Open(id, true),
+                                Act::Open(id, !by_path),
                             ]);
                             crate::sys::fs::openat(root, a.as_str(), flags, mode(perm))?
                         };
                         // a file born with content also shows IN_MODIFY before its close, as natively
                         if size > 0 {
-                            let _w = self.arm(&[Act::Setattr(id, true)]);
+                            let _w = self.arm(&[Act::Truncate(id, true, size)]);
+                            #[cfg(target_os = "macos")]
+                            if by_path {
+                                return resize_nofollow(root.as_fd(), a, size);
+                            }
                             crate::sys::fs::ftruncate(&fd, size)?;
                         }
                     }
@@ -986,6 +1016,11 @@ impl Worker {
                     return Ok(());
                 }
                 if matches!(s, Synth::Modify { .. }) && kind == Kind::File && perm & 0o200 != 0 {
+                    #[cfg(target_os = "macos")]
+                    if self.resizes_by_path() {
+                        let _w = self.arm(&[Act::Truncate(*node, true, size)]);
+                        return resize_nofollow(root.as_fd(), a, size);
+                    }
                     // truncating to the current size raises IN_MODIFY without touching content
                     let opened = {
                         let _w = self.arm(&[Act::Open(*node, true)]);
@@ -1004,7 +1039,10 @@ impl Worker {
                             return Ok(rustix::fs::fallocate(&fd, keep, 0, 1)?);
                         }
                         Ok(fd) => {
-                            let _w = self.arm(&[Act::Setattr(*node, true)]);
+                            let _w = self.arm(&[
+                                Act::Truncate(*node, true, size),
+                                Act::Truncate(*node, true, 0),
+                            ]);
                             crate::sys::fs::ftruncate(&fd, size)?;
                             // fskit keeps its cached pages across a same-size truncate: zero and back drops them
                             #[cfg(target_os = "macos")]
@@ -1018,7 +1056,7 @@ impl Worker {
                         Err(e) => return Err(e.into()),
                     }
                 }
-                let _w = self.arm(&[Act::Setattr(*node, true)]);
+                let _w = self.arm(&[Act::Chmod(*node, true, u32::from(perm) & 0o7777)]);
                 rustix::fs::chmodat(root, a.as_str(), mode(perm), AtFlags::empty())?;
             }
             Synth::Delete { parent, name, dir } => {
@@ -1123,7 +1161,8 @@ mod tests {
         let acts = [
             Act::Lookup(1, b"a"),
             Act::Open(2, true),
-            Act::Setattr(2, true),
+            Act::Truncate(2, true, 5),
+            Act::Chmod(2, true, 0o644),
             Act::Rename(1, b"a", 1, b"b"),
         ];
         for a in &acts {
@@ -1163,11 +1202,22 @@ mod tests {
     #[test]
     fn inode_operations_need_the_injector_s_kind_of_handle_and_open() {
         let w = Window::new();
-        let _g = w.arm(&[Act::Open(9, true), Act::Setattr(9, true)]);
+        let _g = w.arm(&[
+            Act::Open(9, true),
+            Act::Truncate(9, true, 7),
+            Act::Chmod(9, true, 0o600),
+        ]);
         assert!(w.matches(&Act::Open(9, true)));
-        assert!(w.matches(&Act::Setattr(9, true)));
+        assert!(w.matches(&Act::Truncate(9, true, 7)));
+        assert!(w.matches(&Act::Chmod(9, true, 0o600)));
         assert!(!w.matches(&Act::Open(9, false)));
-        assert!(!w.matches(&Act::Setattr(9, false)));
+        assert!(!w.matches(&Act::Truncate(9, false, 7)));
+        assert!(!w.matches(&Act::Chmod(9, false, 0o600)));
+        assert!(
+            !w.matches(&Act::Truncate(9, true, 0)),
+            "a save that empties the file is not the injector's"
+        );
+        assert!(!w.matches(&Act::Chmod(9, true, 0o644)));
         assert!(!w.matches(&Act::Open(10, true)));
         assert!(!w.matches(&Act::Fallocate(9, true)));
         assert!(!w.matches(&Act::Link(9, b"n")));
@@ -1177,10 +1227,10 @@ mod tests {
     #[test]
     fn an_operation_that_can_never_be_the_injector_s_is_not_held() {
         let w = Window::new();
-        let _g = w.arm(&[Act::Setattr(4, false), Act::Open(4, false)]);
-        assert!(!w.matches(&Act::Setattr(4, true)));
-        assert!(!w.matches(&Act::Open(4, true)));
-        assert!(!w.matches(&Act::Setattr(4, false)));
+        let _g = w.arm(&[Act::Truncate(4, false, 3), Act::Chmod(4, false, 0o644)]);
+        assert!(!w.matches(&Act::Truncate(4, true, 3)));
+        assert!(!w.matches(&Act::Chmod(4, true, 0o644)));
+        assert!(!w.matches(&Act::Truncate(4, false, 3)));
     }
 
     #[cfg(target_os = "macos")]

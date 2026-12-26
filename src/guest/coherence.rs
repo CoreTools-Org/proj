@@ -240,6 +240,10 @@ static LIVE: Live = Live {
     via: AtomicU8::new(0),
 };
 
+pub fn native_module() -> bool {
+    LIVE.backend.load(Relaxed) == BackendKind::Native.code()
+}
+
 // the policy in force until the self-test has spoken: short lifetimes, truncate-driven sizes
 pub fn begin(backend: BackendKind) {
     LIVE.ttl_ms.store(SHORT_TTL_MS, Relaxed);

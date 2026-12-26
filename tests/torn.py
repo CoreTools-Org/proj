@@ -23,6 +23,19 @@ F=M+REL; t=time.time()
 while not os.path.exists(F):
     if time.time()-t>40: print('no mount',open(W+'/g.log').read()[-500:]); [p.terminate() for p in ps]; sys.exit(1)
     time.sleep(.1)
+def writer(i,q,end):
+    C=collections.Counter(); bad=[]; k=0
+    while time.time()<end:
+        k+=1; C['saves']+=1; b=body(10**6*(i+1)+k); beat[i]=time.time()
+        try:
+            with open(F,'wb',0) as f:
+                n=0
+                while n<len(b): n+=f.write(b[n:])
+        except OSError as e:
+            C['SAVE_'+str(e.strerror)]+=1
+            if len(bad)<4: bad.append((round(time.time()*1000),'save',str(e.strerror)))
+        time.sleep(random.random()*float(os.environ.get('SAVE_NAP','.4')))
+    q.put((dict(C),bad))
 def reader(i,q,end):
     C=collections.Counter(); bad=[]
     while time.time()<end:
@@ -52,7 +65,7 @@ def reader(i,q,end):
             if len(bad)<4: bad.append((round(t0*1000),'slow %.1fs'%dt))
         if i>=int(os.environ.get('SPIN','4')): time.sleep(random.random()*float(os.environ.get('NAP','.006')))
     q.put((dict(C),bad))
-mp.set_start_method('fork'); beat=mp.Array('d',32); q=mp.Queue(); end=time.time()+secs; R=[mp.Process(target=reader,args=(i,q,end)) for i in range(int(os.environ.get('READERS','6')))]; [r.start() for r in R]
+mp.set_start_method('fork'); beat=mp.Array('d',32); q=mp.Queue(); end=time.time()+secs; R=[mp.Process(target=reader,args=(i,q,end)) for i in range(int(os.environ.get('READERS','6')))]; R+=[mp.Process(target=writer,args=(len(R)+i,q,end)) for i in range(int(os.environ.get('WRITERS','0')))]; [r.start() for r in R]
 n=0
 def watch():
     time.sleep(1)
@@ -73,14 +86,27 @@ while time.time()<end: n+=1; put(n); time.sleep(pause*random.random()*2)
 C=collections.Counter(writes=n); bad=[]
 import queue
 got=0
-while got<len(R):
+watched=time.time()+15
+while got<len(R) and time.time()<watched:
     try: c,b=q.get(timeout=1); C.update(c); bad+=b; got+=1
     except queue.Empty:
-        dead=[r.exitcode for r in R if r.exitcode]
-        if got+len(dead)>=len(R) or time.time()>end+30: break
+        if got+sum(1 for r in R if r.exitcode)>=len(R): break
 for r in R:
-    r.join(2)
+    r.join(1)
     if r.exitcode: C['CRASH_sig%s'%-r.exitcode]+=1
+    elif r.is_alive(): C['STUCK']+=1
+if not C['STUCK']:
+    # both sides end on the same whole file
+    t=time.time(); same=False
+    while time.time()-t<20 and not same:
+        time.sleep(.5); h=open(T,'rb').read(); m=sp.run(['cat',F],capture_output=True,timeout=15).stdout; same=h==m and good(h)
+    C['end_same']=int(same)
+    if not same: print('END host',len(h),good(h),'guest',len(m),good(m))
 print(json.dumps(dict(label=label,**C))); [print('  ',b) for b in sorted(bad)[:6]]
+sys.stdout.flush()
+if C['STUCK'] and os.environ.get('SPIN_OUT'): sp.run(['sudo','spindump','-notarget','3','10','-file',os.environ['SPIN_OUT']],capture_output=True,timeout=120)
 for p in reversed(ps): p.terminate()
-for p in reversed(ps): p.wait(20)
+for p in reversed(ps):
+    try: p.wait(10)
+    except sp.TimeoutExpired: print('did not end',p.args[2]); p.kill()
+sys.stdout.flush(); os._exit(1 if C['STUCK'] else 0)
