@@ -1088,6 +1088,35 @@ mod live {
     struct Notify {
         tx: Sender<Vec<Effect>>,
         join: JoinHandle<()>,
+        told: Arc<Told>,
+    }
+
+    // the longest a change in .git waits for the kernel to drop the names the one before it made stale
+    const TOLD_WAIT: Duration = Duration::from_millis(250);
+
+    // the batches of effects queued for the kernel that it has not answered yet
+    #[derive(Default)]
+    struct Told {
+        due: Mutex<u64>,
+        bell: Condvar,
+    }
+
+    impl Told {
+        fn queue(&self) {
+            *lock(&self.due) += 1;
+        }
+
+        fn answered(&self, n: u64) {
+            *lock(&self.due) -= n;
+            self.bell.notify_all();
+        }
+
+        // bounded, as a notification can wait for a request that waits for the very change held back here
+        fn wait(&self, longest: Duration) -> bool {
+            let due = lock(&self.due);
+            let waited = self.bell.wait_timeout_while(due, longest, |n| *n > 0);
+            waited.is_ok_and(|(_, late)| !late.timed_out())
+        }
     }
 
     // its identification is how requests are told from injected ones; Claim keeps events from being replayed
@@ -1110,22 +1139,24 @@ mod live {
     }
 
     // a notification can wait on a lock held by a request awaiting a host change, so it never runs on the apply loop
-    fn notify_loop(core: &Core, inval: &fs::Inval, rx: &Receiver<Vec<Effect>>) {
+    fn notify_loop(core: &Core, inval: &fs::Inval, rx: &Receiver<Vec<Effect>>, told: &Told) {
         loop {
             // the timeout runs only while a page cache waits for its readers to let go
             let next = match inval.next_due() {
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
                 Some(due) => rx.recv_timeout(due.saturating_duration_since(Instant::now())),
             };
-            let mut fx = match next {
-                Ok(fx) => fx,
-                Err(RecvTimeoutError::Timeout) => Vec::new(),
+            let (mut fx, mut n) = match next {
+                Ok(fx) => (fx, 1),
+                Err(RecvTimeoutError::Timeout) => (Vec::new(), 0),
                 Err(RecvTimeoutError::Disconnected) => break,
             };
             while let Ok(more) = rx.try_recv() {
                 fx.extend(more);
+                n += 1;
             }
             run_effects(core, Some(inval), fx);
+            told.answered(n);
             for id in inval.take_due(Instant::now()) {
                 core.reload(inval, id, true);
             }
@@ -1666,6 +1697,13 @@ mod live {
                         return Ok(());
                     }
                     let mut fx = Vec::new();
+                    // macos keeps every name it looked up until told. linux keeps none in .git
+                    let mut pauses = match &self.notify {
+                        Some(n) if cfg!(target_os = "macos") => {
+                            Some((n.told.clone(), tree::pauses(&changes).into_iter()))
+                        }
+                        _ => None,
+                    };
                     // a remove of an entry this guest's own rule edit already ignores moves it to the overlay instead
                     let demote: Vec<RelPath> = {
                         let own = lock(&self.core.own_scopes);
@@ -1692,27 +1730,44 @@ mod live {
                         Some(_) => tree::outdated(&changes),
                         None => vec![false; changes.len()],
                     };
-                    {
-                        let mut t = self.core.tw();
-                        for (i, c) in changes.iter().enumerate() {
-                            if feed_from.is_some_and(|f| i >= f) {
-                                let was = t
-                                    .resolve(peek::prior_path(c))
-                                    .and_then(|id| t.get(id))
-                                    .map(|n| n.meta.clone());
-                                prior.push((i, was));
+                    let mut from = 0;
+                    loop {
+                        let pause = pauses.as_mut().and_then(|(_, at)| at.next());
+                        let to = pause.unwrap_or(changes.len());
+                        {
+                            let mut t = self.core.tw();
+                            for (i, c) in changes.iter().enumerate().take(to).skip(from) {
+                                if feed_from.is_some_and(|f| i >= f) {
+                                    let was = t
+                                        .resolve(peek::prior_path(c))
+                                        .and_then(|id| t.get(id))
+                                        .map(|n| n.meta.clone());
+                                    prior.push((i, was));
+                                }
+                                if let Change::Remove { path } = c
+                                    && kept(path)
+                                {
+                                    continue;
+                                }
+                                if !past[i] {
+                                    t.apply(c, &mut fx);
+                                }
                             }
-                            if let Change::Remove { path } = c
-                                && kept(path)
-                            {
-                                continue;
-                            }
-                            if !past[i] {
-                                t.apply(c, &mut fx);
+                            if pause.is_none() {
+                                let index = t.index_id();
+                                t.set_version(index, seq);
+                                break;
                             }
                         }
-                        let index = t.index_id();
-                        t.set_version(index, seq);
+                        from = to;
+                        self.queue(std::mem::take(&mut fx));
+                        // a kernel that is stuck holds a batch back once, not at every pause
+                        if pauses
+                            .as_ref()
+                            .is_some_and(|(told, _)| !told.wait(TOLD_WAIT))
+                        {
+                            pauses = None;
+                        }
                     }
                     if let Some(first) = feed_from {
                         let rows = peek::remote_rows(&changes, first, &prior, now_ms(), seq);
@@ -1910,10 +1965,12 @@ mod live {
             self.core.tw().set_mounted(true);
             let (tx, rx) = unbounded();
             let (core, inval) = (self.core.clone(), m.inval());
+            let told = Arc::new(Told::default());
+            let answered = told.clone();
             let join = thread::Builder::new()
                 .name("proj-notify".into())
-                .spawn(move || notify_loop(&core, &inval, &rx))?;
-            self.notify = Some(Notify { tx, join });
+                .spawn(move || notify_loop(&core, &inval, &rx, &answered))?;
+            self.notify = Some(Notify { tx, join, told });
             self.mounted = Some(m);
             #[cfg(windows)]
             if let (Some(told), Some(m)) = (&self.cfg.on_mount, &self.mounted) {
@@ -1948,6 +2005,7 @@ mod live {
             }
             match &self.notify {
                 Some(n) => {
+                    n.told.queue();
                     if let Err(e) = n.tx.send(fx) {
                         run_effects(&self.core, None, e.into_inner());
                     }

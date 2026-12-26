@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+* Git on a guest no longer loses a branch, `HEAD` or an object for a moment while the host commits, packs refs or runs
+  `git gc`. A name in `.git` is no longer kept by the guest's kernel after the host removed it, the host tells of a
+  packed ref, a pack or a new object before anything that depends on it, and a pack the host repacked away fails to open
+  instead of failing to read. A macOS guest shows a new name in `.git` at once and lets the system catch up before it
+  removes what the name replaced.
+* A macOS host notices when a file that was ever hard-linked is deleted, which macOS does not report. Git links every
+  pack and object it writes, so guests kept each pack that `git gc` had deleted. The same check finds new, renamed and
+  replaced files within seconds when macOS reports them late, as it does on a very busy machine.
+* The host keeps a new pack readable for its guests after the next `git gc` has deleted it. Git looks for another pack
+  only once, so a command on a slow or busy guest could stop with `unable to read tree`.
+* A file is no longer read cut off at the length of the version before it when the host replaced it just after the
+  guest's system had dropped it from memory. Git could stop with `unterminated line in .git/packed-refs`.
+* "Relaunch" in Proj.app quits and reopens the app after an update. macOS drops a quit while a sheet is open, and the
+  button is in one, so nothing happened until the app was quit by hand. "Quit Proj" in the menu bar had the same fault.
+* A file whose time moved but whose content did not, after `touch` or when git would write an object it already has, is
+  served at once. A guest opening it just then could wait up to five seconds or fail.
+
 ## 0.5.0
 
 ### Added

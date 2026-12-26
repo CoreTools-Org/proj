@@ -19,7 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) const QUIET: Duration = Duration::from_millis(1);
@@ -30,6 +30,8 @@ const RESCAN_QUIET: Duration = Duration::from_millis(200);
 const RESCAN_MAX: Duration = Duration::from_secs(5);
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 const EXC_DEBOUNCE: Duration = Duration::from_millis(200);
+const LOOK_TRIES: usize = 3;
+const MTIME_SETTLE: i64 = 50_000_000;
 const RULE_SETTLE: Duration = Duration::from_millis(100);
 const PATHS_MAX: usize = 1 << 18;
 const COOKIES_MAX: usize = 4_096;
@@ -266,6 +268,15 @@ struct Probe {
     prior: Option<Prior>,
 }
 
+impl Probe {
+    fn new(tree: &Tree, path: RelPath, flags: u32) -> Self {
+        let prior = tree
+            .get(&path)
+            .map(|e| (e.stat, e.meta.hash, e.meta.kind, e.seq, e.meta.link.clone()));
+        Self { path, flags, prior }
+    }
+}
+
 enum Seen {
     Absent,
     Skip,
@@ -317,6 +328,15 @@ fn rule_stat(root: BorrowedFd<'_>, p: &RelPath) -> Option<StatKey> {
 struct Vol {
     folds: bool,
     dev: u64,
+}
+
+impl Core {
+    fn vol(&self) -> Vol {
+        Vol {
+            folds: self.fs.case_fold || self.fs.norm_fold,
+            dev: self.root_id.0,
+        }
+    }
 }
 
 fn look_all(root: BorrowedFd<'_>, probes: &[Probe], vol: Vol) -> Vec<Seen> {
@@ -413,6 +433,93 @@ fn dir_spelled(root: BorrowedFd<'_>, dir: &RelPath) -> bool {
         }
     }
     true
+}
+
+// what git wrote before a file that names it, or before it deleted what went into it. a sample can be newer than the
+// events read so far, so these are looked at after it and told first: a guest then never has the one without the other
+#[derive(Default)]
+struct Kin {
+    packed: FxHashSet<RelPath>,
+    // objects directories
+    stores: FxHashSet<RelPath>,
+    told: FxHashSet<RelPath>,
+}
+
+impl Kin {
+    // whether the file at `path`, which is gone or has new content, depends on any of them
+    fn note(&mut self, tree: &Tree, path: &RelPath, gone: bool) -> bool {
+        let (s, mut at, mut inside, mut found) = (path.as_str(), 0, false, false);
+        if !gone && s.ends_with(".lock") {
+            return false;
+        }
+        for c in path.components() {
+            let base = &s[..at];
+            let below = |name: &str| RelPath::new(&format!("{base}{name}")).ok();
+            if inside
+                && let Some(store) = below("objects")
+                && below("objects/pack").is_some_and(|p| is_dir(tree, &p))
+            {
+                let object = c == "objects";
+                if gone || !object {
+                    self.stores.insert(store);
+                    found = true;
+                }
+                if object {
+                    break;
+                }
+                if gone && c == "refs" {
+                    self.packed.extend(below("packed-refs"));
+                }
+            }
+            inside |= c.ends_with(".git");
+            at += c.len() + 1;
+        }
+        found
+    }
+
+    fn note_all(&mut self, tree: &Tree, changes: &[Change]) {
+        for c in changes {
+            match c {
+                Change::Remove { path } => self.note(tree, path, true),
+                Change::Upsert { path, meta, .. } if meta.kind == Kind::File => {
+                    self.note(tree, path, false)
+                }
+                _ => false,
+            };
+        }
+    }
+}
+
+fn is_dir(tree: &Tree, p: &RelPath) -> bool {
+    tree.get(p).is_some_and(|e| e.meta.kind == Kind::Dir)
+}
+
+fn entries(root: BorrowedFd<'_>, dir: &RelPath) -> Vec<sys::DirEntryPlus> {
+    let mut ents = Vec::new();
+    if let Ok(fd) = sys::open_beneath(root, dir, OFlags::RDONLY | OFlags::DIRECTORY) {
+        let _ = sys::read_dir_plus_current(fd.as_fd(), &mut ents);
+    }
+    ents
+}
+
+// the directories of an object store that may hold what the index lacks, packs first. one written to a moment ago can
+// be written to again under the same mtime
+fn moved_dirs(core: &Core, tree: &Tree, store: &RelPath) -> Vec<RelPath> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(i64::MAX, |d| d.as_nanos() as i64);
+    let mut dirs: Vec<RelPath> = entries(core.root.as_fd(), store)
+        .into_iter()
+        .filter(|e| e.kind == Some(Kind::Dir) && e.stat.dev == core.root_id.0)
+        .filter_map(|e| Some((store.join(&e.name).ok()?, e.stat)))
+        .filter(|(p, st)| {
+            now.saturating_sub(st.mtime_ns) < MTIME_SETTLE
+                || tree.get(p).is_none_or(|e| e.stat != *st)
+        })
+        .map(|(p, _)| p)
+        .collect();
+    dirs.sort_unstable_by_key(|p| !p.as_str().ends_with("/pack"));
+    dirs
 }
 
 // fd or memory exhaustion and interrupted calls pass; anything else (permissions) leaves the path unsynced
@@ -729,8 +836,142 @@ impl Applier {
         for d in &dirs {
             let _ = scan::scan_subtree(&core.root_path, d, &mut rules, &mut tree, &mut out);
         }
+        Self::scan_kin(&core, &mut rules, &mut tree, 0, &mut out);
         drop(rules);
         core.publish_locked(&tree, out, None);
+    }
+
+    // tells what `kin` names as it is on disk now; false when some of it is changing, so what depends on it must wait
+    fn tell_first(&mut self, kin: &mut Kin) -> bool {
+        if kin.packed.is_empty() && kin.stores.is_empty() {
+            return true;
+        }
+        let core = self.core.clone();
+        let root = core.root.as_fd();
+        let probe = |paths: Vec<RelPath>| -> Vec<Probe> {
+            let tree = core.tree();
+            let new = |p| Probe::new(&tree, p, 0);
+            paths.into_iter().map(new).collect()
+        };
+        let look = |probes: Vec<Probe>| -> Vec<(Probe, Seen)> {
+            let mut seen = look_all(root, &probes, core.vol());
+            for _ in 0..LOOK_TRIES {
+                for (p, s) in probes.iter().zip(&mut seen) {
+                    if matches!(s, Seen::Raced) {
+                        let one = look_all(root, std::slice::from_ref(p), core.vol());
+                        *s = one.into_iter().next().unwrap_or(Seen::Raced);
+                    }
+                }
+            }
+            probes.into_iter().zip(seen).collect()
+        };
+        // each is sampled before what it can name, and told after it
+        let packed = look(probe(kin.packed.drain().collect()));
+        let dirs: Vec<RelPath> = {
+            let tree = core.tree();
+            let stores = kin.stores.drain();
+            stores.flat_map(|s| moved_dirs(&core, &tree, &s)).collect()
+        };
+        let dirs = look(probe(dirs));
+        let mut files = Vec::new();
+        for (d, _) in &dirs {
+            let ents = entries(root, &d.path);
+            let tree = core.tree();
+            files.extend(ents.into_iter().filter_map(|e| {
+                let p = d.path.join(&e.name).ok()?;
+                let known = tree
+                    .get(&p)
+                    .is_some_and(|x| sys::same_version(&x.stat, &e.stat));
+                let new =
+                    e.kind == Some(Kind::File) && !known && !e.name.as_str().starts_with("tmp_");
+                new.then_some(p)
+            }));
+        }
+        let files = look(probe(files));
+
+        let rules = core.rules_w();
+        let mut tree = core.tree();
+        let held = super::lock(&core.inflight);
+        let (mut out, mut settled) = (Vec::new(), true);
+        for (p, s) in dirs.into_iter().chain(files).chain(packed) {
+            let (kind, stat, hash) = match s {
+                Seen::Present {
+                    kind, stat, hash, ..
+                } => (kind, stat, hash),
+                Seen::Raced => {
+                    settled = false;
+                    continue;
+                }
+                Seen::Absent | Seen::Skip => continue,
+            };
+            if p.prior.as_ref().map(|x| x.3) != tree.get(&p.path).map(|e| e.seq)
+                || held.iter().any(|h| p.path.starts_with(h))
+            {
+                settled = false;
+                continue;
+            }
+            let domain = match rules.classify(&p.path, kind == Kind::Dir) {
+                Class::Synced => Domain::Synced,
+                Class::GitRo => Domain::GitRo,
+                Class::Ignored | Class::Internal => continue,
+            };
+            let git_ro = domain == Domain::GitRo && !rules.git_claim();
+            let meta = match (kind, hash) {
+                (Kind::File, Some(h)) => file_meta(&stat, h, git_ro),
+                (Kind::Dir, _) => dir_meta(&stat, git_ro),
+                _ => continue,
+            };
+            if !settled && kind == Kind::File && !p.path.as_str().contains("/objects/") {
+                continue;
+            }
+            if domain == Domain::GitRo && !super::serve::hold_pack(&core, &p.path, &meta, &stat) {
+                settled = false;
+                continue;
+            }
+            out.extend(tree.observe(&p.path, Observed::Present { meta, stat, domain }));
+            kin.told.insert(p.path);
+        }
+        drop(held);
+        drop(rules);
+        core.publish_locked(&tree, out, None);
+        settled
+    }
+
+    // the same after a scan, which has told of the files already: into the same batch
+    fn scan_kin(
+        core: &Core,
+        rules: &mut Rules,
+        tree: &mut Tree,
+        from: usize,
+        out: &mut Vec<Change>,
+    ) {
+        let mut kin = Kin::default();
+        kin.note_all(tree, &out[from..]);
+        for path in kin.packed.drain() {
+            let probe = Probe::new(tree, path, 0);
+            let seen = look_all(core.root.as_fd(), std::slice::from_ref(&probe), core.vol());
+            let domain = match rules.classify(&probe.path, false) {
+                Class::Synced => Domain::Synced,
+                Class::GitRo => Domain::GitRo,
+                Class::Ignored | Class::Internal => continue,
+            };
+            if let Some(Seen::Present {
+                kind: Kind::File,
+                stat,
+                hash: Some(h),
+                ..
+            }) = seen.into_iter().next()
+            {
+                let git_ro = domain == Domain::GitRo && !rules.git_claim();
+                let meta = file_meta(&stat, h, git_ro);
+                out.extend(tree.observe(&probe.path, Observed::Present { meta, stat, domain }));
+            }
+        }
+        for s in kin.stores.drain() {
+            for d in moved_dirs(core, tree, &s) {
+                let _ = scan::scan_subtree(&core.root_path, &d, rules, tree, out);
+            }
+        }
     }
 
     pub(crate) fn process(&mut self, b: Batch) {
@@ -749,7 +990,9 @@ impl Applier {
         }
         let mut moved: FxHashSet<RelPath> = FxHashSet::default();
         for (from, to) in &b.pairs {
-            if self.rename_pair(from, to) {
+            let mut kin = Kin::default();
+            kin.note(&core.tree(), to, false);
+            if self.tell_first(&mut kin) && self.rename_pair(from, to) {
                 moved.insert(from.clone());
                 moved.insert(to.clone());
             }
@@ -774,22 +1017,26 @@ impl Applier {
             paths
                 .into_iter()
                 .filter(|(p, _)| !p.is_root())
-                .map(|(path, flags)| {
-                    let prior = tree
-                        .get(&path)
-                        .map(|e| (e.stat, e.meta.hash, e.meta.kind, e.seq, e.meta.link.clone()));
-                    Probe { path, flags, prior }
-                })
+                .map(|(path, flags)| Probe::new(&tree, path, flags))
                 .collect()
         };
-        let seen = look_all(
-            core.root.as_fd(),
-            &probes,
-            Vol {
-                folds: core.fs.case_fold || core.fs.norm_fold,
-                dev: core.root_id.0,
-            },
-        );
+        let seen = look_all(core.root.as_fd(), &probes, core.vol());
+        let mut kin = Kin::default();
+        let bound: Vec<bool> = {
+            let tree = core.tree();
+            let on = |(p, s): (&Probe, &Seen)| {
+                let was = p.prior.as_ref();
+                match s {
+                    Seen::Absent => was.is_some() && kin.note(&tree, &p.path, true),
+                    Seen::Present { hash: Some(h), .. } => {
+                        was.is_none_or(|x| x.1 != Some(*h)) && kin.note(&tree, &p.path, false)
+                    }
+                    _ => false,
+                }
+            };
+            probes.iter().zip(&seen).map(on).collect()
+        };
+        let settled = self.tell_first(&mut kin);
 
         let mut retry = Vec::new();
         let mut points = Vec::new();
@@ -798,7 +1045,18 @@ impl Applier {
             let mut tree = core.tree();
             let held = super::lock(&core.inflight);
             let mut out = Vec::new();
-            for (p, s) in probes.iter().zip(seen) {
+            for ((p, s), bound) in probes.iter().zip(seen).zip(bound) {
+                // looked at again since; a new directory is still walked for what came before its watch
+                if kin.told.contains(&p.path) {
+                    if is_dir(&tree, &p.path) {
+                        points.push(p.path.clone());
+                    }
+                    continue;
+                }
+                if bound && !settled {
+                    retry.push(p.path.clone());
+                    continue;
+                }
                 // the committer touched this entry after we sampled it, or is still swapping it, so sample again
                 if p.prior.as_ref().map(|x| x.3) != tree.get(&p.path).map(|e| e.seq)
                     || held.iter().any(|h| p.path.starts_with(h))
@@ -832,6 +1090,12 @@ impl Applier {
                             (Kind::Dir, _, _) => dir_meta(&stat, git_ro),
                             _ => continue,
                         };
+                        if domain == Domain::GitRo
+                            && !super::serve::hold_pack(&core, &p.path, &meta, &stat)
+                        {
+                            retry.push(p.path.clone());
+                            continue;
+                        }
                         out.extend(tree.observe(&p.path, Observed::Present { meta, stat, domain }));
                         if tree.get(&p.path).is_none() {
                             match top_missing(&tree, &p.path) {
@@ -849,9 +1113,11 @@ impl Applier {
             }
             drop(held);
             // new directories go out in the same batch, so a guest never sees a ref before the object it names
+            let probed = out.len();
             for d in outermost(points) {
                 let _ = scan::scan_subtree(&core.root_path, &d, &mut rules, &mut tree, &mut out);
             }
+            Self::scan_kin(&core, &mut rules, &mut tree, probed, &mut out);
             drop(rules);
             core.publish_locked(&tree, out, None);
         }
@@ -1306,6 +1572,8 @@ mod tests {
         let _clean_mark = Clean(mark.into());
         let app = Applier::new(core.clone(), watcher, rx, stop_rx, idx);
         let h = std::thread::spawn(move || app.run());
+        // as the engine does on macos, where the events alone can be minutes late
+        let unsaid = crate::host::unsaid::Unsaid::start(core.clone()).unwrap();
         fs::rename(root.join("foo.txt"), root.join("FOO.txt")).unwrap();
         fs::rename(root.join("Src"), root.join("SRC")).unwrap();
         fs::rename(root.join("cafe\u{301}.txt"), root.join("caf\u{e9}.txt")).unwrap();
@@ -1339,6 +1607,7 @@ mod tests {
         assert!(t.get(&rp("SRC/._main.c")).is_none());
         assert!(t.get(&rp("foo.txt")).is_none());
         drop(t);
+        drop(unsaid);
         let _ = stop_tx.send(());
         h.join().unwrap();
     }
@@ -1596,6 +1865,188 @@ mod tests {
             again.iter().map(|e| (&e.path, e.flags)).collect::<Vec<_>>(),
             [(&tests, wflag::RESCAN)]
         );
+    }
+
+    // git packs a ref or an object and then deletes the loose file; a guest told only of the deletion has neither
+    #[test]
+    fn what_git_packed_is_told_before_the_loose_file_is_gone() {
+        use crate::host::{commit::Hold, engine::Tap};
+        use std::{fs, sync::Mutex};
+        struct NoWatch;
+        impl Watcher for NoWatch {
+            fn set_excludes(&mut self, _: &[RelPath]) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn watch_dir(&mut self, _: &RelPath) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn unwatch_dir(&mut self, _: &RelPath) {}
+            fn resume_token(&self) -> Option<sys::ResumeToken> {
+                None
+            }
+        }
+        #[derive(Default)]
+        struct Told(Mutex<Vec<String>>);
+        impl Tap for Told {
+            fn batch(&self, _: Seq, changes: &[Change], _: Option<u64>) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .extend(changes.iter().map(|c| match c {
+                        Change::Upsert { path, .. } => format!("+{}", path.as_str()),
+                        Change::Remove { path } => format!("-{}", path.as_str()),
+                        Change::Rename { from, to } => format!("{}>{}", from.as_str(), to.as_str()),
+                    }));
+            }
+        }
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "proj-packed-{}-{:016x}",
+            std::process::id(),
+            u64::from_le_bytes(r)
+        ));
+        let _clean = Clean(root.clone());
+        for git in [".git", "sub/.git/modules/refs"] {
+            for d in ["refs/heads", "objects/ab", "objects/pack"] {
+                fs::create_dir_all(root.join(git).join(d)).unwrap();
+            }
+            fs::write(root.join(git).join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            for f in ["refs/heads/main", "refs/heads/next", "objects/ab/cd"] {
+                fs::write(root.join(git).join(f), f).unwrap();
+            }
+        }
+        let root = fs::canonicalize(&root).unwrap();
+        let rules = Arc::new(std::sync::RwLock::new(Rules::new(&[])));
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        let tree = scan::scan(&root, &mut rules.write().unwrap()).unwrap();
+        let told = Arc::new(Told::default());
+        let mut core = Core::new(root.clone(), Name::new("t").unwrap(), tree, rules, tx).unwrap();
+        core.tap = Some(told.clone());
+        let core = Arc::new(core);
+        learn_pending(&core);
+        let (_stop_tx, stop_rx) = crossbeam_channel::bounded(1);
+        let index = root.join("index");
+        let mut app = Applier::new(core.clone(), Box::new(NoWatch), rx, stop_rx, index);
+        let batch = |paths: &[String]| Batch {
+            paths: paths.iter().map(|p| (rp(p), wflag::REMOVED)).collect(),
+            ..Batch::default()
+        };
+        let place = |all: &[String], what: &str| {
+            let at = all.iter().position(|c| c == what);
+            at.unwrap_or_else(|| panic!("{what} was not told: {all:?}"))
+        };
+
+        for git in [".git", "sub/.git/modules/refs"] {
+            let at = |f: &str| format!("{git}/{f}");
+            let gone = [at("refs/heads/main"), at("objects/ab/cd")];
+            fs::write(root.join(at("packed-refs")), "refs/heads/main").unwrap();
+            fs::write(root.join(at("objects/pack/pack-1.pack")), "cd").unwrap();
+            for g in &gone {
+                fs::remove_file(root.join(g)).unwrap();
+            }
+            // the watcher has only told of the deletions so far
+            app.process(batch(&gone));
+            let all = std::mem::take(&mut *told.0.lock().unwrap());
+            let packed = place(&all, &format!("+{}", at("packed-refs")));
+            let pack = place(&all, &format!("+{}", at("objects/pack/pack-1.pack")));
+            for g in &gone {
+                let g = place(&all, &format!("-{g}"));
+                assert!(packed < g && pack < g, "{all:?}");
+            }
+        }
+
+        // a guest told of a pack can still read it once the next repack has deleted it here, whichever way it was told
+        let (_gs, hs) = crate::net::conn::tests::test_pair();
+        let guest = crate::host::Guest::new(1, hs.link.clone(), Name::new("g").unwrap());
+        crate::host::lock(&core.hub.guests).push(Arc::new(guest));
+        let packs = [2, 3].map(|n| format!(".git/objects/pack/pack-{n}.pack"));
+        fs::write(root.join(&packs[0]), "event").unwrap();
+        app.process(batch(&packs[..1]));
+        fs::write(root.join(&packs[1]), "before a ref").unwrap();
+        fs::write(root.join(".git/refs/heads/next"), "moved").unwrap();
+        app.process(batch(&[".git/refs/heads/next".to_owned()]));
+        for (p, b) in packs.iter().zip(["event", "before a ref"]) {
+            assert!(core.tree().get(&rp(p)).is_some());
+            fs::remove_file(root.join(p)).unwrap();
+            assert!(
+                core.kept
+                    .find(blake3::hash(b.as_bytes()).as_bytes())
+                    .is_some()
+            );
+        }
+        crate::host::lock(&core.hub.guests).clear();
+        app.process(batch(&packs));
+        told.0.lock().unwrap().clear();
+
+        // a packed-refs this host is still replacing holds the deletion back
+        let (packed, next) = (rp(".git/packed-refs"), ".git/refs/heads/next".to_owned());
+        fs::write(
+            root.join(packed.as_str()),
+            "refs/heads/main refs/heads/next",
+        )
+        .unwrap();
+        fs::remove_file(root.join(&next)).unwrap();
+        {
+            let _hold = Hold::new(&core, [Some(&packed), None]);
+            app.process(batch(std::slice::from_ref(&next)));
+            assert_eq!(*told.0.lock().unwrap(), Vec::<String>::new());
+            assert!(core.tree().get(&rp(&next)).is_some());
+        }
+        let again: Vec<String> = app
+            .take_retries()
+            .into_iter()
+            .map(|e| e.path.as_str().to_owned())
+            .collect();
+        assert_eq!(again, std::slice::from_ref(&next));
+        app.process(batch(&again));
+        let all = std::mem::take(&mut *told.0.lock().unwrap());
+        assert_eq!(all, [format!("+{}", packed.as_str()), format!("-{next}")]);
+
+        // a ref sampled before the event of the object it names, written in place and through git's own lock file
+        let (head, lock) = (".git/refs/heads/main", ".git/refs/heads/main.lock");
+        fs::create_dir(root.join(".git/objects/11")).unwrap();
+        fs::write(root.join(".git/objects/11/aa"), "one").unwrap();
+        fs::write(root.join(head), "11aa").unwrap();
+        app.process(batch(&[head.to_owned()]));
+        let all = std::mem::take(&mut *told.0.lock().unwrap());
+        assert!(
+            place(&all, "+.git/objects/11/aa") < place(&all, &format!("+{head}")),
+            "{all:?}"
+        );
+        fs::write(root.join(lock), "11bb").unwrap();
+        app.process(batch(&[lock.to_owned()]));
+        fs::write(root.join(".git/objects/11/bb"), "two").unwrap();
+        fs::rename(root.join(lock), root.join(head)).unwrap();
+        told.0.lock().unwrap().clear();
+        app.process(Batch {
+            pairs: vec![(rp(lock), rp(head))],
+            ..batch(&[lock.to_owned(), head.to_owned()])
+        });
+        let all = std::mem::take(&mut *told.0.lock().unwrap());
+        assert!(
+            place(&all, "+.git/objects/11/bb") < place(&all, &format!("{lock}>{head}")),
+            "{all:?}"
+        );
+
+        // a rescan that finds the deletion looks at what replaced it as well
+        fs::write(root.join(".git/objects/pack/pack-2.pack"), "all").unwrap();
+        fs::remove_file(root.join(".git/objects/pack/pack-1.pack")).unwrap();
+        fs::write(root.join(packed.as_str()), "refs/heads/later").unwrap();
+        fs::remove_dir_all(root.join(".git/refs/heads")).unwrap();
+        app.process(Batch {
+            rescans: vec![rp(".git/refs")],
+            ..Batch::default()
+        });
+        let all = std::mem::take(&mut *told.0.lock().unwrap());
+        place(&all, "-.git/refs/heads");
+        place(&all, &format!("+{}", packed.as_str()));
     }
 
     #[test]

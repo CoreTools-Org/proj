@@ -7,6 +7,7 @@ pub mod hasher;
 pub mod local;
 pub(crate) mod peek;
 pub mod serve;
+mod unsaid;
 
 use self::engine::{Admission, Admit, Approve, Ask, Attach, Engine, EngineCfg, Tap, Vouched};
 use crate::cloud::{relay_host::RelayAdmit, uplink::Uplink};
@@ -2745,7 +2746,14 @@ impl SessionCtx {
         self.uploads.clear();
         let id = self.g.id;
         let freed = self.core.git_claim.release(id);
-        lock(&self.core.hub.guests).retain(|x| x.id != id);
+        let last = {
+            let mut guests = lock(&self.core.hub.guests);
+            guests.retain(|x| x.id != id);
+            guests.is_empty()
+        };
+        if last {
+            self.core.kept.clear();
+        }
         if freed {
             self.core.git_freed();
         }

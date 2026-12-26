@@ -20,7 +20,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let store = ProjStore.shared
         let running = store.runningOwned
         guard !running.isEmpty else { return .terminateNow }
-        guard confirmQuit(sessions: running.count) else { return .terminateCancel }
+        guard confirmQuit(sessions: running.count) else {
+            store.cancelRelaunch()
+            return .terminateCancel
+        }
         Task {
             await store.stopAll()
             NSApp.reply(toApplicationShouldTerminate: true)

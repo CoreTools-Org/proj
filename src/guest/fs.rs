@@ -75,6 +75,7 @@ const RESOLVE_TRIES: u32 = 4;
 const LOOK_TRIES: u32 = 16;
 const VIEW_MAX: u64 = 256 << 20;
 const EAGER_GIT_MAX: u64 = 64 << 10;
+const GIT_HEAD: u32 = 64 << 10;
 const EAGER_TRIES: usize = 4;
 const VIEWS_MAX: usize = 64;
 // guard verdicts on .git files kept per version and path
@@ -3644,8 +3645,9 @@ impl GuestFs {
         }
     }
 
-    // fetched whole at open so a file the host deleted meanwhile (a pruned loose ref) fails the open, as natively
-    fn git_small(
+    // fetched at open, a large one's first block, so a file the host deleted meanwhile (a pruned loose ref, a repacked
+    // pack) fails the open, as natively; the host keeps a pack it has served from open for the reads that follow
+    fn git_held(
         &self,
         id: NodeId,
         ver: Version,
@@ -3657,12 +3659,14 @@ impl GuestFs {
         let mut ver = ver;
         for _ in 0..EAGER_TRIES {
             let deadline = Instant::now() + WAIT;
-            match self
-                .core
-                .cache
-                .fetch_whole(&ver.hash, path, ver.size, deadline)
-            {
-                Ok(b) => return Ok((ver, Some(b))),
+            let cache = &self.core.cache;
+            let got = if ver.size <= EAGER_GIT_MAX {
+                cache.fetch_whole(&ver.hash, path, ver.size, deadline)
+            } else {
+                cache.fetch_at(&ver.hash, path, ver.size, 0, GIT_HEAD, deadline)
+            };
+            match got {
+                Ok(b) => return Ok((ver, Some(b).filter(BlobRef::is_complete))),
                 Err(libc::ENOENT | crate::sys::errno::ESTALE) => {}
                 Err(_) => return Ok((ver, None)),
             }
@@ -3693,8 +3697,8 @@ impl GuestFs {
                 tree_wait(seen, until);
             }
             match next {
-                Some(v) if v.size <= EAGER_GIT_MAX => ver = v,
-                _ => break,
+                Some(v) => ver = v,
+                None => break,
             }
         }
         Ok((ver, None))
@@ -6028,7 +6032,17 @@ impl Filesystem for GuestFs {
         let switching = |id| self.core.inval.get().is_some_and(|k| k.switching(id));
         let (domain, meta, staging, path, parent, settled, seen) = {
             let t = self.core.t();
-            let Some(n) = t.get(id).filter(|n| n.vis != Vis::PendingDelete) else {
+            // macos goes on finding a name until it is told to drop it, and git fails when stat and open disagree
+            let found = |n: &GNode| {
+                n.vis != Vis::PendingDelete
+                    || cfg!(target_os = "macos")
+                        && !write
+                        && n.domain == GDomain::GitRo
+                        && n.meta
+                            .version()
+                            .is_some_and(|v| self.core.cache.has_verified(&v.hash))
+            };
+            let Some(n) = t.get(id).filter(|n| found(n)) else {
                 return reply.error(Errno::ENOENT);
             };
             if n.meta.kind != Kind::File {
@@ -6195,12 +6209,22 @@ impl Filesystem for GuestFs {
                 );
             };
             let (ver, early) = match domain {
-                GDomain::GitRo if !settled && ver.size <= EAGER_GIT_MAX => {
+                GDomain::GitRo if !settled && ver.size > EAGER_GIT_MAX => {
+                    // a cached one is served from its blob below, by the kernel where it can
+                    match cached(Some(ver)) {
+                        true => (ver, None),
+                        false => match self.git_held(id, ver, &path) {
+                            Ok((v, _)) => (v, None),
+                            Err(e) => return reply.error(e),
+                        },
+                    }
+                }
+                GDomain::GitRo if !settled => {
                     // git reads a run of small files in one directory, such as refs, so they come in one batch
                     self.core
                         .prefetch
                         .open_batch(parent, id, Instant::now() + WAIT);
-                    match self.git_small(id, ver, &path) {
+                    match self.git_held(id, ver, &path) {
                         Ok(r) => r,
                         Err(e) => return reply.error(e),
                     }
@@ -6810,12 +6834,13 @@ impl Filesystem for GuestFs {
             return match done.and_then(|id| {
                 t.get(id)
                     .filter(|n| n.meta.kind == Kind::File)
-                    .map(|n| (id, self.core.attr(id, n), n.r#gen))
+                    .map(|n| (id, ttl_of(n), self.core.attr(id, n), n.r#gen))
             }) {
-                Some((id, a, g)) => {
+                Some((id, ttl, a, g)) => {
                     t.add_lookup(id);
+                    // a day for a name in .git would outlive its removal: stat finds the file, open does not
                     reply.created(
-                        &synced_ttl(),
+                        &ttl,
                         &a,
                         Generation(g),
                         FileHandle(INJ_FH),

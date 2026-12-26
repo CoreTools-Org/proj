@@ -60,20 +60,21 @@ extension ProjStore {
         if !isUpdating { updateFlow = .idle }
     }
 
-    // the new app is opened once this one has quit, so two copies never run side by side
     func relaunch(from outcome: UpdateOutcome) {
-        let bundle = Self.appBundle(containing: outcome.path) ?? Bundle.main.bundleURL
-        let script = "i=0; while kill -0 \"$1\" 2>/dev/null && [ $i -lt \(Metrics.Updates.relaunchWait) ]; do sleep 0.2; i=$((i+1)); done; exec /usr/bin/open \"$2\""
-        let helper = Process()
-        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
-        helper.arguments = ["-c", script, "sh", String(ProcessInfo.processInfo.processIdentifier), bundle.path]
+        cancelRelaunch()
         do {
-            try helper.run()
+            relauncher = try Relauncher(opening: Self.appBundle(containing: outcome.path) ?? Bundle.main.bundleURL)
         } catch {
             announce(error: error)
             return
         }
-        NSApp.terminate(nil)
+        NSApp.quitThroughSheets()
+    }
+
+    // the quit was called off, so a later one must not open the app again
+    func cancelRelaunch() {
+        relauncher?.cancel()
+        relauncher = nil
     }
 
     private static func appBundle(containing path: String?) -> URL? {
