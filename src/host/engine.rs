@@ -1,4 +1,5 @@
 use super::local::LocalClient;
+use super::unsaid::Unsaid;
 use super::{
     COMMIT_QUEUE, Core, EVENT_QUEUE, FETCH_QUEUE, FETCH_THREADS, GUESTS_MAX, Guest, HASH_THREADS,
     INDEX_FILE, LIGHT_THREADS, LOCK_FILE, SessionCtx, apply, commit, content, hasher, lock, peek,
@@ -280,6 +281,7 @@ pub struct Engine {
     stop_tx: Sender<()>,
     commit_h: JoinHandle<()>,
     apply_h: JoinHandle<()>,
+    unsaid: Option<Unsaid>,
     fetch_hs: Vec<JoinHandle<()>>,
     light_hs: Vec<JoinHandle<()>>,
     hasher: hasher::Hasher,
@@ -503,6 +505,9 @@ impl Engine {
         let (stop_tx, stop_rx) = bounded::<()>(1);
         let applier = apply::Applier::new(core.clone(), watcher, ev_rx, stop_rx, index_path);
         let apply_h = spawn("proj-apply", move || applier.run())?;
+        let unsaid = (cfg!(target_os = "macos") && cfg.watch)
+            .then(|| Unsaid::start(core.clone()))
+            .transpose()?;
         let (job_tx, job_rx) = bounded::<commit::Job>(COMMIT_QUEUE);
         let commit_h = {
             let c = core.clone();
@@ -554,6 +559,7 @@ impl Engine {
             stop_tx,
             commit_h,
             apply_h,
+            unsaid,
             fetch_hs,
             light_hs,
             hasher,
@@ -857,6 +863,7 @@ impl Engine {
             stop_tx,
             commit_h,
             apply_h,
+            unsaid,
             fetch_hs,
             light_hs,
             hasher,
@@ -885,6 +892,7 @@ impl Engine {
             let _ = h.join();
         }
         hasher.stop();
+        drop(unsaid);
         let _ = stop_tx.send(());
         let _ = apply_h.join();
         // a child forked mid-spawn shares the description until it execs, so closing alone can leave it locked
@@ -958,7 +966,11 @@ pub(crate) mod tests {
     }
 
     fn wait_until(what: &str, f: impl Fn() -> bool) {
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        wait_long(what, std::time::Duration::from_secs(10), f);
+    }
+
+    fn wait_long(what: &str, longest: std::time::Duration, f: impl Fn() -> bool) {
+        let deadline = Instant::now() + longest;
         while !f() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -967,6 +979,31 @@ pub(crate) mod tests {
 
     fn rp(s: &str) -> RelPath {
         RelPath::new(s).unwrap()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_that_was_linked_leaves_the_index_when_deleted() {
+        let t = tmp();
+        let root = t.0.join("root");
+        std::fs::create_dir(root.join("d")).unwrap();
+        std::fs::write(root.join("d/tmp"), "x").unwrap();
+        std::fs::hard_link(root.join("d/tmp"), root.join("d/obj")).unwrap();
+        std::fs::remove_file(root.join("d/tmp")).unwrap();
+        let on = EngineCfg {
+            watch: true,
+            ..cfg(&t, None)
+        };
+        let e = Engine::start(on).unwrap();
+        let held = |p: &str| e.core.tree().get(&rp(p)).is_some();
+        assert!(held("d/obj"));
+        // the events of its creation have all been read once this one has, so none of them can give the deletion away
+        std::fs::write(root.join("last"), "x").unwrap();
+        let busy = std::time::Duration::from_secs(60);
+        wait_long("the last event", busy, || held("last"));
+        std::fs::remove_file(root.join("d/obj")).unwrap();
+        wait_until("the deletion", || !held("d/obj"));
+        e.stop().unwrap();
     }
 
     fn version_of(b: &[u8]) -> Version {

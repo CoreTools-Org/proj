@@ -6032,7 +6032,17 @@ impl Filesystem for GuestFs {
         let switching = |id| self.core.inval.get().is_some_and(|k| k.switching(id));
         let (domain, meta, staging, path, parent, settled, seen) = {
             let t = self.core.t();
-            let Some(n) = t.get(id).filter(|n| n.vis != Vis::PendingDelete) else {
+            // macos goes on finding a name until it is told to drop it, and git fails when stat and open disagree
+            let found = |n: &GNode| {
+                n.vis != Vis::PendingDelete
+                    || cfg!(target_os = "macos")
+                        && !write
+                        && n.domain == GDomain::GitRo
+                        && n.meta
+                            .version()
+                            .is_some_and(|v| self.core.cache.has_verified(&v.hash))
+            };
+            let Some(n) = t.get(id).filter(|n| found(n)) else {
                 return reply.error(Errno::ENOENT);
             };
             if n.meta.kind != Kind::File {

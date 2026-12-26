@@ -1256,7 +1256,8 @@ mod git {
                 }
                 fs::write(proj.join("f0.txt"), format!("pack {i}\n")).unwrap();
                 git(&proj, &["commit", "-qam", &format!("p{i}")]);
-                let branch = format!("b{i}");
+                // not the start of an object's name, which rev-parse would take it for
+                let branch = format!("topic-{i}");
                 git(&proj, &["branch", &branch]);
                 made.lock().unwrap().push(branch);
                 thread::sleep(Duration::from_millis(40));

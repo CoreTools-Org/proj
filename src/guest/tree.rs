@@ -305,6 +305,37 @@ pub fn outdated(changes: &[Change]) -> Vec<bool> {
     out
 }
 
+// whether `path` holds git's objects, or none when it is not git's own
+fn holds_objects(path: &RelPath) -> Option<bool> {
+    let mut rest = path.components();
+    rest.find(|c| c.ends_with(".git"))?;
+    let kind = rest.find(|c| matches!(*c, "objects" | "refs" | "logs"));
+    Some(kind == Some("objects"))
+}
+
+// where in a batch a kernel that keeps names has to have seen what came before: git writes objects, then the ref that
+// names them, then deletes what either took over
+pub fn pauses(changes: &[Change]) -> Vec<usize> {
+    let (mut objects, mut names) = (true, true);
+    let mut out = Vec::new();
+    for (i, c) in changes.iter().enumerate() {
+        let (path, gone) = match c {
+            Change::Upsert { path, .. } | Change::Rename { to: path, .. } => (path, false),
+            Change::Remove { path } => (path, true),
+        };
+        let Some(object) = holds_objects(path) else {
+            continue;
+        };
+        if if gone { names } else { objects && !object } {
+            out.push(i);
+            (objects, names) = (false, false);
+        }
+        objects |= object && !gone;
+        names |= !gone;
+    }
+    out
+}
+
 fn idx(id: NodeId) -> Option<usize> {
     usize::try_from(id.checked_sub(1)?).ok()
 }
@@ -361,6 +392,9 @@ pub struct GTree {
     stamp: u64,
     // the host runs the git claim: it stamps .git entries writable, so they are told apart by path instead
     git_claim: bool,
+    // the kernel keeps a name it asked for, there or not, until told. the injector asks for each one it is about to make,
+    // and git would be told that a pack it has just seen listed is not there, so .git names are not made through it
+    keeps_names: bool,
     buried: FxHashMap<(NodeId, Name), Buried>,
     // entries made here and not answered for, behind an entry of another kind the host has at their name;
     // kept out of the children maps. the host may still turn out to be telling of the past
@@ -425,6 +459,7 @@ impl GTree {
             links: FxHashMap::default(),
             stamp: 0,
             git_claim: false,
+            keeps_names: cfg!(target_os = "macos"),
             buried: FxHashMap::default(),
             aside: FxHashMap::default(),
             catching_up: false,
@@ -446,6 +481,10 @@ impl GTree {
             && (name.eq_ignore_ascii_case(".git")
                 || self.get(parent).is_some_and(|p| p.domain == GDomain::GitRo));
         if git { GDomain::GitRo } else { domain }
+    }
+
+    fn made_by_injector(&self, parent: NodeId, name: &str, domain: GDomain) -> bool {
+        !(self.keeps_names && self.place(parent, name, domain) == GDomain::GitRo)
     }
 
     pub fn stamp(&self) -> u64 {
@@ -1747,7 +1786,12 @@ impl GTree {
                 let show = self.mounted && self.reachable(parent);
                 let dir = meta.kind == Kind::Dir;
                 let domain = domain_of(&meta);
-                let vis = if show { Vis::PendingCreate } else { Vis::Live };
+                let made = self.made_by_injector(parent, name, domain);
+                let vis = if show && made {
+                    Vis::PendingCreate
+                } else {
+                    Vis::Live
+                };
                 let id = self.insert(parent, nm.clone(), meta, domain, vis);
                 if id == DETACHED {
                     return None;
@@ -1759,10 +1803,14 @@ impl GTree {
                     }
                 }
                 if show {
-                    fx.push(Effect::Synth(Synth::Create {
-                        parent,
-                        name: nm,
-                        dir,
+                    fx.push(Effect::Synth(if made {
+                        Synth::Create {
+                            parent,
+                            name: nm,
+                            dir,
+                        }
+                    } else {
+                        Synth::Attrib { node: id }
                     }));
                 }
                 Some(id)
@@ -1892,6 +1940,10 @@ impl GTree {
         let n = self.get_mut(id)?;
         n.domain = domain;
         n.meta = meta;
+        // a kernel that forgot the inode has no pages of it, and the next lookup must not get the size they had
+        if *n.nlookup.get_mut() == 0 && *n.open.get_mut() == 0 {
+            (n.page, n.shown) = (None, None);
+        }
         if n.unacked.is_none() {
             // told of while a copy is being written here: what becomes of the copy decides whether it matters
             n.word = word;
@@ -2097,7 +2149,9 @@ impl GTree {
         if tp != fp {
             fx.push(Effect::InvalInode(tp));
         }
-        if vis == Vis::Live && self.reachable(fp) && self.reachable(tp) {
+        let show = vis == Vis::Live && self.reachable(fp) && self.reachable(tp);
+        let domain = self.get(id).map_or(GDomain::Synced, |n| n.domain);
+        if show && self.made_by_injector(tp, tname.as_str(), domain) {
             let key = (fp, fname.clone());
             if let Some(prev) = self.ghosts.get(&key).copied() {
                 self.finish_move(prev, fx);
@@ -2116,6 +2170,9 @@ impl GTree {
         } else {
             fx.push(Effect::InvalEntry(fp, fname));
             fx.push(Effect::InvalEntry(tp, tname));
+            if show {
+                fx.push(Effect::Synth(Synth::Attrib { node: id }));
+            }
         }
     }
 
@@ -2708,6 +2765,7 @@ mod tests {
     #[test]
     fn a_git_rename_shows_the_new_name_at_once_to_all_but_the_injector() {
         let mut t = GTree::new();
+        t.keeps_names = false;
         up(&mut t, ".git", git(dir()));
         up(&mut t, ".git/objects", git(dir()));
         up(&mut t, ".git/objects/pack", git(dir()));
@@ -2768,6 +2826,120 @@ mod tests {
         assert!(t.resolve(&rp("src/b/c.rs")).is_some());
         let fresh = t.insert_dir(src, nm("d"), dir(), GDomain::Synced);
         assert_eq!(t.lookup(src, "d").map(|(i, _)| i), Some(fresh));
+    }
+
+    #[test]
+    fn a_file_the_kernel_forgot_shows_the_size_of_its_next_version() {
+        let git = |mut m: Meta| {
+            m.git_ro = true;
+            m
+        };
+        let mut t = mounted_tree();
+        up(&mut t, ".git", git(dir()));
+        t.complete_create(ROOT, ".git");
+        for (p, plain) in [("src/a.rs", true), (".git/packed-refs", false)] {
+            let of = |m: Meta| if plain { m } else { git(m) };
+            up(&mut t, p, of(file(1)));
+            let (dir, name) = p.rsplit_once('/').unwrap();
+            let dir = t.resolve(&rp(dir)).unwrap();
+            t.complete_create(dir, name);
+            let id = t.resolve(&rp(p)).unwrap();
+            let read = |t: &mut GTree| {
+                let n = t.get_mut(id).unwrap();
+                (n.page, n.shown) = (n.meta.hash, n.meta.version());
+            };
+            t.add_lookup(id);
+            read(&mut t);
+            let size = |n: u8| file(n).size;
+            if plain {
+                up(&mut t, p, of(file(2)));
+                assert_eq!(t.get(id).unwrap().kernel_size(), size(1), "still cached");
+                read(&mut t);
+            }
+            assert!(!t.drop_lookups(id, 1));
+            up(&mut t, p, of(file(3)));
+            assert_eq!(t.resolve(&rp(p)), Some(id));
+            assert_eq!(t.get(id).unwrap().kernel_size(), size(3), "{p}");
+        }
+    }
+
+    // macos keeps the answer to every lookup, and the injector makes one for each name it is about to make
+    #[test]
+    fn a_git_name_is_there_at_once_where_the_kernel_keeps_names() {
+        let git = |mut m: Meta| {
+            m.git_ro = true;
+            m
+        };
+        for keeps in [true, false] {
+            let mut t = mounted_tree();
+            t.keeps_names = keeps;
+            let injected = |fx: &[Effect]| {
+                fx.iter()
+                    .any(|e| matches!(e, Effect::Synth(Synth::Create { .. } | Synth::Move { .. })))
+            };
+            let fx = up(&mut t, ".git", git(dir()));
+            assert_eq!(injected(&fx), !keeps);
+            t.complete_create(ROOT, ".git");
+            let g = t.resolve(&rp(".git")).unwrap();
+            let fx = up(&mut t, ".git/x.tmp", git(file(2)));
+            assert_eq!(injected(&fx), !keeps);
+            assert_eq!(t.lookup(g, "x.tmp").is_some(), keeps);
+            if keeps {
+                let id = t.lookup(g, "x.tmp").unwrap().0;
+                let told = [
+                    Effect::InvalInode(g),
+                    Effect::Synth(Synth::Attrib { node: id }),
+                ];
+                assert_eq!(
+                    fx, told,
+                    "the kernel drops the names it keeps, watchers hear"
+                );
+            }
+            t.complete_create(g, "x.tmp");
+            let mut fx = Vec::new();
+            let (from, to) = (rp(".git/x.tmp"), rp(".git/x"));
+            t.apply(&Change::Rename { from, to }, &mut fx);
+            assert_eq!(injected(&fx), !keeps);
+            assert!(fx.contains(&Effect::InvalInode(g)));
+            assert!(t.child(g, "x").is_some());
+            assert_eq!(t.ghosts.is_empty(), keeps);
+            // outside .git an editor's watcher is still shown the file being made
+            assert!(injected(&up(&mut t, "src/new.rs", file(3))));
+        }
+    }
+
+    #[test]
+    fn a_git_batch_pauses_before_what_depends_on_the_names_in_it() {
+        let put = |p: &str| Change::Upsert {
+            path: rp(p),
+            meta: file(1),
+            ver: 1,
+        };
+        let gone = |p: &str| Change::Remove { path: rp(p) };
+        let (pack, old) = (".git/objects/pack/pack-2.pack", ".git/objects/ab/cdef");
+        let (packed, main) = (".git/packed-refs", ".git/refs/heads/main");
+        let at = |c: &[Change]| pauses(c);
+        // the batches before this one count too
+        assert_eq!(at(&[put(main)]), [0]);
+        assert_eq!(at(&[gone(old)]), [0]);
+        assert_eq!(at(&[put(pack)]), [0; 0]);
+        assert_eq!(at(&[put("a"), gone("b"), put("objects/c")]), [0; 0]);
+        let batch = [
+            put(pack),
+            put(packed),
+            put("src/main.rs"),
+            gone(main),
+            gone(old),
+            put(".git/HEAD"),
+            gone("src/lib.rs"),
+            gone(".git/refs/heads/x"),
+        ];
+        assert_eq!(at(&batch), [1, 3, 7]);
+        // a branch may be called objects/x
+        assert_eq!(at(&[gone(old), put(".git/refs/heads/objects/x")]), [0]);
+        assert_eq!(at(&[put(pack), put(".git/refs/heads/objects/x")]), [1]);
+        let bare = [put("a.git/objects/ab/cd"), put("a.git/HEAD")];
+        assert_eq!(at(&bare), [1]);
     }
 
     #[test]
