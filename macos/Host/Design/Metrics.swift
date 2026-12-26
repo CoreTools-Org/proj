@@ -187,7 +187,6 @@ enum Metrics {
     enum Updates {
         static let interval: TimeInterval = 24 * 60 * 60
         static let settle: Duration = .milliseconds(200)
-        static let relaunchWait = 300
         static let maxProgressLines = 200
         static let logHeight: CGFloat = 160
     }

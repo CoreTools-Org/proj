@@ -132,6 +132,7 @@ final class ProjStore {
     @ObservationIgnored var loginProcess: StreamingProcess?
     @ObservationIgnored var loginSession = LoginSession()
     @ObservationIgnored var updateProcess: StreamingProcess?
+    @ObservationIgnored var relauncher: Relauncher?
     @ObservationIgnored var updateOutput: [String] = []
     @ObservationIgnored var toastTask: Task<Void, Never>?
     @ObservationIgnored var launchBegan = ContinuousClock.now

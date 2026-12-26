@@ -41,7 +41,10 @@ struct MenuBarContent: View {
                 MenuBarAction(title: "Refresh", symbol: "arrow.clockwise") {
                     Task { await store.refreshAll() }
                 }
-                MenuBarAction(title: "Quit Proj", symbol: "power") { NSApp.terminate(nil) }
+                MenuBarAction(title: "Quit Proj", symbol: "power") {
+                    // an update under way still holds the app open
+                    store.isUpdating ? NSApp.terminate(nil) : NSApp.quitThroughSheets()
+                }
             }
             .padding(Metrics.Spacing.xs)
         }
