@@ -1036,7 +1036,12 @@ impl Core {
 
     pub(crate) fn tmp_name(&self) -> String {
         let n = self.tmp_n.fetch_add(1, Ordering::Relaxed);
-        format!("{TMP_PREFIX}{:016x}{n:x}", self.tmp_seed)
+        format!("{}{n:x}", self.tmp_own())
+    }
+
+    // how every temp name of this run begins
+    fn tmp_own(&self) -> String {
+        format!("{TMP_PREFIX}{:016x}", self.tmp_seed)
     }
 
     // the path still names the directory we opened; false once it was moved, removed or replaced
@@ -1445,8 +1450,9 @@ fn rules_from_tree(root_fd: BorrowedFd<'_>, root: &Path, tree: &Tree, rules: &mu
     }
 }
 
-// stale temps from a crashed run; only files older than this process are touched
+// stale temps from a crashed run. one of this run's can have an old time already, that of the file it is to become
 fn sweep_temps(core: &Core, started: SystemTime) {
+    let own = core.tmp_own();
     let cutoff = started
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
@@ -1471,12 +1477,12 @@ fn sweep_temps(core: &Core, started: SystemTime) {
         }
         for name in &names {
             let name = name.as_str();
-            if !name.starts_with(TMP_PREFIX) {
+            if !name.starts_with(TMP_PREFIX) || name.starts_with(&own) {
                 continue;
             }
             if let Ok(st) = sys::stat_key_at(fd.as_fd(), name)
                 && sys::kind_of_mode(st.mode) == Some(Kind::File)
-                && st.mtime_ns < cutoff
+                && st.mtime_ns.max(st.ctime_ns) < cutoff
             {
                 let _ = crate::sys::fs::unlinkat(fd.as_fd(), name, AtFlags::empty());
             }
@@ -3585,6 +3591,28 @@ mod tests {
             .filter(|n| n.to_string_lossy().starts_with(TMP_PREFIX))
             .collect();
         assert!(left.is_empty(), "temps left behind: {left:?}");
+    }
+
+    #[test]
+    fn the_sweep_at_the_start_leaves_what_this_run_writes_and_what_was_touched_since() {
+        let (t, s, _jobs, _peer) = session();
+        let put = |name: &str| {
+            let p = t.0.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+                .unwrap();
+            p
+        };
+        let own = put(&s.core.tmp_name());
+        let torn = put(&format!("{TMP_PREFIX}00torn"));
+        let file = put("file");
+        let hour = Duration::from_secs(3600);
+        sweep_temps(&s.core, SystemTime::now() - hour);
+        assert!(own.exists() && torn.exists() && file.exists());
+        sweep_temps(&s.core, SystemTime::now() + hour);
+        assert!(own.exists() && file.exists());
+        assert!(!torn.exists(), "a crashed run's is gone");
     }
 
     #[test]

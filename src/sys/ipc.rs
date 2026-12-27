@@ -149,6 +149,11 @@ mod unix {
         Ok(std::os::fd::OwnedFd::from(s).into())
     }
 
+    // wakes a thread blocked reading it
+    pub fn stop_reading(c: &CtlStream) {
+        let _ = c.shutdown(std::net::Shutdown::Read);
+    }
+
     // ends the connection both ways and wakes any thread blocked reading or writing it
     pub fn hang_up(c: &CtlStream) {
         let _ = c.shutdown(std::net::Shutdown::Both);
@@ -275,9 +280,15 @@ mod win {
     }
 
     // a shutdown does not wake a recv or send already blocked on another thread here, so those are
-    // cancelled too; any call started after the shutdown fails at once
+    // cancelled too; any call started after the shutdown fails at once. the other side can miss the end of a
+    // connection that is being read here, so who needs it told stops the reading first
     pub fn hang_up(c: &CtlStream) {
         let _ = c.0.shutdown(Shutdown::Both);
+        stop_reading(c);
+    }
+
+    // cancels what is blocked right now. a call that comes after it blocks again
+    pub fn stop_reading(c: &CtlStream) {
         // safety: the socket is open for as long as `c` is borrowed and no overlapped struct is named.
         unsafe {
             windows_sys::Win32::System::IO::CancelIoEx(

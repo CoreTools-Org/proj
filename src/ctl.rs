@@ -331,7 +331,7 @@ impl Handler {
 }
 
 struct Conn {
-    // the connection closes with the thread that serves it, which is what tells windows clients for certain that it ended
+    // the connection closes with the thread that serves it
     sock: Weak<CtlStream>,
     thread: JoinHandle<()>,
 }
@@ -667,11 +667,11 @@ fn serve_json(
     }
     drop(gone_tx);
     drop(out_rx);
-    ipc::hang_up(&sock);
-    // a reader still blocked after the hang-up is left to end when the client closes
+    // a reader that does not stop is left to end when the client closes
     if let Ok(r) = reader {
-        join_within(r, READER_GRACE);
+        join_within(r, READER_GRACE, || ipc::stop_reading(&sock));
     }
+    ipc::hang_up(&sock);
     // an op that ended is joined; one still blocked in a call finishes on its own and finds the client gone
     if let Ok(w) = worker
         && (ended || w.is_finished())
@@ -680,9 +680,10 @@ fn serve_json(
     }
 }
 
-fn join_within(t: JoinHandle<()>, grace: Duration) {
+fn join_within(t: JoinHandle<()>, grace: Duration, stop: impl Fn()) {
     let until = std::time::Instant::now() + grace;
     while !t.is_finished() && std::time::Instant::now() < until {
+        stop();
         thread::sleep(Duration::from_millis(5));
     }
     if t.is_finished() {
@@ -851,8 +852,9 @@ impl JsonSender {
         write_line(&self.0, &line)
     }
 
-    // no more follow-up lines
+    // no more follow-up lines. an empty one says so as well: windows can lose the other while an answer is waited for
     pub fn close(&self) {
+        let _ = (&*self.0).write_all(b"\n");
         let _ = self.0.shutdown(Shutdown::Write);
     }
 
