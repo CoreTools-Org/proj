@@ -170,8 +170,13 @@ fn settle_job(core: &Core, job: Job) -> bool {
             node,
             born,
             mk,
+            path,
             what,
-        } => core.landed(node, born, mk, what),
+        } => {
+            let now = core.path_born(node, born);
+            core.landed(node, born, mk, what);
+            core.astray(&path, now);
+        }
         Job::Removed { unlink, what } => core.removed(unlink, what),
         Job::Recheck => core.recheck(),
         Job::Stop => return false,
@@ -1217,7 +1222,7 @@ impl Core {
                 self.own_rule(node, Some(v));
                 Ok(())
             }
-            Ok(Flushed::Committed { meta, merged }) => {
+            Ok(Flushed::Committed { meta, merged, anew }) => {
                 self.ctr.commits.fetch_add(1, Relaxed);
                 self.own_rule(node, meta.version());
                 if let Some(n) = self.tw().get_mut(node) {
@@ -1229,6 +1234,10 @@ impl Core {
                     let mut fx = Vec::new();
                     self.tw().host_won(node, &mut fx);
                     self.kick(fx);
+                }
+                // taken from view when the host told that it was gone, and a host tells nobody of their own files
+                if let Some(path) = anew {
+                    self.look_again(path);
                 }
                 Ok(())
             }
@@ -1243,6 +1252,7 @@ impl Core {
 
     // the entry becomes what the host said it has there when it refused the edit
     fn follow_host(&self, node: NodeId, current: Option<Meta>) {
+        let gone = current.is_none();
         let mut t = self.tw();
         let word = t.get_mut(node).and_then(|n| {
             n.unacked = None;
@@ -1288,8 +1298,15 @@ impl Core {
         let stands = path.as_ref().and_then(|p| t.standing(p));
         drop(t);
         self.kick(fx);
-        if let (Some(w), Some(p)) = (self.said_since(node, word), path) {
-            self.look_or(p, Some((w, stands)));
+        match (self.said_since(node, word), path) {
+            (Some(w), Some(p)) => {
+                self.look_or(p, Some((w, stands)));
+            }
+            // it may have been asked for at a name its directory had left
+            (None, Some(p)) if gone => {
+                self.look_again(p);
+            }
+            _ => {}
         }
     }
 
@@ -1535,6 +1552,21 @@ impl Core {
         self.drop_staging(node, sid);
     }
 
+    fn path_born(&self, node: NodeId, born: u64) -> Option<RelPath> {
+        let t = self.t();
+        t.get(node).filter(|n| n.r#gen == born)?;
+        t.rel_path(node)
+    }
+
+    // an answer for a name whose directory the host moved before it got to the change: what came of it at either name
+    // is asked about
+    fn astray(&self, sent: &RelPath, now: Option<RelPath>) {
+        if let Some(now) = now.filter(|p| p != sent && !self.writer.closed()) {
+            self.look_again(sent.clone());
+            self.look_again(now);
+        }
+    }
+
     // a node whose slot moved to another generation is not the one that was asked about
     pub fn landed(&self, node: NodeId, born: u64, mk: bool, what: Landing) {
         // shutdown fails what is still queued; nothing further can reach the host and nobody is left to tell
@@ -1712,13 +1744,23 @@ impl Core {
                 return;
             }
         }
+        // the host moved its directory before it got to this: it goes where it is now
+        if what == Removal::Missing
+            && let Some(now) = self.t().buried_path(unlink.stand)
+            && now != unlink.path
+        {
+            unlink.path = now;
+            if self.writer.remove_async(unlink.clone()).is_ok() {
+                return;
+            }
+        }
         let stood = self
             .t()
             .buried_state(unlink.stand)
             .map(|(touched, _)| touched);
         let touched = stood == Some(true);
         let (done, current, inline) = match what {
-            Removal::Done => (true, None, None),
+            Removal::Done | Removal::Missing => (true, None, None),
             Removal::NotEmpty => (false, None, None),
             Removal::Kept { current, inline } => (false, current, inline),
         };
@@ -2739,10 +2781,18 @@ struct Doomed {
     ours: Vec<Version>,
     // what it names is content of this guest's the host has not answered for
     unheard: bool,
+    // or was, and has somebody else's merged into it
+    mixed: bool,
     path: RelPath,
     meta: Meta,
     // the host is to be told
     queued: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    // what was in view as the last delete on this thread began
+    static IN_VIEW: std::cell::Cell<Option<Hash32>> = const { std::cell::Cell::new(None) };
 }
 
 impl Doomed {
@@ -2754,7 +2804,8 @@ impl Doomed {
     // the host answered for the new file meanwhile, and has something else there that nobody here asked to delete
     fn displaced(&self, now: &Self) -> bool {
         let known = |v| self.expect == Expect::Is(v) || self.ours.contains(&v);
-        self.unheard && !now.unheard && matches!(now.expect, Expect::Is(v) if !known(v))
+        let theirs = !now.unheard || now.mixed;
+        self.unheard && theirs && matches!(now.expect, Expect::Is(v) if !known(v))
     }
 }
 
@@ -5101,7 +5152,7 @@ impl Served {
 
     // the errors an unlink or rmdir can tell without asking anyone
     fn doomed(&self, parent: NodeId, name: &str, dir: bool) -> Result<Doomed, Errno> {
-        let (id, domain, meta, mut expect, path, vis, empty, staging, known) = {
+        let (id, domain, meta, mut expect, path, vis, empty, staging, known, waits) = {
             let t = self.core.t();
             let (id, n) = t.named(parent, name).ok_or(Errno::ENOENT)?;
             let mut l = Vec::new();
@@ -5116,6 +5167,7 @@ impl Served {
                 empty,
                 n.staging,
                 n.read_ver,
+                n.unacked.is_some(),
             )
         };
         match (dir, meta.kind == Kind::Dir) {
@@ -5135,8 +5187,9 @@ impl Served {
         }
         // a new file still waiting is known by what was queued, not by what its node last showed
         let mut ours = staging.map_or_else(Vec::new, |s| self.core.writer.unanswered_versions(s));
-        let unheard = !ours.is_empty();
-        if unheard {
+        // the answer can be in and still be dealt with, which leaves nothing to name
+        let unheard = !ours.is_empty() || waits && meta.kind == Kind::File;
+        if !ours.is_empty() {
             expect = Expect::Is(ours.remove(0));
         } else if let (Expect::Ver(at), Some(v)) = (expect, known)
             && at.size == v.size
@@ -5150,6 +5203,7 @@ impl Served {
             expect,
             ours,
             unheard,
+            mixed: staging.is_some_and(|s| self.core.writer.mixed(s)),
             path,
             meta,
             queued,
@@ -5188,8 +5242,14 @@ impl Served {
         }
         self.await_link(parent, name)?;
         let mut slot = None;
+        // what it was as the delete began
+        let mut began = None;
         let (target, _turn) = loop {
             let first = self.doomed(parent, name, dir)?;
+            #[cfg(test)]
+            if began.is_none() {
+                IN_VIEW.set(first.meta.hash);
+            }
             if first.queued && self.unlink_unsent(&first, parent, name)? {
                 return Ok(());
             }
@@ -5200,12 +5260,13 @@ impl Served {
             // a commit of this file still in flight decides which version the host is told to remove
             let turn = self.core.stage_turn(first.id);
             let now = self.doomed(parent, name, dir)?;
-            if first.displaced(&now) {
+            if began.as_ref().unwrap_or(&first).displaced(&now) {
                 return Err(en(REFUSED));
             }
             if now.id == first.id && (!now.queued || now.waits() || slot.is_some()) {
                 break (now, turn);
             }
+            began.get_or_insert(first);
         };
         if target.waits() {
             let made = self.link_made(target.id);
@@ -5517,7 +5578,7 @@ impl Served {
         let dir = p.skind == Kind::Dir;
         let (fdir, fname) = p.from.split_last().ok_or(Errno::EBUSY)?;
         let (tdir, tname) = p.to.split_last().ok_or(Errno::EINVAL)?;
-        let (mut unsent_here, mut theirs_left) = (false, false);
+        let (mut unsent_here, mut theirs_left, mut replaced) = (false, false, false);
         let mut moving = None;
         // the copy of what it replaces is busy for as long as a save of it waits for the host
         let copy = p.dst.and_then(|d| {
@@ -5593,6 +5654,10 @@ impl Served {
                         // a copy sent along may owe the host its mode and times after it
                         let alone = p.staging.is_none();
                         moving = Some(self.core.begin_move(Some(p.sid), &p.from, &p.to, alone));
+                        // the host has another version by now, which such a rename leaves where it is
+                        let edited = p.staging.and_then(|s| self.core.writer.edited(s));
+                        replaced =
+                            edited.is_some_and(|v| p.smeta.version().is_some_and(|m| m != v));
                         self.core.writer.rename(RenameReq {
                             from: &p.from,
                             to: &p.to,
@@ -5820,6 +5885,12 @@ impl Served {
             }
             self.core.kick(fx);
         } else {
+            // what the host told of the old name was out of view behind the file being saved there
+            if let Some(n) = t.get_mut(p.sid).filter(|_| p.staging.is_some()) {
+                let word = n.word.take();
+                replaced |= n.held.is_some() || word.is_some_and(|w| w.holds.is_some());
+            }
+            theirs_left |= replaced;
             // it may have been all that kept a directory the host no longer has
             let mut fx = Vec::new();
             t.prune(parent, &mut fx);
@@ -12012,6 +12083,17 @@ mod tests {
             p == dir || p.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
         }
 
+        // whether what was put at `q` is at `p` now, as someone else moved the directories it was in
+        fn is_at(astray: &[(String, String)], q: &str, p: &str) -> bool {
+            let mut at = q.to_owned();
+            for (from, to) in astray {
+                if below(&at, from) {
+                    at = format!("{to}{}", &at[from.len()..]);
+                }
+            }
+            q == p || at == p
+        }
+
         impl World {
             fn new() -> Self {
                 let r = rig("outage");
@@ -12191,16 +12273,18 @@ mod tests {
                         .is_some_and(|b| b.split(|c| *c == b'\n').all(|l| shown.contains(l))),
                     _ => false,
                 };
+                let astray = &self.astray;
                 self.claims.retain(|c| {
                     !c.any_of
                         .iter()
-                        .any(|(q, x)| q == p && (x == h || within(x)))
+                        .any(|(q, x)| is_at(astray, q, p) && (x == h || within(x)))
                 });
             }
 
             fn also(&mut self, p: &str, h: &Holds, at: (String, Holds)) {
                 for c in &mut self.claims {
-                    if c.any_of.iter().any(|(q, x)| q == p && x == h) {
+                    let astray = &self.astray;
+                    if c.any_of.iter().any(|(q, x)| is_at(astray, q, p) && x == h) {
                         c.any_of.push(at.clone());
                         c.perm = None;
                     }
@@ -12458,6 +12542,7 @@ mod tests {
                         let up = self.node(split(p).0).unwrap();
                         self.look_at(p);
                         let r = self.gfs.do_unlink(up, OsStr::new(split(p).1), dir);
+                        self.seen.extend(IN_VIEW.take());
                         if r.is_err() {
                             self.fail(p);
                         }
@@ -12614,6 +12699,12 @@ mod tests {
                 }
                 if !matches!(self.host.exec_turn(op), Ok(Reply::Done { .. })) {
                     return;
+                }
+                if let Theirs::Rename(i, j) = *a
+                    && is_dir(PATHS[i])
+                {
+                    let moved = (PATHS[i].to_owned(), PATHS[j].to_owned());
+                    self.astray.push(moved);
                 }
                 // what they replaced or removed themselves is no longer theirs to miss
                 let now = self.host.list();
@@ -13256,6 +13347,114 @@ mod tests {
         #[test]
         fn whatever_a_program_did_across_outages_the_host_ends_up_with_it() {
             check(true, 1200, || proptest::collection::vec(act(), 1..24));
+        }
+
+        #[test]
+        fn a_file_saved_after_its_like_was_deleted_here_and_it_on_the_host_is_shown() {
+            let b = at("b");
+            // made by this guest or by the host, with the same content in both rounds
+            for made in [Act::Do(Work::Write(b)), Act::Theirs(Theirs::Write(b))] {
+                let mut w = World::new();
+                let deleted = [Act::Settle, Act::Do(Work::Unlink(b)), Act::Settle];
+                let saved = [
+                    Act::Settle,
+                    Act::Do(Work::WriteOpen(b)),
+                    Act::Theirs(Theirs::Remove(b)),
+                    Act::Do(Work::CloseAll),
+                ];
+                for then in [&deleted[..], &saved] {
+                    let acts = [std::slice::from_ref(&made), then].concat();
+                    if let Err(e) = play(&mut w, false, &acts) {
+                        panic!("{e}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_delete_takes_nothing_someone_put_in_the_place_of_a_new_file_unseen() {
+            let nothing = || Work::Rename(at("a/b"), at("b/a"));
+            for _ in 0..5 {
+                let (made, put) = (Work::Append(at("c")), Theirs::Write(at("c")));
+                holds(
+                    false,
+                    &[
+                        Act::Cut(2),
+                        Act::Do(made),
+                        Act::Theirs(put),
+                        under(nothing(), 0, false),
+                        Act::Down,
+                        Act::Do(Work::Unlink(at("c"))),
+                    ],
+                );
+                // an empty one takes in what they wrote
+                holds(
+                    false,
+                    &[
+                        under(Work::Mknod(at("a")), 3, true),
+                        Act::Theirs(Theirs::Write(at("a"))),
+                        under(nothing(), 1, true),
+                        Act::Down,
+                        Act::Do(Work::Unlink(at("a"))),
+                    ],
+                );
+            }
+        }
+
+        #[test]
+        fn a_delete_in_a_directory_someone_moved_goes_where_it_is_now() {
+            // what depends on timing is met once in ten
+            for _ in 0..5 {
+                holds(
+                    false,
+                    &[
+                        Act::Do(Work::Mkdir(at("b"))),
+                        Act::Do(Work::Mkdir(at("b/b"))),
+                        Act::Do(Work::Unlink(at("b/b"))),
+                        Act::Theirs(Theirs::Rename(at("b"), at("a"))),
+                    ],
+                );
+            }
+        }
+
+        #[test]
+        fn what_someone_saved_under_an_edit_is_in_view_once_the_edit_is_renamed() {
+            holds(
+                false,
+                &[
+                    under(Work::Append(at("a")), 0, false),
+                    Act::Do(Work::WriteOpen(at("a"))),
+                    Act::Theirs(Theirs::Write(at("a"))),
+                    FRESH,
+                    under(Work::Rename(at("a"), at("b")), 0, false),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_directory_made_in_one_someone_moved_is_shown_where_the_host_made_it() {
+            holds(
+                false,
+                &[
+                    Act::Do(Work::Mkdir(at("b"))),
+                    Act::Do(Work::Mkdir(at("b/a"))),
+                    Act::Theirs(Theirs::Rename(at("b"), at("a"))),
+                    under(Work::Mkdir(at("b")), 2, false),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_file_refused_in_a_directory_someone_moved_leaves_theirs_in_view() {
+            holds(
+                false,
+                &[
+                    Act::Do(Work::Mkdir(at("c"))),
+                    Act::Do(Work::Write(at("c/a"))),
+                    Act::Theirs(Theirs::Write(at("c/a"))),
+                    Act::Theirs(Theirs::Rename(at("c"), at("b"))),
+                ],
+            );
         }
 
         #[test]

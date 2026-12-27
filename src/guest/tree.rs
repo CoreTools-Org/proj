@@ -1294,6 +1294,16 @@ impl GTree {
         (b.id == at.0).then(|| (b.touched || filled, n.meta.clone()))
     }
 
+    // where the host has what is being deleted, as far as it told
+    pub fn buried_path(&self, at: (NodeId, u64)) -> Option<RelPath> {
+        self.buried_state(at)?;
+        let n = self.get(at.0)?;
+        match n.parent {
+            ROOT => RelPath::root().join(&n.name).ok(),
+            up => self.rel_path(up)?.join(&n.name).ok(),
+        }
+    }
+
     pub fn unbury(&mut self, at: (NodeId, u64)) -> Option<(NodeId, Name)> {
         self.buried_state(at)?;
         let (parent, name) = self.get(at.0).map(|n| (n.parent, n.name.clone()))?;

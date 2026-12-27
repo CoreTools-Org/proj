@@ -406,7 +406,7 @@ pub fn exec(out: &Out, a: &ExecRun) -> u8 {
     if a.interactive {
         forward_stdin(call.sender());
     } else {
-        call.sender().close();
+        call.end_input();
     }
     let mut p = Printer::new(out.json(), a.raw);
     let mut code = None;
@@ -497,17 +497,17 @@ pub fn jobs(
             if let Some(t) = tail {
                 req["tail"] = json!(t);
             }
-            let call = open(&ctx, &req)?;
-            call.sender().close();
+            let mut call = open(&ctx, &req)?;
+            call.end_input();
             stream(out, call, *raw)
         }
         JobsCmd::Attach { job, raw } => {
-            let call = open(&ctx, &json!({"op": "jobs.attach", "job": job}))?;
-            call.sender().close();
+            let mut call = open(&ctx, &json!({"op": "jobs.attach", "job": job}))?;
+            call.end_input();
             stream(out, call, *raw)
         }
         JobsCmd::Input { job, eof } => {
-            let call = open(&ctx, &json!({"op": "jobs.input", "job": job, "eof": eof}))?;
+            let mut call = open(&ctx, &json!({"op": "jobs.input", "job": job, "eof": eof}))?;
             let s = call.sender();
             let mut buf = vec![0u8; INPUT_CHUNK];
             let mut stdin = io::stdin().lock();
@@ -520,7 +520,7 @@ pub fn jobs(
                     Err(e) => return Err(coded(EXIT_FAIL, format!("stdin: {e}"))),
                 }
             }
-            s.close();
+            call.end_input();
             let v = result(out, call)?;
             if out.json() {
                 out.block(&view::json_pretty(&v));
@@ -556,8 +556,8 @@ pub fn jobs(
             one_line(out, &v, "forgot")
         }
         JobsCmd::Kill { job } => {
-            let call = open(&ctx, &json!({"op": "jobs.kill", "job": job}))?;
-            call.sender().close();
+            let mut call = open(&ctx, &json!({"op": "jobs.kill", "job": job}))?;
+            call.end_input();
             stream(out, call, false)
         }
         JobsCmd::Wait { job, timeout } => Ok(wait(out, &ctx, job, timeout.as_deref())),
@@ -596,7 +596,7 @@ fn wait(out: &Out, ctx: &ProjectCtx, job: &str, timeout: Option<&str>) -> u8 {
         Ok(c) => c,
         Err(e) => return proj_failed(out, &e, "offline"),
     };
-    call.sender().close();
+    call.end_input();
     let mut p = Printer::new(out.json(), false);
     loop {
         match call.next_line() {

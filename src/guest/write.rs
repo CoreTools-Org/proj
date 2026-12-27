@@ -57,7 +57,12 @@ pub enum Flushed {
     Clean,
     // pipelined create: a close that waits settles it, one that parks leaves it to the settler
     Sent(Version),
-    Committed { meta: Meta, merged: bool },
+    Committed {
+        meta: Meta,
+        merged: bool,
+        // where it was made anew on a host that had it no more, which may have been told here already
+        anew: Option<RelPath>,
+    },
 }
 
 // work for the settler thread
@@ -70,6 +75,8 @@ pub enum Job {
         node: NodeId,
         born: u64,
         mk: bool,
+        // the name it was sent for
+        path: RelPath,
         what: Landing,
     },
     Removed {
@@ -99,6 +106,8 @@ pub struct Unlink {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Removal {
     Done,
+    // the host has nothing at that name
+    Missing,
     NotEmpty,
     Kept {
         current: Option<Meta>,
@@ -109,8 +118,10 @@ pub enum Removal {
 impl Removal {
     fn of(r: Result<Reply, RpcError>) -> Self {
         match r {
-            Ok(Reply::Done { .. } | Reply::Conflict { current: None, .. })
-            | Err(RpcError::Wire(WireErr::NotFound)) => Self::Done,
+            Ok(Reply::Done { .. }) => Self::Done,
+            Ok(Reply::Conflict { current: None, .. }) | Err(RpcError::Wire(WireErr::NotFound)) => {
+                Self::Missing
+            }
             Ok(Reply::Conflict { current, inline }) => Self::Kept { current, inline },
             Err(RpcError::Wire(WireErr::NotEmpty)) => Self::NotEmpty,
             _ => Self::Kept {
@@ -934,7 +945,7 @@ impl Writer {
             return false;
         }
         if let Some(p) = &mut st.pending {
-            if !p.maybe.is_empty() || !p.unanswered() {
+            if p.merged || !p.maybe.is_empty() || !p.unanswered() {
                 return false;
             }
             match self.pipe.retarget(p.ticket, to) {
@@ -963,10 +974,9 @@ impl Writer {
         if st.base.is_some() || st.refused || st.sent {
             return false;
         }
-        let gone = st
-            .pending
-            .as_ref()
-            .is_none_or(|p| p.maybe.is_empty() && p.unanswered() && self.pipe.withdraw(p.ticket));
+        let gone = st.pending.as_ref().is_none_or(|p| {
+            !p.merged && p.maybe.is_empty() && p.unanswered() && self.pipe.withdraw(p.ticket)
+        });
         st.unlinked |= gone;
         gone
     }
@@ -975,18 +985,32 @@ impl Writer {
         self.pipe.withdraw(made)
     }
 
-    // the content the host may hold of a new file it has not answered for, the latest first
+    // the version of the host's an edit is made on
+    pub fn edited(&self, id: u32) -> Option<Version> {
+        let e = self.entry(id)?;
+        lock(&e).base
+    }
+
+    // the content the host may hold of a new file it has not answered for, the latest first. with somebody else's
+    // merged into it, it is not this guest's alone to name
     pub fn unanswered_versions(&self, id: u32) -> Vec<Version> {
         let Some(e) = self.entry(id) else {
             return Vec::new();
         };
         let st = lock(&e);
-        let p = st.pending.as_ref().filter(|_| st.base.is_none());
+        let p = st.pending.as_ref();
+        let p = p.filter(|p| st.base.is_none() && !p.merged);
         p.map_or_else(Vec::new, |p| {
             std::iter::once(p.ver)
                 .chain(p.maybe.iter().rev().copied())
                 .collect()
         })
+    }
+
+    // whether a waiting save has somebody else's changes merged into it
+    pub fn mixed(&self, id: u32) -> bool {
+        let p = |e: Arc<Mutex<Staged>>| lock(&e).pending.as_ref().is_some_and(|p| p.merged);
+        self.entry(id).is_some_and(p)
     }
 
     // while an earlier send of other content may have landed, a rename cannot name what it moves
@@ -1373,7 +1397,7 @@ impl Writer {
         sys::stat_key(st.fd.as_fd()).ok()
     }
 
-    fn landing(&self, node: NodeId, born: u64, mk: bool) -> Told {
+    fn landing(&self, node: NodeId, born: u64, mk: bool, path: RelPath) -> Told {
         let (jobs, heard) = (self.jobs.clone(), self.heard.clone());
         Box::new(move |r, at| {
             // no answer can come any more: it stays among the unanswered
@@ -1387,6 +1411,7 @@ impl Writer {
                 node,
                 born,
                 mk,
+                path: path.clone(),
                 what: Landing::of(r),
             });
         })
@@ -1396,6 +1421,7 @@ impl Writer {
     fn queue_async(
         &self,
         op: Op,
+        path: &RelPath,
         at: (NodeId, u64),
         mk: bool,
         after: Option<Ticket>,
@@ -1406,7 +1432,7 @@ impl Writer {
                 op,
                 Payload::None,
                 Instant::now() + ASYNC_WAIT,
-                self.landing(at.0, at.1, mk),
+                self.landing(at.0, at.1, mk, path.clone()),
                 after,
             )
             .inspect_err(|_| self.parked_done())
@@ -1418,7 +1444,7 @@ impl Writer {
             path: path.clone(),
             what,
         };
-        self.queue_async(op, at, true, None)
+        self.queue_async(op, path, at, true, None)
     }
 
     // `after` is the ticket of the creation it is queued behind
@@ -1437,7 +1463,7 @@ impl Writer {
             perm,
             mtime_ns,
         };
-        self.queue_async(op, at, false, after)
+        self.queue_async(op, path, at, false, after)
     }
 
     // names a rename left something of this guest's at on the host, for the caller to take off again
@@ -1562,6 +1588,11 @@ impl Writer {
         }
     }
 
+    // the host has a file of this guest there again, so who deletes it next is somebody else
+    fn made(&self, path: &RelPath) {
+        lock(&self.deleted).retain(|(p, _)| p != path);
+    }
+
     fn deleted_here(&self, path: &RelPath, v: Version) -> bool {
         let q = lock(&self.deleted);
         q.iter().rev().any(|(p, was)| *was == v && p == path)
@@ -1661,7 +1692,7 @@ impl Writer {
             perm,
             mtime_ns,
         };
-        match self.queue_async(op, at, false, Some(ticket)) {
+        match self.queue_async(op, &st.path(), at, false, Some(ticket)) {
             Ok(_) => Attr::Queued,
             Err(_) => Attr::Sync,
         }
@@ -1996,6 +2027,7 @@ impl Writer {
         mut first: Option<Reply>,
     ) -> Result<Flushed, Refusal> {
         let mut conflicts = 0;
+        let mut anew = None;
         loop {
             let reply = match first.take() {
                 Some(r) => r,
@@ -2061,13 +2093,15 @@ impl Writer {
                         self.say(NoticeKind::Merged, &st.path());
                     }
                     self.log(peek::commit_row(&st.path(), old, ver, merged, now_ms()));
-                    return Ok(Flushed::Committed { meta, merged });
+                    self.made(&st.path());
+                    return Ok(Flushed::Committed { meta, merged, anew });
                 }
                 // late word of a file deleted from here brought it back for a moment, and a program wrote over that
                 Reply::Conflict { current: None, .. }
                     if st.base.is_some_and(|v| self.deleted_here(&st.path(), v)) =>
                 {
                     (st.base, st.base_ref) = (None, None);
+                    anew = Some(st.path());
                 }
                 Reply::Conflict { current, inline } => {
                     let base = st.base.map_or(Expect::Absent, Expect::Is);
@@ -2330,6 +2364,7 @@ impl Writer {
                     if merged.is_some() {
                         self.say(NoticeKind::Merged, to);
                     }
+                    self.made(to);
                     return Ok(Written { meta, ver, merged });
                 }
                 Reply::Conflict { current, inline } => {
@@ -2941,7 +2976,8 @@ mod tests {
             r.w.flush(id, false),
             Ok(Flushed::Committed {
                 meta: meta(vm),
-                merged: true
+                merged: true,
+                anew: None
             })
         );
         {
@@ -3087,7 +3123,8 @@ mod tests {
             r.w.flush(id, false),
             Ok(Flushed::Committed {
                 meta: meta(vo),
-                merged: false
+                merged: false,
+                anew: None
             })
         );
         let ops = lock(&r.script.ops);
@@ -3124,7 +3161,8 @@ mod tests {
             r.w.release(id),
             Some(Ok(Flushed::Committed {
                 meta: meta(v),
-                merged: false
+                merged: false,
+                anew: None
             }))
         );
         let ops = lock(&r.script.ops);
@@ -3176,7 +3214,8 @@ mod tests {
             r.w.flush(id, false),
             Ok(Flushed::Committed {
                 meta: meta(vn),
-                merged: false
+                merged: false,
+                anew: None
             })
         );
         assert_eq!(r.w.end_deferred(id), None);
@@ -3201,7 +3240,8 @@ mod tests {
             r.w.end_deferred(id),
             Some(Ok(Flushed::Committed {
                 meta: meta(ve),
-                merged: false
+                merged: false,
+                anew: None
             }))
         );
         assert!(r.w.staging_fd(id).is_none());
@@ -3231,7 +3271,8 @@ mod tests {
             r.w.flush(id, false),
             Ok(Flushed::Committed {
                 meta: meta(vo),
-                merged: false
+                merged: false,
+                anew: None
             })
         );
         match &lock(&r.script.ops)[..] {
@@ -3428,6 +3469,7 @@ mod tests {
         Some(Ok(Flushed::Committed {
             meta: meta(v),
             merged: false,
+            anew: None,
         }))
     }
 
@@ -3584,7 +3626,8 @@ mod tests {
                 h.join().unwrap(),
                 Ok(Flushed::Committed {
                     meta: meta(v),
-                    merged: false
+                    merged: false,
+                    anew: None
                 })
             );
         });
@@ -3690,6 +3733,7 @@ mod tests {
                 ..meta(v)
             },
             merged: false,
+            anew: None,
         }))
     }
 
@@ -3778,6 +3822,7 @@ mod tests {
             node: 7,
             born: 3,
             mk: false,
+            path: p.clone(),
             what: Landing::Done(meta(v).ctime_ns),
         };
         assert_eq!(jobs.recv_timeout(JOB_WAIT), Ok(landed));
@@ -3886,6 +3931,7 @@ mod tests {
             node: 4,
             born: 2,
             mk: true,
+            path: d.clone(),
             what: Landing::Failed(libc::EIO),
         };
         assert_eq!(jobs.recv_timeout(JOB_WAIT), Ok(want));
@@ -4029,6 +4075,30 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_save_with_somebody_elses_text_in_it_is_not_this_guests_to_take_back() {
+        let r = held_rig("mixed");
+        let (p, theirs) = (RelPath::new("new.txt").unwrap(), b"theirs\n");
+        let (id, _fd) = open_new(&r, &p, b"");
+        assert_eq!(r.w.release_async(id, 7), Some(Ok(Flushed::Sent(ver(b"")))));
+        assert_eq!(r.w.unanswered_versions(id), [ver(b"")]);
+        assert!(!r.w.mixed(id));
+
+        let jobs = r.w.jobs();
+        until("the commit", || sent(&r) == 1);
+        r.script.answer(Ok(Reply::Conflict {
+            current: Some(meta(ver(theirs))),
+            inline: Some(Bytes(theirs.to_vec())),
+        }));
+        assert_eq!(jobs.recv_timeout(JOB_WAIT), Ok(Job::Settle(id)));
+        assert_eq!(r.w.settle_parked(id), Some(Ok(Flushed::Sent(ver(theirs)))));
+        assert!(r.w.mixed(id));
+        assert!(r.w.unanswered_versions(id).is_empty());
+        r.cache.remote().set(None);
+        assert!(!r.w.forget_unsent(id));
+        assert!(!r.w.rename_unsent(id, &RelPath::new("other.txt").unwrap()));
+    }
+
+    #[test]
     fn a_removal_says_what_the_host_said() {
         let wire = |w| Removal::of(Err(RpcError::Wire(w)));
         let kept = |current| Removal::Kept {
@@ -4042,8 +4112,8 @@ mod tests {
             }))
         };
         assert_eq!(Removal::of(done_for(ver(b""))), Removal::Done);
-        assert_eq!(wire(WireErr::NotFound), Removal::Done);
-        assert_eq!(conflict(None), Removal::Done);
+        assert_eq!(wire(WireErr::NotFound), Removal::Missing);
+        assert_eq!(conflict(None), Removal::Missing);
         let m = meta(ver(b"theirs"));
         assert_eq!(conflict(Some(m.clone())), kept(Some(m)));
         assert_eq!(wire(WireErr::NotEmpty), Removal::NotEmpty);

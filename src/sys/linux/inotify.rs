@@ -692,6 +692,12 @@ mod tests {
         assert!(echoes.take(&f, "tmp"));
         echoes.lost();
         assert!(!echoes.take_half(&f), "it was lost with others");
+        echoes.expect(&f, "tmp", 2);
+        echoes.lost();
+        assert!(
+            !echoes.take(&f, "tmp"),
+            "its first half may be the lost one"
+        );
         echoes.expect(&f, "tmp", 1);
         assert!(!echoes.take_half(&f));
         assert!(echoes.take(&f, "tmp") && !echoes.take_half(&f));

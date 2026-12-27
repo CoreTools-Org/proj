@@ -331,7 +331,7 @@ impl Handler {
 }
 
 struct Conn {
-    // open until the next request, as windows drops what a client has yet to read when lines of its own were left unread
+    // open until a later stream, as windows drops what a client has yet to read when lines of its own were left unread
     sock: Arc<CtlStream>,
     thread: JoinHandle<()>,
 }
@@ -851,7 +851,8 @@ impl JsonSender {
         write_line(&self.0, &line)
     }
 
-    // no more follow-up lines. an empty one says so as well: windows can lose the other while an answer is waited for
+    // no more follow-up lines, from a thread beside the one that reads the answer. windows can lose the end of what is
+    // written while an answer is waited for, so an empty line says it as well
     pub fn close(&self) {
         let _ = (&*self.0).write_all(b"\n");
         let _ = self.0.shutdown(Shutdown::Write);
@@ -896,6 +897,11 @@ impl JsonCall {
 
     pub fn sender(&self) -> JsonSender {
         JsonSender(self.sock.clone())
+    }
+
+    // no more follow-up lines, said before the answer is waited for
+    pub fn end_input(&mut self) {
+        let _ = self.sock.shutdown(Shutdown::Write);
     }
 
     // the next line, None after the end line; a session that goes away without one is an error
@@ -951,7 +957,7 @@ impl JsonCall {
 
 impl Drop for JsonCall {
     fn drop(&mut self) {
-        let _ = self.sock.shutdown(Shutdown::Both);
+        ipc::hang_up(&self.sock);
     }
 }
 
@@ -1325,6 +1331,28 @@ mod tests {
     }
 
     #[test]
+    fn a_hang_up_ends_a_request_whose_input_has_ended() {
+        let d = sock_dir("hang");
+        let p = d.join("t.sock");
+        let srv = serve(
+            &p,
+            Handler::text(|_| "ok\n".into()).with_json(Arc::new(Echo)),
+        )
+        .unwrap();
+        let mut c = call(&p, &serde_json::json!({"op": "slow", "ms": 6000})).unwrap();
+        let to = c.sender();
+        c.end_input();
+        let began = std::time::Instant::now();
+        let reader = thread::spawn(move || c.next_line().is_err());
+        thread::sleep(Duration::from_millis(200));
+        to.hang_up();
+        assert!(reader.join().unwrap(), "an answer came");
+        assert!(began.elapsed() < Duration::from_secs(4), "not woken");
+        drop(srv);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn an_answer_is_read_in_full_after_the_server_is_done_with_lines_it_never_read() {
         let d = sock_dir("late");
         let p = d.join("t.sock");
@@ -1350,8 +1378,9 @@ mod tests {
                 to.send(&serde_json::json!({"x": x})).unwrap();
             }
             served();
-            // the next request closes the one before
-            request(&p, &CtlReq::Status).unwrap();
+            // the next stream closes the one before
+            let mut next = call(&p, &serde_json::json!({"op": "echo"})).unwrap();
+            assert_eq!(lines(&mut next).len(), 1);
             c = c.within(Duration::from_secs(5)).unwrap();
             let got = lines(&mut c);
             assert_eq!(got.len(), 1, "{got:?}");
