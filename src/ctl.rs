@@ -12,7 +12,7 @@ use std::{
     net::Shutdown,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -30,7 +30,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const SAY_GOODBYE: Duration = Duration::from_millis(500);
 // a session that runs answers its status at once
 const REPORT_WAIT: Duration = Duration::from_secs(1);
-// how long a finished stream waits for its reader to notice the hang-up
+// how long a finished stream waits for its reader to stop, and for a client to close its end
 const READER_GRACE: Duration = Duration::from_millis(500);
 // going online or offline makes several cloud calls of up to 30 s each plus two waits on the host loop,
 // so the client waits longer than that rather than report a failure for a host that did go online
@@ -331,8 +331,8 @@ impl Handler {
 }
 
 struct Conn {
-    // the connection closes with the thread that serves it
-    sock: Weak<CtlStream>,
+    // open until the next request, as windows drops what a client has yet to read when lines of its own were left unread
+    sock: Arc<CtlStream>,
     thread: JoinHandle<()>,
 }
 
@@ -573,12 +573,12 @@ fn handle(
         refuse(&sock, "busy", "too many control requests at once")?;
         return Ok(());
     }
-    let held = Arc::downgrade(&sock);
+    let s = sock.clone();
     let halted = halted.clone();
     let thread = thread::Builder::new()
         .name("proj-ctl-json".into())
-        .spawn(move || serve_json(sock, r, req, ops, halted))?;
-    live.push(Conn { sock: held, thread });
+        .spawn(move || serve_json(s, r, req, ops, halted))?;
+    live.push(Conn { sock, thread });
     Ok(())
 }
 
@@ -595,15 +595,15 @@ fn answer_apart(
         (&*sock).write_all(b"error: too many control requests at once\n")?;
         return sock.shutdown(Shutdown::Write);
     }
-    let held = Arc::downgrade(&sock);
+    let s = sock.clone();
     let thread = thread::Builder::new()
         .name("proj-ctl-life".into())
         .spawn(move || {
             let resp = f(req);
-            let _ = (&*sock).write_all(resp.as_bytes());
-            let _ = sock.shutdown(Shutdown::Write);
+            let _ = (&*s).write_all(resp.as_bytes());
+            let _ = s.shutdown(Shutdown::Write);
         })?;
-    live.push(Conn { sock: held, thread });
+    live.push(Conn { sock, thread });
     Ok(())
 }
 
@@ -619,7 +619,8 @@ fn refuse(sock: &CtlStream, code: &str, message: &str) -> io::Result<()> {
     text.push('\n');
     text.push_str(END);
     (&*sock).write_all(text.as_bytes())?;
-    sock.shutdown(Shutdown::Both)
+    ipc::finish(sock, READER_GRACE);
+    Ok(())
 }
 
 // the connection's writer: op lines as they come, a keepalive after each quiet spell, then the end line
@@ -671,7 +672,7 @@ fn serve_json(
     if let Ok(r) = reader {
         join_within(r, READER_GRACE, || ipc::stop_reading(&sock));
     }
-    ipc::hang_up(&sock);
+    ipc::finish(&sock, READER_GRACE);
     // an op that ended is joined; one still blocked in a call finishes on its own and finds the client gone
     if let Ok(w) = worker
         && (ended || w.is_finished())
@@ -752,9 +753,7 @@ impl Drop for CtlServer {
             }
         }
         for c in live {
-            if let Some(s) = c.sock.upgrade() {
-                ipc::hang_up(&s);
-            }
+            ipc::hang_up(&c.sock);
             let _ = c.thread.join();
         }
     }
@@ -1326,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_is_read_in_full_after_the_server_has_closed_on_lines_it_never_read() {
+    fn an_answer_is_read_in_full_after_the_server_is_done_with_lines_it_never_read() {
         let d = sock_dir("late");
         let p = d.join("t.sock");
         let srv = serve(
@@ -1334,13 +1333,13 @@ mod tests {
             Handler::text(|_| "ok\n".into()).with_json(Arc::new(Echo)),
         )
         .unwrap();
-        let closed = || {
+        let served = || {
             let end = std::time::Instant::now() + Duration::from_secs(20);
             while crate::sys::lock(&srv.conns)
                 .iter()
-                .any(|c| c.sock.strong_count() > 0)
+                .any(|c| !c.thread.is_finished())
             {
-                assert!(std::time::Instant::now() < end, "never closed");
+                assert!(std::time::Instant::now() < end, "never done");
                 thread::sleep(Duration::from_millis(5));
             }
         };
@@ -1350,12 +1349,29 @@ mod tests {
             for x in 0..typed {
                 to.send(&serde_json::json!({"x": x})).unwrap();
             }
-            closed();
+            served();
+            // the next request closes the one before
+            request(&p, &CtlReq::Status).unwrap();
             c = c.within(Duration::from_secs(5)).unwrap();
             let got = lines(&mut c);
             assert_eq!(got.len(), 1, "{got:?}");
             assert_eq!(got[0].value["data"], "late");
         }
+        drop(srv);
+        // a refusal over lines nobody read is an answer as well
+        let srv = serve(&p, Handler::text(|_| "ok\n".into())).unwrap();
+        let mut c = call(&p, &serde_json::json!({"op": "slow", "ms": 300})).unwrap();
+        let to = c.sender();
+        for x in 0..200 {
+            if to.send(&serde_json::json!({"x": x})).is_err() {
+                break;
+            }
+        }
+        request(&p, &CtlReq::Status).unwrap();
+        c = c.within(Duration::from_secs(5)).unwrap();
+        let got = lines(&mut c);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].value["code"], "unsupported");
         drop(srv);
         let _ = fs::remove_dir_all(&d);
     }

@@ -156,7 +156,15 @@ mod unix {
 
     // ends the connection both ways and wakes any thread blocked reading or writing it
     pub fn hang_up(c: &CtlStream) {
-        let _ = c.shutdown(std::net::Shutdown::Both);
+        // macos refuses both once either has ended, and the other side is still to be told
+        if c.shutdown(std::net::Shutdown::Both).is_err() {
+            let _ = c.shutdown(std::net::Shutdown::Write);
+        }
+    }
+
+    // ends a connection whose last line is written and that nobody reads any more
+    pub fn finish(c: &CtlStream, _grace: std::time::Duration) {
+        hang_up(c);
     }
 }
 
@@ -285,6 +293,24 @@ mod win {
     pub fn hang_up(c: &CtlStream) {
         let _ = c.0.shutdown(Shutdown::Both);
         stop_reading(c);
+    }
+
+    // ends a connection whose last line is written and that nobody reads any more. closed over lines it was sent
+    // and did not read, it would take the answer from a client that has yet to read it, so those are read out
+    pub fn finish(c: &CtlStream, grace: Duration) {
+        let _ = c.0.shutdown(Shutdown::Write);
+        let until = std::time::Instant::now() + grace;
+        let mut rest = [0; 4096];
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero()
+                || c.set_read_timeout(Some(left)).is_err()
+                || !matches!((&*c).read(&mut rest), Ok(1..))
+            {
+                break;
+            }
+        }
+        hang_up(c);
     }
 
     // cancels what is blocked right now. a call that comes after it blocks again
