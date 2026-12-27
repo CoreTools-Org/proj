@@ -573,8 +573,8 @@ Read this before you adopt proj. Items are grouped by the machine they apply to.
   up to 48 KiB are not affected.
 - Whoever opens a synced file the host has just changed waits for a program that opened it shortly before and still has
   it open: for 0.3 seconds at most, or a second if the file is over 1 MiB.
-- Opening a file to write in it can fail with `ESTALE` if the host changes its length more often than one round trip
-  takes.
+- Opening a file to write in it can fail with `ESTALE` if the host changes its length, or another program on the guest
+  replaces it, more often than one round trip takes. Opening it again works.
 
 ### macOS guests (experimental)
 

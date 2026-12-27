@@ -12,7 +12,7 @@ use std::{
     net::Shutdown,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -331,7 +331,8 @@ impl Handler {
 }
 
 struct Conn {
-    sock: Arc<CtlStream>,
+    // the connection closes with the thread that serves it, which is what tells windows clients for certain that it ended
+    sock: Weak<CtlStream>,
     thread: JoinHandle<()>,
 }
 
@@ -572,12 +573,12 @@ fn handle(
         refuse(&sock, "busy", "too many control requests at once")?;
         return Ok(());
     }
-    let s = sock.clone();
+    let held = Arc::downgrade(&sock);
     let halted = halted.clone();
     let thread = thread::Builder::new()
         .name("proj-ctl-json".into())
-        .spawn(move || serve_json(s, r, req, ops, halted))?;
-    live.push(Conn { sock, thread });
+        .spawn(move || serve_json(sock, r, req, ops, halted))?;
+    live.push(Conn { sock: held, thread });
     Ok(())
 }
 
@@ -594,15 +595,15 @@ fn answer_apart(
         (&*sock).write_all(b"error: too many control requests at once\n")?;
         return sock.shutdown(Shutdown::Write);
     }
-    let s = sock.clone();
+    let held = Arc::downgrade(&sock);
     let thread = thread::Builder::new()
         .name("proj-ctl-life".into())
         .spawn(move || {
             let resp = f(req);
-            let _ = (&*s).write_all(resp.as_bytes());
-            let _ = s.shutdown(Shutdown::Write);
+            let _ = (&*sock).write_all(resp.as_bytes());
+            let _ = sock.shutdown(Shutdown::Write);
         })?;
-    live.push(Conn { sock, thread });
+    live.push(Conn { sock: held, thread });
     Ok(())
 }
 
@@ -750,7 +751,9 @@ impl Drop for CtlServer {
             }
         }
         for c in live {
-            ipc::hang_up(&c.sock);
+            if let Some(s) = c.sock.upgrade() {
+                ipc::hang_up(&s);
+            }
             let _ = c.thread.join();
         }
     }
