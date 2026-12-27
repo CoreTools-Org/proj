@@ -48,6 +48,8 @@
 * A very large file the host has only just made can be read on a guest right away. The host reads all of it once before it
   hands it out, and a guest gave up with `Input/output error` when that took more than five seconds.
 * A new build of a program that is still running on a Linux guest is read at its own length, not at the old one's.
+* On Windows, a command that asks a running session for something gets the whole answer, also when it sent input that
+  the session had no more use for. The connection could be reset before the answer was read, or its end go unnoticed.
 
 ### Changed
 
