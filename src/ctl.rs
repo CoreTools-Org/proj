@@ -886,8 +886,11 @@ pub fn call(path: &Path, req: &Value) -> io::Result<JsonCall> {
 impl JsonCall {
     // how long the next line may take, for an op that answers at once
     pub fn within(self, wait: Duration) -> io::Result<Self> {
-        self.sock.set_read_timeout(Some(wait))?;
-        Ok(self)
+        match self.sock.set_read_timeout(Some(wait)) {
+            // macos refuses it once the other end has closed, and the whole answer is here by then
+            Err(e) if e.kind() != io::ErrorKind::InvalidInput => Err(e),
+            _ => Ok(self),
+        }
     }
 
     pub fn sender(&self) -> JsonSender {
@@ -1316,6 +1319,41 @@ mod tests {
         assert_eq!(ls.first(), Some(&"{\"t\":\"keepalive\"}"), "{out}");
         assert_eq!(ls.last(), Some(&"{\"t\":\"end\"}"));
         assert!(out.contains("\"late\""));
+        drop(srv);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_answer_is_read_in_full_after_the_server_has_closed_on_lines_it_never_read() {
+        let d = sock_dir("late");
+        let p = d.join("t.sock");
+        let srv = serve(
+            &p,
+            Handler::text(|_| "ok\n".into()).with_json(Arc::new(Echo)),
+        )
+        .unwrap();
+        let closed = || {
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while crate::sys::lock(&srv.conns)
+                .iter()
+                .any(|c| c.sock.strong_count() > 0)
+            {
+                assert!(std::time::Instant::now() < end, "never closed");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for typed in [0, 200] {
+            let mut c = call(&p, &serde_json::json!({"op": "slow", "ms": 300})).unwrap();
+            let to = c.sender();
+            for x in 0..typed {
+                to.send(&serde_json::json!({"x": x})).unwrap();
+            }
+            closed();
+            c = c.within(Duration::from_secs(5)).unwrap();
+            let got = lines(&mut c);
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert_eq!(got[0].value["data"], "late");
+        }
         drop(srv);
         let _ = fs::remove_dir_all(&d);
     }
