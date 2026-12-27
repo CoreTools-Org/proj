@@ -430,15 +430,20 @@ fn reader(mut ino: Inotify, sh: &Shared, tx: &Sender<Vec<WatchEvent>>) {
                     continue;
                 };
                 // the committer's own swap into this name; it already indexed the result
-                if ev.cookie != 0
-                    && !ev.mask.contains(EventMask::ISDIR)
-                    && let Some((_, _, tmp)) = own
+                if ev.cookie != 0 && !ev.mask.contains(EventMask::ISDIR) {
+                    let with = own
                         .iter()
                         .chain(&own_prev)
-                        .find(|(c, wd, _)| *c == ev.cookie && *wd == ev.wd)
-                    && sh.echoes.take(&path, tmp)
-                {
-                    continue;
+                        .find(|(c, wd, _)| *c == ev.cookie && *wd == ev.wd);
+                    let ours = match with {
+                        Some((_, _, tmp)) => sh.echoes.take(&path, tmp),
+                        None => {
+                            ev.mask.contains(EventMask::MOVED_FROM) && sh.echoes.take_half(&path)
+                        }
+                    };
+                    if ours {
+                        continue;
+                    }
                 }
                 if ev.mask.contains(EventMask::ISDIR) {
                     if ev.mask.contains(EventMask::MOVED_FROM) {
@@ -670,6 +675,21 @@ mod tests {
         fs::write(t.0.join("f.rs"), b"4").unwrap();
         wait(&rx, &mut seen, |e| is(e, "f.rs", wflag::MODIFIED));
         drop(w);
+    }
+
+    #[test]
+    fn the_second_half_of_a_swap_is_known_before_its_temporary_name_is_read() {
+        let echoes = Echoes::default();
+        echoes.enable();
+        let f = RelPath::new("f.rs").unwrap();
+        echoes.expect(&f, "tmp", 2);
+        assert!(!echoes.take_half(&f), "the first half has not come yet");
+        assert!(echoes.take(&f, "tmp"));
+        assert!(echoes.take_half(&f));
+        assert!(!echoes.take_half(&f), "the next one is somebody else's");
+        echoes.expect(&f, "tmp", 1);
+        assert!(!echoes.take_half(&f));
+        assert!(echoes.take(&f, "tmp") && !echoes.take_half(&f));
     }
 
     #[test]

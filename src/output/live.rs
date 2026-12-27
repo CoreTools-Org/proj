@@ -398,15 +398,21 @@ mod tests {
     #[test]
     fn the_spinner_draws_in_place_and_leaves_the_line_clean() {
         let cap = Capture::default();
+        let drawn = |label: &str| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !cap.text().contains(label) {
+                assert!(Instant::now() < end, "never drew {label:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
         let sp = Spinner::start(Box::new(cap.clone()), look(60, true), "creating project");
-        thread::sleep(Duration::from_millis(60));
+        drawn("creating project");
         sp.set_label("still creating");
-        thread::sleep(Duration::from_millis(40));
+        drawn("still creating");
         sp.stop();
         let out = cap.text();
         assert!(out.starts_with(HIDE_CURSOR), "{out:?}");
         assert!(out.ends_with(CLEAR_AND_SHOW), "{out:?}");
-        assert!(out.contains("creating project") && out.contains("still creating"));
         assert!(
             !out.contains('\n'),
             "a spinner redraws one line and never scrolls"

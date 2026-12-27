@@ -147,6 +147,9 @@ const ECHO_PURGE: usize = 1_024;
 struct Echo {
     tmp: String,
     left: u8,
+    // the second half of a swap is still to come
+    #[cfg(target_os = "linux")]
+    half: bool,
     until: Instant,
 }
 
@@ -192,6 +195,8 @@ impl Echoes {
             Echo {
                 tmp: tmp.to_owned(),
                 left: moves,
+                #[cfg(target_os = "linux")]
+                half: false,
                 until: now + ECHO_TTL,
             },
         );
@@ -207,10 +212,23 @@ impl Echoes {
             return false;
         }
         e.left = e.left.saturating_sub(1);
+        #[cfg(target_os = "linux")]
+        {
+            e.half = e.left > 0;
+        }
         if e.left == 0 {
             m.remove(path);
         }
         true
+    }
+
+    // the same for what a swap takes away from `path`, heard of before the temp name it goes to: nothing comes between
+    // the two halves
+    #[cfg(target_os = "linux")]
+    pub fn take_half(&self, path: &RelPath) -> bool {
+        let mut m = lock(&self.m);
+        let due = |e: &Echo| e.half && e.until > Instant::now();
+        m.get(path).is_some_and(due) && m.remove(path).is_some()
     }
 }
 
@@ -699,6 +717,29 @@ pub fn symlink(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<(
             std::os::windows::fs::symlink_file(&target, link)
         }
     }
+}
+
+#[cfg(all(test, windows))]
+pub fn write_program(p: &Path, text: &str) {
+    std::fs::write(p, text).unwrap();
+}
+
+// a script to be run at once. it is written by another process: a child forked meanwhile by another test holds what is
+// open for writing here, and a program that is open for writing does not start
+#[cfg(all(test, unix))]
+pub fn write_program(p: &Path, text: &str) {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut sh = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(p)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let written = sh.stdin.take().unwrap().write_all(text.as_bytes());
+    assert!(sh.wait().unwrap().success() && written.is_ok());
 }
 
 // a chmod for tests: mode bits on unix, $LXMOD and the read-only attribute on windows

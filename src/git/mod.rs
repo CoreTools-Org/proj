@@ -1977,12 +1977,10 @@ mod tests {
     fn marker_program(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
         let mark = dir.join(format!("{name}.ran"));
         let prog = dir.join(name);
-        fs::write(
+        crate::sys::write_program(
             &prog,
-            format!("#!/bin/sh\ntouch '{}'\ncat\n", mark.display()),
-        )
-        .unwrap();
-        crate::sys::chmod(&prog, 0o755).unwrap();
+            &format!("#!/bin/sh\ntouch '{}'\ncat\n", mark.display()),
+        );
         (prog, mark)
     }
 
@@ -2402,8 +2400,7 @@ mod tests {
         let before = g(&t.0, &["rev-parse", "HEAD"]);
         let hook = t.0.join(".git/hooks/pre-commit");
         fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        fs::write(&hook, "#!/bin/sh\necho hook says no >&2\nexit 1\n").unwrap();
-        crate::sys::chmod(&hook, 0o755).unwrap();
+        crate::sys::write_program(&hook, "#!/bin/sh\necho hook says no >&2\nexit 1\n");
         write(&t.0, "a.txt", "2\n");
         g(&t.0, &["add", "a.txt"]);
         match git.handle(GitReq::Commit {
@@ -3219,8 +3216,7 @@ mod tests {
     fn hook(dir: &Path, name: &str, mark: &Path) {
         let p = dir.join("hooks").join(name);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        fs::write(&p, format!("#!/bin/sh\ntouch '{}'\n", mark.display())).unwrap();
-        crate::sys::chmod(&p, 0o755).unwrap();
+        crate::sys::write_program(&p, &format!("#!/bin/sh\ntouch '{}'\n", mark.display()));
     }
 
     fn args_of(c: &Command) -> Vec<String> {
