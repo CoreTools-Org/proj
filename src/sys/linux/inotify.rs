@@ -391,6 +391,7 @@ fn reader(mut ino: Inotify, sh: &Shared, tx: &Sender<Vec<WatchEvent>>) {
             let mut t = lock(&sh.table);
             for ev in events {
                 if ev.mask.contains(EventMask::Q_OVERFLOW) {
+                    sh.echoes.lost();
                     out.push(WatchEvent {
                         path: RelPath::root(),
                         flags: wflag::RESCAN | wflag::OVERFLOW,
@@ -687,6 +688,10 @@ mod tests {
         assert!(echoes.take(&f, "tmp"));
         assert!(echoes.take_half(&f));
         assert!(!echoes.take_half(&f), "the next one is somebody else's");
+        echoes.expect(&f, "tmp", 2);
+        assert!(echoes.take(&f, "tmp"));
+        echoes.lost();
+        assert!(!echoes.take_half(&f), "it was lost with others");
         echoes.expect(&f, "tmp", 1);
         assert!(!echoes.take_half(&f));
         assert!(echoes.take(&f, "tmp") && !echoes.take_half(&f));

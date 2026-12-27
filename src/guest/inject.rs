@@ -1293,6 +1293,7 @@ impl Worker {
         self.sh.lent.store(node, Ordering::Release);
         self.sh.reached.store(0, Ordering::Release);
         let resized = rustix::fs::chmodat(root, rel, mode(perm | 0o200), AtFlags::empty())
+            .and_then(|()| self.hit(node))
             .and_then(|()| {
                 crate::sys::fs::openat(
                     root,
@@ -1320,7 +1321,10 @@ impl Worker {
             {
                 *lock(&self.last_dir) = None;
             }
-            let missed = matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESTALE));
+            let missed = matches!(
+                e.raw_os_error(),
+                Some(libc::ENOENT | libc::ENOTDIR | libc::ESTALE)
+            );
             if left == 0 || !missed || !self.is_there(s) {
                 return done;
             }

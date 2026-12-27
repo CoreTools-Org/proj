@@ -222,6 +222,12 @@ impl Echoes {
         true
     }
 
+    // events were lost, and what was still to come of a swap with them
+    #[cfg(target_os = "linux")]
+    pub fn lost(&self) {
+        lock(&self.m).retain(|_, e| !e.half);
+    }
+
     // the same for what a swap takes away from `path`, heard of before the temp name it goes to: nothing comes between
     // the two halves
     #[cfg(target_os = "linux")]
