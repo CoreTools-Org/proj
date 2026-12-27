@@ -55,6 +55,9 @@
 * A guest shows what the host has when somebody renames a folder while something in it is being made, saved or deleted
   on the guest. A deleted file could stay on the host unseen, and a new one be missing until the next mount.
 * What somebody saved in a file you are editing stays in view when your edit is then renamed.
+* Renaming a folder onto an empty one in the moment the link drops is no longer reported as failed when the host did it.
+  What was then saved in the folder was refused.
+* A folder's mode set twice in a row on a bad link shows as it was set last.
 * On Windows, a command that asks a running session for something gets the whole answer, also when it sent input that
   the session had no more use for. The connection could be reset before the answer was read, or its end go unnoticed.
 * On macOS, `proj exec -i` ends as soon as its command does while input still pours in, when another session of the

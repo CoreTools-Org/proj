@@ -16,6 +16,7 @@ pub type NodeId = u64;
 pub const ROOT: NodeId = 1;
 pub const DETACHED: NodeId = 0;
 // what a kernel that asks again right away has long given up by
+const LEFT_DIRS_MAX: usize = 64;
 const WENT: Duration = Duration::from_secs(1);
 const SNAP_MAX: usize = 1 << 24;
 // what a new version of a file is called until the kernel has moved it over the old one
@@ -87,6 +88,8 @@ pub struct GNode {
     // made here and not answered for by the host: the pipe ticket of an mk (0 until the push returns), 0 for a file.
     // host removes and sweeps leave the entry alone
     pub unacked: Option<u64>,
+    // how often somebody else's content took the place of what was here
+    pub others: u32,
     // what the host said of the name while the entry was left alone
     pub word: Option<Word>,
     pub renaming: Renaming,
@@ -234,6 +237,7 @@ impl GNode {
             staging: None,
             werr: 0,
             unacked: None,
+            others: 0,
             word: None,
             renaming: Renaming::No,
             attrs: 0,
@@ -510,6 +514,8 @@ pub struct GTree {
     snap: Option<Vec<NodeId>>,
     // commits the host acknowledged on the current link; a snapshot taken before them must not revert them
     acked: rustc_hash::FxHashSet<NodeId>,
+    // the latest names of directories the host moved: what was sent for one before may have gone astray
+    left_dirs: VecDeque<RelPath>,
     epoch: u32,
     deferred: Vec<Effect>,
     stack: Vec<NodeId>,
@@ -568,6 +574,7 @@ impl GTree {
             staging: None,
             werr: 0,
             unacked: None,
+            others: 0,
             word: None,
             renaming: Renaming::No,
             attrs: 0,
@@ -594,6 +601,7 @@ impl GTree {
             unsure: Vec::new(),
             snap: None,
             acked: rustc_hash::FxHashSet::default(),
+            left_dirs: VecDeque::new(),
             epoch: 0,
             deferred: Vec::new(),
             stack: Vec::new(),
@@ -722,6 +730,7 @@ impl GTree {
         let new = self.insert(parent, name, meta, domain, Vis::Live);
         let n = self.get_mut(new)?;
         (n.edited, n.read_ver, n.ver) = (true, read_ver, ver);
+        self.taken_over(id, new);
         if self.acked.remove(&id) {
             self.acked.insert(new);
         }
@@ -890,6 +899,7 @@ impl GTree {
         if let Some(n) = self.get_mut(new) {
             (n.ver, n.read_ver) = (ver, read_ver);
         }
+        self.taken_over(id, new);
         if self.acked.remove(&id) {
             self.acked.insert(new);
         }
@@ -950,6 +960,7 @@ impl GTree {
     // what the host has at an entry is not what was written here. a writeback cache ignores the size told with it, so
     // only the injected truncate gives the kernel the host's
     pub fn host_won(&mut self, id: NodeId, fx: &mut Vec<Effect>) {
+        self.taken_over(id, id);
         if self.replaceable(id)
             && let Some(n) = self.get_mut(id)
         {
@@ -1294,10 +1305,13 @@ impl GTree {
         (b.id == at.0).then(|| (b.touched || filled, n.meta.clone()))
     }
 
-    // where the host has what is being deleted, as far as it told
+    // where the host has what is being deleted, as far as it told. None with something new at the name by now
     pub fn buried_path(&self, at: (NodeId, u64)) -> Option<RelPath> {
         self.buried_state(at)?;
         let n = self.get(at.0)?;
+        if self.child(n.parent, n.name.as_str()).is_some() {
+            return None;
+        }
         match n.parent {
             ROOT => RelPath::root().join(&n.name).ok(),
             up => self.rel_path(up)?.join(&n.name).ok(),
@@ -2553,6 +2567,7 @@ impl GTree {
             n.size_gen = n.size_gen.wrapping_add(1);
         }
         n.meta = meta;
+        n.others = n.others.wrapping_add(u32::from(content));
         n.held = None;
         // a kernel that forgot the inode has no pages of it, and the next lookup must not get the size they had
         if *n.nlookup.get_mut() == 0 && *n.open.get_mut() == 0 {
@@ -2700,6 +2715,12 @@ impl GTree {
         // what the host moved is not the entry made here since; what it has at the new name follows this change
         if self.waits(id) {
             return;
+        }
+        if self.get(id).is_some_and(GNode::is_dir) && !self.left_dirs.contains(from) {
+            if self.left_dirs.len() >= LEFT_DIRS_MAX {
+                self.left_dirs.pop_front();
+            }
+            self.left_dirs.push_back(from.clone());
         }
         let target = self.resolve_parent(to).filter(|(tp, _)| {
             self.get(*tp)
@@ -3017,6 +3038,29 @@ impl GTree {
         }
         self.remove(id);
         (staging, told)
+    }
+
+    fn taken_over(&mut self, from: NodeId, id: NodeId) {
+        let before = self.get(from).map_or(0, |n| n.others);
+        if let Some(n) = self.get_mut(id) {
+            n.others = before.wrapping_add(1);
+        }
+    }
+
+    // the name of something in a directory that the host has there as well
+    pub fn known_inside(&self, dir: NodeId) -> Option<Name> {
+        let kids = self.get(dir)?.children.as_ref()?;
+        let known =
+            |k: &GNode| k.unacked.is_none() && k.domain == GDomain::Synced && k.vis == Vis::Live;
+        let mut both = kids
+            .iter()
+            .filter(|(_, k)| self.get(**k).is_some_and(known));
+        both.next().map(|(n, _)| n.clone())
+    }
+
+    // whether `path` is in a directory the host has moved away since this guest was joined
+    pub fn left_behind(&self, path: &RelPath) -> bool {
+        self.left_dirs.iter().any(|d| path.starts_with(d))
     }
 
     pub fn was_acked(&self, id: NodeId) -> bool {
