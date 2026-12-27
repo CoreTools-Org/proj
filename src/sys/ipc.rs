@@ -156,7 +156,7 @@ mod unix {
 
     // ends the connection both ways and wakes any thread blocked reading or writing it
     pub fn hang_up(c: &CtlStream) {
-        // macos refuses both once either has ended, and the other side is still to be told
+        // macos does not end the writing when the reading has ended before
         if c.shutdown(std::net::Shutdown::Both).is_err() {
             let _ = c.shutdown(std::net::Shutdown::Write);
         }
@@ -303,7 +303,8 @@ mod win {
         let mut rest = [0; 4096];
         loop {
             let left = until.saturating_duration_since(std::time::Instant::now());
-            if left.is_zero()
+            // less than a millisecond would be taken for no limit at all
+            if left < Duration::from_millis(1)
                 || c.set_read_timeout(Some(left)).is_err()
                 || !matches!((&*c).read(&mut rest), Ok(1..))
             {

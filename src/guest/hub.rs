@@ -768,7 +768,7 @@ pub fn attach(
         })?;
     let out = mirror(&mut call, at, bus);
     drop(stop_tx);
-    sender.close();
+    sender.hang_up();
     let _ = forwarder.join();
     out
 }

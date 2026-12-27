@@ -48,8 +48,17 @@
 * A very large file the host has only just made can be read on a guest right away. The host reads all of it once before it
   hands it out, and a guest gave up with `Input/output error` when that took more than five seconds.
 * A new build of a program that is still running on a Linux guest is read at its own length, not at the old one's.
+* The file system extension of Proj.app no longer grows for as long as a project is mounted. Every folder listing left a
+  few kilobytes behind until the project was unmounted.
+* Deleting a file you just made never takes somebody else's file of the same name. When both made one while the guest was
+  offline, a delete in the moment the host answered could remove theirs before the guest had shown it.
+* A guest shows what the host has when somebody renames a folder while something in it is being made, saved or deleted
+  on the guest. A deleted file could stay on the host unseen, and a new one be missing until the next mount.
+* What somebody saved in a file you are editing stays in view when your edit is then renamed.
 * On Windows, a command that asks a running session for something gets the whole answer, also when it sent input that
   the session had no more use for. The connection could be reset before the answer was read, or its end go unnoticed.
+* On macOS, `proj exec -i` ends as soon as its command does while input still pours in, when another session of the
+  project on the same Mac runs it. It hung for a minute.
 
 ### Changed
 

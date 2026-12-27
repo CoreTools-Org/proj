@@ -242,23 +242,29 @@ final class Transport: @unchecked Sendable {
     }
 
     private func readLoop() {
-        while let head = readExactly(4) {
-            var d = Decoder(head)
-            guard let len = try? Int(d.u32()), len >= 8, len <= Transport.maxFrame, let payload = readExactly(len) else { break }
-            var p = Decoder(payload)
-            guard let id = try? p.u32(), let err = try? p.i32() else { break }
-            if id == 0 {
-                var body = Decoder(Array(payload[8...]))
-                guard let note = try? Notification.decode(kind: err, &body) else { break }
-                let handler = lock.withLock { notificationHandler }
-                if let handler { handler(note) } else { notified(seq: note.seq, errno: 0) }
-                continue
-            }
-            lock.lock()
-            let completion = pending.removeValue(forKey: id)
-            lock.unlock()
-            completion?(err, Array(payload[8...]))
-        }
+        // the thread lives as long as the mount, so what an answer leaves to be freed is freed with it
+        while autoreleasepool(invoking: readOne) {}
         hangup()
+    }
+
+    // false when the connection is over
+    private func readOne() -> Bool {
+        guard let head = readExactly(4) else { return false }
+        var d = Decoder(head)
+        guard let len = try? Int(d.u32()), len >= 8, len <= Transport.maxFrame, let payload = readExactly(len) else { return false }
+        var p = Decoder(payload)
+        guard let id = try? p.u32(), let err = try? p.i32() else { return false }
+        if id == 0 {
+            var body = Decoder(Array(payload[8...]))
+            guard let note = try? Notification.decode(kind: err, &body) else { return false }
+            let handler = lock.withLock { notificationHandler }
+            if let handler { handler(note) } else { notified(seq: note.seq, errno: 0) }
+            return true
+        }
+        lock.lock()
+        let completion = pending.removeValue(forKey: id)
+        lock.unlock()
+        completion?(err, Array(payload[8...]))
+        return true
     }
 }

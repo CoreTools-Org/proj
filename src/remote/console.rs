@@ -77,7 +77,7 @@ impl Wire for Socket {
         for v in follow {
             up.send(v)?;
         }
-        up.close();
+        call.end_input();
         let mut lines = Vec::new();
         while let Some(l) = call.next_line()? {
             lines.push(l.value);

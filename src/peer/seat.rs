@@ -744,6 +744,8 @@ pub fn pass(sock: &Path, mut req: Value, io: &Io) {
                 }
             }
         }
+        // macos does not wake a line still on its way to a session that reads no more
+        up.hang_up();
         drop(over_tx);
     });
 }
@@ -755,7 +757,7 @@ fn pass_input(up: &JsonSender, io: &Io, over: &Receiver<()>) {
             recv(input) -> v => match v {
                 Ok(v) => {
                     if up.send(&v).is_err() {
-                        return;
+                        input = never();
                     }
                 }
                 Err(_) => {
@@ -940,7 +942,7 @@ mod tests {
         // the lines an op sent to this session's own control socket answers with
         fn ask(&self, req: &Value) -> Vec<Value> {
             let mut call = ctl::call(&self.sock, req).unwrap();
-            call.sender().close();
+            call.end_input();
             let mut lines = Vec::new();
             while let Some(l) = call.next_line().unwrap() {
                 lines.push(l.value);
@@ -1373,6 +1375,40 @@ mod tests {
             out.push_str(l.value["text"].as_str().unwrap_or(""));
         }
         assert_eq!(out, "hi\n");
+    }
+
+    struct Deaf;
+
+    impl ctl::JsonOps for Deaf {
+        fn run(&self, _: Value, io: &Io) {
+            thread::sleep(Duration::from_millis(500));
+            io.emit(&json!({"t": "result"}));
+        }
+    }
+
+    #[test]
+    fn a_passed_command_ends_while_input_still_pours_in() {
+        let d = dir("deaf");
+        let p = d.0.join("t.sock");
+        let srv = ctl::serve(
+            &p,
+            ctl::Handler::text(|_| String::new()).with_json(Arc::new(Deaf)),
+        )
+        .unwrap();
+        let (tx, input) = bounded(1);
+        let (io, out, _gone) = Io::pair(input);
+        let flood = thread::spawn(move || {
+            let line = json!({"input": "x".repeat(60_000)});
+            while tx.send(line.clone()).is_ok() {}
+        });
+        let began = Instant::now();
+        pass(&p, json!({"op": "any"}), &io);
+        assert!(began.elapsed() < Duration::from_secs(20), "it hung");
+        drop(io);
+        flood.join().unwrap();
+        let got: Vec<String> = out.iter().collect();
+        assert_eq!(got, ["{\"t\":\"result\"}"]);
+        drop(srv);
     }
 
     #[test]

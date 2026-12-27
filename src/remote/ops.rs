@@ -2908,7 +2908,7 @@ mod tests {
             &json!({"op": "exec.spawn", "on": mb, "argv": ["echo", "hi"]}),
         )
         .unwrap();
-        call.sender().close();
+        call.end_input();
         let mut kinds = Vec::new();
         while let Some(l) = call.next_line().unwrap() {
             kinds.push(l.kind().to_owned());
