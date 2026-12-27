@@ -1213,7 +1213,12 @@ impl Core {
         match r {
             Ok(Flushed::Clean) => Ok(()),
             Ok(Flushed::Sent(v)) => {
+                let sid = self.t().get(node).and_then(|n| n.staging);
+                let mixed = sid.is_some_and(|s| self.writer.mixed(s));
                 if let Some(n) = self.tw().get_mut(node) {
+                    if mixed && n.meta.hash != Some(v.hash) {
+                        n.others = n.others.wrapping_add(1);
+                    }
                     n.meta.hash = Some(v.hash);
                     n.meta.size = v.size;
                     n.meta.mtime_ns = now_ns();
@@ -1561,7 +1566,8 @@ impl Core {
     // an answer for a name whose directory the host moved before it got to the change: what came of it at either name
     // is asked about
     fn astray(&self, sent: &RelPath, now: Option<RelPath>) {
-        if let Some(now) = now.filter(|p| p != sent && !self.writer.closed()) {
+        let astray = |p: &RelPath| p != sent && !self.writer.closed() && self.t().left_behind(sent);
+        if let Some(now) = now.filter(astray) {
             self.look_again(sent.clone());
             self.look_again(now);
         }
@@ -1663,6 +1669,8 @@ impl Core {
                     at.ctime_ns = m.ctime_ns;
                 }
             }
+            // so is what it said while an earlier change waited for its answer
+            n.said = n.said.take().filter(|s| s.ctime_ns > m.ctime_ns);
             path.filter(|_| told && n.meta.kind == Kind::File)
         };
         if let Some(p) = look {
@@ -1749,6 +1757,7 @@ impl Core {
             && let Some(now) = self.t().buried_path(unlink.stand)
             && now != unlink.path
         {
+            self.writer.delete_moved(unlink.key, &now);
             unlink.path = now;
             if self.writer.remove_async(unlink.clone()).is_ok() {
                 return;
@@ -2364,6 +2373,7 @@ impl Core {
                     discard: false,
                     meta: None,
                     over: None,
+                    inside: None,
                     made: &[],
                 });
                 match r {
@@ -2779,10 +2789,9 @@ struct Doomed {
     expect: Expect,
     // other content of an unanswered new file the host may hold instead
     ours: Vec<Version>,
-    // what it names is content of this guest's the host has not answered for
-    unheard: bool,
-    // or was, and has somebody else's merged into it
-    mixed: bool,
+    // made here, answered for or not
+    mine: bool,
+    others: u32,
     path: RelPath,
     meta: Meta,
     // the host is to be told
@@ -2800,12 +2809,24 @@ impl Doomed {
     fn waits(&self) -> bool {
         self.queued && self.expect == Expect::Any
     }
+}
 
-    // the host answered for the new file meanwhile, and has something else there that nobody here asked to delete
-    fn displaced(&self, now: &Self) -> bool {
-        let known = |v| self.expect == Expect::Is(v) || self.ours.contains(&v);
-        let theirs = !now.unheard || now.mixed;
-        self.unheard && theirs && matches!(now.expect, Expect::Is(v) if !known(v))
+// what was at a name as a delete of it began
+struct Began {
+    id: NodeId,
+    // made here, and not answered for yet
+    waits: bool,
+    others: u32,
+}
+
+impl Began {
+    // the host answered for the new entry meanwhile, and has something else there that nobody here asked to delete
+    fn displaced(&self, now: &Doomed) -> bool {
+        self.waits
+            && match now.id == self.id {
+                true => now.others != self.others,
+                false => !now.mine || now.others > 0,
+            }
     }
 }
 
@@ -5152,7 +5173,7 @@ impl Served {
 
     // the errors an unlink or rmdir can tell without asking anyone
     fn doomed(&self, parent: NodeId, name: &str, dir: bool) -> Result<Doomed, Errno> {
-        let (id, domain, meta, mut expect, path, vis, empty, staging, known, waits) = {
+        let (id, domain, meta, mut expect, path, vis, empty, staging, known, mine, others) = {
             let t = self.core.t();
             let (id, n) = t.named(parent, name).ok_or(Errno::ENOENT)?;
             let mut l = Vec::new();
@@ -5167,7 +5188,8 @@ impl Served {
                 empty,
                 n.staging,
                 n.read_ver,
-                n.unacked.is_some(),
+                n.unacked.is_some() || t.was_acked(id),
+                n.others,
             )
         };
         match (dir, meta.kind == Kind::Dir) {
@@ -5187,8 +5209,6 @@ impl Served {
         }
         // a new file still waiting is known by what was queued, not by what its node last showed
         let mut ours = staging.map_or_else(Vec::new, |s| self.core.writer.unanswered_versions(s));
-        // the answer can be in and still be dealt with, which leaves nothing to name
-        let unheard = !ours.is_empty() || waits && meta.kind == Kind::File;
         if !ours.is_empty() {
             expect = Expect::Is(ours.remove(0));
         } else if let (Expect::Ver(at), Some(v)) = (expect, known)
@@ -5202,8 +5222,8 @@ impl Served {
             domain: change,
             expect,
             ours,
-            unheard,
-            mixed: staging.is_some_and(|s| self.core.writer.mixed(s)),
+            mine,
+            others,
             path,
             meta,
             queued,
@@ -5229,6 +5249,27 @@ impl Served {
     fn do_unlink(&self, parent: NodeId, name: &OsStr, dir: bool) -> Result<(), Errno> {
         self.core.ready_rules();
         let name = name.to_str().ok_or(Errno::ENOENT)?;
+        let began = {
+            let t = self.core.t();
+            let at = t.named(parent, name);
+            #[cfg(test)]
+            IN_VIEW.set(at.and_then(|(_, n)| n.meta.hash));
+            at.map(|(id, n)| Began {
+                id,
+                waits: n.unacked.is_some(),
+                others: n.others,
+            })
+        };
+        self.unlink_since(began.as_ref(), parent, name, dir)
+    }
+
+    fn unlink_since(
+        &self,
+        began: Option<&Began>,
+        parent: NodeId,
+        name: &str,
+        dir: bool,
+    ) -> Result<(), Errno> {
         if dir {
             let found = self.core.t().named(parent, name).map(|(id, _)| id);
             if let Some(id) = found {
@@ -5242,14 +5283,8 @@ impl Served {
         }
         self.await_link(parent, name)?;
         let mut slot = None;
-        // what it was as the delete began
-        let mut began = None;
         let (target, _turn) = loop {
             let first = self.doomed(parent, name, dir)?;
-            #[cfg(test)]
-            if began.is_none() {
-                IN_VIEW.set(first.meta.hash);
-            }
             if first.queued && self.unlink_unsent(&first, parent, name)? {
                 return Ok(());
             }
@@ -5260,13 +5295,12 @@ impl Served {
             // a commit of this file still in flight decides which version the host is told to remove
             let turn = self.core.stage_turn(first.id);
             let now = self.doomed(parent, name, dir)?;
-            if began.as_ref().unwrap_or(&first).displaced(&now) {
+            if began.is_some_and(|b| b.displaced(&now)) {
                 return Err(en(REFUSED));
             }
             if now.id == first.id && (!now.queued || now.waits() || slot.is_some()) {
                 break (now, turn);
             }
-            began.get_or_insert(first);
         };
         if target.waits() {
             let made = self.link_made(target.id);
@@ -5280,7 +5314,7 @@ impl Served {
                 // the host answered for the link meanwhile, and what is there now decides
                 Err(e) if !e.refused && e.errno == libc::EAGAIN => {
                     drop(_turn);
-                    return self.do_unlink(parent, OsStr::new(name), dir);
+                    return self.unlink_since(began, parent, name, dir);
                 }
                 Err(e) => return self.core.finish(target.id, Err(e)),
             }
@@ -5651,6 +5685,7 @@ impl Served {
                         drop(settled);
                         let ends = [Some(p.sid), p.dst].into_iter().flatten();
                         let made: Vec<u64> = ends.filter_map(|end| self.link_made(end)).collect();
+                        let inside = p.dst.and_then(|_| self.core.t().known_inside(p.sid));
                         // a copy sent along may owe the host its mode and times after it
                         let alone = p.staging.is_none();
                         moving = Some(self.core.begin_move(Some(p.sid), &p.from, &p.to, alone));
@@ -5668,6 +5703,7 @@ impl Served {
                             discard: own,
                             meta: Some(&p.smeta),
                             over: p.dmeta.as_ref(),
+                            inside: inside.as_ref(),
                             made: &made,
                         })
                     }
@@ -5766,6 +5802,7 @@ impl Served {
                             discard: false,
                             meta: None,
                             over: p.dmeta.as_ref(),
+                            inside: None,
                             made: &[],
                         };
                         self.core.writer.rename(rq).map_err(|e| en(e.errno))?
@@ -6355,6 +6392,7 @@ impl Served {
                         discard: false,
                         meta: None,
                         over: None,
+                        inside: None,
                         made: &[],
                     })
                     .map_err(|e| en(e.errno))?
@@ -8890,6 +8928,7 @@ mod tests {
         blobs: Mutex<FxHashMap<Hash32, Option<Vec<u8>>>>,
         // what the host says it holds at a path when asked
         looks: Mutex<FxHashMap<String, Result<Meta, WireErr>>>,
+        asked: Mutex<Vec<String>>,
         // every commit: its path, expectation and inline content
         commits: Mutex<Vec<(String, Expect, Vec<u8>)>>,
     }
@@ -8915,6 +8954,7 @@ mod tests {
                 open: Condvar::new(),
                 blobs: Mutex::new(FxHashMap::default()),
                 looks: Mutex::new(FxHashMap::default()),
+                asked: Mutex::default(),
                 commits: Mutex::new(Vec::new()),
             })
         }
@@ -8952,6 +8992,7 @@ mod tests {
             let WireOp::Fetch { path, .. } = op else {
                 return Err(RpcError::Closed);
             };
+            lock(&self.asked).push(path.as_str().to_owned());
             match lock(&self.looks).get(path.as_str()) {
                 Some(Ok(meta)) => Ok(Reply::Blob {
                     meta: meta.clone(),
@@ -10415,6 +10456,91 @@ mod tests {
         assert!(r.core.writer.drain(Instant::now()));
         assert!(refused(&r).is_empty());
         assert!(names.iter().all(|n| !there(&r, n)));
+    }
+
+    #[test]
+    fn a_new_file_can_be_deleted_while_its_save_is_being_finished() {
+        let r = rig("rm-saving");
+        r.fake.plan("commit big", Ans::Hold);
+        let gfs = GuestFs::new(r.core.clone());
+        let (f, src) = gfs.new_file(ROOT, &nm("big"), 0o644).unwrap();
+        let Src::Staged { id, fd } = src else {
+            panic!("a synced file is staged");
+        };
+        // so much is waited for by the close itself
+        let data = vec![7; 1 << 20];
+        pwrite_all(fd.as_fd(), &data, 0).unwrap();
+        std::thread::scope(|s| {
+            let save = s.spawn(|| {
+                let _turn = r.core.stage_turn(f);
+                r.core.place(f, id);
+                r.core.finish(f, r.core.writer.flush(id, false))
+            });
+            wait_for("the save", || r.fake.sent() == ["commit big"]);
+            let rm = s.spawn(|| unlink(&gfs, ROOT, "big"));
+            std::thread::sleep(Duration::from_millis(100));
+            let meta = Meta {
+                size: data.len() as u64,
+                hash: Some(*blake3::hash(&data).as_bytes()),
+                ..dir_meta(0o644)
+            };
+            let kind = Kind::File;
+            r.fake.answer(Ok(Reply::Done {
+                meta: Meta { kind, ..meta },
+            }));
+            assert_eq!(save.join().unwrap(), Ok(()));
+            assert_eq!(rm.join().unwrap(), Ok(()));
+        });
+        assert!(!there(&r, "big"));
+    }
+
+    #[test]
+    fn a_directory_renamed_here_while_one_in_it_waits_asks_the_host_nothing() {
+        let r = rig("mv-waiting");
+        r.fake.plan("mk a/b", Ans::Hold);
+        let gfs = GuestFs::new(r.core.clone());
+        let a = gfs.make_dir(ROOT, &nm("a"), 0o755).unwrap();
+        gfs.make_dir(a, &nm("b"), 0o755).unwrap();
+        wait_for("the directory", || {
+            r.fake.sent().contains(&"mk a/b".to_owned())
+        });
+        std::thread::scope(|s| {
+            let mv = s.spawn(|| rename(&gfs, "a", "c"));
+            std::thread::sleep(Duration::from_millis(50));
+            r.fake.answer(host_done(0o755));
+            assert_eq!(mv.join().unwrap(), Ok(()));
+        });
+        while let Ok(job) = r
+            .core
+            .writer
+            .jobs()
+            .recv_timeout(Duration::from_millis(200))
+        {
+            assert!(settle_job(&r.core, job));
+        }
+        assert!(there(&r, "c/b"));
+        assert_eq!(*lock(&r.fake.asked), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_directorys_second_mode_is_not_undone_by_word_of_the_first() {
+        let r = rig("mode-twice");
+        host_dir(&r.core.tree, "d", 1);
+        let mode = |perm, ctime_ns| Meta {
+            ctime_ns,
+            ..dir_meta(perm)
+        };
+        let (d, born, ver) = {
+            let mut t = r.core.tw();
+            let d = t.resolve(&rp("d")).unwrap();
+            // the first is on its way, and the host told of it before it answered
+            let n = t.get_mut(d).unwrap();
+            (n.attrs, n.said) = (1, Some(Box::new(mode(0o740, 5))));
+            (d, n.r#gen, n.ver)
+        };
+        r.core.attrs_set(d, ver, &mode(0o700, 6), true);
+        r.core.landed(d, born, false, Landing::Done(5));
+        assert_eq!(r.core.t().get(d).unwrap().meta.perm, 0o700);
     }
 
     #[test]
@@ -13369,6 +13495,20 @@ mod tests {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn a_directory_renamed_over_an_empty_one_went_there_though_the_answer_was_lost() {
+            holds(
+                true,
+                &[
+                    Act::Do(Work::Mkdir(at("c"))),
+                    under(Work::Mkdir(at("b")), 0, false),
+                    Act::Settle,
+                    Act::Do(Work::WriteOpen(at("b/c"))),
+                    under(Work::Rename(at("b"), at("c")), 3, true),
+                ],
+            );
         }
 
         #[test]

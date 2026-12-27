@@ -11,7 +11,7 @@ use crate::merge::merge3;
 use crate::net::rpc::RpcError;
 use crate::proto::{
     Body, Bytes, DELTA_MIN, Expect, INLINE_MAX, IndexId, Kind, LinkTarget, MERGE_MAX, Meta, Mk,
-    Notice, NoticeKind, Op, RelPath, Reply, Version, WireErr,
+    Name, Notice, NoticeKind, Op, RelPath, Reply, Version, WireErr,
 };
 use crate::sys;
 use crate::sys::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -307,6 +307,8 @@ pub struct RenameReq<'a> {
     pub meta: Option<&'a Meta>,
     // what it goes over
     pub over: Option<&'a Meta>,
+    // something the host has in a directory that goes over an empty one: found there, the rename has landed
+    pub inside: Option<&'a Name>,
     pub made: &'a [Ticket],
 }
 
@@ -573,6 +575,7 @@ enum Target<'a> {
 struct Shown<'a> {
     from: Option<&'a Meta>,
     to: Option<&'a Meta>,
+    inside: Option<&'a Name>,
 }
 
 struct Written {
@@ -1523,6 +1526,14 @@ impl Writer {
         DeleteSlot { writer: self, key }
     }
 
+    // what a delete waits for is somewhere else by now
+    pub fn delete_moved(&self, key: u64, path: &RelPath) {
+        let mut g = lock(&self.deletes.pending);
+        if let Some(d) = g.1.iter_mut().find(|(k, ..)| *k == key) {
+            d.1 = path.clone();
+        }
+    }
+
     pub fn delete_done(&self, key: u64) {
         let mut g = lock(&self.deletes.pending);
         let Some(i) = g.1.iter().position(|(k, ..)| *k == key) else {
@@ -1590,7 +1601,7 @@ impl Writer {
 
     // the host has a file of this guest there again, so who deletes it next is somebody else
     fn made(&self, path: &RelPath) {
-        lock(&self.deleted).retain(|(p, _)| p != path);
+        lock(&self.deleted).retain(|(p, _)| !p.starts_with(path));
     }
 
     fn deleted_here(&self, path: &RelPath, v: Version) -> bool {
@@ -2277,13 +2288,21 @@ impl Writer {
         target: Target<'_>,
         to_expect: Expect,
         ours: Option<Version>,
-        was: Option<&Meta>,
+        shown: Shown<'_>,
     ) -> Option<Meta> {
+        let was = shown.from;
         let Target::Rename { .. } = target else {
             return None;
         };
         match (self.look_now(to), was.map(|m| m.kind)) {
             (Seen::File(m), _) => (ours.is_some() && m.version() == ours).then_some(m),
+            (Seen::Dir, Some(Kind::Dir)) if to_expect == Expect::Dir => {
+                let there = |n: &Name| {
+                    let seen = to.join(n).map(|p| self.look_now(&p));
+                    !matches!(seen, Ok(Seen::Gone | Seen::Unknown) | Err(_))
+                };
+                was.filter(|_| shown.inside.is_none_or(there)).cloned()
+            }
             (Seen::Dir, Some(Kind::Dir)) | (Seen::Link, Some(Kind::Symlink)) => {
                 was.filter(|_| to_expect == Expect::Absent).cloned()
             }
@@ -2345,7 +2364,7 @@ impl Writer {
             }
             let reply = match reply {
                 Err(libc::ENOENT) if resent && content.is_none() => {
-                    match self.moved_before(to, target, te, ours_ver, shown.from) {
+                    match self.moved_before(to, target, te, ours_ver, shown) {
                         Some(meta) => Reply::Done { meta },
                         None => return Err(Refusal::err(libc::ENOENT)),
                     }
@@ -2388,6 +2407,7 @@ impl Writer {
                         if let (Target::Rename { from, .. }, Some(v)) = (target, ours_ver) {
                             self.leave(from, v);
                         }
+                        self.made(to);
                         return Ok(Written {
                             meta: meta.clone(),
                             ver: ours_ver,
@@ -2461,6 +2481,7 @@ impl Writer {
         let shown = Shown {
             from: r.meta,
             to: r.over,
+            inside: r.inside,
         };
         if let Some((fd, perm)) = r.local {
             let (t, v) = self.cache.snapshot(fd).map_err(Refusal::err)?;
@@ -2540,6 +2561,7 @@ impl Writer {
             Shown {
                 from: r.meta,
                 to: r.over,
+                inside: r.inside,
             },
         );
         // the host refused the create this rename relied on: send the content inside the rename
@@ -2562,6 +2584,7 @@ impl Writer {
                 Shown {
                     from: None,
                     to: r.over,
+                    inside: r.inside,
                 },
             );
         }
@@ -4265,6 +4288,7 @@ mod tests {
             discard: false,
             meta: None,
             over: None,
+            inside: None,
             made: &[],
         })
         .unwrap();

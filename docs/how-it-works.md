@@ -585,6 +585,9 @@ Read this before you adopt proj. Items are grouped by the machine they apply to.
   the host commits and packs without a pause, git on such a guest can report an old branch or a missing object.
 - `tail -f` on a guest does not follow a file the host writes to: each version is a new file under the same name. Use
   `tail -F`.
+- A program that reads a file through `mmap` crashes with `SIGBUS` when another program on the same guest cuts that file
+  short, as an editor that saves in place does. macOS does the same on ExFAT and MS-DOS drives and does not ask proj for
+  the old content. Saves that replace the file, and changes on the host, are not affected.
 - The macFUSE paths have run only in CI, not on real mounts. Cache coherence with files open during host edits, and
   whether watchers see replayed events, are unmeasured there.
 - No passthrough, writeback cache or `readdirplus`, so it is slower than Linux.
