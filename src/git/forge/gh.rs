@@ -401,8 +401,7 @@ pub mod tests {
             log = dir.0.join("log").display()
         );
         let p = dir.0.join("gh");
-        fs::write(&p, script).unwrap();
-        crate::sys::chmod(&p, 0o755).unwrap();
+        crate::sys::write_program(&p, &script);
         p
     }
 

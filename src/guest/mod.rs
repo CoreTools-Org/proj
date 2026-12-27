@@ -2639,7 +2639,7 @@ mod live {
             h.link.send(Msg::Pair(PairStep::Verify)).unwrap();
             h.link.send(Msg::Pair(PairStep::HostAccepted)).unwrap();
             // the user answers once the code is on screen, as the interface allows
-            let shown = bus.clone();
+            let (shown, says) = (bus.clone(), tx.clone());
             let user = thread::spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while !shown
@@ -2651,10 +2651,12 @@ mod live {
                     assert!(Instant::now() < deadline, "the code was never shown");
                     thread::sleep(Duration::from_millis(5));
                 }
-                tx.send(UiCmd::Confirm(true)).unwrap();
+                says.send(UiCmd::Confirm(true)).unwrap();
             });
             assert!(confirm_host(&g, &d, &bus, &rx, false).is_ok());
             user.join().unwrap();
+            // the interface can be heard from for as long as it runs
+            drop(tx);
             assert_eq!(d.0.load(Relaxed), 1);
             let mut got = None;
             while let Ok(In::Msg(m)) = h.inbox.recv_timeout(Duration::from_secs(5)) {

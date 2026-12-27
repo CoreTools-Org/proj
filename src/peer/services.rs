@@ -2638,10 +2638,8 @@ mod tests {
     }
 
     fn executable(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, b"#!/bin/sh\necho ran\n").unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::write_program(path, "#!/bin/sh\necho ran\n");
     }
 
     #[test]

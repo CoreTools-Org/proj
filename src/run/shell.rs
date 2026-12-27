@@ -927,9 +927,7 @@ end
 
     #[cfg(unix)]
     fn script(path: &Path, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::sys::write_program(path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     // runs the shell with no terminal and returns what it printed on stdout

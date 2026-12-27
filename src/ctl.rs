@@ -1305,8 +1305,10 @@ mod tests {
         let c = ipc::connect(&p).unwrap();
         c.set_read_timeout(Some(IDLE_TIMEOUT)).unwrap();
         write_line(&c, &serde_json::json!({"op": "slow", "ms": ms}).to_string()).unwrap();
-        let mut out = String::new();
-        (&c).take(RESP_MAX).read_to_string(&mut out).unwrap();
+        let mut out = Vec::new();
+        let read = (&c).take(RESP_MAX).read_to_end(&mut out);
+        let out = String::from_utf8(out).unwrap();
+        assert!(read.is_ok(), "{read:?} after {out:?}");
         let ls: Vec<&str> = out.lines().collect();
         assert_eq!(ls.first(), Some(&"{\"t\":\"keepalive\"}"), "{out}");
         assert_eq!(ls.last(), Some(&"{\"t\":\"end\"}"));
