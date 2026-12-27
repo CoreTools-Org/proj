@@ -3152,17 +3152,17 @@ pub(crate) mod tests {
         .unwrap();
         let a = attach_as(&e, "alice", false);
         let mv = |from, to| a.call(rename_op(from, to));
-        let denied = |r: Result<Reply, RpcError>| {
+        let denied = |from, to| {
+            let r = mv(from, to);
             let is = matches!(r, Err(RpcError::Wire(WireErr::Denied)));
-            assert!(is, "answered with {r:?}");
-            is
+            assert!(is, "{from} to {to} was answered with {r:?}");
         };
         let done = |r: Result<Reply, RpcError>| matches!(r, Ok(Reply::Done { .. }));
 
-        assert!(denied(mv(".git/a/sub", "plain/sub")));
-        assert!(denied(mv(".git/a/b", ".git/b")));
-        assert!(denied(mv("x/a", "a")));
-        assert!(denied(mv("evil", "evil2")));
+        denied(".git/a/sub", "plain/sub");
+        denied(".git/a/b", ".git/b");
+        denied("x/a", "a");
+        denied("evil", "evil2");
         for p in ["plain/sub", ".git/b", "a", "evil2"] {
             assert!(!root.join(p).exists(), "{p}");
         }

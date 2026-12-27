@@ -42,6 +42,9 @@
   first name could arrive late and take files with it, or have the next change in the folder refused.
 * A file the host has only just made can be deleted, renamed, replaced or given another mode on a guest right away. About
   one in two thousand such changes failed with `No such file or directory` or `Operation canceled`.
+* A file that is opened or saved in the first moments after a host starts no longer fails with "not found". The host was
+  clearing out what a crash may have left behind, and took files it was only just writing for such leftovers when they
+  carried an old date. Cloud projects, whose files are fetched when they are first opened, met it after a restart.
 * A very large file the host has only just made can be read on a guest right away. The host reads all of it once before it
   hands it out, and a guest gave up with `Input/output error` when that took more than five seconds.
 * A new build of a program that is still running on a Linux guest is read at its own length, not at the old one's.
