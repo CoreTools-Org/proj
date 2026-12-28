@@ -1009,6 +1009,10 @@ mod tests {
         first.seat.take().unwrap().stop();
         drop(first);
         eventually("the mount to take over", || mount.runs());
+        eventually("the server to name the mount's node", || {
+            let live = mount.ask(&json!({"op": "machines.live"}));
+            live[0].to_string().contains(r#""me""#)
+        });
         let runs = |shell: &str| json!({"op": "exec.spawn", "on": "me", "shell": shell});
         let sock = mount.sock.clone();
         let long = runs("echo up; exec sleep 600");
@@ -1024,7 +1028,10 @@ mod tests {
             let h = handles().into_iter().find(|h| h.root() == mount.root);
             h.map_or(0, |h| h.services().local_jobs().len())
         };
-        eventually("the job to run in the mount", || jobs() == 1);
+        eventually("the job to run in the mount", || {
+            jobs() == 1 || caller.is_finished()
+        });
+        assert!(!caller.is_finished(), "{:?}", caller.join());
 
         // the host comes back, is not kept waiting, and gets the node
         let dirs = dirs_of(&h.spec("mount", Role::Guest, Transport::Relay));
@@ -1048,6 +1055,10 @@ mod tests {
         });
 
         // from now on jobs land in the host, and nothing goes back and forth
+        eventually("the server to name the host's node", || {
+            let live = again.ask(&json!({"op": "machines.live"}));
+            live[0].to_string().contains(r#""me""#)
+        });
         let lines = mount.ask(&runs("echo here > at"));
         assert_eq!(lines.last().unwrap()["code"], 0, "{lines:?}");
         assert!(again.root.join("at").exists() && !mount.root.join("at").exists());

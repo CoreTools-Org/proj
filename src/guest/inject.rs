@@ -2,11 +2,11 @@
 use super::coherence::Ident;
 #[cfg(target_os = "macos")]
 use super::mount_mac;
-#[cfg(target_os = "macos")]
-use super::tree::NEW_PREFIX;
 use super::tree::NodeId;
 #[cfg(unix)]
 use super::tree::{Effect, GTree, ROOT, Synth, Vis};
+#[cfg(target_os = "macos")]
+use super::tree::{GNode, NEW_PREFIX};
 #[cfg(target_os = "linux")]
 use crate::proto::RelPath;
 #[cfg(unix)]
@@ -119,6 +119,30 @@ pub const DEAF_HINT: &str = "this version of macOS can show an old file or name 
 #[cfg(target_os = "macos")]
 pub type Boot = Box<dyn FnOnce(Option<&OwnedFd>) -> Ident + Send>;
 
+// how often the kernel looked at the name a move goes to, and what it is given as it goes on doing so
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[derive(Default)]
+struct Asked {
+    times: usize,
+    had: Vec<(NodeId, u64)>,
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+impl Asked {
+    const AT_FIRST: usize = 3;
+    // the list is made anew after so many, as files come and go
+    const LISTED: usize = 64;
+
+    fn next(&mut self, had: impl FnOnce() -> Vec<(NodeId, u64)>) -> Option<(NodeId, u64)> {
+        self.times += 1;
+        let nth = self.times.checked_sub(Self::AT_FIRST + 1)?;
+        if nth.is_multiple_of(self.had.len().max(Self::LISTED)) {
+            self.had = had();
+        }
+        self.had.get(nth % self.had.len().max(1)).copied()
+    }
+}
+
 #[cfg(unix)]
 pub(super) struct Shared {
     tid: AtomicI32,
@@ -132,6 +156,12 @@ pub(super) struct Shared {
     // set once the kernel is known to keep the names it is told to forget
     #[cfg(target_os = "macos")]
     pub(super) names: std::sync::OnceLock<Arc<super::names::Queue>>,
+    // the names files are being moved to, and how often the kernel has asked for each since
+    #[cfg(target_os = "macos")]
+    asked: Mutex<FxHashMap<(NodeId, Name), Asked>>,
+    // set on proj's own volume, to None once it is known that there will be none
+    #[cfg(target_os = "macos")]
+    dates: std::sync::OnceLock<Option<super::dates::Dates>>,
     #[cfg(target_os = "macos")]
     fault: AtomicU8,
     #[cfg(target_os = "macos")]
@@ -164,6 +194,10 @@ impl Shared {
             window: Window::new(),
             #[cfg(target_os = "macos")]
             names: std::sync::OnceLock::new(),
+            #[cfg(target_os = "macos")]
+            asked: Mutex::default(),
+            #[cfg(target_os = "macos")]
+            dates: std::sync::OnceLock::new(),
             #[cfg(target_os = "macos")]
             fault: AtomicU8::new(0),
             #[cfg(target_os = "macos")]
@@ -752,6 +786,52 @@ impl Injector {
     }
 
     #[cfg(target_os = "macos")]
+    pub fn dates(&self) -> Option<&super::dates::Dates> {
+        self.sh.dates.get()?.as_ref()
+    }
+
+    // for a file that is closed before the volume was found
+    #[cfg(target_os = "macos")]
+    pub fn dates_soon(&self) -> Option<&super::dates::Dates> {
+        let until = Instant::now() + super::dates::STUCK;
+        while self.sh.dates.get().is_none() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.dates()
+    }
+
+    // holds a file open that is about to have another date or size, or says at once that it cannot be
+    #[cfg(target_os = "macos")]
+    pub fn hold(&self, node: NodeId, cold: bool) -> Option<Receiver<Option<HeldOpen>>> {
+        let path = {
+            let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+            let mut path = String::new();
+            t.visible_path_of(node, &mut path).then_some(path)?
+        };
+        let sh = self.sh.clone();
+        let (tx, rx) = bounded(1);
+        self.dates()?.hold(Box::new(move |root| {
+            // what is not here is not fetched for this
+            let _w = cold.then(|| sh.window.arm(&[Act::Open(node, false)]));
+            let _ = tx.send(root.and_then(|root| HeldOpen::open(root, &path, node)));
+        }));
+        Some(rx)
+    }
+
+    // the kernel looks at the name a move goes to once or twice, and starts over for as long as it has another file
+    // there itself: then the files that were there, one for each time it asks
+    #[cfg(target_os = "macos")]
+    pub fn asked(
+        &self,
+        parent: NodeId,
+        name: &str,
+        had: impl FnOnce() -> Vec<(NodeId, u64)>,
+    ) -> Option<(NodeId, u64)> {
+        let mut asked = lock(&self.sh.asked);
+        asked.get_mut(&(parent, Name::new(name).ok()?))?.next(had)
+    }
+
+    #[cfg(target_os = "macos")]
     pub fn drops(&self, act: &Act<'_>) -> bool {
         self.sh.window.takes(act)
     }
@@ -841,6 +921,12 @@ pub(super) fn ino_of(id: NodeId) -> u64 {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn id_of(ino: u64) -> Option<NodeId> {
+    let id = if ino == ino_of(2) { 2 } else { ino };
+    (id != ROOT && ino_of(id) == ino).then_some(id)
+}
+
 // the directory at a path, if it is the one meant: the kernel can still have another there, and what is done in that
 // one would pass for a user's change
 #[cfg(target_os = "macos")]
@@ -851,6 +937,32 @@ pub(super) fn open_dir(root: &OwnedFd, id: NodeId, path: &str) -> io::Result<Own
         Ok(fd)
     } else {
         Err(Errno::STALE.into())
+    }
+}
+
+// a file held open while the kernel is told another date or size of it, which it then notes as this ends
+#[cfg(target_os = "macos")]
+pub struct HeldOpen {
+    fd: OwnedFd,
+    node: NodeId,
+}
+
+#[cfg(target_os = "macos")]
+impl HeldOpen {
+    fn open(dir: &OwnedFd, path: &str, node: NodeId) -> Option<Self> {
+        let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = crate::sys::fs::openat(dir, path, how, Mode::empty()).ok()?;
+        Some(Self { fd, node })
+    }
+
+    // the size and date the kernel has for it; None when the name was another file's by then
+    pub fn has(&self) -> Option<(u64, i64)> {
+        let st = rustix::fs::fstat(&self.fd).ok()?;
+        let of = (
+            st.st_size as u64,
+            st.st_mtime * 1_000_000_000 + st.st_mtime_nsec,
+        );
+        (st.st_ino == ino_of(self.node)).then_some(of)
     }
 }
 
@@ -907,9 +1019,19 @@ impl Worker {
             }
             Wait::Stopped => {
                 self.sh.tid.store(0, Ordering::Release);
+                let _ = self.sh.dates.set(None);
                 return;
             }
         };
+        #[cfg(target_os = "macos")]
+        {
+            let replaces = |t: &GTree| t.replaces();
+            let replaces = replaces(&self.tree.read().unwrap_or_else(|e| e.into_inner()));
+            let root = root.as_ref().filter(|_| replaces);
+            let root = root.and_then(|r| r.fd.as_ref()?.try_clone().ok());
+            let dates = root.and_then(|root| super::dates::Dates::start(root).ok());
+            let _ = self.sh.dates.set(dates);
+        }
         #[cfg(target_os = "macos")]
         let ident = boot(root.as_ref().and_then(|r| r.fd.as_ref()));
         #[cfg(target_os = "macos")]
@@ -1241,20 +1363,54 @@ impl Worker {
         let missed = || {
             let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
             let id = t.ghost(from.0, from.1)?;
-            t.get(id).map(|n| (id, n.meta.size))
+            t.get(id).map(|n| (id, n.meta.size, t.is_found(id)))
         };
         for wait in REPLACE_WAITS {
-            if missed().is_none() {
-                return Ok(());
+            match missed() {
+                None => return Ok(()),
+                // it is there already and stays there
+                Some((_, _, true)) => break,
+                Some(_) => {}
             }
             let _ = self.back.send(vec![Effect::InvalInode(from.0)]);
             thread::sleep(wait);
             rename()?;
         }
-        let Some((id, size)) = missed() else {
+        let Some((id, size, _)) = missed() else {
             return Ok(());
         };
         self.resize(root, (from.0, to), (id, size))
+    }
+
+    // the kernel can have noted the date and size of a file, and is told others of it until the end of this. whoever
+    // writes to it can close it at any moment, so it is held open for one of those too. `size`: one it is given with it
+    #[cfg(target_os = "macos")]
+    fn retell(
+        &self,
+        dir: &OwnedFd,
+        name: &str,
+        id: NodeId,
+        size: Option<u64>,
+    ) -> io::Result<Option<HeldOpen>> {
+        let tree = || self.tree.read().unwrap_or_else(|e| e.into_inner());
+        {
+            let t = tree();
+            let file = |n: &GNode| n.meta.kind == Kind::File;
+            if !t.replaces() || !t.get(id).is_some_and(file) {
+                return Ok(None);
+            }
+        }
+        let held = {
+            let _w = self.arm(&[Act::Open(id, false)]);
+            HeldOpen::open(dir, name, id).ok_or(Errno::STALE)?
+        };
+        let mut t = super::fs::tree_write(&self.tree);
+        let now = t.get(id).filter(|n| n.staging.is_none());
+        let size = |n: &GNode| size.unwrap_or_else(|| n.kernel_size());
+        if let Some(now) = now.map(|n| (n.meta.mtime_ns, size(n))) {
+            t.tell(id, now);
+        }
+        Ok(Some(held))
     }
 
     // by its path, as `resizes_by_path` has it, which is looked at just before
@@ -1272,6 +1428,7 @@ impl Worker {
         if ino(&there)? != ino(dir)? {
             return Err(Errno::STALE.into());
         }
+        let _held = self.retell(dir, name, id, Some(size))?;
         let _w = self.arm(&[
             Act::Truncate(id, true, size),
             Act::SizeAt(parent, name.as_bytes(), size),
@@ -1455,6 +1612,8 @@ impl Worker {
             Synth::Modify { node } | Synth::Attrib { node } => {
                 #[cfg(target_os = "macos")]
                 let at;
+                #[cfg(target_os = "linux")]
+                let date;
                 let (kind, perm, size) = {
                     let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
                     let Some(n) = t.get(*node) else { return Ok(()) };
@@ -1467,6 +1626,11 @@ impl Worker {
                     };
                     if n.vis != Vis::Live || !seen {
                         return Err(Errno::NOENT.into());
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let plain = n.meta.kind == Kind::File && n.staging.is_none();
+                        date = plain.then_some(n.meta.mtime_ns);
                     }
                     (n.meta.kind, n.meta.perm, n.meta.size)
                 };
@@ -1486,6 +1650,19 @@ impl Worker {
                     matches!(s, Synth::Modify { .. }) && kind == Kind::File,
                     perm & 0o200 != 0,
                 );
+                // with a writeback cache the kernel takes a file's date only from someone who sets it. both at once are
+                // told of as a changed attribute
+                #[cfg(target_os = "linux")]
+                if !modify
+                    && let Some(date) = date
+                    && !SIZES_FROM_ATTRS.load(Ordering::Relaxed)
+                {
+                    let stamps = super::fs::stamps(date);
+                    self.sh.reached.store(0, Ordering::Release);
+                    let how = AtFlags::SYMLINK_NOFOLLOW;
+                    rustix::fs::utimensat(root, a.as_str(), &stamps, how)?;
+                    return Ok(self.hit(*node)?);
+                }
                 #[cfg(target_os = "linux")]
                 if modify && !writable && !SIZES_FROM_ATTRS.load(Ordering::Relaxed) {
                     return self.resize_read_only(root, *node, a, perm, size);
@@ -1547,6 +1724,17 @@ impl Worker {
                         Err(e) => return Err(e.into()),
                     }
                 }
+                #[cfg(target_os = "macos")]
+                let _held = {
+                    let t = self.tree.read().unwrap_or_else(|e| e.into_inner());
+                    let stale = |n: &GNode| n.stale.load(Ordering::Relaxed);
+                    let stale = t.get(*node).is_some_and(stale);
+                    drop(t);
+                    match stale {
+                        true => self.retell(root, a.as_str(), *node, None)?,
+                        false => None,
+                    }
+                };
                 let _w = self.arm(&[
                     Act::Chmod(*node, true, u32::from(perm) & 0o7777),
                     #[cfg(target_os = "macos")]
@@ -1617,7 +1805,12 @@ impl Worker {
                         Act::Lookup(*to_parent, dst),
                         Act::Rename(*from_parent, src, *to_parent, dst),
                     ]);
-                    crate::sys::fs::renameat(out, a.as_str(), into, b.as_str())
+                    #[cfg(target_os = "macos")]
+                    lock(&self.sh.asked).insert((*to_parent, to.clone()), Asked::default());
+                    let r = crate::sys::fs::renameat(out, a.as_str(), into, b.as_str());
+                    #[cfg(target_os = "macos")]
+                    lock(&self.sh.asked).remove(&(*to_parent, to.clone()));
+                    r
                 };
                 rename()?;
                 #[cfg(target_os = "macos")]
@@ -1633,6 +1826,27 @@ impl Worker {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kernel_that_asks_again_and_again_is_given_each_file_in_turn() {
+        let (mut asked, made) = (Asked::default(), std::cell::Cell::new(0));
+        let files: Vec<(NodeId, u64)> = (10..13).map(|id| (id, 1)).collect();
+        let mut next = |files: &[(NodeId, u64)]| {
+            let list = || {
+                made.set(made.get() + 1);
+                files.to_vec()
+            };
+            asked.next(list).map(|(id, _)| id)
+        };
+        let first: Vec<_> = (0..7).map(|_| next(&files)).collect();
+        let all = [None, None, None, Some(10), Some(11), Some(12), Some(10)];
+        assert_eq!((first.as_slice(), made.get()), (all.as_slice(), 1));
+        // one that came meanwhile has its turn as well, and a kernel that never stops costs little
+        let rest: Vec<_> = (0..1020).filter_map(|_| next(&[(20, 1)])).collect();
+        assert!(rest.contains(&20) && made.get() <= 17, "{}", made.get());
+        let mut none = Asked::default();
+        assert!((0..9).all(|_| none.next(Vec::new).is_none()));
+    }
 
     #[test]
     fn only_the_armed_operations_match() {
@@ -2402,6 +2616,15 @@ mod tests {
 
             let gone = w.open_dir_still_at(&root, d, "d").unwrap_err();
             assert_eq!(gone.raw_os_error(), Some(libc::ESTALE));
+            // nor is a file told another length that cannot be held open for it
+            #[cfg(target_os = "macos")]
+            {
+                assert!(w.retell(&root, "none", node, None).unwrap().is_none());
+                w.tree.write().unwrap().replace_files(true);
+                let gone = w.retell(&root, "none", node, None).map(|_| ());
+                let gone = gone.unwrap_err();
+                assert_eq!(gone.raw_os_error(), Some(libc::ESTALE));
+            }
             assert!(w.open_dir_still_at(&root, d, "old").is_ok());
             std::fs::remove_dir_all(&dir).unwrap();
         }

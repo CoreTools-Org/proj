@@ -13,18 +13,21 @@ use super::fuse::{
 use super::fuse::{Config, MountOption, Session, SessionACL};
 use super::gitindex::{self, Shown};
 use super::inject::Act;
+#[cfg(target_os = "macos")]
+use super::inject::HeldOpen;
 #[cfg(unix)]
 use super::inject::Injector;
 #[cfg(target_os = "macos")]
 use super::names::LOOKED;
 use super::prefetch::{Hint, Prefetch};
 use super::tree::{
-    DETACHED, Effect, GDomain, GNode, GTree, NodeId, ROOT, Refuse, Renaming, Seat, Special,
+    DETACHED, Effect, GDomain, GNode, GTree, NodeId, ROOT, Refuse, Renaming, Seat, Special, Spoken,
     Standing, Stood, Synth, Vis, Word, dir_meta, domain_for_new, domain_of,
 };
 use super::write::{
-    Attr, DeleteSlot, Flushed, Job, Landing, NoticeFn, OpenW, Queued, REFUSED, Refusal, Removal,
-    RenameReq, Seen, Unlink, Writer, dest_expect, node_expect, numbered_anew,
+    Attr, AttrSet, DeleteSlot, Flushed, Job, Landing, LostMove, NoticeFn, OpenW, Queued, REFUSED,
+    Refusal, Removal, RenameReq, Renamed, Seen, SentFor, Unlink, Was, Writer, attr_expect,
+    dest_expect, node_expect, numbered_anew,
 };
 use crate::host::gitguard::{self, Guard};
 use crate::ignore::rules::{Class, Rules};
@@ -83,6 +86,8 @@ const ASK_AFTER: Duration = Duration::from_millis(100);
 const RESOLVE_TRIES: u32 = 4;
 // looks at a name on the host that a change here overtook, before it is left for the next link
 const LOOK_TRIES: u32 = 16;
+const STRAYED_AT_ONCE: usize = 8;
+const STRAYS_MAX: usize = 256;
 const VIEW_MAX: u64 = 256 << 20;
 const EAGER_GIT_MAX: u64 = 64 << 10;
 const GIT_HEAD: u32 = 64 << 10;
@@ -166,19 +171,18 @@ pub fn settle_loop(core: &Core, rx: &Receiver<Job>) {
 fn settle_job(core: &Core, job: Job) -> bool {
     match job {
         Job::Settle(sid) => core.settle_parked(sid),
-        Job::Landed {
-            node,
-            born,
-            mk,
-            path,
-            what,
-        } => {
-            let now = core.path_born(node, born);
-            core.landed(node, born, mk, what);
-            core.astray(&path, now);
+        Job::Landed { at, set, what } => {
+            let now = core.path_born(at.node, at.born);
+            let sent = at.path.clone();
+            core.landed(at, set, what);
+            core.astray(&sent, now);
         }
         Job::Removed { unlink, what } => core.removed(unlink, what),
-        Job::Recheck => core.recheck(),
+        Job::Recheck => {
+            core.recheck();
+            core.writer.landed_done();
+        }
+        Job::Past => core.recheck(),
         Job::Stop => return false,
     }
     true
@@ -334,9 +338,10 @@ pub struct Core {
     pub promote_later: Mutex<FxHashSet<NodeId>>,
     // directories whose rule file this guest wrote: only there does a host remove of a now-ignored entry mean demote
     pub own_scopes: Mutex<FxHashSet<RelPath>>,
-    // moves this guest sent and has not yet made in its tree; pushes after a reply wait for a directory's
-    pub moves: Mutex<Moves>,
-    pub moved: Condvar,
+    // modes and times that came to a name the host has nothing at, for when it tells where that went
+    pub strays: Mutex<VecDeque<Stray>>,
+    // written to while a guest's own files have changed names on the disk and not yet here. taken before the tree
+    pub names: RwLock<()>,
     pub git: GitView,
     #[cfg(target_os = "macos")]
     pub redrives: Mutex<Redrives>,
@@ -344,11 +349,17 @@ pub struct Core {
     pub(crate) served: Mutex<Weak<Served>>,
 }
 
-// opens the kernel was sent back to the path with, by file and thread, and since when: it tries ten times in 400 ms,
-// and the program gets the last answer
+// a mode or time that is still to find its file
+pub struct Stray {
+    at: SentFor,
+    set: AttrSet,
+}
+
+// opens the kernel was sent back to the path with, by file, its generation and thread, and since when: it tries ten
+// times in 400 ms, and the program gets the last answer
 #[cfg(any(target_os = "macos", test))]
 #[derive(Default)]
-pub struct Redrives(FxHashMap<(NodeId, u32), Instant>);
+pub struct Redrives(FxHashMap<((NodeId, u64), u32), Instant>);
 
 #[cfg(any(target_os = "macos", test))]
 impl Redrives {
@@ -356,10 +367,10 @@ impl Redrives {
     // by then all who began with the first have had their answer, where threads are not told apart
     const OVER: Duration = Duration::from_secs(1);
 
-    fn again(&mut self, id: NodeId, pid: u32, now: Instant) -> bool {
+    fn again(&mut self, file: (NodeId, u64), pid: u32, now: Instant) -> bool {
         self.0
             .retain(|_, first| now.saturating_duration_since(*first) < Self::OVER);
-        let first = *self.0.entry((id, pid)).or_insert(now);
+        let first = *self.0.entry((file, pid)).or_insert(now);
         now.saturating_duration_since(first) < Self::LONGEST
     }
 }
@@ -387,7 +398,7 @@ impl Drop for StageTurn<'_> {
             let t = self.core.t();
             t.get(self.id).is_some_and(|n| {
                 n.turn.store(false, Relaxed);
-                (n.held.is_some() || n.owed) && n.staging.is_none()
+                n.waits_for_turn()
             })
         };
         if waits {
@@ -397,26 +408,6 @@ impl Drop for StageTurn<'_> {
         }
         lock(&self.core.staging_busy).remove(&self.id);
         self.core.staging_done.notify_all();
-    }
-}
-
-#[derive(Default)]
-pub struct Moves {
-    under_way: Vec<UnderWay>,
-    // how many ever began
-    begun: u64,
-}
-
-struct UnderWay {
-    no: u64,
-    paths: (RelPath, RelPath),
-    // needs no other answer to finish once it has its own
-    alone: bool,
-}
-
-impl UnderWay {
-    fn touches(&self, path: &RelPath) -> bool {
-        path.starts_with(&self.paths.0) || path.starts_with(&self.paths.1)
     }
 }
 
@@ -440,10 +431,7 @@ impl Drop for Moving<'_> {
         if self.of.is_some() {
             self.settle(&mut self.core.tw());
         }
-        let mut m = lock(&self.core.moves);
-        m.under_way.retain(|m| m.no != self.no);
-        drop(m);
-        self.core.moved.notify_all();
+        self.core.writer.moves.end(self.no);
     }
 }
 
@@ -461,14 +449,7 @@ impl Core {
         {
             n.renaming = Renaming::Sent;
         }
-        let mut m = lock(&self.moves);
-        m.begun += 1;
-        let no = m.begun;
-        m.under_way.push(UnderWay {
-            no,
-            paths: (from.clone(), to.clone()),
-            alone,
-        });
+        let no = self.writer.moves.begin(from, to, alone);
         Moving { core: self, of, no }
     }
 
@@ -476,35 +457,10 @@ impl Core {
     pub fn place(&self, node: NodeId, sid: u32) {
         let path = self.t().rel_path(node);
         let Some(path) = path else { return };
-        let m = lock(&self.moves);
-        if !m.under_way.iter().any(|m| m.touches(&path)) {
+        let m = self.writer.moves.list();
+        if !m.touches(&path) {
             drop(m);
             self.writer.place(sid, path);
-        }
-    }
-
-    // waits until no move of the path is under way; how many moves had begun by then
-    fn await_moves(&self, path: &RelPath) -> u64 {
-        let mut m = lock(&self.moves);
-        while m.under_way.iter().any(|m| m.touches(path)) {
-            m = self.moved.wait(m).unwrap_or_else(|e| e.into_inner());
-        }
-        m.begun
-    }
-
-    // the moves an answer that is about to be handed out can be for
-    pub fn moves_answered(&self, paths: &(RelPath, RelPath)) -> Vec<u64> {
-        let m = lock(&self.moves);
-        let of = m.under_way.iter().filter(|m| m.alone && m.paths == *paths);
-        of.map(|m| m.no).collect()
-    }
-
-    // the worker holding one of them has its answer by now and needs nothing from the caller to finish
-    pub fn await_move(&self, any: &[u64]) {
-        let mut m = lock(&self.moves);
-        let left = |m: &Moves, no: &u64| m.under_way.iter().any(|m| m.no == *no);
-        while !any.is_empty() && any.iter().all(|no| left(&m, no)) {
-            m = self.moved.wait(m).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -513,7 +469,7 @@ fn en(e: i32) -> Errno {
     Errno::from_i32(e)
 }
 
-fn stamps(mtime_ns: i64) -> Timestamps {
+pub(super) fn stamps(mtime_ns: i64) -> Timestamps {
     let t = Timespec {
         tv_sec: mtime_ns.div_euclid(1_000_000_000),
         tv_nsec: mtime_ns.rem_euclid(1_000_000_000) as _,
@@ -688,6 +644,41 @@ fn remove_at(dir: BorrowedFd<'_>, name: &str, depth: usize) {
         }
     }
     let _ = crate::sys::fs::unlinkat(dir, name, AtFlags::REMOVEDIR);
+}
+
+// into a directory that is there already goes what is in the one that moves. only this guest has these files, so what
+// else has the name is not replaced: it goes where the one that moves was
+fn move_entry(sd: BorrowedFd<'_>, from: &str, dd: BorrowedFd<'_>, to: &str, depth: usize) {
+    use crate::sys::fs::{RenameFlags, openat, renameat, renameat_with};
+    let file = |up, name| sys::stat_key_at(up, name).ok().map(|k| (k.dev, k.ino));
+    let there = file(dd, to);
+    // another spelling of a name can find the entry itself
+    if there.is_none() || there == file(sd, from) {
+        let _ = renameat(sd, from, dd, to);
+        return;
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = |up: BorrowedFd<'_>, name| {
+        let there = depth < DEPTH_MAX;
+        there.then(|| openat(up, name, flags, Mode::empty()).ok())?
+    };
+    let (Some(src), Some(dst)) = (dir(sd, from), dir(dd, to)) else {
+        let aside = format!("{}aside", crate::proto::path::TMP_PREFIX);
+        if renameat_with(dd, to, sd, &aside, RenameFlags::NOREPLACE).is_ok() {
+            let went = renameat(sd, from, dd, to).is_ok();
+            let (up, name) = if went { (sd, from) } else { (dd, to) };
+            let _ = renameat(sd, &aside, up, name);
+        }
+        return;
+    };
+    let mut ents = Vec::new();
+    let _ = sys::read_dir_plus(src.as_fd(), &mut ents);
+    for e in &ents {
+        let name = e.name.as_str();
+        move_entry(src.as_fd(), name, dst.as_fd(), name, depth + 1);
+    }
+    drop(src);
+    let _ = crate::sys::fs::unlinkat(sd, from, AtFlags::REMOVEDIR);
 }
 
 // rung once per tree write; a waiter reads the epoch before it checks the tree, so a write in between is never missed
@@ -923,6 +914,7 @@ impl Core {
             of.filter(|n| n.meta.kind == kind)?;
             let id = t.complete_create(parent, name.as_str())?;
             t.add_lookup(id);
+            t.note(id);
             id
         };
         #[cfg(target_os = "macos")]
@@ -958,20 +950,46 @@ impl Core {
         }
     }
 
-    // whether the kernel finds another file by going back to the name this one had, which is then shown to it first
+    // whether the kernel finds another file by going back to the name this one had, which is then shown to it first.
+    // false once it asked too often to do that again, and None where there is no other
     #[cfg(target_os = "macos")]
-    fn redrive(&self, id: NodeId, pid: u32) -> bool {
-        let due = {
+    fn redrive(&self, id: NodeId, pid: u32) -> Option<bool> {
+        let (due, born) = {
             let t = self.t();
-            if t.taken_by(id).is_none() {
-                return false;
-            }
-            t.due_move(id)
+            let n = t.get(id).filter(|_| t.was_replaced(id))?;
+            (t.due_move(id), n.r#gen)
         };
-        if let (Some(m), Some(i)) = (due, self.inj.get()) {
-            i.hurry_move(m);
+        match (due, self.inj.get()) {
+            (Some(m), Some(i)) => i.hurry_move(m),
+            _ => self.kept_name(id),
         }
-        lock(&self.redrives).again(id, pid, Instant::now())
+        coherence::native_module().then(|| self.redrive_soon((id, born), pid))
+    }
+
+    // the kernel still finds a replaced file by its name, so what that shows is looked at
+    #[cfg(target_os = "macos")]
+    fn kept_name(&self, id: NodeId) {
+        let at = {
+            let t = self.t();
+            let now = t.taken_by(id).and_then(|n| t.get(n));
+            now.map(|n| (n.parent, n.name.clone()))
+        };
+        if let (Some((parent, name)), Some(i)) = (at, self.inj.get()) {
+            i.forgets(parent, &name);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn redrive_soon(&self, file: (NodeId, u64), pid: u32) -> bool {
+        coherence::native_module() && lock(&self.redrives).again(file, pid, Instant::now())
+    }
+
+    // what is known of a guest's own file that lost its name to another just now, as a disk tells of one that is gone:
+    // macos asks before it opens a file, and a program would hear that there is none
+    fn last_attr(&self, id: NodeId) -> Option<(FileAttr, Duration)> {
+        let t = self.t();
+        let n = t.get(id).filter(|_| t.was_replaced(id))?;
+        Some((self.attr(id, n), Duration::ZERO))
     }
 
     // returns once the kernel shows the file as the host last had it, or at the deadline
@@ -1064,6 +1082,16 @@ impl Core {
         })
     }
 
+    // whether the injector may still set this date: a program can have given the file another, or be writing to it,
+    // since it set out. a time without the other is the kernel's own, which keeps a refusal as a writeback error
+    fn is_dated(&self, id: NodeId, atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>) -> bool {
+        let (Some(_), Some(TimeOrNow::SpecificTime(at))) = (atime, mtime) else {
+            return true;
+        };
+        let as_is = |n: &GNode| n.staging.is_none() && n.meta.mtime_ns == ns_of(at);
+        self.t().get(id).is_some_and(as_is)
+    }
+
     // waits for any other step on this node's staged copy, so each one sees the state the last left
     pub fn stage_turn(&self, id: NodeId) -> StageTurn<'_> {
         let mut busy = lock(&self.staging_busy);
@@ -1090,6 +1118,20 @@ impl Core {
 
     pub fn tw(&self) -> TreeWrite<'_> {
         tree_write(&self.tree)
+    }
+
+    // on proj's own macos volume every version of a file is a file of its own, here and in the copies being written
+    pub fn replace_files(&self, forgets: bool) {
+        self.writer.keep_copies(true);
+        self.tw().replace_files(forgets);
+    }
+
+    fn names_stand(&self) -> RwLockReadGuard<'_, ()> {
+        self.names.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn names_move(&self) -> RwLockWriteGuard<'_, ()> {
+        self.names.write().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn rules(&self) -> RwLockReadGuard<'_, Rules> {
@@ -1209,46 +1251,92 @@ impl Core {
         self.own_scope(p);
     }
 
+    // sends what a copy holds as its last writer closes it. `has`: the date and length the kernel notes of it, which it
+    // is told from here on, whatever becomes of the save
+    fn save_closed(&self, node: NodeId, sid: u32, has: Option<(i64, u64)>) -> Result<(), Errno> {
+        if self.t().replaces() {
+            // with no answer the length is known all the same
+            let copy = || self.writer.staged_stat(sid);
+            let has = has.or_else(|| copy().map(|k| (k.mtime_ns, k.size)));
+            self.tw().tell(node, has.unwrap_or_default());
+        }
+        let _turn = self.stage_turn(node);
+        self.place(node, sid);
+        self.finish(node, self.writer.flush(sid, false))
+    }
+
     pub fn finish(&self, node: NodeId, r: Result<Flushed, Refusal>) -> Result<(), Errno> {
+        let lost = r.as_ref().err().filter(|e| !e.refused);
+        let (lost, over) = lost.map_or((None, None), |e| {
+            (e.own.clone(), e.over.as_deref().copied())
+        });
+        let differs = |n: &GNode| n.lost != lost || n.over != n.goes_over(over);
+        if self.t().get(node).is_some_and(differs)
+            && let Some(n) = self.tw().get_mut(node)
+        {
+            n.over = n.goes_over(over);
+            n.lost = lost;
+        }
         match r {
             Ok(Flushed::Clean) => Ok(()),
             Ok(Flushed::Sent(v)) => {
                 let sid = self.t().get(node).and_then(|n| n.staging);
                 let mixed = sid.is_some_and(|s| self.writer.mixed(s));
                 if let Some(n) = self.tw().get_mut(node) {
-                    if mixed && n.meta.hash != Some(v.hash) {
-                        n.others = n.others.wrapping_add(1);
+                    let others = mixed && n.meta.hash != Some(v.hash);
+                    n.sends(v);
+                    if others {
+                        n.theirs();
                     }
-                    n.meta.hash = Some(v.hash);
-                    n.meta.size = v.size;
+                    n.over = None;
                     n.meta.mtime_ns = now_ns();
                     n.read_ver = Some(v);
                 }
                 self.own_rule(node, Some(v));
                 Ok(())
             }
-            Ok(Flushed::Committed { meta, merged, anew }) => {
+            Ok(Flushed::Committed {
+                meta,
+                merged,
+                anew,
+                own,
+            }) => {
                 self.ctr.commits.fetch_add(1, Relaxed);
                 self.own_rule(node, meta.version());
-                if let Some(n) = self.tw().get_mut(node) {
-                    n.read_ver = meta.version();
-                    n.answered(meta);
+                {
+                    let mut t = self.tw();
+                    if let Some(n) = t.get_mut(node) {
+                        n.read_ver = meta.version();
+                    }
+                    t.answered(node, meta.clone());
                 }
                 self.taken(node, None);
                 if merged {
                     let mut fx = Vec::new();
-                    self.tw().host_won(node, &mut fx);
+                    let mut t = self.tw();
+                    // it can have been told of a newer one since
+                    let now = t.get(node).map_or(meta, |n| n.latest().0.clone());
+                    if own.is_none() || !t.cede(node, own, now, &mut fx) {
+                        t.host_won(node, &mut fx);
+                    }
+                    drop(t);
                     self.kick(fx);
                 }
-                // taken from view when the host told that it was gone, and a host tells nobody of their own files
-                if let Some(path) = anew {
+                // taken from view when the host told that it was gone, or had something else there, and a host tells
+                // nobody of their own files
+                let unseen = || {
+                    let t = self.t();
+                    let n = t.get(node).filter(|n| !n.attached())?;
+                    self.writer.path_of(n.staging?)
+                };
+                if let Some(path) = anew.or_else(unseen) {
                     self.look_again(path);
                 }
                 Ok(())
             }
             Err(e) => {
                 if e.refused {
-                    self.follow_host(node, e.current);
+                    self.follow_host(node, e.current, e.own.map(|v| *v));
                 }
                 Err(en(e.errno))
             }
@@ -1256,7 +1344,7 @@ impl Core {
     }
 
     // the entry becomes what the host said it has there when it refused the edit
-    fn follow_host(&self, node: NodeId, current: Option<Meta>) {
+    fn follow_host(&self, node: NodeId, current: Option<Meta>, own: Option<Version>) {
         let gone = current.is_none();
         let mut t = self.tw();
         let word = t.get_mut(node).and_then(|n| {
@@ -1269,10 +1357,10 @@ impl Core {
             // what the host has there is in view already
             _ if t.is_aside(node) => t.remove(node),
             Some(m) if t.get(node).is_some_and(|n| n.meta.kind == m.kind) => {
-                if let Some(n) = t.get_mut(node) {
-                    n.answered(m);
+                if !t.cede(node, own, m.clone(), &mut fx) {
+                    t.answered(node, m);
+                    t.host_won(node, &mut fx);
                 }
-                t.host_won(node, &mut fx);
             }
             // the kernel fails an inode whose type changes, so another kind of entry gets a new node
             Some(m) => {
@@ -1291,6 +1379,10 @@ impl Core {
                     .get(node)
                     .filter(|n| n.attached() && n.domain != GDomain::Local)
                     .map(|n| (n.parent, n.name.clone()));
+                // whoever has it open goes on with what was written
+                if let Some((v, n)) = own.zip(t.get_mut(node)) {
+                    (n.meta.hash, n.meta.size) = (Some(v.hash), v.size);
+                }
                 if let Some((parent, name)) = at {
                     t.remove(node);
                     fx.push(Effect::InvalEntry(parent, name));
@@ -1310,6 +1402,11 @@ impl Core {
             // it may have been asked for at a name its directory had left
             (None, Some(p)) if gone => {
                 self.look_again(p);
+            }
+            // the host may have told of a later one before this answer was dealt with
+            (None, Some(p)) => {
+                self.writer.ask_later(p);
+                self.writer.recheck();
             }
             _ => {}
         }
@@ -1331,7 +1428,8 @@ impl Core {
         let unsure = word
             .as_ref()
             .is_some_and(|w| t.get(node).is_some_and(|n| w.may_follow(&n.meta)));
-        let since = self.said_since(node, word);
+        let heard = self.writer.take_heard(node);
+        let since = Self::said_after(heard.as_ref().map(|h| h.0), word);
         let mut behind = since.is_some() && t.is_aside(node);
         // a rename under way still has to learn that the host moved the directory
         if let Some(n) = t.get_mut(node).filter(|n| n.is_dir()) {
@@ -1346,11 +1444,15 @@ impl Core {
             };
             t = self.tw();
         }
-        if behind {
+        if behind && t.get(node).is_some_and(GNode::is_dir) {
+            // what waits in it is still to be told of
+            t.prune(node, &mut fx);
+        } else if behind {
             t.remove(node);
         } else {
             t.bring_back(node, &mut fx);
             t.note_acked(node);
+            t.prune_aside(node, &mut fx);
         }
         let stands = path.as_ref().and_then(|p| t.standing(p));
         drop(t);
@@ -1364,11 +1466,20 @@ impl Core {
             }
             _ => {}
         }
+        // a creation's answer is looked at where it comes in
+        if let Some((_, sent)) = heard.filter(|_| born.is_none()) {
+            let now = self.t().rel_path(node);
+            self.astray(&sent, now);
+        }
     }
 
     // what the host said of an entry's name, unless it answered for the entry later
     fn said_since(&self, node: NodeId, word: Option<Word>) -> Option<Word> {
         let heard = self.writer.take_heard(node);
+        Self::said_after(heard.map(|h| h.0), word)
+    }
+
+    fn said_after(heard: Option<Instant>, word: Option<Word>) -> Option<Word> {
         word.filter(|w| heard.is_none_or(|h| h <= w.at))
     }
 
@@ -1381,20 +1492,21 @@ impl Core {
     // what the host said of the path before, while that was what stood there, says more than no answer
     // and knows where a link points
     fn look_or(&self, path: RelPath, told: Option<(Word, Standing)>) -> bool {
-        let told = told.filter(|(w, _)| w.sure);
+        let link = |w: &Word| matches!(&w.holds, Some((m, _)) if m.kind == Kind::Symlink);
+        let told = told.filter(|(w, _)| w.sure || link(w));
         for _ in 0..LOOK_TRIES {
-            let began = self.await_moves(&path);
+            let began = self.writer.moves.settled(&path);
             let before = self.t().standing(&path);
             let seen = self.writer.look_now(&path);
-            let link = |w: &Word| matches!(&w.holds, Some((m, _)) if m.kind == Kind::Symlink);
             let word = told.as_ref().filter(|(w, stood)| {
-                *stood == before && (seen == Seen::Unknown || seen == Seen::Link && link(w))
+                *stood == before
+                    && (seen == Seen::Unknown && w.sure || seen == Seen::Link && link(w))
             });
             if seen == Seen::Unknown && word.is_none() {
                 break;
             }
             // an answer from before the path changed here says nothing of what is there now
-            let moves = lock(&self.moves);
+            let moves = self.writer.moves.list();
             if moves.begun != began {
                 continue;
             }
@@ -1402,51 +1514,224 @@ impl Core {
             if t.standing(&path) != before {
                 continue;
             }
+            match &seen {
+                Seen::File(m) if word.is_none() => self.told_there(&t, &path, Some(m)),
+                Seen::Gone if word.is_none() => self.told_there(&t, &path, None),
+                _ => {}
+            }
             let mut fx = Vec::new();
+            let there = matches!(seen, Seen::File(_) | Seen::Dir | Seen::Link);
             match word {
                 Some((w, _)) => show_word(&mut t, &path, w, &mut fx),
                 None => show_seen(&mut t, &path, seen, &mut fx),
             }
+            let up = path.parent().filter(|_| there);
+            let up = up.filter(|p| t.resolve(p).is_none());
             drop(t);
             drop(moves);
             self.kick(fx);
+            // the directory it is in is still to be told of
+            if let Some(up) = up {
+                if self.look_again(up.clone()) && self.t().resolve(&up).is_some() {
+                    continue;
+                }
+                self.writer.ask_later(path);
+            }
             return true;
         }
         self.writer.ask_later(path);
         false
     }
 
+    pub fn told_of(&self, t: &GTree, c: &Change) {
+        match c {
+            Change::Upsert { path, meta, .. } => self.told_there(t, path, Some(meta)),
+            Change::Remove { path } => self.told_there(t, path, None),
+            Change::Rename { .. } => {}
+        }
+    }
+
+    // what the host has at a name tells which of the saves lost there can still land
+    fn told_there(&self, t: &GTree, path: &RelPath, has: Option<&Meta>) {
+        let content = has.map(Meta::version);
+        if !self.writer.has_unheard() || content == Some(None) {
+            return;
+        }
+        let busy = |n: &GNode| {
+            n.staging.is_some() || n.unacked.is_some() || n.attrs > 0 || n.turn.load(Relaxed)
+        };
+        let waits = t.resolve(path).and_then(|id| t.get(id)).is_some_and(busy);
+        let waits = waits || self.writer.delete_pending(path);
+        self.writer.told_of(path, content.flatten(), waits);
+    }
+
     // nothing is made at a name while a rename nobody got an answer to may have changed it on the host
-    fn settle_doubts(&self, doubts: Vec<(RelPath, RelPath)>) -> Result<(), Errno> {
+    fn settle_doubts(&self, doubts: Vec<LostMove>) -> Result<(), Errno> {
         for d in doubts {
-            if !(self.look_again(d.0.clone()) && self.look_again(d.1.clone())) {
+            let past = || d.past || self.writer.linked() && self.writer.is_past(&d.to);
+            if !past() || !self.settle_doubt(&d, true) {
                 return Err(Errno::EIO);
             }
-            self.writer.settled_doubt(&d);
         }
         Ok(())
+    }
+
+    // shows how a rename that got no answer ended, or how it stands. false when the host cannot be asked
+    fn settle_doubt(&self, d: &LostMove, past: bool) -> bool {
+        if !self.show_landed(&d.from, &d.to) && self.writer.ask_again_of(d) {
+            return false;
+        }
+        let seen = self.look_again(d.from.clone()) && self.look_again(d.to.clone());
+        if seen {
+            self.follow_landed(&d.from, &d.to);
+            self.writer.settled_doubt(d, past);
+        }
+        seen
+    }
+
+    // the host tells a guest nothing of its own rename: with its answer lost, a directory is renamed here as if somebody
+    // else had done it, or what is in it would go from view. a file is only looked at under both names: whoever writes to
+    // it was told that it still has the old one. false when it cannot be told yet
+    fn show_landed(&self, from: &RelPath, to: &RelPath) -> bool {
+        let stood = |t: &GTree| (t.standing(from), t.standing(to));
+        for _ in 0..LOOK_TRIES {
+            let began = self.writer.moves.settled(from);
+            let (inside, before) = {
+                let t = self.t();
+                let dir = |p| t.resolve(p).and_then(|id| Some((id, t.get(id)?.is_dir())));
+                let Some((id, true)) = dir(from) else {
+                    return true;
+                };
+                // the host has told what is in it already
+                if dir(to).is_some_and(|(at, is)| !is || !t.some_synced(at).is_empty()) {
+                    return true;
+                }
+                (t.some_synced(id), stood(&t))
+            };
+            let landed = match self.writer.look_now(from) {
+                Seen::Gone => self.writer.has_dir(to, &inside),
+                Seen::Unknown => None,
+                _ => Some(false),
+            };
+            match landed {
+                None => return false,
+                Some(false) => return true,
+                Some(true) => {}
+            }
+            let mut fx = Vec::new();
+            let change = Change::Rename {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            let names = self.names_move();
+            {
+                let moves = self.writer.moves.list();
+                let mut t = self.tw();
+                if moves.begun != began || stood(&t) != before {
+                    continue;
+                }
+                t.apply(&change, &mut fx);
+            }
+            self.carry_local(from, to, &mut fx);
+            drop(names);
+            self.moved_by_host(from, to, &[]);
+            self.kick(fx);
+            return true;
+        }
+        false
     }
 
     // the host's view on a new link is in: it tells how renames that got no answer ended, and what is
     // queued goes out
     pub fn resume(&self) {
         self.tw().catch_up(false);
-        for (from, to) in self.writer.take_doubts() {
-            self.follow_landed(&from, &to);
+        for d in self.writer.all_doubts() {
+            if self.follow_landed(&d.from, &d.to) {
+                self.writer.settled_doubt(&d, true);
+            }
         }
         self.writer.resume();
+        if !lock(&self.strays).is_empty() {
+            self.writer.recheck();
+        }
+    }
+
+    // a mode or time that waits to find its file can be for one the host just told of
+    pub fn told_all(&self, t: &mut GTree) {
+        if std::mem::take(&mut t.astray_told) {
+            self.writer.recheck();
+        }
+    }
+
+    // what is written here of something the host moved is saved where that is now. `told`: what it told of with that
+    pub fn moved_by_host(&self, from: &RelPath, to: &RelPath, told: &[Change]) {
+        self.writer.moved(from, to, &|id| self.is_inside(id, to));
+        let lacks = self.t().lacks(to);
+        if lacks {
+            self.writer.ask_later(to.clone());
+        }
+        for was in self.writer.arrived_in(from, to, told) {
+            if let Some(now) = super::pipe::moved(&was, from, to) {
+                self.stray(&was, &now);
+            }
+        }
+        if lacks || self.writer.has_strayed() || self.strays_moved() {
+            self.writer.recheck();
+        }
+    }
+
+    // `sent`: the name something made here reached the host by, which has another here since
+    fn stray(&self, sent: &RelPath, now: &RelPath) {
+        let all = self.t().with_below(now);
+        let sent_by = |(p, link)| Some((super::pipe::moved(&p, now, sent)?, (p, link)));
+        self.writer
+            .stray(all.into_iter().filter_map(sent_by).collect());
+    }
+
+    // a few at a time: closes and deletes wait behind it
+    fn find_strayed(&self) {
+        for _ in 0..STRAYED_AT_ONCE {
+            let Some((was, (now, link))) = self.writer.next_strayed() else {
+                return;
+            };
+            let points = link.clone().map(|m| Word::new(Some((m, 0)), false));
+            let points = points.map(|w| (w, self.t().standing(&was)));
+            if !self.look_or(was.clone(), points) || !self.look_again(now.clone()) {
+                // a new link has it asked again
+                self.writer.stray([(was, (now, link))].into());
+                return;
+            }
+        }
+        if self.writer.has_strayed() {
+            self.writer.recheck();
+        }
+    }
+
+    fn is_inside(&self, id: NodeId, dir: &RelPath) -> bool {
+        let t = self.t();
+        t.resolve(dir).is_some_and(|d| t.is_within(id, d))
     }
 
     // what waits in a directory goes where the host was found to have moved it
     fn follow_landed(&self, from: &RelPath, to: &RelPath) -> bool {
         let mut fx = Vec::new();
-        let followed = self.tw().follow_move(from, to, &mut fx);
+        let names = self.names_move();
+        let (followed, went) = {
+            let mut moves = self.writer.moves.list();
+            let mut t = self.tw();
+            let went = t.resolve(from).is_none_or(|id| t.left(id));
+            let followed = t.follow_move(from, to, &mut fx);
+            if followed {
+                moves.rebase(from, to, None);
+            }
+            (followed, went)
+        };
+        if went {
+            self.carry_local(from, to, &mut fx);
+        }
+        drop(names);
         if followed {
-            let inside = |id| {
-                let t = self.t();
-                t.resolve(to).is_some_and(|d| t.is_within(id, d))
-            };
-            self.writer.followed(from, to, &inside);
+            self.writer.followed(from, to, &|id| self.is_inside(id, to));
         }
         self.kick(fx);
         followed
@@ -1454,10 +1739,25 @@ impl Core {
 
     // a link is back, and the names nobody could be asked about are asked about now
     fn recheck(&self) {
-        for path in self.writer.take_unsure() {
+        let strays = std::mem::take(&mut *lock(&self.strays));
+        for s in strays {
+            self.set_again(s, true);
+        }
+        for d in self.writer.all_doubts() {
+            self.settle_doubt(&d, false);
+        }
+        self.find_strayed();
+        for (path, saved) in self.writer.take_unsure() {
+            let is_at = || saved.and_then(|n| self.t().rel_path(n));
+            let now = self
+                .writer
+                .moves
+                .place(|| is_at().unwrap_or_else(|| path.clone()));
+            if now != path {
+                self.look_again(now);
+            }
             self.look_again(path);
         }
-        self.writer.landed_done();
     }
 
     // takes off the host what a rename left there under its old name
@@ -1507,6 +1807,7 @@ impl Core {
             let word = n.word.take();
             let path = t.rel_path(node);
             let stands = path.as_ref().and_then(|p| t.standing(p));
+            t.prune_aside(node, &mut fx);
             (word, path, stands, unmade)
         };
         self.kick(fx);
@@ -1545,10 +1846,9 @@ impl Core {
         if let Some(r) = self.writer.settle_parked(sid) {
             let errno = r.as_ref().err().map_or(0, |e| e.errno);
             if self.finish(node, r).is_err() {
-                if let Some(n) = self.tw().get_mut(node) {
-                    n.page = None;
-                }
-                self.kick(vec![Effect::InvalInode(node)]);
+                let mut fx = Vec::new();
+                self.tw().save_failed(node, &mut fx);
+                self.kick(fx);
                 if errno != 0 && self.tw().set_werr(node, errno) {
                     self.werrs.fetch_add(1, Relaxed);
                 }
@@ -1559,8 +1859,7 @@ impl Core {
 
     fn path_born(&self, node: NodeId, born: u64) -> Option<RelPath> {
         let t = self.t();
-        t.get(node).filter(|n| n.r#gen == born)?;
-        t.rel_path(node)
+        t.path_born(t.heir_of((node, born)))
     }
 
     // an answer for a name whose directory the host moved before it got to the change: what came of it at either name
@@ -1568,36 +1867,48 @@ impl Core {
     fn astray(&self, sent: &RelPath, now: Option<RelPath>) {
         let astray = |p: &RelPath| p != sent && !self.writer.closed() && self.t().left_behind(sent);
         if let Some(now) = now.filter(astray) {
-            self.look_again(sent.clone());
-            self.look_again(now);
+            self.stray(sent, &now);
+            self.writer.recheck();
         }
     }
 
     // a node whose slot moved to another generation is not the one that was asked about
-    pub fn landed(&self, node: NodeId, born: u64, mk: bool, what: Landing) {
+    pub fn landed(&self, at: SentFor, set: Option<AttrSet>, what: Landing) {
+        let SentFor { node, born, .. } = at;
         // shutdown fails what is still queued; nothing further can reach the host and nobody is left to tell
         if !self.writer.closed() {
-            match (mk, what) {
-                (true, Landing::Done(_)) => self.acknowledge(node, born),
-                (true, Landing::Ignored) => self.mk_ignored(node, born),
-                (true, Landing::Conflict(_)) => self.mk_refused(node, born, REFUSED),
-                (true, Landing::Failed(e)) => self.mk_refused(node, born, e),
-                (false, what) => self.attr_landed(node, born, what),
+            match (set, what) {
+                (Some(set), what) => self.attr_landed(at, set, what),
+                (None, Landing::Done(_)) => self.acknowledge(node, born),
+                (None, Landing::Ignored) => self.mk_ignored(node, born),
+                (None, Landing::Conflict(_)) => self.mk_refused(node, born, REFUSED),
+                (None, Landing::Gone) => self.mk_refused(node, born, libc::EIO),
+                (None, Landing::Failed(e)) => self.mk_refused(node, born, e),
             }
         }
         self.writer.landed_done();
     }
 
     // the answer to a mode or time set without waiting
-    fn attr_landed(&self, node: NodeId, born: u64, what: Landing) {
-        let (waits, said) = {
-            let mut t = self.tw();
-            let Some(n) = t.get_mut(node).filter(|n| n.r#gen == born && n.attached()) else {
-                return;
-            };
+    fn attr_landed(&self, at: SentFor, set: AttrSet, what: Landing) {
+        let mut t = self.tw();
+        let (node, born) = t.heir_of((at.node, at.born));
+        let at = SentFor { node, born, ..at };
+        let path = t.path_born((node, born));
+        let here = t.get_mut(node).filter(|n| n.r#gen == born && n.attached());
+        let of = here.map(|n| {
             n.attrs = n.attrs.saturating_sub(1);
+            let known = n.said.is_none().then_some(n.ver);
             let said = if n.attrs == 0 { n.said.take() } else { None };
-            (n.unacked.is_some(), said)
+            let waits = n.unacked.is_some();
+            // counted at once: another version of the file can come before it is with the others
+            n.astray += u32::from(matches!(what, Landing::Gone) && !waits);
+            (waits, said, known)
+        });
+        t.end_heirs((node, born));
+        drop(t);
+        let Some((waits, said, known)) = of else {
+            return;
         };
         match what {
             Landing::Done(at) => {
@@ -1607,21 +1918,157 @@ impl Core {
             }
             Landing::Conflict(None) => {}
             // the creation it follows is being sent again, and carries the change
-            Landing::Conflict(_) if waits => {}
+            Landing::Conflict(_) | Landing::Gone if waits => {}
+            Landing::Gone => self.follow(at, set, known),
+            // a rename from here got there first, though its program heard that it failed: the file has the name now
+            Landing::Conflict(Some(m)) if self.put_here(&at.path, &m) => {
+                self.follow_host(node, Some(m), None);
+                let found = {
+                    let mut t = self.tw();
+                    let now = t.resolve(&at.path);
+                    now.and_then(|id| Some((id, t.get_mut(id)?)))
+                        .map(|(id, n)| {
+                            n.astray += 1;
+                            (id, n.r#gen, n.was())
+                        })
+                };
+                if let Some((node, born, now)) = found {
+                    let was = Was {
+                        sets: set.was.sets,
+                        attrs: None,
+                        ..now
+                    };
+                    let at = SentFor { node, born, ..at };
+                    let set = AttrSet { was, ..set };
+                    self.set_again(Stray { at, set }, true);
+                }
+            }
             // a host save won while the change was queued: the host's entry stands, as for a synchronous one
             Landing::Conflict(Some(m)) => {
                 self.writer.lose();
-                self.host_won(node, m);
+                self.host_won((node, born), path, m);
             }
             Landing::Ignored => {
                 self.writer.lose();
-                self.late_error(node, born, libc::EPERM);
+                self.late_error((node, born), path, libc::EPERM);
             }
             Landing::Failed(e) => {
                 self.writer.lose();
-                self.late_error(node, born, e);
+                self.late_error((node, born), path, e);
             }
         }
+    }
+
+    fn put_here(&self, path: &RelPath, m: &Meta) -> bool {
+        m.version().is_some_and(|v| self.writer.put_here(path, v))
+    }
+
+    // the host moved an entry before a mode or time set here got to it: that goes to where the entry is now, or
+    // will be told to be. one the host deleted, or put another file over, takes it along. `known`: the last the host
+    // had told of it as the answer came, if nothing came since the change was made
+    fn follow(&self, at: SentFor, set: AttrSet, known: Option<Seq>) {
+        let mut dropped = None;
+        let news = {
+            let mut q = lock(&self.strays);
+            let mut t = self.tw();
+            let of = t.heir_of((at.node, at.born));
+            let (node, born) = of;
+            let now = t.path_born(of).and_then(|p| Some((p, t.get(node)?)));
+            let Some((now, n)) = now else {
+                return t.end_heirs(of);
+            };
+            let news = now != at.path || n.others != set.was.others || known != Some(n.ver);
+            let at = SentFor { node, born, ..at };
+            let mut mine = q
+                .iter_mut()
+                .filter(|s| t.heir_of((s.at.node, s.at.born)) == of);
+            let both = mine.find_map(|s| Some((s.set.then(set)?, s)));
+            if let Some((set, s)) = both {
+                *s = Stray { at, set };
+                if let Some(n) = t.get_mut(node) {
+                    n.astray = n.astray.saturating_sub(1);
+                }
+            } else {
+                if q.len() >= STRAYS_MAX {
+                    dropped = q.pop_front();
+                }
+                q.push_back(Stray { at, set });
+            }
+            news
+        };
+        if news {
+            self.writer.recheck();
+        }
+        if let Some(s) = dropped {
+            self.set_again(s, false);
+        }
+    }
+
+    // `room`: false for one that cannot be kept any longer
+    fn set_again(&self, stray: Stray, room: bool) {
+        let Stray { at, set } = stray;
+        let (node, born, path, set, link) = {
+            let mut t = self.tw();
+            let index = t.index_id();
+            let (node, born) = t.heir_of((at.node, at.born));
+            if let Some(n) = t.get_mut(node).filter(|n| n.r#gen == born) {
+                n.astray = n.astray.saturating_sub(1);
+            }
+            t.end_heirs((node, born));
+            let Some(path) = t.path_born((node, born)) else {
+                return;
+            };
+            let Some(n) = t.get_mut(node) else { return };
+            // somebody else's content can have the name by now, which this was not meant for
+            let theirs = n.others != set.was.others;
+            let mut set = if theirs {
+                set.last(n.sets)
+            } else {
+                set.still(n.was(), n.meta.perm, n.meta.mtime_ns)
+            };
+            if set.perm.is_none() && set.mtime_ns.is_none() {
+                return;
+            }
+            if theirs || !room {
+                drop(t);
+                self.writer.lose();
+                return self.say(NoticeKind::Refused, path);
+            }
+            n.attrs += 1;
+            // the host's word of the move had what it was before
+            n.meta.perm = set.perm.unwrap_or(n.meta.perm);
+            n.meta.mtime_ns = set.mtime_ns.unwrap_or(n.meta.mtime_ns);
+            set.expect = attr_expect(n, index);
+            (node, born, path, set, n.meta.link.clone())
+        };
+        self.kick(vec![Effect::InvalInode(node)]);
+        let sent = self
+            .writer
+            .attr_async(&path, set, (node, born), None, link.as_ref());
+        if let Err(e) = sent {
+            let of = self.not_sent((node, born));
+            self.writer.lose();
+            self.late_error(of, Some(path), e);
+        }
+    }
+
+    // a mode or time was counted as on its way, and is not
+    fn not_sent(&self, of: (NodeId, u64)) -> (NodeId, u64) {
+        let mut t = self.tw();
+        let of = t.heir_of(of);
+        if let Some(n) = t.get_mut(of.0).filter(|n| n.r#gen == of.1) {
+            n.attrs = n.attrs.saturating_sub(1);
+        }
+        t.end_heirs(of);
+        of
+    }
+
+    fn strays_moved(&self) -> bool {
+        let q = lock(&self.strays);
+        q.iter().any(|s| {
+            let now = self.path_born(s.at.node, s.at.born);
+            now.is_some_and(|p| p != s.at.path)
+        })
     }
 
     // the host's own word on a mode or time came after its answer to ours
@@ -1658,10 +2105,12 @@ impl Core {
             let mut t = self.tw();
             let path = t.rel_path(node);
             let Some(n) = t.get_mut(node) else { return };
-            let told = n.latest().1 != ver;
+            // or it was saved there just before
+            let other = m.hash.is_some() && m.version() != n.latest().0.version();
+            let told = other || n.latest().1 != ver;
             let held = n.held.as_mut().map(|h| &mut h.now);
             for at in std::iter::once(&mut n.meta).chain(held) {
-                if !told || m.ctime_ns >= at.ctime_ns {
+                if !other && (!told || m.ctime_ns >= at.ctime_ns) {
                     if mode {
                         at.perm = m.perm;
                     }
@@ -1682,34 +2131,37 @@ impl Core {
         self.taken(node, Some(born));
     }
 
-    fn host_won(&self, node: NodeId, current: Meta) {
-        let path = self.t().rel_path(node);
-        let _ = self.finish(
-            node,
-            Err(Refusal {
-                errno: REFUSED,
-                refused: true,
-                current: Some(current),
-            }),
-        );
-        if let Some(p) = path {
+    // `path` is the name the file had with the answer: a newer version can have taken it since
+    fn host_won(&self, of: (NodeId, u64), path: Option<RelPath>, current: Meta) {
+        let now = self.t().path_born(of);
+        if now.is_some() {
+            let _ = self.finish(
+                of.0,
+                Err(Refusal {
+                    errno: REFUSED,
+                    refused: true,
+                    current: Some(current),
+                    own: None,
+                    over: None,
+                }),
+            );
+        }
+        if let Some(p) = now.or(path) {
             self.say(NoticeKind::Refused, p);
         }
     }
 
     // an open handle gets the errno; with none, the notice is all that tells of it
-    fn late_error(&self, node: NodeId, born: u64, errno: i32) {
-        let path = {
+    fn late_error(&self, of: (NodeId, u64), path: Option<RelPath>, errno: i32) {
+        let now = {
             let mut t = self.tw();
-            if t.get(node).is_none_or(|n| n.r#gen != born) {
-                return;
-            }
-            if t.set_werr(node, errno) {
+            let here = t.get(of.0).is_some_and(|n| n.r#gen == of.1);
+            if here && t.set_werr(of.0, errno) {
                 self.werrs.fetch_add(1, Relaxed);
             }
-            t.rel_path(node)
+            t.path_born(of)
         };
-        if let Some(p) = path {
+        if let Some(p) = now.or(path) {
             self.say(NoticeKind::Refused, p);
         }
     }
@@ -1720,6 +2172,16 @@ impl Core {
         if self.writer.closed() {
             self.writer.delete_done(unlink.key);
             return;
+        }
+        // the directory it is in turned out to have another name, and it was sent under that
+        if what != Removal::Missing
+            && let Some(now) = self
+                .t()
+                .buried_path(unlink.stand)
+                .or_else(|| self.writer.delete_path(unlink.key))
+        {
+            self.writer.delete_moved(unlink.key, &now);
+            unlink.path = now;
         }
         // a delete below it the host was too busy for runs after this one: try again while any is unanswered, then once
         if what == Removal::NotEmpty {
@@ -1739,14 +2201,17 @@ impl Core {
                 return;
             }
         }
-        // it holds what an earlier send of the same file left there, whose answer was lost
+        // it holds what an earlier send of the same file left there, whose answer was lost. where no program deleted
+        // the file, only a refused rename gave up its own copy, that save is all there is
+        let saved = |v| !unlink.quiet && self.writer.left_here(&unlink.path, v, unlink.expect);
         if let Removal::Kept {
             current: Some(m), ..
         } = &what
             && let Some(v) = m.version()
-            && let Some(i) = unlink.ours.iter().position(|o| *o == v)
+            && unlink.expect != Expect::Is(v)
+            && (unlink.ours.contains(&v) || saved(v))
         {
-            unlink.ours.swap_remove(i);
+            unlink.ours.retain(|o| *o != v);
             unlink.expect = Expect::Is(v);
             if self.writer.remove_async(unlink.clone()).is_ok() {
                 return;
@@ -1763,51 +2228,63 @@ impl Core {
                 return;
             }
         }
-        let stood = self
-            .t()
-            .buried_state(unlink.stand)
-            .map(|(touched, _)| touched);
-        let touched = stood == Some(true);
         let (done, current, inline) = match what {
             Removal::Done | Removal::Missing => (true, None, None),
             Removal::NotEmpty => (false, None, None),
             Removal::Kept { current, inline } => (false, current, inline),
         };
-        let seen = match &current {
-            _ if done && !touched => Seen::Gone,
-            // with the stand-in gone the host moved or removed what it kept since
-            Some(m) if stood == Some(false) => match m.kind {
-                Kind::File => Seen::File(m.clone()),
-                Kind::Dir => Seen::Dir,
-                Kind::Symlink => Seen::Link,
-            },
-            _ => self.writer.look_now(&unlink.path),
-        };
         if done {
             self.writer.removed(&unlink.path, unlink.expect);
         }
         let up = unlink.path.parent();
-        match seen {
-            Seen::Gone => self.tw().discard_buried(unlink.stand),
-            // the host keeps what its rules now ignore, which a done delete cannot have left
-            Seen::Ignored if done => self.tw().discard_buried(unlink.stand),
-            // the host did delete it; whether something is there again can only be asked later
-            Seen::Unknown if done => {
-                self.tw().discard_buried(unlink.stand);
+        for tries in 1.. {
+            let stood = self.t().buried_state(unlink.stand).map(|(s, _)| s);
+            let touched = stood.map(Spoken::touched);
+            let seen = match &current {
+                _ if done && touched != Some(true) => Seen::Gone,
+                // with the stand-in gone the host moved or removed what it kept since
+                Some(m) if touched == Some(false) => match m.kind {
+                    Kind::File => Seen::File(m.clone()),
+                    Kind::Dir => Seen::Dir,
+                    Kind::Symlink => Seen::Link,
+                },
+                _ => self.writer.look_now(&unlink.path),
+            };
+            let kept = !done && !unlink.quiet && seen != Seen::Gone;
+            // the host may tell of the name again meanwhile, and then this is not what it has there
+            let last = tries == LOOK_TRIES;
+            let same = |t: &GTree| last || t.buried_state(unlink.stand).map(|(s, _)| s) == stood;
+            let mut fx = Vec::new();
+            let known = {
+                let mut t = self.tw();
+                if !same(&t) {
+                    continue;
+                }
+                if kept {
+                    self.writer.mark_kept(&unlink.path);
+                }
+                match &seen {
+                    // the host keeps what its rules now ignore, which a done delete cannot have left. that it did
+                    // delete it is known, and whether something is there again can only be asked later
+                    Seen::Gone => t.discard_buried(unlink.stand),
+                    Seen::Ignored | Seen::Unknown if done => t.discard_buried(unlink.stand),
+                    Seen::Unknown if stood.is_none() => {}
+                    _ => restore_deleted(&mut t, &unlink, &seen, current.as_ref(), &mut fx),
+                }
+                seen != Seen::Unknown && !last
+            };
+            self.kick(fx);
+            if kept {
+                self.writer.tell_kept(&unlink.path, current, inline);
+            }
+            if !known {
                 self.writer.ask_later(unlink.path.clone());
             }
-            seen => {
-                // told before the entry shows, so no rename can find it unmarked
-                if !done && !unlink.quiet {
-                    self.writer.lose();
-                    self.writer.kept(&unlink.path, current.clone(), inline);
-                }
-                if stood.is_none() && seen == Seen::Unknown {
-                    self.writer.ask_later(unlink.path.clone());
-                } else {
-                    self.restore_deleted(&unlink, seen, current);
-                }
+            // nothing else would have it asked while the link stands
+            if last {
+                self.writer.recheck();
             }
+            break;
         }
         // a directory the host no longer has may have been waiting for this alone
         let mut fx = Vec::new();
@@ -1819,35 +2296,6 @@ impl Core {
         }
         self.kick(fx);
         self.writer.delete_done(unlink.key);
-    }
-
-    // the entry comes back as the host has it
-    fn restore_deleted(&self, unlink: &Unlink, seen: Seen, current: Option<Meta>) {
-        let mut fx = Vec::new();
-        {
-            let mut t = self.tw();
-            let held = t.buried_state(unlink.stand).map(|(_, m)| m);
-            let stands = held.is_some();
-            let meta = match seen {
-                Seen::File(m) => Some(m),
-                Seen::Dir => current
-                    .filter(|m| m.kind == Kind::Dir)
-                    .or(held.filter(|m| m.kind == Kind::Dir))
-                    .or_else(|| Some(dir_meta(0o755))),
-                _ => current.or(held),
-            };
-            let Some(meta) = meta else { return };
-            if !stands {
-                restore_left(&mut t, &unlink.path, meta, &mut fx);
-            } else {
-                t.refresh_buried(unlink.stand, meta);
-                if let Some((parent, name)) = t.unbury(unlink.stand) {
-                    fx.push(Effect::InvalEntry(parent, name));
-                    fx.push(Effect::InvalInode(parent));
-                }
-            }
-        }
-        self.kick(fx);
     }
 
     // queued ops below the refused entry are dropped; sent ones fail on the host and find the node gone
@@ -1984,7 +2432,13 @@ impl Core {
             (Kind::Symlink, Some(l)) => l.as_str().len() as u64,
             _ => n.kernel_size(),
         };
-        self.attr_with(id, n, size, n.meta.mtime_ns)
+        // nobody is ever told others of a guest's own file than it has
+        let has = (n.meta.mtime_ns, size);
+        let (date, size) = match n.domain {
+            GDomain::Local => has,
+            _ => n.told(has),
+        };
+        self.attr_with(id, n, size, date)
     }
 
     // entry replies must not undo a local size the host has not seen; an overlay file's size comes from the file itself
@@ -1997,7 +2451,10 @@ impl Core {
             return self.stat_attr(id, n, &st);
         }
         match n.staging.and_then(|s| self.writer.staged_stat(s)) {
-            Some(k) => self.attr_with(id, n, k.size, k.mtime_ns),
+            Some(k) => {
+                let (date, size) = n.told((k.mtime_ns, k.size));
+                self.attr_with(id, n, size, date)
+            }
             None => self.attr(id, n),
         }
     }
@@ -2028,10 +2485,9 @@ impl Core {
         if let Some(r) = self.writer.end_deferred(sid)
             && self.finish(node, r).is_err()
         {
-            if let Some(n) = self.tw().get_mut(node) {
-                n.page = None;
-            }
-            self.kick(vec![Effect::InvalInode(node)]);
+            let mut fx = Vec::new();
+            self.tw().save_failed(node, &mut fx);
+            self.kick(fx);
         }
         self.drop_staging(node, sid);
     }
@@ -2062,22 +2518,45 @@ impl Core {
             (n.domain, n.staging)
         };
         if domain == GDomain::Local {
-            let path = self.t().rel_path(id).ok_or(Errno::ENOENT)?;
-            let st = fsops::stat_beneath(self.overlay.as_fd(), &path).map_err(en)?;
+            let st = {
+                let _still = self.names_stand();
+                let path = self.t().rel_path(id);
+                match (path, self.open_last(id, OFlags::RDONLY)) {
+                    (Some(p), _) => fsops::stat_beneath(self.overlay.as_fd(), &p),
+                    (None, Some(fd)) => fsops::stat_fd(fd.as_fd()),
+                    (None, None) => Err(libc::ENOENT),
+                }
+            };
+            let st = st.map_err(en)?;
             let t = self.t();
             let n = t.get(id).ok_or(Errno::ENOENT)?;
             return Ok((self.stat_attr(id, n, &st), ttl_of(n), n.r#gen));
         }
-        let over = staging
-            .and_then(|s| self.writer.staging_fd(s))
-            .and_then(|fd| sys::stat_key(fd.as_fd()).ok());
+        let over = staging.and_then(|s| self.writer.staged_stat(s));
         let t = self.t();
         let n = t.get(id).ok_or(Errno::ENOENT)?;
         let a = match over {
-            Some(k) => self.attr_with(id, n, k.size, k.mtime_ns),
+            Some(k) => {
+                let (date, size) = n.told((k.mtime_ns, k.size));
+                self.attr_with(id, n, size, date)
+            }
             None => self.attr(id, n),
         };
         Ok((a, ttl_of(n), n.r#gen))
+    }
+
+    // the file a node was until another took its name, opened anew
+    #[cfg(target_os = "linux")]
+    fn open_last(&self, id: NodeId, how: OFlags) -> Option<OwnedFd> {
+        use std::os::fd::AsRawFd;
+        let last = self.t().last_of(id)?;
+        let at = format!("/proc/self/fd/{}", last.as_raw_fd());
+        crate::sys::fs::open(at.as_str(), how | OFlags::CLOEXEC, Mode::empty()).ok()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn open_last(&self, _id: NodeId, _how: OFlags) -> Option<OwnedFd> {
+        None
     }
 
     fn refresh_local(&self, id: NodeId) -> Result<(), Errno> {
@@ -2114,6 +2593,46 @@ impl Core {
             cur = next;
         }
         Ok(cur)
+    }
+
+    // a synced directory has another name on the host, and what only this guest has in it goes along
+    pub fn carry_local(&self, from: &RelPath, to: &RelPath, fx: &mut Vec<Effect>) {
+        let synced = |p: &RelPath| {
+            let t = self.t();
+            let there = t.resolve(p).and_then(|id| Some((id, t.get(id)?)));
+            there
+                .filter(|(_, n)| n.is_dir() && n.domain != GDomain::Local)
+                .map(|(id, _)| id)
+        };
+        let (Some((fdir, fname)), Some((tdir, tname))) = (from.split_last(), to.split_last())
+        else {
+            return;
+        };
+        let Ok(sd) = self.overlay_dir(fdir, false) else {
+            return;
+        };
+        if synced(to).is_none() || sys::stat_key_at(sd.as_fd(), fname).is_err() {
+            return;
+        }
+        let Ok(dd) = self.overlay_dir(tdir, true) else {
+            return;
+        };
+        move_entry(sd.as_fd(), fname, dd.as_fd(), tname, 0);
+        // a look at it before that found none of these
+        let mut walk = vec![to.clone()];
+        while let Some(dir) = walk.pop() {
+            let Some(id) = synced(&dir) else { continue };
+            self.t().unload_local(id);
+            fx.push(Effect::InvalInode(id));
+            let mut ents = Vec::new();
+            if let Ok(d) = self.overlay_dir(dir.as_str(), false) {
+                let _ = sys::read_dir_plus(d.as_fd(), &mut ents);
+            }
+            for e in ents {
+                walk.extend(dir.join(&e.name));
+                fx.push(Effect::InvalEntry(id, e.name));
+            }
+        }
     }
 
     pub fn remove_overlay(&self, rel: &RelPath) {
@@ -2377,7 +2896,7 @@ impl Core {
                     made: &[],
                 });
                 match r {
-                    Ok(m) => Some(m),
+                    Ok(m) => Some(m.meta),
                     Err(e) if e.refused => return self.discard(id, parent, name, &path),
                     Err(_) => return self.unpromoted(&path),
                 }
@@ -2735,6 +3254,20 @@ struct Handle {
     at: Instant,
 }
 
+#[cfg(target_os = "macos")]
+impl Handle {
+    fn writes(&self) -> bool {
+        let how = |fd: &OwnedFd| rustix::fs::fcntl_getfl(fd).ok();
+        match &self.src {
+            Src::Staged { .. } => true,
+            Src::Local { fd } => {
+                how(fd).is_some_and(|f| f.intersects(OFlags::WRONLY | OFlags::RDWR))
+            }
+            _ => false,
+        }
+    }
+}
+
 // past these bounds a directory rename between tree and overlay gets EXDEV and mv copies itself
 const MOVE_ENTRIES: usize = 4096;
 const MOVE_BYTES: u64 = 1 << 30;
@@ -2789,9 +3322,7 @@ struct Doomed {
     expect: Expect,
     // other content of an unanswered new file the host may hold instead
     ours: Vec<Version>,
-    // made here, answered for or not
-    mine: bool,
-    others: u32,
+    came: Came,
     path: RelPath,
     meta: Meta,
     // the host is to be told
@@ -2800,8 +3331,8 @@ struct Doomed {
 
 #[cfg(test)]
 thread_local! {
-    // what was in view as the last delete on this thread began
-    static IN_VIEW: std::cell::Cell<Option<Hash32>> = const { std::cell::Cell::new(None) };
+    // what was in view at the name as the last delete or rename on this thread began
+    static IN_VIEW: std::cell::Cell<Option<Meta>> = const { std::cell::Cell::new(None) };
 }
 
 impl Doomed {
@@ -2811,23 +3342,41 @@ impl Doomed {
     }
 }
 
-// what was at a name as a delete of it began
-struct Began {
-    id: NodeId,
-    // made here, and not answered for yet
-    waits: bool,
+// which file is at a name, and how often somebody else changed it: ever, and by when it was last known here
+struct Came {
+    line: (NodeId, u64),
     others: u32,
+    known: Option<u32>,
 }
 
-impl Began {
-    // the host answered for the new entry meanwhile, and has something else there that nobody here asked to delete
-    fn displaced(&self, now: &Doomed) -> bool {
-        self.waits
-            && match now.id == self.id {
-                true => now.others != self.others,
-                false => !now.mine || now.others > 0,
-            }
+impl Came {
+    fn of(t: &GTree, id: NodeId, n: &GNode) -> Self {
+        let (line, others) = (n.line(id), n.others);
+        let known = t.known_here(id, n);
+        Self {
+            line,
+            others,
+            known,
+        }
     }
+
+    // it is what somebody else put there since a delete of the name, or a rename onto it, began, and so not what that
+    // was to be rid of
+    fn since(&self, began: Option<&Began>) -> bool {
+        let was = began.filter(|b| self.is_of(b));
+        was.map_or(self.known, |b| Some(b.came.others)) != Some(self.others)
+    }
+
+    // the very file that was there is, whatever it holds by now
+    fn is_of(&self, began: &Began) -> bool {
+        began.came.line == self.line
+    }
+}
+
+// what was at a name as a delete of it, or a rename onto it, began
+struct Began {
+    came: Came,
+    expect: Expect,
 }
 
 fn under(base: &RelPath, rel: &str) -> Result<RelPath, Errno> {
@@ -2840,6 +3389,43 @@ fn expect_of(m: &Meta) -> Expect {
         Kind::Dir => Expect::Dir,
         Kind::File => m.version().map_or(Expect::Any, Expect::Is),
         Kind::Symlink => Expect::Any,
+    }
+}
+
+// an entry whose delete did not take it off the host comes back as the host has it
+fn restore_deleted(
+    t: &mut GTree,
+    unlink: &Unlink,
+    seen: &Seen,
+    current: Option<&Meta>,
+    fx: &mut Vec<Effect>,
+) {
+    let held = t.buried_state(unlink.stand).map(|(_, m)| m);
+    let stands = held.is_some();
+    let is = |kind| move |m: &Meta| m.kind == kind;
+    let meta = match seen {
+        Seen::File(m) => Some(m.clone()),
+        Seen::Dir => current
+            .cloned()
+            .filter(is(Kind::Dir))
+            .or(held.filter(is(Kind::Dir)))
+            .or_else(|| Some(dir_meta(0o755))),
+        // where it points comes with the host's word of it
+        Seen::Link => held
+            .filter(is(Kind::Symlink))
+            .or(current.cloned().filter(is(Kind::Symlink))),
+        _ => current.cloned().or(held),
+    };
+    let Some(meta) = meta else {
+        return t.discard_buried(unlink.stand);
+    };
+    if !stands {
+        return restore_left(t, &unlink.path, meta, fx);
+    }
+    t.refresh_buried(unlink.stand, meta);
+    if let Some((parent, name)) = t.unbury(unlink.stand) {
+        fx.push(Effect::InvalEntry(parent, name));
+        fx.push(Effect::InvalInode(parent));
     }
 }
 
@@ -2994,16 +3580,6 @@ impl GuestFs {
             job(self, false);
         }
     }
-
-    fn open_later(&self, id: NodeId, flags: OpenFlags, who: Asker, reply: ReplyOpen) {
-        self.aside(move |fs, wait| {
-            if wait {
-                fs.open_waiting(id, flags, who, reply);
-            } else {
-                fs.try_open(id, flags, &who, reply, true);
-            }
-        });
-    }
 }
 
 impl Deref for GuestFs {
@@ -3016,7 +3592,12 @@ impl Deref for GuestFs {
 
 pub struct Served {
     core: Arc<Core>,
+    // how many deletes and renames took note of what they are for
+    #[cfg(test)]
+    begun: AtomicU64,
     handles: Mutex<FxHashMap<u64, Arc<Handle>>>,
+    #[cfg(target_os = "macos")]
+    opens: Arc<super::opens::Opens>,
     next: AtomicU64,
     io: Mutex<FxHashMap<NodeId, NodeIo>>,
     // listings of directories read without an opendir, keyed by inode until read to the end
@@ -3097,7 +3678,11 @@ impl Served {
     fn new(core: Arc<Core>) -> Self {
         Self {
             core,
+            #[cfg(test)]
+            begun: AtomicU64::new(0),
             handles: Mutex::new(FxHashMap::default()),
+            #[cfg(target_os = "macos")]
+            opens: Arc::default(),
             next: AtomicU64::new(INJ_FH + 1),
             io: Mutex::new(FxHashMap::default()),
             lists: Mutex::new(FxHashMap::default()),
@@ -3161,6 +3746,15 @@ impl Served {
         }
     }
 
+    // a move of the injector's that the kernel starts over again and again, as what it has at the name is not what it
+    // is told: something else that was there
+    #[cfg(target_os = "macos")]
+    fn over_again(&self, t: &GTree, inj: bool, parent: NodeId, name: &str) -> Option<NodeId> {
+        let inj = self.core.inj.get().filter(|_| inj)?;
+        let (id, born) = inj.asked(parent, name, || t.once_there(parent, name))?;
+        t.get(id).filter(|n| n.r#gen == born).map(|_| id)
+    }
+
     // a delete that only the kernel is to act on
     #[cfg(target_os = "macos")]
     fn drops(&self, parent: NodeId, name: &OsStr) -> bool {
@@ -3183,6 +3777,238 @@ impl Served {
 
     fn handle(&self, fh: u64) -> Option<Arc<Handle>> {
         lock(&self.handles).get(&fh).cloned()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn written(h: &Handle) -> bool {
+        match &h.src {
+            Src::Staged { .. } => true,
+            Src::Local { fd } => rustix::fs::fcntl_getfl(fd)
+                .is_ok_and(|how| how.intersects(OFlags::WRONLY | OFlags::RDWR)),
+            _ => false,
+        }
+    }
+
+    // what the kernel has of a file that it closes for good, which it notes once this is answered
+    #[cfg(target_os = "macos")]
+    fn closed_with(core: &Core, h: &Handle, root: &OwnedFd) -> Option<(i64, u64)> {
+        // it can be given another name just then, and one that lost its name is found there for a moment yet
+        let mut asked = (0..2).map(|_| {
+            let path = core.t().rel_path(h.node).or_else(|| match &h.src {
+                Src::Staged { id, .. } => core.writer.path_of(*id),
+                _ => None,
+            })?;
+            super::dates::of(root, h.node, &path)
+        });
+        asked.find_map(|d| d)
+    }
+
+    // the module asks for a flush as the kernel closes a file for good. a guest's own file takes the kernel's date
+    #[cfg(target_os = "macos")]
+    fn keep_date(&self, node: NodeId, fd: &OwnedFd, has: Option<(i64, u64)>) {
+        let dated = || sys::stat_key(fd.as_fd()).map(|k| k.mtime_ns).ok();
+        let Some(at) = dated() else { return };
+        self.core.t().note(node);
+        if let Some((d, _)) = has.filter(|&(d, _)| d != at && dated() == Some(at)) {
+            let mut to = stamps(d);
+            to.last_access.tv_nsec = rustix::fs::UTIME_OMIT;
+            let _ = crate::sys::fs::futimens(fd, &to);
+        }
+    }
+
+    // the kernel is asked before the save, which can take the file's name away and be long about it
+    #[cfg(target_os = "macos")]
+    fn close_written(&self, h: &Arc<Handle>) -> Result<(), Errno> {
+        let dates = self.core.inj.get().and_then(|i| i.dates_soon());
+        let has = dates.and_then(|dates| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let (core, h) = (self.core.clone(), h.clone());
+            let waited = Arc::new(AtomicBool::new(true));
+            let waits = waited.clone();
+            dates.ask(Box::new(move |root| {
+                let ask = || Self::closed_with(&core, &h, root?);
+                let mut has = ask();
+                // what somebody else asked for meanwhile can have been answered with the copy's own yet
+                for _ in 0..LOOK_TRIES {
+                    let Some(now) = has.filter(|_| matches!(h.src, Src::Staged { .. })) else {
+                        break;
+                    };
+                    let mut t = core.tw();
+                    if !waits.load(Relaxed) {
+                        break;
+                    }
+                    t.tell(h.node, now);
+                    drop(t);
+                    has = ask().or(has);
+                    if has == Some(now) {
+                        break;
+                    }
+                }
+                let _ = tx.send(has);
+            }));
+            let has = rx.recv_timeout(super::dates::STUCK);
+            // an answer after this is of a file that can have been written to since
+            waited.store(false, Relaxed);
+            has.ok()?
+        });
+        if let Src::Local { fd } = &h.src {
+            self.keep_date(h.node, fd, has);
+        }
+        self.flushed(h, has)
+    }
+
+    fn flushed(&self, h: &Handle, has: Option<(i64, u64)>) -> Result<(), Errno> {
+        let r = match &h.src {
+            Src::Staged { id, .. } => self.core.save_closed(h.node, *id, has),
+            _ => Ok(()),
+        };
+        r.and(self.core.take_werr(h.node))
+    }
+
+    fn loosen(&self, id: NodeId) {
+        if cfg!(target_os = "macos")
+            && let Some(n) = self.core.t().get(id)
+        {
+            n.loosen();
+        }
+    }
+
+    // what a program set is told from here on, whatever the host answers and whoever opens the file meanwhile. false
+    // for a file that is not held and that the kernel can have closed since
+    #[cfg(target_os = "macos")]
+    fn tell_date(&self, id: NodeId, held: bool) -> bool {
+        let sid = self.core.t().get(id).and_then(|n| n.staging);
+        let copy = sid.and_then(|s| self.core.writer.staged_stat(s));
+        let mut t = self.core.tw();
+        let Some(n) = t.get(id) else { return true };
+        if !held && n.noted.load(Relaxed) {
+            return !n.attached();
+        }
+        let own = (n.meta.mtime_ns, n.kernel_size());
+        t.tell(id, copy.map_or(own, |k| (k.mtime_ns, k.size)));
+        true
+    }
+
+    // held open by its writer, as far as is known here
+    #[cfg(target_os = "macos")]
+    fn is_written(&self, id: NodeId) -> bool {
+        let t = self.core.t();
+        t.get(id)
+            .is_some_and(|n| n.staging.is_some() && !n.noted.load(Relaxed))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hold(&self, id: NodeId) -> Option<Receiver<Option<HeldOpen>>> {
+        let t = self.core.t();
+        t.get(id)
+            .filter(|n| t.replaces() && n.meta.kind == Kind::File)?;
+        drop(t);
+        self.core.inj.get()?.hold(id, self.is_cold(id))
+    }
+
+    // whether a program has the file open to write
+    #[cfg(target_os = "macos")]
+    fn has_writer(&self, id: NodeId) -> bool {
+        let h = lock(&self.handles);
+        h.values().any(|h| h.node == id && h.writes())
+    }
+
+    // what is being written needs no thread that waits, unless its last writer closes it meanwhile. gives back what is
+    // not answered yet, with the file it is set on already
+    #[cfg(target_os = "macos")]
+    fn set_written(
+        &self,
+        ino: NodeId,
+        fh: Option<FileHandle>,
+        set: impl Fn(&Served, NodeId) -> Result<(), Errno>,
+        reply: ReplyAttr,
+    ) -> Option<(Option<NodeId>, ReplyAttr)> {
+        let id = self.meant(ino);
+        if !self.is_written(id) {
+            return Some((None, reply));
+        }
+        let r = set(self, id);
+        if r.is_ok() && self.tell_date(id, false) {
+            self.reply_attrs(ino, fh, None, reply);
+            return None;
+        }
+        if let Err(e) = r
+            && e != Errno::ENOENT
+        {
+            reply.error(e);
+            return None;
+        }
+        Some((r.is_ok().then_some(id), reply))
+    }
+
+    // sets a date or length on a file that is held open until the kernel has taken it. `done`: it is set already, on a
+    // file nobody held. the kernel can want this answered before it lets the file be opened, so that is not waited for
+    // without end until then. nor does it let one be closed before: whatever was opened here is let go after the answer
+    #[cfg(target_os = "macos")]
+    fn set_held(
+        &self,
+        id: NodeId,
+        fh: Option<FileHandle>,
+        mut done: Option<NodeId>,
+        set: impl Fn(&Served, NodeId) -> Result<(), Errno>,
+        wait: bool,
+        reply: ReplyAttr,
+    ) {
+        let mut opened = Vec::new();
+        let mut end = Err(Errno::ENOENT);
+        for _ in 0..LOOK_TRIES {
+            let at = done.unwrap_or_else(|| self.meant(id));
+            let held = self.hold(at).filter(|_| wait);
+            let early = held.as_ref().and_then(|h| self.held(h));
+            let late = held.filter(|_| early.is_none());
+            opened.push((at, early.flatten(), late));
+            end = match done.take() {
+                Some(_) => Ok(at),
+                None => set(self, at).map(|()| at),
+            };
+            // it lost its name in the meantime
+            if end != Err(Errno::ENOENT) || self.meant(id) == at {
+                break;
+            }
+        }
+        match end {
+            Ok(at) => {
+                self.tell_date(at, true);
+                self.reply_attrs(id, fh, None, reply);
+            }
+            Err(e) => reply.error(e),
+        }
+        for (at, early, late) in opened {
+            if let Some(h) = early.or_else(|| late?.recv().ok().flatten()) {
+                self.let_go(at, &h);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn held(&self, held: &Receiver<Option<HeldOpen>>) -> Option<Option<HeldOpen>> {
+        self.core.inj.get()?.dates()?.wait(held)
+    }
+
+    // whether reading it would have to wait for the host
+    #[cfg(target_os = "macos")]
+    fn is_cold(&self, id: NodeId) -> bool {
+        self.core.t().get(id).is_some_and(|n| {
+            let here = |v: Version| self.core.cache.has_verified(&v.hash);
+            n.domain != GDomain::Local && n.staging.is_none() && !n.meta.version().is_some_and(here)
+        })
+    }
+
+    // the kernel has taken what a program set, and may close the file
+    #[cfg(target_os = "macos")]
+    fn let_go(&self, id: NodeId, held: &HeldOpen) {
+        let until = Instant::now() + SHOW_LAG;
+        while let (Some(has), Ok((a, ..))) = (held.has(), self.core.live_attr(id))
+            && has != (a.size, ns_of(a.mtime))
+            && Instant::now() < until
+        {
+            std::thread::sleep(Duration::from_micros(200));
+        }
     }
 
     // attributes of an overlay node with no name left, from any handle still open on it
@@ -3508,12 +4334,16 @@ impl Served {
         }
         // at once: the rename that shows the kernel the new file may be waiting for this very open
         #[cfg(target_os = "macos")]
-        if coherence::native_module() && self.core.redrive(id, who.pid) {
-            return reply.error(Errno::REDRIVE);
-        }
+        let spent = match self.core.redrive(id, who.pid) {
+            Some(true) => return reply.error(Errno::REDRIVE),
+            sent_back => sent_back.is_some(),
+        };
+        #[cfg(not(target_os = "macos"))]
+        let spent = false;
+        let again = who.again || spent;
         let at = path.or_else(|| who.at.clone());
         let reads = flags.acc_mode() == OpenAccMode::O_RDONLY && flags.0 & libc::O_TRUNC == 0;
-        if who.again && !who.last && reads && synced && at.is_some() {
+        if again && !who.last && reads && synced && at.is_some() {
             let who = Asker {
                 at,
                 last: true,
@@ -3543,6 +4373,12 @@ impl Served {
             let sized = n.kernel_ver().filter(|_| !n.size_pending);
             (sized, n.meta.version())
         };
+        // macos reads a file it closed before up to the length that had
+        let told = self
+            .core
+            .last_attr(id)
+            .filter(|_| cfg!(target_os = "macos"));
+        let fits = |v: &Version| told.as_ref().is_none_or(|(a, _)| a.size == v.size);
         let big = |v: &Version| v.size > u64::from(IO_MAX);
         if let Some(v) = sized.filter(|v| self.core.cache.has_verified(&v.hash)) {
             return Ok(v);
@@ -3559,6 +4395,9 @@ impl Served {
             }
             let now = self.core.t().resolve(at).ok_or(Errno::ESTALE)?;
             let next = self.core.version_or_new(now, until)?.ok_or(Errno::ESTALE)?;
+            if !fits(&next) {
+                return Err(Errno::ESTALE);
+            }
             // such a file is read piece by piece, by a handle that follows it until the first
             if big(&next) {
                 return Ok(next);
@@ -3568,6 +4407,34 @@ impl Served {
             }
             ver = Some(next);
         }
+    }
+
+    // a guest's own file by the name it has, or the one that had it a moment ago. that takes no writes while the
+    // kernel can still find the other
+    fn open_own(&self, id: NodeId, flags: OpenFlags, again: bool) -> Option<io::Result<OwnedFd>> {
+        let how = Self::local_flags(flags.0);
+        let reads = flags.acc_mode() == OpenAccMode::O_RDONLY && flags.0 & libc::O_TRUNC == 0;
+        let _still = self.core.names_stand();
+        let path = self.core.t().rel_path(id);
+        match path {
+            Some(p) => Some(sys::open_beneath(self.core.overlay.as_fd(), &p, how)),
+            None if reads || again => self.core.open_last(id, how).map(Ok),
+            None => None,
+        }
+    }
+
+    fn serve_own(&self, id: NodeId, fd: OwnedFd, reply: ReplyOpen) {
+        self.core.t().add_open(id);
+        let src = Src::Local { fd };
+        let io = self.choose_io(id, &src, &|fd| reply.open_backing(fd));
+        let h = Handle {
+            node: id,
+            io,
+            src,
+            round: None,
+            at: Instant::now(),
+        };
+        self.reply_new(reply, h);
     }
 
     fn open_file(
@@ -3601,6 +4468,12 @@ impl Served {
                             .is_some_and(|v| self.core.cache.has_verified(&v.hash))
             };
             let Some(n) = t.get(id).filter(|n| found(n)) else {
+                #[cfg(target_os = "macos")]
+                if let Some(born) = t.went_with_its_name(id)
+                    && self.core.redrive_soon((id, born), who.pid)
+                {
+                    return reply.error(Errno::REDRIVE);
+                }
                 return reply.error(Errno::ENOENT);
             };
             if n.meta.kind != Kind::File {
@@ -3655,6 +4528,11 @@ impl Served {
                 RelPath::root()
             }
             None => {
+                if domain == GDomain::Local
+                    && let Some(Ok(fd)) = self.open_own(id, flags, who.again)
+                {
+                    return self.serve_own(id, fd, reply);
+                }
                 if settled {
                     self.uncache(id, round);
                     self.core.drop_open(id);
@@ -3700,15 +4578,14 @@ impl Served {
                 return self.open_file(id, flags, who, reply, later);
             }
         }
-        let src = if domain == GDomain::Local {
-            match sys::open_beneath(self.core.overlay.as_fd(), &path, Self::local_flags(flags.0)) {
-                Ok(fd) => {
-                    self.core.t().add_open(id);
-                    Src::Local { fd }
-                }
-                Err(e) => return reply.error(eio(&e)),
-            }
-        } else if let Some(joined) = joined {
+        if domain == GDomain::Local {
+            return match self.open_own(id, flags, who.again) {
+                Some(Ok(fd)) => self.serve_own(id, fd, reply),
+                Some(Err(e)) => reply.error(eio(&e)),
+                None => self.walk_again(id, flags, who, reply, later),
+            };
+        }
+        let src = if let Some(joined) = joined {
             joined
         } else if write || trunc {
             // a write that keeps the file starts from the host's bytes, which the guard sees first
@@ -3736,6 +4613,7 @@ impl Served {
                     perm: meta.perm,
                     trunc,
                     staging,
+                    over: None,
                 },
                 later.is_some(),
             ) {
@@ -4239,6 +5117,16 @@ impl Served {
         Some((shown, t.rel_path(h.node)?))
     }
 
+    // what a file that is open there holds and where. another version can have the name by now, and whoever has this one
+    // open reads on in it
+    fn shared(&self, id: NodeId) -> Option<(Option<Version>, RelPath)> {
+        let t = self.core.t();
+        let n = t.get(id).filter(|n| n.meta.kind == Kind::File)?;
+        let here = |v: Version| self.core.cache.has_verified(&v.hash);
+        let own = || n.kernel_ver().is_some_and(here).then(RelPath::root);
+        Some((n.kernel_ver(), t.rel_path(id).or_else(own)?))
+    }
+
     // fskit has one handle for everyone who has a file open, and the injector's takes the place of theirs
     fn read_shared(&self, id: NodeId, offset: u64, want: usize, reply: ReplyData) {
         if let Some(fd) = self.node_staging_fd(id) {
@@ -4248,15 +5136,8 @@ impl Served {
                 reply,
             );
         }
-        let (shown, path) = {
-            let t = self.core.t();
-            let Some(n) = t.get(id).filter(|n| n.meta.kind == Kind::File) else {
-                return reply.error(Errno::ESTALE);
-            };
-            let Some(path) = t.rel_path(id) else {
-                return reply.error(Errno::ESTALE);
-            };
-            (n.kernel_ver(), path)
+        let Some((shown, path)) = self.shared(id) else {
+            return reply.error(Errno::ESTALE);
         };
         let ver = match shown {
             Some(v) => Some(v),
@@ -4332,10 +5213,10 @@ impl Served {
         let seen = {
             let t = self.core.t();
             t.get(id)
-                .map(|n| (n.meta.version(), n.meta.perm, n.staging))
+                .map(|n| (n.meta.version(), n.meta.perm, n.staging, n.over))
         };
         let o = match seen {
-            Some((held, perm, staging)) => {
+            Some((held, perm, staging, over)) => {
                 // the base of a write is a version the host has confirmed, so an unhashed file is resolved first
                 let base = match held {
                     Some(v) => Some(v),
@@ -4350,6 +5231,7 @@ impl Served {
                     base,
                     perm,
                     staging,
+                    over,
                     ..o
                 }
             }
@@ -4373,6 +5255,7 @@ impl Served {
                         perm: m.perm,
                         trunc,
                         staging,
+                        over: None,
                     })
                     .map_err(en)?
             }
@@ -4458,7 +5341,8 @@ impl Served {
         if !p.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        if !p.attached() {
+        // or the host has deleted it, and that is just being shown
+        if !p.attached() || p.vis == Vis::PendingDelete {
             return Err(Errno::ENOENT);
         }
         if t.lookup(parent, name.as_str()).is_some() || t.child(parent, name.as_str()).is_some() {
@@ -4676,6 +5560,7 @@ impl Served {
                         perm,
                         trunc: true,
                         staging: None,
+                        over: None,
                     },
                     false,
                 ) {
@@ -4702,6 +5587,15 @@ impl Served {
         };
         self.core.drop_open(id);
         r.map(|()| id)
+    }
+
+    fn let_go_staged(&self, node: NodeId, sid: u32) {
+        let _turn = self.core.stage_turn(node);
+        if self.close_staged(node, sid).is_err() {
+            let mut fx = Vec::new();
+            self.core.tw().save_failed(node, &mut fx);
+            self.core.kick(fx);
+        }
     }
 
     // the last step of a close, with the node's turn held; a new file's commit is left to the settler
@@ -5173,11 +6067,10 @@ impl Served {
 
     // the errors an unlink or rmdir can tell without asking anyone
     fn doomed(&self, parent: NodeId, name: &str, dir: bool) -> Result<Doomed, Errno> {
-        let (id, domain, meta, mut expect, path, vis, empty, staging, known, mine, others) = {
+        let (id, domain, meta, mut expect, path, vis, empty, staging, known, over, came) = {
             let t = self.core.t();
             let (id, n) = t.named(parent, name).ok_or(Errno::ENOENT)?;
-            let mut l = Vec::new();
-            let empty = !n.is_dir() || (t.list(id, &mut l) && l.is_empty());
+            let empty = !n.is_dir() || t.holds_any(id) == Some(false);
             (
                 id,
                 n.domain,
@@ -5188,8 +6081,8 @@ impl Served {
                 empty,
                 n.staging,
                 n.read_ver,
-                n.unacked.is_some() || t.was_acked(id),
-                n.others,
+                n.over,
+                Came::of(&t, id, n),
             )
         };
         match (dir, meta.kind == Kind::Dir) {
@@ -5211,6 +6104,10 @@ impl Served {
         let mut ours = staging.map_or_else(Vec::new, |s| self.core.writer.unanswered_versions(s));
         if !ours.is_empty() {
             expect = Expect::Is(ours.remove(0));
+        } else if let Some((over, v)) = over.zip(meta.version()) {
+            // the host has what the last save was to go over, or that or one before it which got no answer
+            expect = Expect::Is(over.version().unwrap_or(v));
+            ours = self.core.writer.saves_there(&path);
         } else if let (Expect::Ver(at), Some(v)) = (expect, known)
             && at.size == v.size
         {
@@ -5222,8 +6119,7 @@ impl Served {
             domain: change,
             expect,
             ours,
-            mine,
-            others,
+            came,
             path,
             meta,
             queued,
@@ -5246,6 +6142,13 @@ impl Served {
         n.unacked.filter(|&t| t != 0)
     }
 
+    fn began(&self, t: &GTree, id: NodeId, n: &GNode) -> Began {
+        Began {
+            came: Came::of(t, id, n),
+            expect: self.replaced(t, Some(n)),
+        }
+    }
+
     fn do_unlink(&self, parent: NodeId, name: &OsStr, dir: bool) -> Result<(), Errno> {
         self.core.ready_rules();
         let name = name.to_str().ok_or(Errno::ENOENT)?;
@@ -5253,13 +6156,11 @@ impl Served {
             let t = self.core.t();
             let at = t.named(parent, name);
             #[cfg(test)]
-            IN_VIEW.set(at.and_then(|(_, n)| n.meta.hash));
-            at.map(|(id, n)| Began {
-                id,
-                waits: n.unacked.is_some(),
-                others: n.others,
-            })
+            IN_VIEW.set(at.map(|(_, n)| n.meta.clone()));
+            at.map(|(id, n)| self.began(&t, id, n))
         };
+        #[cfg(test)]
+        self.begun.fetch_add(1, Relaxed);
         self.unlink_since(began.as_ref(), parent, name, dir)
     }
 
@@ -5295,7 +6196,7 @@ impl Served {
             // a commit of this file still in flight decides which version the host is told to remove
             let turn = self.core.stage_turn(first.id);
             let now = self.doomed(parent, name, dir)?;
-            if began.is_some_and(|b| b.displaced(&now)) {
+            if now.queued && now.came.since(began) && !self.saved_there(&now.path, &now.meta) {
                 return Err(en(REFUSED));
             }
             if now.id == first.id && (!now.queued || now.waits() || slot.is_some()) {
@@ -5304,10 +6205,9 @@ impl Served {
         };
         if target.waits() {
             let made = self.link_made(target.id);
-            let out =
-                self.core
-                    .writer
-                    .remove_made(&target.path, target.expect, None, made.as_slice());
+            let (at, shown) = (&target.path, Some(&target.meta));
+            let writer = &self.core.writer;
+            let out = writer.remove_made(at, target.expect, shown, made.as_slice());
             match out {
                 Ok(_) => {}
                 Err(e) if !e.refused && e.errno == libc::ENOENT => {}
@@ -5441,6 +6341,13 @@ impl Served {
         newname: &OsStr,
         flags: RenameFlags,
     ) -> Result<(), Errno> {
+        let over = newname.to_str().and_then(|name| {
+            let t = self.core.t();
+            let (id, n) = t.named(newparent, name)?;
+            Some(self.began(&t, id, n))
+        });
+        #[cfg(test)]
+        self.begun.fetch_add(1, Relaxed);
         for _ in 0..LOOK_TRIES {
             for (up, n) in [(parent, name), (newparent, newname)] {
                 if let Some(n) = n.to_str() {
@@ -5453,10 +6360,16 @@ impl Served {
             if let Some(d) = dst {
                 drop(self.core.stage_turn(d));
             }
-            match self.rename_once(parent, name, newparent, newname, flags) {
+            match self.rename_once(parent, name, newparent, newname, flags, over.as_ref()) {
                 // the host answered for what it names while it was made ready
                 Err(e) if e == Errno::EAGAIN => {}
-                r => return r,
+                r => {
+                    // a mode or time can have looked for it by its old name just then
+                    if r.is_ok() && self.core.strays_moved() {
+                        self.core.writer.recheck();
+                    }
+                    return r;
+                }
             }
         }
         Err(Errno::EIO)
@@ -5469,6 +6382,7 @@ impl Served {
         newparent: NodeId,
         newname: &OsStr,
         flags: RenameFlags,
+        over: Option<&Began>,
     ) -> Result<(), Errno> {
         self.core.ready_rules();
         if flags.contains(RenameFlags::RENAME_WHITEOUT) {
@@ -5549,13 +6463,10 @@ impl Served {
                 match (s.is_dir(), d.is_dir()) {
                     (true, false) => return Err(Errno::ENOTDIR),
                     (false, true) => return Err(Errno::EISDIR),
-                    (true, true) => {
-                        let mut l = Vec::new();
-                        if t.list(did, &mut l) && !l.is_empty() {
-                            return Err(Errno::ENOTEMPTY);
-                        }
+                    (true, true) if t.holds_any(did) == Some(true) => {
+                        return Err(Errno::ENOTEMPTY);
                     }
-                    (false, false) => {}
+                    _ => {}
                 }
             }
             let ends = [Some(s.domain), Some(np.domain), dst.map(|(_, d)| d.domain)];
@@ -5589,6 +6500,7 @@ impl Served {
             {
                 return Err(Errno::EEXIST);
             }
+            let expect = self.taken(&t, over, &to, dst).ok_or(en(REFUSED))?;
             Plan {
                 sid,
                 skind: s.meta.kind,
@@ -5605,15 +6517,19 @@ impl Served {
                 dst: dst.map(|(i, _)| i),
                 dst_ver: dst.map_or(0, |(_, d)| d.latest().1),
                 over_link: dst.is_some_and(|(_, d)| d.meta.kind == Kind::Symlink),
-                to_expect: self.replaced(&t, dst.map(|(_, d)| d)),
+                to_expect: expect,
             }
         };
         let p = plan;
+        #[cfg(test)]
+        IN_VIEW.set(p.dmeta.clone());
         let dir = p.skind == Kind::Dir;
         let (fdir, fname) = p.from.split_last().ok_or(Errno::EBUSY)?;
         let (tdir, tname) = p.to.split_last().ok_or(Errno::EINVAL)?;
         let (mut unsent_here, mut theirs_left, mut replaced) = (false, false, false);
-        let mut moving = None;
+        let (mut moving, mut merged, mut own_ver) = (None, false, None);
+        // a later save of what it replaces must not reach the host before it
+        let mut replaced_turn = None;
         // the copy of what it replaces is busy for as long as a save of it waits for the host
         let copy = p.dst.and_then(|d| {
             let sid = self.core.t().get(d).and_then(|n| n.staging);
@@ -5628,10 +6544,19 @@ impl Served {
                 self.core.drop_copy(d, sid);
             }
         };
+        // whoever finds it just then is told what it was
+        let own = p.dst.filter(|_| p.ddom == GDomain::Local && !dir);
+        if let Some(d) = own {
+            let _ = self.core.refresh_local(d);
+        }
+        #[cfg(target_os = "linux")]
+        let last = own.and_then(|d| Some((d, self.open_plain(d, &p.to)?)));
+        let mut names = None;
         let new_meta = match (p.sdom, p.ddom) {
             (GDomain::Local, GDomain::Local) => {
                 let sd = self.core.overlay_dir(fdir, false).map_err(|e| eio(&e))?;
                 let dd = self.core.overlay_dir(tdir, true).map_err(|e| eio(&e))?;
+                names = Some(self.core.names_move());
                 crate::sys::fs::renameat(&sd, fname, &dd, tname).map_err(erx)?;
                 None
             }
@@ -5651,13 +6576,12 @@ impl Served {
                 };
                 unsent_here = unsent.is_some();
                 let r = match unsent {
-                    Some(meta) => Ok(meta),
+                    Some(meta) => Ok(Renamed {
+                        meta,
+                        merged: false,
+                        own: None,
+                    }),
                     None => {
-                        for end in [Some(p.sid), p.dst].into_iter().flatten() {
-                            if self.settle_doubt(end)? {
-                                return Err(Errno::EAGAIN);
-                            }
-                        }
                         // the host puts no content in the place of a link, so none can go inside the rename
                         if p.over_link
                             && let Some(sid) = p.staging
@@ -5665,24 +6589,30 @@ impl Served {
                             let r = self.core.writer.flush_ordered(sid);
                             self.core.finish(p.sid, r)?;
                         }
+                        for end in [Some(p.sid), p.dst].into_iter().flatten() {
+                            if self.settle_doubt(end)? {
+                                return Err(Errno::EAGAIN);
+                            }
+                        }
                         // nor is an answer for what it replaces half dealt with
                         let settled = p.dst.map(|d| self.core.try_stage_turn(d));
                         if matches!(settled, Some(None)) {
                             return Err(Errno::EAGAIN);
                         }
                         let ours = p.dst.and_then(|d| self.unheard_content(d));
+                        let _aim = self.core.writer.aim(&p.to);
                         // an answer that came meanwhile may have changed what is at either name
                         let stands = {
                             let t = self.core.t();
                             let dst = t.named(newparent, newname.as_str());
                             t.named(parent, name).is_some_and(|(id, _)| id == p.sid)
                                 && dst.map(|(id, _)| id) == p.dst
-                                && self.replaced(&t, dst.map(|(_, d)| d)) == p.to_expect
+                                && self.taken(&t, over, &p.to, dst) == Some(p.to_expect)
                         };
                         if !stands {
                             return Err(Errno::EAGAIN);
                         }
-                        drop(settled);
+                        replaced_turn = settled.flatten().filter(|_| copy.is_some());
                         let ends = [Some(p.sid), p.dst].into_iter().flatten();
                         let made: Vec<u64> = ends.filter_map(|end| self.link_made(end)).collect();
                         let inside = p.dst.and_then(|_| self.core.t().known_inside(p.sid));
@@ -5709,8 +6639,14 @@ impl Served {
                     }
                 };
                 match r {
-                    Ok(m) => {
+                    Ok(Renamed {
+                        meta,
+                        merged: m,
+                        own,
+                    }) => {
+                        (merged, own_ver) = (m, own);
                         if dir {
+                            names = Some(self.core.names_move());
                             self.move_overlay(fdir, fname, tdir, tname);
                             let inside = |id| self.core.t().is_within(id, p.sid);
                             self.core.writer.moved(&p.from, &p.to, &inside);
@@ -5718,15 +6654,17 @@ impl Served {
                         if !unsent_here {
                             (theirs_left, nameless) = self.renamed_on_host(p.sid, p.dst);
                         }
-                        Some(m)
+                        Some(meta)
                     }
                     Err(e) => {
+                        let mut taken_off = false;
                         if e.refused {
                             let mut fx = vec![Effect::InvalEntry(newparent, newname.clone())];
                             if let Some(d) = p.dst {
                                 fx.push(Effect::InvalInode(d));
                             }
                             if p.staging.is_some() || own {
+                                taken_off = true;
                                 self.core.drop_deferred(p.sid);
                                 self.core.tw().remove(p.sid);
                                 if let Ok(n) = Name::new(name) {
@@ -5737,11 +6675,11 @@ impl Served {
                             self.core.clear_left();
                         }
                         // a new link may have told how it ended before it was given up here
-                        let d = (p.from, p.to);
-                        if self.core.writer.doubts(&d.1).contains(&d)
-                            && self.core.follow_landed(&d.0, &d.1)
-                        {
-                            self.core.writer.settled_doubt(&d);
+                        let doubts = self.core.writer.doubts(&p.to).into_iter();
+                        for d in doubts.filter(|d| (&d.from, &d.to) == (&p.from, &p.to)) {
+                            if self.core.follow_landed(&d.from, &d.to) {
+                                self.core.writer.settled_doubt(&d, true);
+                            }
                         }
                         // that the old name is gone was not of this rename then
                         let mut fx = Vec::new();
@@ -5756,8 +6694,9 @@ impl Served {
                         };
                         self.core.kick(fx);
                         drop(moving);
-                        if gone {
-                            self.core.look_again(d.0);
+                        // somebody else's file can have been out of view behind it
+                        if gone || taken_off {
+                            self.core.look_again(p.from);
                         }
                         return Err(en(e.errno));
                     }
@@ -5805,7 +6744,7 @@ impl Served {
                             inside: None,
                             made: &[],
                         };
-                        self.core.writer.rename(rq).map_err(|e| en(e.errno))?
+                        self.core.writer.rename(rq).map_err(|e| en(e.errno))?.meta
                     }
                 };
                 self.core.remove_overlay(&p.from);
@@ -5852,8 +6791,12 @@ impl Served {
             }
             _ => return Err(Errno::EROFS),
         };
-        let mut t = self.core.tw();
         let landed = p.sdom == GDomain::Synced && p.ddom == GDomain::Synced && !unsent_here;
+        // the folder they are in can have another name by now
+        let mut moves = self.core.writer.moves.list();
+        let mut t = self.core.tw();
+        let at = moving.as_ref().and_then(|m| moves.paths(m.no));
+        let (from, to) = at.unwrap_or_else(|| (p.from.clone(), p.to.clone()));
         // a rename that landed on a lost link may already show as the host has it
         let shown = p.sdom == GDomain::Synced && t.get(p.sid).is_none_or(|n| !n.attached());
         // what the host told of before it answered came before the rename: what has the old name now is what it moved
@@ -5884,7 +6827,8 @@ impl Served {
             fx.push(Effect::InvalInode(newparent));
         }
         if !t.relink(now, (parent, name), newparent, newname) {
-            if !landed && !(shown && t.resolve(&p.to).is_some()) {
+            drop(moves);
+            if !landed && !(shown && t.resolve(&to).is_some()) {
                 drop(t);
                 settle_replaced(nameless);
                 return Err(Errno::ENOENT);
@@ -5894,7 +6838,14 @@ impl Served {
                 fx.extend(Name::new(name).map(|n| Effect::InvalEntry(parent, n)));
             }
             if landed && let Some(meta) = new_meta {
-                let path = p.to.clone();
+                let path = to.clone();
+                // the folder was found under that name meanwhile, listed anew
+                if from != p.from || to != p.to {
+                    t.apply(&Change::Rename { from, to }, &mut fx);
+                    if let Some(sid) = p.staging {
+                        self.core.writer.place(sid, path.clone());
+                    }
+                }
                 t.apply(&Change::Upsert { path, meta, ver: 0 }, &mut fx);
             }
             drop(t);
@@ -5903,9 +6854,19 @@ impl Served {
             fx.push(Effect::InvalEntry(newparent, to_name));
             self.core.kick(fx);
             settle_replaced(nameless);
+            drop(replaced_turn);
             self.core.clear_left();
             return Ok(());
         }
+        if dir && let Some(m) = &moving {
+            moves.rebase(&from, &to, Some(m.no));
+        }
+        drop(moves);
+        #[cfg(target_os = "linux")]
+        if let Some((d, file)) = last {
+            t.keep_last(d, file);
+        }
+        drop(names);
         self.core.kick(fx);
         let state = moving.as_mut().map(|m| m.settle(&mut t));
         // such a rename can be overtaken by what the host tells after its answer
@@ -5917,7 +6878,7 @@ impl Served {
             let word = t.get_mut(p.sid).and_then(|n| n.word.take());
             // the host's own entry at the old name was out of view behind it
             match word.and_then(|w| w.holds) {
-                Some((theirs, _)) => restore_left(&mut t, &p.from, theirs, &mut fx),
+                Some((theirs, _)) => restore_left(&mut t, &from, theirs, &mut fx),
                 None => t.prune(parent, &mut fx),
             }
             self.core.kick(fx);
@@ -5937,13 +6898,37 @@ impl Served {
             n.domain = p.ddom;
             if let Some(m) = listed.or(new_meta) {
                 n.read_ver = m.version();
-                n.answered(m);
+                // what the host moved is an earlier save of it that nobody heard of, and not what is shown
+                let anew = p.staging.is_none()
+                    && !merged
+                    && n.meta.version().is_some()
+                    && m.version().is_some_and(|v| n.meta.version() != Some(v));
+                if anew {
+                    let mut fx = Vec::new();
+                    n.saved(m.version());
+                    let (path, ver) = (to.clone(), n.ver);
+                    t.apply(&Change::Upsert { path, meta: m, ver }, &mut fx);
+                    self.core.kick(fx);
+                } else {
+                    t.answered(now, m);
+                }
             }
+        }
+        if merged {
+            let mut fx = Vec::new();
+            let theirs = t.get(now).map(|n| n.meta.clone());
+            let ceded =
+                own_ver.is_some() && theirs.is_some_and(|m| t.cede(now, own_ver, m, &mut fx));
+            if !ceded {
+                t.host_won(now, &mut fx);
+            }
+            self.core.kick(fx);
         }
         drop(t);
         // whoever takes in the host's messages waits for this, so nothing below may need another answer first
         drop(moving);
         settle_replaced(nameless);
+        drop(replaced_turn);
         if p.ddom == GDomain::Local {
             let _ = self.core.refresh_local(p.sid);
         }
@@ -5953,13 +6938,27 @@ impl Served {
         if p.sdom == GDomain::Synced && p.ddom == GDomain::Synced {
             self.core.clear_left();
         }
+        // the host may have got to it only after it moved the directory that is in
+        if landed {
+            let at = self.core.t().rel_path(now);
+            self.core.astray(&p.to, at);
+        }
         if told {
-            self.core.look_again(p.to);
+            self.core.look_again(to);
         }
         if theirs_left {
-            self.core.look_again(p.from);
+            self.core.look_again(from);
         }
         Ok(())
+    }
+
+    // a program that found the file before it was replaced can still open it, as on a disk
+    #[cfg(target_os = "linux")]
+    fn open_plain(&self, id: NodeId, path: &RelPath) -> Option<OwnedFd> {
+        let plain = |n: &GNode| n.meta.kind == Kind::File && n.special == Special::None;
+        self.core.t().get(id).filter(|n| plain(n))?;
+        let how = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        sys::open_beneath(self.core.overlay.as_fd(), path, how).ok()
     }
 
     // the host tells of all it has in a directory it moved right after its answer: what it left out is asked about
@@ -5997,7 +6996,40 @@ impl Served {
         self.core.writer.unanswered_versions(sid).first().copied()
     }
 
-    // what a rename expects at the name it takes
+    // what a rename expects at the name it takes. somebody else's change of the file there since it began is the host's to
+    // merge with it. None for a link, another file altogether, or one that a rename from here brought whose program heard
+    // that it failed: there is nothing to merge that with, and neither is to be lost
+    fn taken(
+        &self,
+        t: &GTree,
+        over: Option<&Began>,
+        to: &RelPath,
+        dst: Option<(NodeId, &GNode)>,
+    ) -> Option<Expect> {
+        let theirs = dst.filter(|(_, d)| {
+            d.meta.kind != Kind::Dir
+                && self.core.change_domain(d.domain) == GDomain::Synced
+                && d.vis != Vis::PendingDelete
+        });
+        let theirs = theirs.map(|(id, d)| (Came::of(t, id, d), &d.meta));
+        match theirs.filter(|(came, m)| came.since(over) && !self.saved_there(to, m)) {
+            Some((came, m)) => {
+                let moved = m.version().is_some_and(|v| self.core.writer.may_be_ours(v));
+                let file = m.kind == Kind::File && !moved;
+                let over = over.filter(|b| came.is_of(b) && file);
+                over.map(|b| b.expect).filter(|e| *e != Expect::Any)
+            }
+            None => Some(self.replaced(t, dst.map(|(_, d)| d))),
+        }
+    }
+
+    // whether the host can have a file's content from a save here that heard no answer
+    fn saved_there(&self, path: &RelPath, m: &Meta) -> bool {
+        m.version()
+            .is_some_and(|v| self.core.writer.saved_there(path, v))
+    }
+
+    // what is expected of the file at a name that is replaced
     fn replaced(&self, t: &GTree, dst: Option<&GNode>) -> Expect {
         // nothing of it was ever sent, so what the host has there was never seen here
         if dst.is_some_and(|d| d.unacked.is_some() && d.is_pending() && d.read_ver.is_none()) {
@@ -6049,7 +7081,7 @@ impl Served {
             return;
         }
         if let Ok(dd) = self.core.overlay_dir(tdir, true) {
-            let _ = crate::sys::fs::renameat(&sd, fname, &dd, tname);
+            move_entry(sd.as_fd(), fname, dd.as_fd(), tname, 0);
         }
     }
 
@@ -6396,6 +7428,7 @@ impl Served {
                         made: &[],
                     })
                     .map_err(|e| en(e.errno))?
+                    .meta
             }
         };
         Ok((dst, meta))
@@ -6543,6 +7576,7 @@ impl Served {
         let sd = self.core.overlay_dir(fdir, false).map_err(|e| eio(&e))?;
         let dd = self.core.overlay_dir(tdir, false).map_err(|e| eio(&e))?;
         let xchg = crate::sys::fs::RenameFlags::EXCHANGE;
+        let _moving = self.core.names_move();
         crate::sys::fs::renameat_with(&sd, fname, &dd, tname, xchg).map_err(erx)?;
         if !self
             .core
@@ -6683,11 +7717,19 @@ impl Served {
             Some(Src::Staged { fd, .. }) => Some(fd.clone()),
             _ => staging.and_then(|s| self.core.writer.staging_fd(s)),
         };
+        let how = size.map_or(OFlags::RDONLY, |_| OFlags::WRONLY);
+        let last = self.core.open_last(id, how);
         let fd = match (&staged, open.as_deref().map(|h| &h.src)) {
             (Some(fd), _) => fd.as_fd(),
             (None, Some(Src::Local { fd })) => fd.as_fd(),
+            _ if let Some(fd) = &last => fd.as_fd(),
             // the kernel flushes its times to an inode it unlinks and keeps a refusal as a writeback error
             _ if size.is_none() && mode.is_none() => {
+                // a program's date is meant for what has the name by now
+                let by_name = !cfg!(target_os = "linux") || atime.is_some();
+                if by_name && self.core.t().was_replaced(id) {
+                    return Err(Errno::ENOENT);
+                }
                 let mut t = self.core.tw();
                 let n = t
                     .get_mut(id)
@@ -6720,17 +7762,57 @@ impl Served {
     }
 
     // counted before it is queued, as its answer may come at once
-    fn queue_attr(&self, id: NodeId, queue: impl FnOnce() -> Attr) -> Attr {
-        if let Some(n) = self.core.tw().get_mut(id) {
+    fn queue_attr(&self, id: NodeId, queue: impl FnOnce(Was) -> Attr) -> Attr {
+        let Some((born, was)) = self.core.tw().get_mut(id).map(|n| {
             n.attrs += 1;
-        }
-        let how = queue();
-        if how != Attr::Queued
-            && let Some(n) = self.core.tw().get_mut(id)
-        {
-            n.attrs = n.attrs.saturating_sub(1);
+            (n.r#gen, n.was())
+        }) else {
+            return Attr::Sync;
+        };
+        let how = queue(was);
+        if how != Attr::Queued {
+            self.core.not_sent((id, born));
         }
         how
+    }
+
+    // the file a change made by name is for: another can have taken the name since that was looked up. linux walks the
+    // path again by itself
+    fn meant(&self, id: NodeId) -> NodeId {
+        let now = {
+            let t = self.core.t();
+            let keeps = |n: &GNode| n.attached() || n.staging.is_some();
+            if cfg!(target_os = "linux") || t.get(id).is_none_or(keeps) {
+                return id;
+            }
+            t.taken_by(id).filter(|&n| t.rel_path(n).is_some())
+        };
+        let Some(now) = now else { return id };
+        // whoever has the old one open to write to it means that
+        let own = |h: &Arc<Handle>| {
+            h.node == id && matches!(h.src, Src::Local { .. } | Src::Staged { .. })
+        };
+        if lock(&self.handles).values().any(own) {
+            return id;
+        }
+        #[cfg(target_os = "macos")]
+        self.core.kept_name(id);
+        now
+    }
+
+    fn set_meant(
+        &self,
+        id: NodeId,
+        set: impl Fn(&Served, NodeId) -> Result<(), Errno>,
+    ) -> Result<(), Errno> {
+        let mut at = self.meant(id);
+        for _ in 0..LOOK_TRIES {
+            match set(self, at) {
+                Err(Errno::ENOENT) if self.meant(id) != at => at = self.meant(id),
+                r => return r,
+            }
+        }
+        Err(Errno::ENOENT)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6765,12 +7847,27 @@ impl Served {
         // the ticket of its creation, once the push has said which
         let made = made.filter(|&t| t != 0);
         let changes = mode.is_some() || size.is_some() || mtime.is_some();
+        // the kernel's own time of a file that is written to or cut is nobody's to keep
+        let own = mode.is_none() && atime.is_none();
+        let timed = mtime.is_some() && !(own && (staging.is_some() || size.is_some()));
+        if (mode.is_some() || timed)
+            && let Some(n) = self.core.tw().get_mut(id)
+        {
+            n.sets.0 = n.sets.0.wrapping_add(u32::from(mode.is_some()));
+            n.sets.1 = n.sets.1.wrapping_add(u32::from(timed));
+        }
         let path = match path {
             Some(p) => p,
             None if !changes => return Ok(()),
             None => {
                 let h = fh.and_then(|f| self.handle(f.0));
-                return self.setattr_unlinked(id, staging, h, mode, size, atime, mtime);
+                let r = self.setattr_unlinked(id, staging, h, mode, size, atime, mtime);
+                // linux walks the path again for that, and finds what has the name by now
+                let again = cfg!(target_os = "linux") && self.core.t().was_replaced(id);
+                return r.map_err(|e| match e {
+                    Errno::ENOENT if again => Errno::ESTALE,
+                    e => e,
+                });
             }
         };
         if size.is_some() && self.core.writer.take_refused_name(&path) {
@@ -6787,6 +7884,10 @@ impl Served {
             GDomain::GitRo if changes => Err(Errno::EROFS),
             GDomain::GitRo => Ok(()),
             GDomain::Local => {
+                let _still = self.core.names_stand();
+                let Some(path) = self.core.t().rel_path(id) else {
+                    return self.setattr_unlinked(id, staging, handle, mode, size, atime, mtime);
+                };
                 let (dir, name) = path.split_last().ok_or(Errno::EINVAL)?;
                 let d = self.core.overlay_dir(dir, false).map_err(|e| eio(&e))?;
                 if uid.is_some() || gid.is_some() {
@@ -6843,6 +7944,7 @@ impl Served {
                                 perm: meta.perm,
                                 trunc: true,
                                 staging: None,
+                                over: self.core.t().get(id).and_then(|n| n.over),
                             };
                             let (sid, _) = self.core.writer.open_for_write(o).map_err(en)?;
                             self.core.writer.bind(sid, id);
@@ -6861,27 +7963,27 @@ impl Served {
                                 perm: meta.perm,
                                 trunc: false,
                                 staging: None,
+                                over: self.core.t().get(id).and_then(|n| n.over),
                             };
                             let (sid, fd) = self.core.writer.open_for_write(o).map_err(en)?;
+                            // what the kernel has of it is no version of the host's
+                            if let Some(n) = self.core.tw().get_mut(id) {
+                                n.page = None;
+                            }
                             let t = crate::sys::fs::ftruncate(&*fd, sz).map_err(erx);
-                            let f = t.and_then(|()| {
-                                self.core.finish(id, self.core.writer.flush(sid, false))
-                            });
-                            let r = self
-                                .core
-                                .writer
-                                .release(sid)
-                                .map_or(Ok(()), |r| self.core.finish(id, r));
+                            // the kernel never took what was refused
+                            let done = |r: Result<Flushed, Refusal>| {
+                                let r = r.map_err(|e| Refusal { own: None, ..e });
+                                self.core.finish(id, r)
+                            };
+                            let f = t.and_then(|()| done(self.core.writer.flush(sid, false)));
+                            let r = self.core.writer.release(sid).map_or(Ok(()), done);
                             f.and(r)?;
                         }
                     }
                 }
                 // writeback flushes carry the kernel's own mtime alone; utimensat sets atime with it
-                let mtime = if staging.is_some() && mode.is_none() && atime.is_none() {
-                    None
-                } else {
-                    mtime
-                };
+                let mtime = mtime.filter(|_| !(own && staging.is_some()));
                 // symlinks have no mode of their own; lutimes reaches the host like any other mtime
                 if kind == Kind::Symlink {
                     if mode.is_some() {
@@ -6893,21 +7995,28 @@ impl Served {
                         TimeOrNow::Now => now_ns(),
                     };
                     // a link the host has not answered for is queued behind its mk, and nobody waits
-                    let queue = || {
+                    let queue = |was| {
+                        let set = AttrSet {
+                            expect: Expect::Any,
+                            perm: None,
+                            mtime_ns: Some(mt),
+                            was,
+                        };
                         self.core
                             .writer
-                            .attr_async(&path, Expect::Any, None, Some(mt), (id, born), made)
+                            .attr_async(&path, set, (id, born), made, meta.link.as_ref())
                             .map_or(Attr::Sync, |_| Attr::Queued)
                     };
                     if unacked && self.queue_attr(id, queue) == Attr::Queued {
                         return self.core.note_attr(id, None, None, Some(mt));
                     }
-                    let ver = self.core.t().get(id).map_or(0, |n| n.latest().1);
-                    let m = match self
-                        .core
-                        .writer
-                        .setattr(&path, Expect::Any, None, None, Some(mt))
-                    {
+                    let known = {
+                        let t = self.core.t();
+                        t.get(id).map(|n| (n.latest().1, n.meta.clone()))
+                    };
+                    let (ver, shown) = known.ok_or(Errno::ENOENT)?;
+                    let writer = &self.core.writer;
+                    let m = match writer.setattr(&path, Expect::Any, Some(&shown), None, Some(mt)) {
                         Ok(m) => m,
                         Err(e) if e.refused => return self.core.finish(id, Err(e)),
                         Err(e) => return Err(en(e.errno)),
@@ -6922,17 +8031,25 @@ impl Served {
                         TimeOrNow::Now => now_ns(),
                     });
                     // queued behind its own creation or folded into its commit, so nobody waits
-                    let early = || match kind {
-                        Kind::Dir if unacked => self
-                            .core
-                            .writer
-                            .attr_async(&path, Expect::Dir, perm, mt, (id, born), made)
-                            .map_or(Attr::Sync, |_| Attr::Queued),
-                        // a size change in the same call has moved the staging copy past what any commit carries
-                        Kind::File if size.is_none() => staging.map_or(Attr::Sync, |sid| {
-                            self.core.writer.attr_new(sid, (id, born), perm, mt)
-                        }),
-                        _ => Attr::Sync,
+                    let early = |was| {
+                        let set = AttrSet {
+                            expect: Expect::Dir,
+                            perm,
+                            mtime_ns: mt,
+                            was,
+                        };
+                        match kind {
+                            Kind::Dir if unacked => self
+                                .core
+                                .writer
+                                .attr_async(&path, set, (id, born), made, None)
+                                .map_or(Attr::Sync, |_| Attr::Queued),
+                            // a size change in the same call has moved the staging copy past what any commit carries
+                            Kind::File if size.is_none() => staging.map_or(Attr::Sync, |sid| {
+                                self.core.writer.attr_new(sid, (id, born), set)
+                            }),
+                            _ => Attr::Sync,
+                        }
                     };
                     let mut how = self.queue_attr(id, early);
                     // the host must hold the content first, or a new file is not there to change
@@ -6951,8 +8068,8 @@ impl Served {
                     let (expect, ver, shown) = {
                         let t = self.core.t();
                         let n = t.get(id).ok_or(Errno::ENOENT)?;
-                        let expect = node_expect(n, t.index_id());
-                        (expect, n.latest().1, n.meta.clone())
+                        let expect = attr_expect(n, t.index_id());
+                        (expect, n.latest().1, n.there().0.clone())
                     };
                     match self
                         .core
@@ -7070,6 +8187,7 @@ impl Filesystem for GuestFs {
         let mut gone = false;
         for pass in 0..2 {
             {
+                let still = self.core.names_stand();
                 let t = self.core.t();
                 #[cfg(target_os = "macos")]
                 if !inj {
@@ -7080,12 +8198,17 @@ impl Filesystem for GuestFs {
                     .lookup_as(parent.0, name, inj)
                     .map(|(id, _)| id)
                     .or_else(|| t.pending_create(parent.0, name).filter(|_| !inj));
+                #[cfg(target_os = "macos")]
+                let found = self.over_again(&t, inj, parent.0, name).or(found);
                 let found = found.filter(|&id| {
                     gone = !inj && t.get(id).is_some_and(|n| n.vis == Vis::PendingDelete);
                     !gone
                 });
                 if let Some(id) = found {
                     t.add_lookup(id);
+                    if !inj {
+                        t.found(parent.0, name);
+                    }
                     #[cfg(target_os = "macos")]
                     coherence::PROBE.lookup(id);
                     if let Some(n) = t.get(id) {
@@ -7097,6 +8220,7 @@ impl Filesystem for GuestFs {
                         let git_dir = self.no_opendir && n.is_dir() && n.domain == GDomain::GitRo;
                         let now = t.stamp();
                         drop(t);
+                        drop(still);
                         if git_dir {
                             self.kept.reach(id, now, || self.drop_listing(id));
                         }
@@ -7157,10 +8281,13 @@ impl Filesystem for GuestFs {
         match self.core.live_attr(ino.0) {
             Ok((a, ttl, _)) => self.attr_reply(ino.0, &ttl, &a, reply),
             // an unlinked overlay file is still reachable through a descriptor that stays open
-            Err(e) => match self.open_local_stat(ino.0, fh) {
-                Some((a, ttl)) => reply.attr(&ttl, &a),
-                None => reply.error(e),
-            },
+            Err(e) => {
+                let open = self.open_local_stat(ino.0, fh);
+                match open.or_else(|| self.core.last_attr(ino.0)) {
+                    Some((a, ttl)) => reply.attr(&ttl, &a),
+                    None => reply.error(e),
+                }
+            }
         }
     }
 
@@ -7200,6 +8327,18 @@ impl Filesystem for GuestFs {
             if cfg!(target_os = "linux") && size.is_some() && self.core.owe(ino.0) {
                 return reply.error(Errno::EBUSY);
             }
+            if !self.core.is_dated(ino.0, atime, mtime) {
+                return reply.error(Errno::EBUSY);
+            }
+            // another file took the name on the way here, and this one keeps its length
+            #[cfg(target_os = "macos")]
+            {
+                let t = self.core.t();
+                let gone = |t: &GTree| t.get(ino.0).is_some_and(|n| !n.attached());
+                if size.is_some() && t.replaces() && gone(&t) {
+                    return reply.error(Errno::ESTALE);
+                }
+            }
             #[cfg(unix)]
             self.reached(ino.0);
             return self.reply_attrs(ino.0, fh, mode, reply);
@@ -7215,11 +8354,35 @@ impl Filesystem for GuestFs {
                 return reply.error(Errno::ESTALE);
             }
         }
-        let set =
-            move |fs: &Served| match fs.do_setattr(ino.0, mode, uid, gid, size, atime, mtime, fh) {
-                Ok(()) => fs.reply_attrs(ino.0, fh, None, reply),
-                Err(e) => reply.error(e),
-            };
+        let set = move |fs: &Served, id: NodeId| {
+            let fh = fh.filter(|_| id == ino.0);
+            fs.do_setattr(id, mode, uid, gid, size, atime, mtime, fh)
+        };
+        #[cfg(target_os = "macos")]
+        if size.is_some() || mtime.is_some() {
+            let writer = self.has_writer(ino.0);
+            let mut left = Some((None, reply));
+            if self.opens.may_change(ino.0, writer) {
+                left = left.and_then(|(_, reply)| self.set_written(ino.0, fh, set, reply));
+            }
+            if let Some((done, reply)) = left {
+                self.aside(move |fs, wait| {
+                    let mut left = Some((done, reply));
+                    if wait && done.is_none() {
+                        fs.opens.await_change(ino.0, writer);
+                        left = left.and_then(|(_, reply)| fs.set_written(ino.0, fh, set, reply));
+                    }
+                    if let Some((done, reply)) = left {
+                        fs.set_held(ino.0, fh, done, set, wait, reply);
+                    }
+                });
+            }
+            return;
+        }
+        let set = move |fs: &Served| match fs.set_meant(ino.0, set) {
+            Ok(_) => fs.reply_attrs(ino.0, fh, None, reply),
+            Err(e) => reply.error(e),
+        };
         if size.is_some() && self.core.appearing(ino.0) {
             return self.aside(move |fs, wait| {
                 if wait {
@@ -7449,6 +8612,7 @@ impl Filesystem for GuestFs {
         if self.is_inj(req, Act::Open(ino.0, !reading)) {
             #[cfg(unix)]
             self.reached(ino.0);
+            self.core.t().note(ino.0);
             let nf = self.noflush(&Src::Empty);
             let live = self.backing(ino.0);
             lock(&self.inj_backing).clone_from(&live);
@@ -7459,8 +8623,33 @@ impl Filesystem for GuestFs {
             };
         }
         let who = self.sent_back.asker(req.pid());
+        // held until it is answered
+        #[cfg(target_os = "macos")]
+        let turn = {
+            let ours = self.core.t().replaces();
+            ours.then(|| self.opens.begin(ino.0, !reading))
+        };
+        #[cfg(target_os = "macos")]
+        if turn.as_ref().is_some_and(|t| !t.may_go()) {
+            return self.aside(move |fs, wait| {
+                if let Some(t) = turn.filter(|_| wait) {
+                    t.wait();
+                    fs.open_waiting(ino.0, flags, who, reply);
+                } else {
+                    fs.try_open(ino.0, flags, &who, reply, true);
+                }
+            });
+        }
         if let Some(reply) = self.try_open(ino.0, flags, &who, reply, !PARKS) {
-            self.open_later(ino.0, flags, who, reply);
+            self.aside(move |fs, wait| {
+                #[cfg(target_os = "macos")]
+                let _turn = turn;
+                if wait {
+                    fs.open_waiting(ino.0, flags, who, reply);
+                } else {
+                    fs.try_open(ino.0, flags, &who, reply, true);
+                }
+            });
         }
     }
 
@@ -7599,6 +8788,11 @@ impl Filesystem for GuestFs {
         {
             return reply.error(e);
         }
+        self.loosen(ino.0);
+        let own = h
+            .as_ref()
+            .is_some_and(|h| matches!(h.src, Src::Local { .. }));
+        let _writing = (!own).then(|| self.core.writer.writing());
         let r = match h.as_ref().map(|h| &h.src) {
             Some(Src::Staged { fd, .. }) => pwrite_all(fd.as_fd(), data, offset),
             Some(Src::Local { fd }) => pwrite_all(fd.as_fd(), data, offset),
@@ -7626,24 +8820,37 @@ impl Filesystem for GuestFs {
         let Some(h) = self.handle(fh.0) else {
             return reply.ok();
         };
-        let r = match &h.src {
-            Src::Staged { id, .. } => {
-                let _turn = self.core.stage_turn(h.node);
-                self.core.place(h.node, *id);
-                self.core.finish(h.node, self.core.writer.flush(*id, false))
-            }
-            _ => Ok(()),
-        };
-        match r.and(self.core.take_werr(h.node)) {
+        let done = move |r| match r {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
+        };
+        #[cfg(target_os = "macos")]
+        if Served::written(&h) && self.core.t().replaces() {
+            let dates = self.core.inj.get().and_then(|i| i.dates());
+            if let (Src::Local { .. }, Some(dates)) = (&h.src, dates) {
+                let fs = self.0.clone();
+                return dates.ask(Box::new(move |root| {
+                    let has = root.and_then(|root| Served::closed_with(&fs.core, &h, root));
+                    if let Src::Local { fd } = &h.src {
+                        fs.keep_date(h.node, fd, has);
+                    }
+                    done(fs.flushed(&h, None));
+                }));
+            }
+            return self.aside(move |fs, wait| {
+                done(match wait {
+                    true => fs.close_written(&h),
+                    false => fs.flushed(&h, None),
+                });
+            });
         }
+        done(self.flushed(&h, None))
     }
 
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
+        #[cfg_attr(not(target_os = "macos"), expect(unused_variables))] ino: INodeNo,
         fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<LockOwner>,
@@ -7657,15 +8864,10 @@ impl Filesystem for GuestFs {
             }
             return reply.ok();
         };
+        #[cfg(target_os = "macos")]
+        self.opens.closed(ino.0, h.writes());
         if let Src::Staged { id, .. } = &h.src {
-            let _turn = self.core.stage_turn(h.node);
-            // drop pages that still show a failed edit; a new file's commit is left to the settler
-            if self.close_staged(h.node, *id).is_err() {
-                if let Some(n) = self.core.tw().get_mut(h.node) {
-                    n.page = None;
-                }
-                self.core.kick(vec![Effect::InvalInode(h.node)]);
-            }
+            self.let_go_staged(h.node, *id);
         }
         let local = matches!(h.src, Src::Local { .. }).then_some(h.node);
         let _promoting = local.and_then(|id| self.core.hold_promotion(id));
@@ -8070,7 +9272,10 @@ impl Filesystem for GuestFs {
             {
                 Err(libc::EFBIG)
             }
-            Src::Staged { fd, .. } => fsops::fallocate(fd.as_fd(), mode, offset, length),
+            Src::Staged { fd, .. } => {
+                let _writing = self.core.writer.writing();
+                fsops::fallocate(fd.as_fd(), mode, offset, length)
+            }
             _ => Err(libc::EBADF),
         };
         match r {
@@ -8133,6 +9338,7 @@ impl Filesystem for GuestFs {
         if capped && offset_out.checked_add(want).is_none_or(|e| e > FILE_MAX) {
             return reply.error(Errno::EFBIG);
         }
+        let _writing = capped.then(|| self.core.writer.writing());
         match fsops::copy_range(src, offset_in, dst, offset_out, want as usize) {
             Ok(n) => reply.written(n as u32),
             Err(e) => reply.error(en(e)),
@@ -8886,13 +10092,15 @@ mod tests {
         let at = |ms| t0 + Duration::from_millis(ms);
         // when a kernel asks that finds the old file each time
         let asks = [0, 0, 1, 1, 1, 61, 131, 211, 301];
-        assert!(asks.iter().all(|&ms| r.again(7, 1, at(ms))));
-        assert!(r.again(7, 2, at(360)), "another program's first try");
-        assert!(!r.again(7, 1, at(401)), "the program would get this answer");
-        assert!(!r.again(7, 1, at(402)), "or the thread is one of several");
-        assert!(r.again(8, 1, at(403)), "another file");
-        assert!(r.again(7, 1, at(1_002)), "long after");
-        assert_eq!(r.0.len(), 3);
+        let f = (7, 1);
+        assert!(asks.iter().all(|&ms| r.again(f, 1, at(ms))));
+        assert!(r.again(f, 2, at(360)), "another program's first try");
+        assert!(!r.again(f, 1, at(401)), "the program would get this answer");
+        assert!(!r.again(f, 1, at(402)), "or the thread is one of several");
+        assert!(r.again((8, 1), 1, at(403)), "another file");
+        assert!(r.again((7, 2), 1, at(404)), "another with its number");
+        assert!(r.again(f, 1, at(1_002)), "long after");
+        assert_eq!(r.0.len(), 4);
     }
 
     #[test]
@@ -8918,6 +10126,8 @@ mod tests {
         Block,
     }
 
+    type Meanwhile = Box<dyn Fn(usize) + Send>;
+
     struct Fake {
         log: Mutex<Vec<String>>,
         plan: Mutex<FxHashMap<String, Ans>>,
@@ -8928,9 +10138,13 @@ mod tests {
         blobs: Mutex<FxHashMap<Hash32, Option<Vec<u8>>>>,
         // what the host says it holds at a path when asked
         looks: Mutex<FxHashMap<String, Result<Meta, WireErr>>>,
+        // what goes on between a question and its answer, given how many came before
+        meanwhile: Mutex<Option<Meanwhile>>,
         asked: Mutex<Vec<String>>,
         // every commit: its path, expectation and inline content
         commits: Mutex<Vec<(String, Expect, Vec<u8>)>>,
+        // every rename: where to, and what is expected there
+        moves: Mutex<Vec<(String, Expect)>>,
     }
 
     fn verb(op: &WireOp) -> String {
@@ -8954,8 +10168,10 @@ mod tests {
                 open: Condvar::new(),
                 blobs: Mutex::new(FxHashMap::default()),
                 looks: Mutex::new(FxHashMap::default()),
+                meanwhile: Mutex::default(),
                 asked: Mutex::default(),
                 commits: Mutex::new(Vec::new()),
+                moves: Mutex::new(Vec::new()),
             })
         }
 
@@ -8992,13 +10208,21 @@ mod tests {
             let WireOp::Fetch { path, .. } = op else {
                 return Err(RpcError::Closed);
             };
-            lock(&self.asked).push(path.as_str().to_owned());
-            match lock(&self.looks).get(path.as_str()) {
+            let before = {
+                let mut asked = lock(&self.asked);
+                asked.push(path.as_str().to_owned());
+                asked.len() - 1
+            };
+            let now = lock(&self.looks).get(path.as_str()).cloned();
+            if let Some(f) = lock(&self.meanwhile).as_ref() {
+                f(before);
+            }
+            match now {
                 Some(Ok(meta)) => Ok(Reply::Blob {
-                    meta: meta.clone(),
+                    meta,
                     body: Body::Empty,
                 }),
-                Some(Err(e)) => Err(RpcError::Wire(*e)),
+                Some(Err(e)) => Err(RpcError::Wire(e)),
                 None => Err(RpcError::Closed),
             }
         }
@@ -9031,6 +10255,9 @@ mod tests {
                     hash: Some(new.hash),
                     ..pending_meta(new.size)
                 };
+            }
+            if let WireOp::Rename { to, to_expect, .. } = &op {
+                lock(&self.moves).push((to.as_str().to_owned(), *to_expect));
             }
             // a held op is logged once it can be answered
             if let Ans::Hold = ans {
@@ -9182,8 +10409,8 @@ mod tests {
             staging_done: Condvar::new(),
             promote_later: Mutex::new(FxHashSet::default()),
             own_scopes: Mutex::new(FxHashSet::default()),
-            moves: Mutex::default(),
-            moved: Condvar::new(),
+            strays: Mutex::default(),
+            names: RwLock::default(),
             git: GitView::default(),
             #[cfg(target_os = "macos")]
             redrives: Mutex::default(),
@@ -9221,6 +10448,12 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("a job for the settler");
         assert!(settle_job(core, job));
+    }
+
+    fn pump_all(core: &Core) {
+        while let Ok(job) = core.writer.jobs().try_recv() {
+            assert!(settle_job(core, job));
+        }
     }
 
     fn refused(r: &Rig) -> Vec<RelPath> {
@@ -10255,7 +11488,7 @@ mod tests {
     fn a_rename_is_made_here_while_a_save_of_what_it_replaced_waits_for_the_host() {
         let r = rig("over-saving");
         let gfs = GuestFs::new(r.core.clone());
-        let (_, src) = gfs.new_file(ROOT, &nm("b"), 0o644).unwrap();
+        let (b, src) = gfs.new_file(ROOT, &nm("b"), 0o644).unwrap();
         let Src::Staged { id: sid, fd } = src else {
             panic!("a synced file is staged");
         };
@@ -10268,15 +11501,17 @@ mod tests {
         std::thread::scope(|s| {
             let h = s.spawn(|| rename(&gfs, "a", "b"));
             wait_for("the rename", || r.fake.sent().last().unwrap() == "mv a b");
+            // the settler's save of the one replaced comes after it
+            assert!(r.core.try_stage_turn(b).is_none());
             pwrite_all(fd.as_fd(), b"later", 0).unwrap();
             s.spawn(|| r.core.writer.flush(sid, true));
             wait_for("the save", || r.fake.sent().last().unwrap() == "commit b");
-            let any = r.core.moves_answered(&(rp("a"), rp("b")));
+            let any = r.core.writer.moves.answered(&(rp("a"), rp("b")));
             assert_eq!(any.len(), 1);
             r.fake.answer(host_done(0o644));
             // whoever hands out the answers waits for this, the one to the save too
             let core = &r.core;
-            let waits = s.spawn(move || core.await_move(&any));
+            let waits = s.spawn(move || core.writer.moves.await_any(&any));
             wait_for("the move", || waits.is_finished());
             assert_eq!(r.core.t().resolve(&rp("b")), Some(a));
             r.fake.answer(refused_with(1));
@@ -10289,21 +11524,24 @@ mod tests {
         let r = rig("await-move");
         let ends = (rp("a"), rp("b"));
         let begin = |alone| r.core.begin_move(None, &ends.0, &ends.1, alone);
-        r.core.await_move(&r.core.moves_answered(&ends));
+        r.core
+            .writer
+            .moves
+            .await_any(&r.core.writer.moves.answered(&ends));
         let with_copy = begin(false);
         assert!(
-            r.core.moves_answered(&ends).is_empty(),
+            r.core.writer.moves.answered(&ends).is_empty(),
             "it has more to ask"
         );
         let (one, two) = (begin(true), begin(true));
-        let both = r.core.moves_answered(&ends);
+        let both = r.core.writer.moves.answered(&ends);
         assert_eq!(both.len(), 2);
         drop(two);
-        r.core.await_move(&both);
+        r.core.writer.moves.await_any(&both);
         std::thread::scope(|s| {
-            let left = r.core.moves_answered(&ends);
+            let left = r.core.writer.moves.answered(&ends);
             let core = &r.core;
-            let h = s.spawn(move || core.await_move(&left));
+            let h = s.spawn(move || core.writer.moves.await_any(&left));
             std::thread::sleep(Duration::from_millis(30));
             assert!(!h.is_finished());
             drop(one);
@@ -10539,7 +11777,28 @@ mod tests {
             (d, n.r#gen, n.ver)
         };
         r.core.attrs_set(d, ver, &mode(0o700, 6), true);
-        r.core.landed(d, born, false, Landing::Done(5));
+        let at = SentFor {
+            node: d,
+            born,
+            path: rp("d"),
+        };
+        let set = AttrSet {
+            expect: Expect::Dir,
+            perm: Some(0o700),
+            mtime_ns: None,
+            was: Was::default(),
+        };
+        r.core.landed(at.clone(), Some(set), Landing::Done(5));
+        assert_eq!(r.core.t().get(d).unwrap().meta.perm, 0o700);
+
+        // it tells of both before the first is answered
+        r.core.tw().get_mut(d).unwrap().attrs = 1;
+        for (perm, ctime_ns, ver) in [(0o740, 7, 2), (0o700, 8, 3)] {
+            let (path, meta) = (rp("d"), mode(perm, ctime_ns));
+            let word = Change::Upsert { path, meta, ver };
+            r.core.tw().apply(&word, &mut Vec::new());
+        }
+        r.core.landed(at, Some(set), Landing::Done(7));
         assert_eq!(r.core.t().get(d).unwrap().meta.perm, 0o700);
     }
 
@@ -10589,6 +11848,27 @@ mod tests {
             assert_eq!(h.join().unwrap(), Ok(()));
         });
         assert_eq!(r.fake.sent(), ["rm b", "mv a b"]);
+    }
+
+    #[test]
+    fn a_directory_the_host_has_just_put_something_in_is_not_empty() {
+        let r = rig("rm-told");
+        r.core.tw().set_mounted(true);
+        host_dir(&r.core.tree, "d", 1);
+        host_dir(&r.core.tree, "e", 2);
+        let put = Change::Upsert {
+            path: rp("d/x"),
+            meta: pending_meta(1),
+            ver: 3,
+        };
+        r.core.tw().apply(&put, &mut Vec::new());
+        let gfs = GuestFs::new(r.core.clone());
+        let d = r.core.t().resolve(&rp("d")).unwrap();
+        let mut listed = Vec::new();
+        assert!(r.core.t().list(d, &mut listed) && listed.is_empty());
+        assert_eq!(rmdir(&gfs, ROOT, "d"), Err(Errno::ENOTEMPTY));
+        assert_eq!(rename(&gfs, "e", "d"), Err(Errno::ENOTEMPTY));
+        assert_eq!(r.fake.sent(), Vec::<String>::new());
     }
 
     #[test]
@@ -10703,6 +11983,56 @@ mod tests {
     }
 
     #[test]
+    fn a_merge_that_the_host_saved_over_since_gives_way_to_that() {
+        let r = rig("merge-newer");
+        held_file(&r, "f", 1);
+        r.core.tw().set_mounted(true);
+        r.core.replace_files(true);
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        let own = b"mine\n";
+        let own = Version {
+            hash: *blake3::hash(own).as_bytes(),
+            size: own.len() as u64,
+        };
+        r.core
+            .cache
+            .insert_bytes(&own.hash, b"mine\n", None)
+            .unwrap();
+        {
+            let t = r.core.t();
+            t.add_lookup(f);
+            t.add_open(f);
+        }
+        let of = |tag, size| Meta {
+            hash: Some([tag; 32]),
+            ..pending_meta(size)
+        };
+        let turn = r.core.stage_turn(f);
+        host_file(&r.core.tree, "f", 2);
+        // the merge has what that was, and the host is asked again on account of it
+        r.fake.holds("f", Ok(of(9, 9)));
+        let merged = Flushed::Committed {
+            meta: of(5, 5),
+            merged: true,
+            anew: None,
+            own: Some(own),
+        };
+        r.core.tw().get_mut(f).unwrap().staging = Some(77);
+        assert_eq!(r.core.finish(f, Ok(merged)), Ok(()));
+        drop(turn);
+        {
+            let t = r.core.t();
+            let now = t.resolve(&rp("f")).unwrap();
+            assert_ne!(now, f);
+            assert_eq!(t.get(now).unwrap().meta, of(9, 9));
+            assert_eq!(t.get(f).unwrap().meta.version(), Some(own));
+        }
+        // whoever has the old one open reads on in it
+        let gfs = GuestFs::new(r.core.clone());
+        assert_eq!(gfs.shared(f), Some((Some(own), RelPath::root())));
+    }
+
+    #[test]
     fn a_delete_of_a_file_someone_elses_took_the_place_of_meanwhile_is_refused() {
         let r = rig("rm-displaced");
         let gfs = GuestFs::new(r.core.clone());
@@ -10713,8 +12043,7 @@ mod tests {
         std::thread::scope(|s| {
             let turn = r.core.stage_turn(f);
             let h = s.spawn(|| unlink(&gfs, ROOT, "f"));
-            // it has picked its target and waits for the turn
-            std::thread::sleep(Duration::from_millis(200));
+            begins(&gfs, 1);
             r.fake.answer(Ok(Reply::Conflict {
                 current: Some(Meta {
                     hash: Some(*blake3::hash(theirs).as_bytes()),
@@ -10735,6 +12064,987 @@ mod tests {
         assert!(there(&r, "f"));
         assert_eq!(r.fake.sent(), ["commit f"]);
         assert_eq!(refused(&r), [rp("f")]);
+    }
+
+    #[test]
+    fn a_delete_that_begins_as_someone_elses_file_takes_the_name_is_refused() {
+        let r = rig("rm-ceded");
+        r.core.tw().set_mounted(true);
+        r.core.replace_files(true);
+        let gfs = GuestFs::new(r.core.clone());
+        r.fake.plan("commit f", Ans::Hold);
+        let f = write_new(&r, &gfs, ROOT, "f", b"mine\0");
+        r.core.t().add_lookup(f);
+        wait_for("the commit", || r.fake.sent() == ["commit f"]);
+        let theirs = b"theirs\0";
+        let theirs = Meta {
+            hash: Some(*blake3::hash(theirs).as_bytes()),
+            ..pending_meta(theirs.len() as u64)
+        };
+        std::thread::scope(|s| {
+            let turn = r.core.stage_turn(f);
+            let lost = Refusal {
+                errno: REFUSED,
+                refused: true,
+                current: Some(theirs.clone()),
+                own: None,
+                over: None,
+            };
+            assert!(r.core.finish(f, Err(lost)).is_err());
+            assert_eq!(r.core.t().resolve(&rp("f")), Some(f));
+            let h = s.spawn(|| unlink(&gfs, ROOT, "f"));
+            begins(&gfs, 1);
+            drop(turn);
+            assert_eq!(h.join().unwrap(), Err(en(REFUSED)));
+        });
+        let t = r.core.t();
+        let now = t.resolve(&rp("f")).unwrap();
+        assert_eq!(t.get(now).unwrap().meta, theirs);
+        assert_eq!(r.fake.sent(), ["commit f"]);
+    }
+
+    // the nth delete or rename knows what it is for
+    fn begins(gfs: &GuestFs, n: u64) {
+        wait_for("it to begin", || gfs.begun.load(Relaxed) == n);
+    }
+
+    // a save of a file the host has, refused while somebody waits to delete it
+    fn refused_meanwhile(r: &Rig, gfs: &GuestFs) {
+        let theirs = b"theirs\0";
+        let theirs = Meta {
+            hash: Some(*blake3::hash(theirs).as_bytes()),
+            ..pending_meta(theirs.len() as u64)
+        };
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        r.core.t().add_lookup(f);
+        std::thread::scope(|s| {
+            let turn = r.core.stage_turn(f);
+            let h = s.spawn(|| unlink(gfs, ROOT, "f"));
+            begins(gfs, 1);
+            let lost = Refusal {
+                errno: REFUSED,
+                refused: true,
+                current: Some(theirs.clone()),
+                own: None,
+                over: None,
+            };
+            assert!(r.core.finish(f, Err(lost)).is_err());
+            drop(turn);
+            assert_eq!(h.join().unwrap(), Err(en(REFUSED)));
+        });
+        let t = r.core.t();
+        let now = t.resolve(&rp("f")).unwrap();
+        assert_eq!(t.get(now).unwrap().meta, theirs);
+    }
+
+    #[test]
+    fn what_someone_else_saved_since_is_neither_deleted_nor_replaced_unseen() {
+        for replaces in [false, true] {
+            let r = rig("rm-newer");
+            cached_file(&r, "f", b"old\0", 1);
+            r.core.tw().set_mounted(true);
+            if replaces {
+                r.core.replace_files(true);
+            }
+            let gfs = GuestFs::new(r.core.clone());
+            refused_meanwhile(&r, &gfs);
+            assert_eq!(r.fake.sent(), Vec::<String>::new());
+        }
+    }
+
+    // a rename goes over what was there as it began, so the host merges or refuses it when that has changed
+    #[test]
+    fn what_someone_else_saved_since_is_not_what_a_rename_replaces() {
+        for (replaces, merged) in [false, true].map(|r| [(r, false), (r, true)]).concat() {
+            let r = rig("mv-merged");
+            cached_file(&r, "f", b"old\0", 1);
+            cached_file(&r, "t", b"new\0", 2);
+            r.core.tw().set_mounted(true);
+            if replaces {
+                r.core.replace_files(true);
+            }
+            let gfs = GuestFs::new(r.core.clone());
+            let theirs = b"theirs\0";
+            let theirs = Meta {
+                hash: Some(*blake3::hash(theirs).as_bytes()),
+                ..pending_meta(theirs.len() as u64)
+            };
+            let f = r.core.t().resolve(&rp("f")).unwrap();
+            r.core.t().add_lookup(f);
+            let was = r.core.t().get(f).unwrap().meta.version().unwrap();
+            r.fake.plan("mv t f", Ans::Hold);
+            let out = std::thread::scope(|s| {
+                let turn = r.core.stage_turn(f);
+                let h = s.spawn(|| rename(&gfs, "t", "f"));
+                begins(&gfs, 1);
+                if merged {
+                    let done = Flushed::Committed {
+                        meta: theirs.clone(),
+                        merged: true,
+                        anew: None,
+                        own: None,
+                    };
+                    r.core.finish(f, Ok(done)).unwrap();
+                } else {
+                    let (path, meta) = (rp("f"), theirs.clone());
+                    let up = Change::Upsert { path, meta, ver: 3 };
+                    r.core.tw().apply(&up, &mut Vec::new());
+                }
+                drop(turn);
+                wait_for("the rename", || r.fake.sent() == ["mv t f"]);
+                r.fake.answer(Ok(Reply::Conflict {
+                    current: Some(theirs.clone()),
+                    inline: Some(Bytes(b"theirs\0".to_vec())),
+                }));
+                h.join().unwrap()
+            });
+            assert_eq!(out, Err(en(REFUSED)), "{replaces} {merged}");
+            assert_eq!(
+                *lock(&r.fake.moves),
+                [("f".to_owned(), Expect::Is(was))],
+                "{replaces} {merged}"
+            );
+        }
+    }
+
+    // the host never heard of it, whatever it holds here
+    #[test]
+    fn a_new_file_whose_save_failed_is_no_file_of_the_hosts() {
+        enum Then {
+            Write,
+            MoveOver,
+            Delete,
+        }
+        for then in [Then::Write, Then::MoveOver, Then::Delete] {
+            let r = rig("failed-new");
+            r.core.tw().set_mounted(true);
+            r.core.replace_files(true);
+            cached_file(&r, "t", b"moved\0", 1);
+            let gfs = GuestFs::new(r.core.clone());
+            r.fake.plan("commit x", Ans::Hold);
+            let x = write_new(&r, &gfs, ROOT, "x", b"one\0");
+            r.core.t().add_lookup(x);
+            wait_for("the save", || r.fake.sent() == ["commit x"]);
+            r.fake.answer(Err(RpcError::Wire(WireErr::Io)));
+            pump(&r.core);
+            {
+                let t = r.core.t();
+                let n = t.get(x).unwrap();
+                let held = n.meta.version().map(|v| v.hash);
+                assert_eq!(held, Some(*blake3::hash(b"one\0").as_bytes()));
+                assert_eq!((n.staging, n.unacked), (None, None));
+            }
+            if matches!(then, Then::Delete) {
+                assert_eq!(unlink(&gfs, ROOT, "x"), Ok(()));
+                pump(&r.core);
+                assert_eq!(r.fake.sent(), ["commit x", "rm x"], "it is not asked first");
+                assert!(!there(&r, "x"));
+                continue;
+            }
+            if matches!(then, Then::MoveOver) {
+                r.fake.plan("rm x", Ans::Fail(WireErr::NotFound));
+                assert_eq!(rename(&gfs, "t", "x"), Ok(()));
+                assert_eq!(
+                    lock(&r.fake.moves).last(),
+                    Some(&("x".to_owned(), Expect::Absent))
+                );
+                assert!(there(&r, "x") && !there(&r, "t"));
+                continue;
+            }
+            // written on, it is all of it that is saved, and as a new file
+            r.fake.plan("commit x", Ans::Done);
+            let path = rp("x");
+            let o = OpenW {
+                path: &path,
+                base: None,
+                perm: 0o644,
+                trunc: false,
+                staging: None,
+                over: None,
+            };
+            let (sid, fd) = gfs.open_staged(x, o, false).unwrap();
+            pwrite_all(fd.as_fd(), b"two\0", 4).unwrap();
+            assert!(r.core.finish(x, r.core.writer.flush(sid, true)).is_ok());
+            let last = lock(&r.fake.commits).last().cloned().unwrap();
+            assert_eq!(
+                last,
+                ("x".to_owned(), Expect::Absent, b"one\0two\0".to_vec())
+            );
+        }
+    }
+
+    // the host has what it had before that, and the next save goes over it
+    #[test]
+    fn a_save_after_one_that_failed_goes_over_what_the_host_has() {
+        for replaces in [false, true] {
+            let r = rig("failed-second");
+            r.core.tw().set_mounted(true);
+            if replaces {
+                r.core.replace_files(true);
+            }
+            let gfs = GuestFs::new(r.core.clone());
+            let at = || r.core.t().resolve(&rp("x")).unwrap();
+            write_new(&r, &gfs, ROOT, "x", b"one\0");
+            pump(&r.core);
+            r.core.t().add_lookup(at());
+            r.fake.plan("commit x", Ans::Fail(WireErr::Io));
+            let path = rp("x");
+            let o = OpenW {
+                path: &path,
+                base: None,
+                perm: 0o644,
+                trunc: true,
+                staging: None,
+                over: None,
+            };
+            let x = at();
+            let (sid, fd) = gfs.open_staged(x, o, false).unwrap();
+            pwrite_all(fd.as_fd(), b"two\0", 0).unwrap();
+            assert_eq!(r.core.save_closed(x, sid, None), Err(Errno::EIO));
+            gfs.let_go_staged(x, sid);
+            r.core.drop_open(x);
+            r.fake.plan("commit x", Ans::Done);
+            rewrite(&r, &gfs, at(), "x", b"three\0");
+            let one = Version {
+                hash: *blake3::hash(b"one\0").as_bytes(),
+                size: 4,
+            };
+            let last = lock(&r.fake.commits).last().cloned().unwrap();
+            assert_eq!(
+                last,
+                ("x".to_owned(), Expect::Is(one), b"three\0".to_vec()),
+                "{replaces}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_the_host_told_of_a_file_before_it_took_a_save_is_not_shown_after_it() {
+        for replaces in [false, true] {
+            let r = rig("told-before");
+            cached_file(&r, "f", b"old\n", 1);
+            r.core.tw().set_mounted(true);
+            if replaces {
+                r.core.replace_files(true);
+            }
+            let f = r.core.t().resolve(&rp("f")).unwrap();
+            r.core.t().add_lookup(f);
+            let gfs = GuestFs::new(r.core.clone());
+            let path = rp("f");
+            let o = OpenW {
+                path: &path,
+                base: None,
+                perm: 0o644,
+                trunc: true,
+                staging: None,
+                over: None,
+            };
+            let (sid, fd) = gfs.open_staged(f, o, false).unwrap();
+            pwrite_all(fd.as_fd(), b"saved\n", 0).unwrap();
+            r.fake.plan("commit f", Ans::Hold);
+            let saved = Version {
+                hash: *blake3::hash(b"saved\n").as_bytes(),
+                size: 6,
+            };
+            std::thread::scope(|s| {
+                let h = s.spawn(|| r.core.save_closed(f, sid, None));
+                wait_for("the save", || r.fake.sent() == ["commit f"]);
+                let mut t = r.core.tw();
+                t.catch_up(true);
+                let up = Change::Upsert {
+                    path: rp("f"),
+                    meta: timed(0, Some([7; 32])),
+                    ver: 2,
+                };
+                t.apply(&up, &mut Vec::new());
+                t.catch_up(false);
+                drop(t);
+                r.fake.answer(Ok(Reply::Done {
+                    meta: Meta {
+                        hash: Some(saved.hash),
+                        ..pending_meta(saved.size)
+                    },
+                }));
+                assert_eq!(h.join().unwrap(), Ok(()));
+            });
+            gfs.let_go_staged(f, sid);
+            // nobody could be asked
+            let t = r.core.t();
+            let now = t.resolve(&rp("f")).and_then(|id| t.get(id)).unwrap();
+            assert_eq!(now.latest().0.version(), Some(saved), "{replaces}");
+        }
+    }
+
+    #[test]
+    fn a_rename_of_what_a_lost_save_left_shows_that_as_a_new_version() {
+        let r = rig("mv-lost-save");
+        cached_file(&r, "f", b"old\n", 1);
+        r.core.tw().set_mounted(true);
+        r.core.replace_files(true);
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        r.core.t().add_lookup(f);
+        let was = r.core.t().get(f).unwrap().meta.version().unwrap();
+        let gfs = GuestFs::new(r.core.clone());
+        let saved = timed(2, Some([7; 32]));
+        let lost = saved.version().unwrap();
+        r.core
+            .writer
+            .lost_there(&rp("f"), lost, Some(Expect::Is(was)));
+        r.fake.plan("mv f g", Ans::Hold);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| rename(&gfs, "f", "g"));
+            wait_for("the rename", || r.fake.sent().len() == 1);
+            r.fake.answer(kept(saved.clone()));
+            wait_for("it again", || r.fake.sent().len() == 2);
+            r.fake.answer(Ok(Reply::Done {
+                meta: saved.clone(),
+            }));
+            assert_eq!(h.join().unwrap(), Ok(()));
+        });
+        let g = r.core.t().resolve(&rp("g")).unwrap();
+        assert_ne!(g, f, "a file that was closed was told another length");
+        assert_eq!(r.core.live_attr(g).unwrap().0.size, 1);
+        assert_eq!(r.core.t().get(g).unwrap().others, 0);
+    }
+
+    // with nothing there before, a refusal by the host would only lose what was to be moved
+    #[test]
+    fn a_rename_leaves_both_files_where_another_came_to_the_name_as_it_began() {
+        let r = rig("mv-taken");
+        cached_file(&r, "t", b"new\0", 1);
+        r.core.tw().set_mounted(true);
+        let gfs = GuestFs::new(r.core.clone());
+        let t = r.core.t().resolve(&rp("t")).unwrap();
+        let names = [("f", None), ("l", Some(LinkTarget::new("t").unwrap()))];
+        for (n, (name, link)) in (1..).zip(names) {
+            std::thread::scope(|s| {
+                let turn = r.core.stage_turn(t);
+                let h = s.spawn(|| rename(&gfs, "t", name));
+                begins(&gfs, n);
+                let (path, meta) = (rp(name), pending_meta(7));
+                let meta = match link {
+                    Some(_) => Meta {
+                        kind: Kind::Symlink,
+                        size: 1,
+                        link,
+                        ..meta
+                    },
+                    None => meta,
+                };
+                let up = Change::Upsert { path, meta, ver: 2 };
+                r.core.tw().apply(&up, &mut Vec::new());
+                drop(turn);
+                assert_eq!(h.join().unwrap(), Err(en(REFUSED)), "{name}");
+            });
+            assert_eq!(r.fake.sent(), Vec::<String>::new());
+            assert!(there(&r, "t") && there(&r, name));
+        }
+        // which the program can do on purpose
+        rename(&gfs, "t", "f").unwrap();
+        assert_eq!(r.fake.sent(), ["mv t f"]);
+    }
+
+    #[test]
+    fn a_file_the_host_deleted_during_a_save_does_not_come_back() {
+        let r = rig("rm-merged");
+        cached_file(&r, "f", b"old\n", 1);
+        r.core.tw().set_mounted(true);
+        r.core.replace_files(true);
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        r.core.t().add_lookup(f);
+        let own = version(3, 4);
+        let turn = r.core.stage_turn(f);
+        let mut fx = Vec::new();
+        {
+            let mut t = r.core.tw();
+            t.apply(&Change::Remove { path: rp("f") }, &mut fx);
+            assert_eq!(t.get(f).unwrap().vis, Vis::PendingDelete);
+            t.cede(f, Some(own), pending_meta(9), &mut fx);
+            t.host_won(f, &mut fx);
+        }
+        drop(turn);
+        let t = r.core.t();
+        assert_eq!(t.resolve(&rp("f")), Some(f));
+        assert_eq!(t.get(f).unwrap().vis, Vis::PendingDelete);
+    }
+
+    #[test]
+    fn a_rename_onto_what_someone_else_put_there_since_is_told_apart() {
+        let r = rig("mv-newer");
+        host_file(&r.core.tree, "f", 1);
+        let gfs = GuestFs::new(r.core.clone());
+        let at = |p: &str| r.core.t().resolve(&rp(p)).unwrap();
+        let began = |p: &str| {
+            let t = r.core.t();
+            gfs.began(&t, at(p), t.get(at(p)).unwrap())
+        };
+        let taken = |over: Option<&Began>, p: &str| {
+            let t = r.core.t();
+            gfs.taken(&t, over, &rp(p), Some((at(p), t.get(at(p)).unwrap())))
+        };
+        let file = |n: u8| Meta {
+            hash: Some([n; 32]),
+            ..pending_meta(n.into())
+        };
+        let newer = |p: &str, n| {
+            let (path, meta) = (rp(p), file(n));
+            let up = Change::Upsert { path, meta, ver: 2 };
+            r.core.tw().apply(&up, &mut Vec::new());
+        };
+        let is = |n| Some(Expect::Is(file(n).version().unwrap()));
+        let over = began("f");
+        let was = Some(over.expect);
+        assert_eq!(taken(Some(&over), "f"), was);
+        let unknown = Began {
+            expect: Expect::Any,
+            ..began("f")
+        };
+        newer("f", 7);
+        assert_ne!(was, is(7));
+        assert_eq!(taken(Some(&over), "f"), was);
+        assert_eq!(taken(Some(&unknown), "f"), None, "not whatever is there");
+        assert_eq!(taken(Some(&began("f")), "f"), is(7));
+        // read here since by another program
+        let f = at("f");
+        r.core.tw().get_mut(f).unwrap().read_ver = file(7).version();
+        assert_eq!(taken(Some(&over), "f"), was);
+        host_file(&r.core.tree, "g", 3);
+        assert_eq!(taken(None, "g"), None, "nothing was there");
+        assert_eq!(taken(Some(&over), "g"), None, "another was");
+        // made here since
+        r.fake.plan("commit own", Ans::Hold);
+        write_new(&r, &gfs, ROOT, "own", b"own");
+        assert!(!came(&r, "own").since(None) && !came(&r, "own").since(Some(&over)));
+        // moved there here since, whatever somebody else did to it before, but not after
+        newer("g", 8);
+        let g = at("g");
+        assert!(came(&r, "g").since(Some(&over)));
+        assert!(r.core.tw().relink(g, (ROOT, "g"), ROOT, nm("f")));
+        assert!(!came(&r, "f").since(Some(&over)));
+        assert_eq!(taken(Some(&over), "f"), is(8));
+        newer("f", 9);
+        assert!(came(&r, "f").since(Some(&over)));
+        // left there by a save or a rename from here that heard no answer
+        let over = began("f");
+        newer("f", 11);
+        newer("f", 12);
+        assert_eq!(taken(Some(&over), "f"), Some(over.expect));
+        let v = file(12).version().unwrap();
+        r.core.writer.lost_there(&rp("f"), v, None);
+        assert_eq!(taken(Some(&over), "f"), None);
+        r.core.writer.lost_there(&rp("f"), v, Some(over.expect));
+        assert_eq!(taken(Some(&over), "f"), is(12));
+    }
+
+    fn came(r: &Rig, p: &str) -> Came {
+        let t = r.core.t();
+        let id = t.resolve(&rp(p)).unwrap();
+        Came::of(&t, id, t.get(id).unwrap())
+    }
+
+    #[test]
+    fn a_file_the_host_has_no_more_is_read_on_as_it_was_written() {
+        let r = rig("gone-own");
+        cached_file(&r, "f", b"old\n", 1);
+        r.core.tw().set_mounted(true);
+        r.core.replace_files(true);
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        r.core.t().add_lookup(f);
+        r.core.t().add_open(f);
+        let own = b"written\n";
+        let own = Version {
+            hash: *blake3::hash(own).as_bytes(),
+            size: own.len() as u64,
+        };
+        r.core
+            .cache
+            .insert_bytes(&own.hash, b"written\n", None)
+            .unwrap();
+        let gone = Refusal {
+            errno: REFUSED,
+            refused: true,
+            current: None,
+            own: Some(Box::new(own)),
+            over: None,
+        };
+        assert!(r.core.finish(f, Err(gone)).is_err());
+        assert_eq!(r.core.t().resolve(&rp("f")), None);
+        let gfs = GuestFs::new(r.core.clone());
+        assert_eq!(gfs.shared(f), Some((Some(own), RelPath::root())));
+    }
+
+    #[test]
+    fn a_file_whose_save_failed_is_read_on_as_it_was_written() {
+        let r = rig("lost-own");
+        cached_file(&r, "f", b"old\n", 1);
+        r.core.tw().set_mounted(true);
+        r.core.replace_files(true);
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        r.core.t().add_lookup(f);
+        let gfs = GuestFs::new(r.core.clone());
+        let (base, perm) = (r.core.t().get(f).unwrap().meta.version(), 0o644);
+        let o = OpenW {
+            path: &rp("f"),
+            base,
+            perm,
+            trunc: false,
+            staging: None,
+            over: None,
+        };
+        let (sid, fd) = gfs.open_staged(f, o, false).unwrap();
+        pwrite_all(fd.as_fd(), b"written\n", 0).unwrap();
+        r.fake.plan("commit f", Ans::Fail(WireErr::Io));
+        // with no word from the kernel of what it has
+        assert!(r.core.save_closed(f, sid, None).is_err());
+        gfs.let_go_staged(f, sid);
+        let own = *blake3::hash(b"written\n").as_bytes();
+        let (now, held) = (r.core.t().resolve(&rp("f")).unwrap(), gfs.shared(f));
+        assert_ne!(now, f);
+        assert_eq!(held.unwrap().0.map(|v| (v.hash, v.size)), Some((own, 8)));
+        assert_eq!(r.core.live_attr(f).unwrap().0.size, 8);
+        assert_eq!(r.core.live_attr(now).unwrap().0.size, 4);
+        // until the next save of it
+        let failed = Refusal {
+            errno: libc::EIO,
+            refused: false,
+            current: None,
+            own: Some(Box::new(version(9, 8))),
+            over: None,
+        };
+        let lost = || r.core.t().get(now).unwrap().lost.is_some();
+        assert!(r.core.finish(now, Err(failed)).is_err() && lost());
+        assert!(r.core.finish(now, Ok(Flushed::Clean)).is_ok() && !lost());
+    }
+
+    #[test]
+    fn a_save_that_failed_leaves_what_the_host_told_of_meanwhile_in_view() {
+        for replaces in [false, true] {
+            let r = rig("failed-told");
+            cached_file(&r, "f", b"old\n", 1);
+            r.core.tw().set_mounted(true);
+            if replaces {
+                r.core.replace_files(true);
+            }
+            let f = r.core.t().resolve(&rp("f")).unwrap();
+            r.core.t().add_lookup(f);
+            let gfs = GuestFs::new(r.core.clone());
+            let o = OpenW {
+                path: &rp("f"),
+                base: None,
+                perm: 0o644,
+                trunc: false,
+                staging: None,
+                over: None,
+            };
+            let (sid, fd) = gfs.open_staged(f, o, false).unwrap();
+            pwrite_all(fd.as_fd(), b"ours\n", 0).unwrap();
+            cached_file(&r, "f", b"theirs\n", 2);
+            r.fake.plan("commit f", Ans::Fail(WireErr::Io));
+            assert!(r.core.save_closed(f, sid, None).is_err());
+            gfs.let_go_staged(f, sid);
+            let t = r.core.t();
+            let n = t.get(t.resolve(&rp("f")).unwrap()).unwrap();
+            let theirs = Version {
+                hash: *blake3::hash(b"theirs\n").as_bytes(),
+                size: 7,
+            };
+            assert_eq!(n.meta.version(), Some(theirs), "{replaces}");
+            assert_eq!(node_expect(n, t.index_id()), Expect::Is(theirs));
+        }
+    }
+
+    // a save from here got no answer, the host told of it, and of what somebody else saved over it
+    #[test]
+    fn a_file_somebody_put_back_is_not_deleted_as_a_save_that_was_lost() {
+        let r = rig("rm-put-back");
+        let has = |b: u8| timed(i64::from(b), Some([b; 32]));
+        let at = |b: u8| has(b).version().unwrap();
+        r.core
+            .writer
+            .lost_there(&rp("f"), at(2), Some(Expect::Is(at(1))));
+        for b in [1, 2, 3] {
+            let up = Change::Upsert {
+                path: rp("f"),
+                meta: has(b),
+                ver: b.into(),
+            };
+            let mut t = r.core.tw();
+            r.core.told_of(&t, &up);
+            t.apply(&up, &mut Vec::new());
+        }
+        // the next save failed too
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        {
+            let mut t = r.core.tw();
+            let n = t.get_mut(f).unwrap();
+            n.sends(at(4));
+            n.over = Some(Expect::Is(at(3)));
+        }
+        let gfs = GuestFs::new(r.core.clone());
+        r.fake.plan("rm f", Ans::Hold);
+        unlink(&gfs, ROOT, "f").unwrap();
+        wait_for("the delete", || r.fake.sent() == ["rm f"]);
+        r.fake.holds("f", Ok(has(2)));
+        r.fake.answer(kept(has(2)));
+        pump(&r.core);
+        assert_eq!(r.fake.sent(), ["rm f"]);
+        assert_eq!(shown_file(&r).and_then(|m| m.hash), Some([2; 32]));
+        assert_eq!(refused(&r), [rp("f")]);
+    }
+
+    #[test]
+    fn a_link_waiting_in_a_folder_that_became_a_file_is_told_of_after_the_folders_late_answer() {
+        // or both were made there before it became one
+        for refuses in [true, false] {
+            let r = rig("aside-late");
+            for op in ["mk b", "mk b/a"] {
+                r.fake.plan(op, Ans::Hold);
+            }
+            let gfs = GuestFs::new(r.core.clone());
+            let b = gfs.make_dir(ROOT, &nm("b"), 0o755).unwrap();
+            gfs.make_link(b, &nm("a"), "t").unwrap();
+            wait_for("both", || r.fake.sent() == ["mk b", "mk b/a"]);
+            r.fake.answer(host_done(0o755));
+            host_file(&r.core.tree, "b", 2);
+            r.fake.holds("b", Ok(pending_meta(1)));
+            pump(&r.core);
+            r.fake.answer(match refuses {
+                true => Err(RpcError::Wire(WireErr::NotDir)),
+                false => host_done(0o777),
+            });
+            pump(&r.core);
+            assert_eq!(refused(&r).as_slice(), &[rp("b/a")][..usize::from(refuses)]);
+            let t = r.core.t();
+            let now = t.resolve(&rp("b")).unwrap();
+            assert_eq!(t.get(now).unwrap().meta.kind, Kind::File);
+            assert!(t.get(b).is_none_or(|n| !n.attached()), "{refuses}");
+            assert!(!t.is_aside(b), "{refuses}");
+        }
+    }
+
+    #[test]
+    fn a_new_file_that_went_into_a_folder_made_where_its_own_was_is_shown_there() {
+        // the answer can overtake what the host told before it
+        for early in [false, true] {
+            let r = rig("new-old-name");
+            host_dir(&r.core.tree, "c", 1);
+            let gfs = GuestFs::new(r.core.clone());
+            r.fake.plan("commit c/f", Ans::Hold);
+            let c = r.core.t().resolve(&rp("c")).unwrap();
+            write_new(&r, &gfs, c, "f", b"new\n");
+            wait_for("the save", || r.fake.sent() == ["commit c/f"]);
+            let new = Meta {
+                hash: Some(*blake3::hash(b"new\n").as_bytes()),
+                ..pending_meta(4)
+            };
+            r.fake.holds("c/f", Ok(new.clone()));
+            r.fake.holds("b/f", Err(WireErr::NotFound));
+            let answer = || r.fake.answer(Ok(Reply::Done { meta: new.clone() }));
+            if early {
+                answer();
+                pump(&r.core);
+            }
+            // somebody renamed the folder and made another before the host got to it
+            let (from, to) = (rp("c"), rp("b"));
+            let moved = Change::Rename {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            r.core.tw().apply(&moved, &mut Vec::new());
+            r.core.moved_by_host(&from, &to, &[]);
+            host_dir(&r.core.tree, "c", 3);
+            assert!(there(&r, "b/f") && !there(&r, "c/f"));
+            if !early {
+                answer();
+            }
+            pump(&r.core);
+            pump_all(&r.core);
+            assert!(there(&r, "c/f") && !there(&r, "b/f"), "{early}");
+            assert_eq!(refused(&r), []);
+        }
+    }
+
+    // what the host lists under the new name needs no question
+    #[test]
+    fn a_folder_that_went_into_one_made_where_its_own_was_is_shown_there_with_all_in_it() {
+        for listed in [false, true] {
+            let r = rig("new-tree-old-name");
+            host_dir(&r.core.tree, "c", 1);
+            let gfs = GuestFs::new(r.core.clone());
+            let c = r.core.t().resolve(&rp("c")).unwrap();
+            let sub = gfs.make_dir(c, &nm("sub"), 0o755).unwrap();
+            gfs.make_link(sub, &nm("l"), "t").unwrap();
+            write_new(&r, &gfs, sub, "f", b"new\n");
+            wait_for("all three", || r.fake.sent().len() == 3);
+            for _ in 0..3 {
+                pump(&r.core);
+            }
+            pump_all(&r.core);
+            let of = |p: &str| shown_as(&r, p);
+            let told: Vec<_> = ["sub", "sub/f", "sub/l"]
+                .into_iter()
+                .filter(|_| listed)
+                .map(|p| Change::Upsert {
+                    path: rp(&format!("b/{p}")),
+                    meta: of(&format!("c/{p}")),
+                    ver: 2,
+                })
+                .collect();
+            r.fake.holds("c", Err(WireErr::IsDir));
+            r.fake.holds("c/sub", Err(WireErr::IsDir));
+            r.fake.holds("c/sub/f", Ok(of("c/sub/f")));
+            r.fake.holds("c/sub/l", Err(WireErr::Invalid));
+            for p in ["b/sub", "b/sub/f", "b/sub/l"] {
+                r.fake.holds(p, Err(WireErr::NotFound));
+            }
+            let (from, to) = (rp("c"), rp("b"));
+            let moved = Change::Rename {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            r.core.tw().apply(&moved, &mut Vec::new());
+            lock(&r.fake.asked).clear();
+            r.core.moved_by_host(&from, &to, &told);
+            pump_all(&r.core);
+            assert_eq!(lock(&r.fake.asked).is_empty(), listed);
+            let at = if listed { "b" } else { "c" };
+            for p in ["sub", "sub/f", "sub/l"] {
+                assert!(there(&r, &format!("{at}/{p}")), "{at}/{p}");
+            }
+            assert_eq!(there(&r, "b/sub"), listed);
+            let link = shown_as(&r, &format!("{at}/sub/l")).link;
+            assert_eq!(link.map(|l| l.as_str().to_owned()), Some("t".to_owned()));
+        }
+    }
+
+    // the host answers for the rename before its word of the folder is in, or after
+    #[test]
+    fn an_atomic_save_in_a_folder_that_was_made_again_shows_both_files() {
+        for early in [false, true] {
+            let r = rig("mv-old-name");
+            host_dir(&r.core.tree, "c", 1);
+            cached_file(&r, "c/f", b"old\n", 2);
+            let gfs = GuestFs::new(r.core.clone());
+            let c = r.core.t().resolve(&rp("c")).unwrap();
+            write_new(&r, &gfs, c, "tmp", b"new\n");
+            pump(&r.core);
+            pump_all(&r.core);
+            let (old, new) = (shown_as(&r, "c/f"), shown_as(&r, "c/tmp"));
+            r.fake.plan("mv c/tmp c/f", Ans::Hold);
+            r.fake.holds("c/f", Ok(new.clone()));
+            r.fake.holds("b/f", Ok(old.clone()));
+            for p in ["c/tmp", "b/tmp"] {
+                r.fake.holds(p, Err(WireErr::NotFound));
+            }
+            let (from, to) = (rp("c"), rp("b"));
+            let word = || {
+                let (path, meta) = (rp("b/f"), old.clone());
+                let up = Change::Upsert { path, meta, ver: 3 };
+                {
+                    let mut t = r.core.tw();
+                    let (from, to) = (from.clone(), to.clone());
+                    t.apply(&Change::Rename { from, to }, &mut Vec::new());
+                    t.apply(&up, &mut Vec::new());
+                }
+                r.core.moved_by_host(&from, &to, &[up]);
+                host_dir(&r.core.tree, "c", 4);
+            };
+            let answer = || r.fake.answer(Ok(Reply::Done { meta: new.clone() }));
+            std::thread::scope(|s| {
+                let h = s.spawn(|| rename(&gfs, "c/tmp", "c/f"));
+                wait_for("the rename", || r.fake.sent().len() == 2);
+                if early {
+                    answer();
+                } else {
+                    word();
+                    answer();
+                }
+                assert_eq!(h.join().unwrap(), Ok(()));
+            });
+            if early {
+                word();
+            }
+            pump_all(&r.core);
+            let holds = |p: &str| there(&r, p).then(|| shown_as(&r, p).hash);
+            assert_eq!(holds("c/f"), Some(new.hash), "{early}");
+            assert_eq!(holds("b/f"), Some(old.hash), "{early}");
+        }
+    }
+
+    // what was written is not lost with it, whoever took it away
+    #[test]
+    fn a_save_of_a_file_that_is_gone_from_the_host_makes_it_anew() {
+        let r = rig("save-gone");
+        cached_file(&r, "b", b"was\n", 1);
+        let gfs = GuestFs::new(r.core.clone());
+        let b = r.core.t().resolve(&rp("b")).unwrap();
+        r.fake.plan("commit b", Ans::Hold);
+        let o = OpenW {
+            path: &rp("b"),
+            base: r.core.t().get(b).unwrap().meta.version(),
+            perm: 0o600,
+            trunc: false,
+            staging: None,
+            over: None,
+        };
+        let (sid, fd) = gfs.open_staged(b, o, false).unwrap();
+        pwrite_all(fd.as_fd(), b"now\n", 0).unwrap();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| r.core.save_closed(b, sid, None));
+            wait_for("the save", || r.fake.sent() == ["commit b"]);
+            r.fake.plan("commit b", Ans::Done);
+            r.fake.answer(Ok(Reply::Conflict {
+                current: None,
+                inline: None,
+            }));
+            assert_eq!(h.join().unwrap(), Ok(()));
+        });
+        let all = lock(&r.fake.commits).clone();
+        let over: Vec<_> = all.iter().map(|(_, over, _)| *over).collect();
+        assert!(matches!(over[..], [Expect::Is(_), Expect::Absent]));
+        assert!(there(&r, "b") && refused(&r).is_empty());
+    }
+
+    // no answer to it will come any more, and the host tells a guest nothing of its own rename
+    #[test]
+    fn how_a_rename_ended_that_ran_out_of_time_is_asked_once_the_host_is_past_it() {
+        for dir in [false, true] {
+            let r = rig("mv-late");
+            let (was, now) = if dir { ("b/f", "c/f") } else { ("b", "c") };
+            if dir {
+                host_dir(&r.core.tree, "b", 1);
+            }
+            cached_file(&r, was, b"was\n", 2);
+            let gfs = GuestFs::new(r.core.clone());
+            for op in ["mv b c", "rm c"] {
+                r.fake.plan(op, Ans::Hold);
+            }
+            let hasty = Duration::from_millis(30);
+            r.core.writer.limit(hasty, hasty);
+            assert_eq!(rename(&gfs, "b", "c"), Err(Errno::EIO));
+            wait_for("the question", || r.fake.sent() == ["mv b c", "rm c"]);
+            let kept = shown_as(&r, was);
+            r.fake.holds("b", Err(WireErr::NotFound));
+            r.fake.holds("c", Err(WireErr::IsDir));
+            r.fake.holds(now, Ok(kept));
+            // it is not heard any more
+            r.fake.answer(host_done(0o755));
+            assert!(there(&r, was) && !there(&r, now));
+            r.fake.answer(Ok(Reply::Conflict {
+                current: None,
+                inline: None,
+            }));
+            if dir {
+                // the host is too busy to say, and what is in the folder does not go from view for that
+                r.fake.holds("c", Err(WireErr::Busy));
+                r.fake.plan("rm c", Ans::Done);
+                pump(&r.core);
+                assert!(there(&r, was) && !there(&r, "c"));
+                r.fake.holds("c", Err(WireErr::IsDir));
+            }
+            pump(&r.core);
+            pump_all(&r.core);
+            assert!(there(&r, now) && !there(&r, "b"), "{dir}");
+            assert!(r.core.writer.all_doubts().is_empty());
+        }
+    }
+
+    fn shown_as(r: &Rig, path: &str) -> Meta {
+        let t = r.core.t();
+        let id = t.resolve(&rp(path)).unwrap();
+        t.get(id).unwrap().meta.clone()
+    }
+
+    #[test]
+    fn a_replaced_file_is_not_read_as_one_of_another_length() {
+        for (now, fits) in [(&b"new\n"[..], true), (b"longer\n", false)] {
+            let r = rig("replaced-length");
+            let old = [7; 32];
+            lock(&r.fake.blobs).insert(old, None);
+            let up = Change::Upsert {
+                path: rp("f"),
+                meta: Meta {
+                    hash: Some(old),
+                    ..pending_meta(4)
+                },
+                ver: 1,
+            };
+            let mut t = r.core.tw();
+            t.set_mounted(true);
+            t.replace_files(true);
+            t.apply(&up, &mut Vec::new());
+            let f = t.resolve(&rp("f")).unwrap();
+            t.complete_create(ROOT, "f");
+            t.add_lookup(f);
+            drop(t);
+            cached_file(&r, "f", now, 2);
+            assert!(r.core.t().was_replaced(f));
+            let gfs = GuestFs::new(r.core.clone());
+            let read = gfs.any_version(f, &rp("f"));
+            // only macos keeps to the length it was told
+            assert_eq!(read.is_ok(), fits || !cfg!(target_os = "macos"));
+        }
+    }
+
+    // what a program writes to it goes ahead of the rename, in the place of a save that got no answer
+    #[test]
+    fn a_file_moved_over_a_link_goes_after_the_answer_for_its_last_save() {
+        let r = rig("mv-over-link");
+        let link = Meta {
+            kind: Kind::Symlink,
+            hash: None,
+            link: Some(LinkTarget::new("t").unwrap()),
+            ..timed(3, None)
+        };
+        let up = Change::Upsert {
+            path: rp("c"),
+            meta: link.clone(),
+            ver: 1,
+        };
+        r.core.tw().apply(&up, &mut Vec::new());
+        let gfs = GuestFs::new(r.core.clone());
+        r.fake.plan("commit b", Ans::Hold);
+        let (b, src) = gfs.new_file(ROOT, &nm("b"), 0o644).unwrap();
+        let Src::Staged { id, fd } = src else {
+            panic!("a synced file is staged");
+        };
+        pwrite_all(fd.as_fd(), b"one\n", 0).unwrap();
+        let sent = r.core.writer.flush(id, false);
+        r.core.finish(b, sent).unwrap();
+        wait_for("the first save", || r.fake.sent() == ["commit b"]);
+        // it landed, and the link drops
+        offline(&r);
+        r.fake.answer(Err(RpcError::Closed));
+        let long = Duration::from_secs(20);
+        r.core.writer.limit(long, long);
+        let next = Fake::new();
+        for op in ["commit b", "rm c"] {
+            next.plan(op, Ans::Hold);
+        }
+        pwrite_all(fd.as_fd(), b"two\n", 4).unwrap();
+        let ver = |b: &[u8]| Meta {
+            hash: Some(*blake3::hash(b).as_bytes()),
+            ..pending_meta(b.len() as u64)
+        };
+        let commits = || next.sent().iter().filter(|s| *s == "commit b").count();
+        std::thread::scope(|s| {
+            let h = s.spawn(|| rename(&gfs, "b", "c"));
+            wait_for("the second save", || {
+                r.core.t().get(b).unwrap().meta.size == 8
+            });
+            let again = Some(next.clone() as Arc<dyn Remote>);
+            r.core.cache.remote().set(again);
+            wait_for("it to be sent", || commits() == 1);
+            next.answer(kept(ver(b"one\n")));
+            wait_for("it on top of the first", || commits() == 2);
+            next.answer(Ok(Reply::Done {
+                meta: ver(b"one\ntwo\n"),
+            }));
+            wait_for("the question", || next.sent().contains(&"rm c".to_owned()));
+            next.answer(kept(link.clone()));
+            assert_eq!(h.join().unwrap(), Ok(()));
+        });
+        assert_eq!(next.sent(), ["commit b", "commit b", "rm c", "mv b c"]);
     }
 
     #[test]
@@ -10868,8 +13178,16 @@ mod tests {
     }
 
     fn rename(gfs: &GuestFs, from: &str, to: &str) -> Result<(), Errno> {
-        let (from, to) = (OsStr::new(from), OsStr::new(to));
-        gfs.do_rename(ROOT, from, ROOT, to, RenameFlags::empty())
+        let at = |p: &str| {
+            let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
+            let dir = match dir {
+                "" => ROOT,
+                d => gfs.core.t().resolve(&rp(d)).unwrap(),
+            };
+            (dir, OsStr::new(name).to_owned())
+        };
+        let ((from, name), (to, newname)) = (at(from), at(to));
+        gfs.do_rename(from, &name, to, &newname, RenameFlags::empty())
     }
 
     #[test]
@@ -10922,6 +13240,719 @@ mod tests {
         assert_eq!(cut, Err(en(REFUSED)));
         assert_eq!(r.fake.sent(), ["rm f"]);
         assert!(!r.core.writer.take_refused_name(&rp("f")), "given out once");
+    }
+
+    #[test]
+    fn a_file_cut_short_by_its_name_has_that_length_at_once() {
+        let r = rig("cut-by-name");
+        cached_file(&r, "f", b"content", 1);
+        let gfs = GuestFs::new(r.core.clone());
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        // a program read it, so the kernel has it as the host has
+        let mut t = r.core.tw();
+        let n = t.get_mut(f).unwrap();
+        (n.page, n.shown) = (n.meta.hash, n.meta.version());
+        drop(t);
+        let short = Version {
+            hash: *blake3::hash(b"cont").as_bytes(),
+            size: 4,
+        };
+        let meta = Meta {
+            hash: Some(short.hash),
+            ..pending_meta(4)
+        };
+        r.fake.plan("commit f", Ans::Hold);
+        std::thread::scope(|s| {
+            let cut = s.spawn(|| gfs.do_setattr(f, None, None, None, Some(4), None, None, None));
+            wait_for("the save", || r.fake.sent() == ["commit f"]);
+            r.fake.answer(Ok(Reply::Done { meta }));
+            assert_eq!(cut.join().unwrap(), Ok(()));
+        });
+        let (a, ..) = r.core.live_attr(f).unwrap();
+        assert_eq!(a.size, 4);
+        assert!(!r.core.t().get(f).unwrap().behind());
+    }
+
+    // as on macos, where the length a file is closed with stands
+    #[test]
+    fn a_cut_by_name_that_is_not_saved_leaves_a_file_of_the_old_length_there() {
+        let theirs = b"theirs\0";
+        let other = Reply::Conflict {
+            current: Some(Meta {
+                hash: Some(*blake3::hash(theirs).as_bytes()),
+                ..pending_meta(theirs.len() as u64)
+            }),
+            inline: Some(Bytes(theirs.to_vec())),
+        };
+        let lost = || Err(RpcError::Wire(WireErr::Io));
+        for (tag, to, answer, left) in [
+            ("cut-lost", 0, lost(), 8),
+            ("cut-short-lost", 4, lost(), 8),
+            ("cut-refused", 0, Ok(other.clone()), 7),
+            ("cut-short-refused", 4, Ok(other), 7),
+        ] {
+            let r = rig(tag);
+            cached_file(&r, "f", b"content\0", 1);
+            r.core.tw().set_mounted(true);
+            r.core.replace_files(true);
+            let gfs = GuestFs::new(r.core.clone());
+            let f = r.core.t().resolve(&rp("f")).unwrap();
+            r.core.t().add_lookup(f);
+            r.core.tw().tell(f, (7, 8));
+            r.fake.plan("commit f", Ans::Hold);
+            std::thread::scope(|s| {
+                let cut =
+                    s.spawn(|| gfs.do_setattr(f, None, None, None, Some(to), None, None, None));
+                if to == 0 {
+                    assert_eq!(cut.join().unwrap(), Ok(()));
+                    r.core.tw().tell(f, (9, 0));
+                    wait_for("the save", || r.fake.sent() == ["commit f"]);
+                    r.fake.answer(answer);
+                } else {
+                    wait_for("the save", || r.fake.sent() == ["commit f"]);
+                    r.fake.answer(answer);
+                    assert!(cut.join().unwrap().is_err());
+                }
+            });
+            let size = |id| r.core.live_attr(id).unwrap().0.size;
+            wait_for("the end of it", || {
+                let now = r.core.t().resolve(&rp("f")).unwrap();
+                r.core.t().get(f).unwrap().staging.is_none() && size(now) == left
+            });
+            // whoever finds the old one yet reads what has its length
+            let t = r.core.t();
+            let old = t.get(f).unwrap();
+            assert_eq!(old.meta.size, old.told((1, 1)).1, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_mode_set_on_a_file_just_replaced_goes_to_what_took_its_name() {
+        let r = rig("mode-replaced");
+        host_file(&r.core.tree, "f", 1);
+        host_file(&r.core.tree, "g", 2);
+        let gfs = GuestFs::new(r.core.clone());
+        let [f, g] = ["f", "g"].map(|p| r.core.t().resolve(&rp(p)).unwrap());
+        // the kernel looked it up right before
+        r.core.t().add_lookup(f);
+        rename(&gfs, "g", "f").unwrap();
+        let mode =
+            |fs: &Served, id| fs.do_setattr(id, Some(0o600), None, None, None, None, None, None);
+        let set = || gfs.set_meant(f, mode);
+        if cfg!(target_os = "linux") {
+            assert_eq!(set(), Err(Errno::ESTALE), "it asks for the name again");
+            mode(&gfs, g).unwrap();
+        } else {
+            set().unwrap();
+        }
+        assert_eq!(r.fake.sent(), ["mv g f", "attr f"]);
+        assert_eq!(r.core.t().resolve(&rp("f")), Some(g));
+        // one that is gone for good is not found
+        r.core.tw().remove(g);
+        if !cfg!(target_os = "linux") {
+            assert_eq!(set(), Err(Errno::ENOENT));
+        }
+    }
+
+    #[test]
+    fn an_answer_for_a_file_replaced_meanwhile_is_dealt_with_for_what_replaced_it() {
+        // whether what the host has there came from here
+        for ours in [true, false] {
+            let r = rig("mode-heir");
+            let has = |b: u8| timed(i64::from(b), Some([b; 32]));
+            host_entry(&r.core.tree, has(1), 1);
+            let f = r.core.t().resolve(&path()).unwrap();
+            let (at, was) = {
+                let mut t = r.core.tw();
+                t.replace_files(true);
+                t.set_mounted(true);
+                t.add_lookup(f);
+                let n = t.get_mut(f).unwrap();
+                (n.attrs, n.sets) = (1, (1, 0));
+                let (node, born, path) = (f, n.r#gen, path());
+                (SentFor { node, born, path }, n.was())
+            };
+            if ours {
+                let v = has(2).version().unwrap();
+                r.core.writer.lost_there(&path(), v, None);
+            }
+            host_entry(&r.core.tree, has(2), 2);
+            let now = r.core.t().resolve(&path()).unwrap();
+            assert!(now != f && r.core.t().get(now).unwrap().attrs == 1);
+            let set = AttrSet {
+                expect: Expect::Is(has(1).version().unwrap()),
+                perm: Some(0o600),
+                mtime_ns: None,
+                was,
+            };
+            r.core
+                .landed(at.clone(), Some(set), Landing::Conflict(Some(has(2))));
+            let sent = !r.fake.sent().is_empty() || {
+                std::thread::sleep(Duration::from_millis(50));
+                !r.fake.sent().is_empty()
+            };
+            assert_eq!((sent, refused(&r).is_empty()), (ours, ours));
+            let id = (at.node, at.born);
+            assert_eq!(r.core.t().heir_of(id), id, "nothing is on its way");
+        }
+    }
+
+    #[test]
+    fn the_injector_gives_a_file_only_the_date_it_still_has() {
+        let r = rig("inj-date");
+        host_entry(&r.core.tree, timed(7, Some([1; 32])), 1);
+        let f = r.core.t().resolve(&path()).unwrap();
+        let at = r.core.t().get(f).unwrap().meta.mtime_ns;
+        let time = |at| {
+            let at = UNIX_EPOCH + Duration::from_nanos(at as u64);
+            Some(TimeOrNow::SpecificTime(at))
+        };
+        let dated = |at| r.core.is_dated(f, time(at), time(at));
+        assert!(dated(at) && !dated(at + 1));
+        assert!(r.core.is_dated(f, None, time(at + 1)), "the kernel's own");
+        r.core.tw().get_mut(f).unwrap().staging = Some(1);
+        assert!(!dated(at), "somebody writes to it");
+    }
+
+    #[test]
+    fn a_date_set_on_a_file_that_was_replaced_is_for_the_one_that_has_its_name() {
+        let r = rig("date-replaced");
+        host_entry(&r.core.tree, timed(7, Some([1; 32])), 1);
+        let gfs = GuestFs::new(r.core.clone());
+        let old = r.core.t().resolve(&path()).unwrap();
+        {
+            let mut t = r.core.tw();
+            t.replace_files(true);
+            t.set_mounted(true);
+            t.add_lookup(old);
+        }
+        host_entry(&r.core.tree, timed(9, Some([2; 32])), 2);
+        let new = r.core.t().resolve(&path()).unwrap();
+        assert!(old != new && r.core.t().was_replaced(old));
+        let at = Some(TimeOrNow::SpecificTime(UNIX_EPOCH));
+        let set = |atime| gfs.do_setattr(old, None, None, None, None, atime, at, None);
+        assert!(set(at).is_err());
+        // linux flushes times of its own to a file it no longer shows
+        assert_eq!(set(None).is_ok(), cfg!(target_os = "linux"));
+        assert_eq!(r.core.t().get(new).unwrap().meta, timed(9, Some([2; 32])));
+    }
+
+    // a file a program just made, where a new version of one is another file
+    fn replaced_anew(r: &Rig, m: Meta) -> (NodeId, u64) {
+        host_entry(&r.core.tree, m, 1);
+        let f = r.core.t().resolve(&path()).unwrap();
+        let mut t = r.core.tw();
+        t.replace_files(true);
+        t.set_mounted(true);
+        t.add_lookup(f);
+        (f, t.get(f).unwrap().r#gen)
+    }
+
+    #[test]
+    fn a_rename_in_a_folder_found_under_another_name_shows_there() {
+        let r = rig("rename-moved");
+        let dir = |path: &str, ver| Change::Upsert {
+            path: rp(path),
+            meta: dir_meta(0o755),
+            ver,
+        };
+        let file = |path: &str, ver| Change::Upsert {
+            path: rp(path),
+            meta: timed(1, Some([1; 32])),
+            ver,
+        };
+        let tell = |all: &[Change]| {
+            let mut t = r.core.tw();
+            all.iter().for_each(|c| t.apply(c, &mut Vec::new()));
+        };
+        tell(&[dir("c", 1), dir("a", 2), file("a/f", 3)]);
+        r.fake.plan("mk a/new", Ans::Hold);
+        r.fake.plan("mv a/f a/g", Ans::Hold);
+        let gfs = GuestFs::new(r.core.clone());
+        let a = r.core.t().resolve(&rp("a")).unwrap();
+        // something waits in the folder, which keeps it here
+        gfs.make_dir(a, &nm("new"), 0o755).unwrap();
+        wait_for("the folder", || r.fake.sent().len() == 1);
+        std::thread::scope(|s| {
+            let (f, g) = (OsStr::new("f"), OsStr::new("g"));
+            let mv = s.spawn(|| gfs.do_rename(a, f, a, g, RenameFlags::empty()));
+            wait_for("the rename", || r.fake.sent().len() == 2);
+            // a rename of the folder had landed though it seemed to fail, as a new link shows
+            tell(&[
+                dir("c/a", 4),
+                file("c/a/f", 5),
+                Change::Remove { path: rp("a") },
+            ]);
+            // whoever looks at the moves finds the tree as they say
+            let moves = r.core.writer.moves.list();
+            let follow = s.spawn(|| r.core.follow_landed(&rp("a"), &rp("c/a")));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(r.core.t().resolve(&rp("a/new")).is_some());
+            assert!(moves.touches(&rp("a/f")));
+            drop(moves);
+            assert!(follow.join().unwrap());
+            assert!(r.core.writer.moves.list().touches(&rp("c/a/f")));
+            r.fake.answer(host_done(0o755));
+            let meta = timed(1, Some([1; 32]));
+            r.fake.answer(Ok(Reply::Done { meta }));
+            assert_eq!(mv.join().unwrap(), Ok(()));
+        });
+        let t = r.core.t();
+        let there = |p: &str| t.resolve(&rp(p)).is_some();
+        assert!(there("c/a/g") && !there("c/a/f") && !there("a"));
+    }
+
+    // what a folder has on the host as that turns out to have moved it
+    fn moved_there(r: &Rig, from: &str, to: &str, all: &[(&str, Meta)]) {
+        let mut t = r.core.tw();
+        for (p, meta) in all {
+            let (path, meta) = (rp(&format!("{to}{p}")), meta.clone());
+            t.apply(&Change::Upsert { path, meta, ver: 7 }, &mut Vec::new());
+        }
+        t.apply(&Change::Remove { path: rp(from) }, &mut Vec::new());
+    }
+
+    #[test]
+    fn a_delete_goes_where_its_folder_turned_out_to_have_gone() {
+        for refuses in [false, true] {
+            let r = rig("rm-followed");
+            host_dir(&r.core.tree, "b", 1);
+            cached_file(&r, "b/x", b"x", 2);
+            let x = r.core.t().resolve(&rp("b/x")).unwrap();
+            let x = r.core.t().get(x).unwrap().meta.clone();
+            let gfs = GuestFs::new(r.core.clone());
+            r.core.writer.pause();
+            let b = r.core.t().resolve(&rp("b")).unwrap();
+            assert_eq!(unlink(&gfs, b, "x"), Ok(()));
+            moved_there(&r, "b", "a", &[("", dir_meta(0o755)), ("/x", x)]);
+            assert!(there(&r, "a/x"));
+            assert!(r.core.follow_landed(&rp("b"), &rp("a")));
+            assert!(!there(&r, "a/x") && !there(&r, "b"));
+            assert!(r.core.writer.delete_pending(&rp("a/x")));
+            if refuses {
+                r.fake.plan("rm a/x", Ans::Hold);
+                r.fake.holds("a/x", Ok(timed(8, Some([8; 32]))));
+            }
+            r.core.writer.resume();
+            wait_for("the delete", || r.fake.sent() == ["rm a/x"]);
+            if refuses {
+                r.fake.answer(kept(timed(8, Some([8; 32]))));
+            }
+            pump(&r.core);
+            assert_eq!(there(&r, "a/x"), refuses);
+            assert_eq!(refused(&r).as_slice(), &[rp("a/x")][..usize::from(refuses)]);
+            assert!(there(&r, "a") && !r.core.writer.deleting());
+        }
+    }
+
+    // programs find them by the name the folder has, and they are kept by path
+    #[test]
+    fn ignored_files_go_along_with_a_folder_that_has_another_name_on_the_host() {
+        // renamed there by somebody, and by a rename from here that heard no answer
+        for landed in [false, true] {
+            let r = rig("ignored-moved");
+            let held = r.scratch.0.join("overlay");
+            for (p, ver) in [("b", 1), ("b/sub", 2)] {
+                host_dir(&r.core.tree, p, ver);
+            }
+            for d in ["b/out", "b/sub/out", "a/out"] {
+                std::fs::create_dir_all(held.join(d)).unwrap();
+            }
+            for p in ["b/out/f", "b/sub/out/g", "a/out/h"] {
+                std::fs::write(held.join(p), p).unwrap();
+            }
+            let load = |p: &str| {
+                let dir = r.core.t().resolve(&rp(p)).unwrap();
+                r.core.load_local(dir);
+            };
+            load("b");
+            let mut fx = Vec::new();
+            if landed {
+                moved_there(
+                    &r,
+                    "b",
+                    "a",
+                    &[("", dir_meta(0o755)), ("/sub", dir_meta(0o755))],
+                );
+                // somebody looked there before that was known
+                load("a");
+                load("a/sub");
+                r.core.follow_landed(&rp("b"), &rp("a"));
+                fx.extend(r.core.take_kicked());
+            } else {
+                let (from, to) = (rp("b"), rp("a"));
+                let moved = Change::Rename { from, to };
+                r.core.tw().apply(&moved, &mut Vec::new());
+                r.core.carry_local(&rp("b"), &rp("a"), &mut fx);
+            }
+            assert!(!held.join("b").exists() && !there(&r, "b"), "{landed}");
+            let a = r.core.t().resolve(&rp("a")).unwrap();
+            assert!(fx.contains(&Effect::InvalEntry(a, nm("out"))), "{fx:?}");
+            load("a");
+            load("a/sub");
+            for (p, was) in [
+                ("a/out/f", "b/out/f"),
+                ("a/sub/out/g", "b/sub/out/g"),
+                ("a/out/h", "a/out/h"),
+            ] {
+                assert_eq!(std::fs::read(held.join(p)).unwrap(), was.as_bytes());
+                load(&p[..p.len() - 2]);
+                assert!(there(&r, p), "{landed} {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ignored_file_never_takes_the_place_of_another() {
+        let r = rig("ignored-both");
+        let held = r.scratch.0.join("overlay");
+        for (p, ver) in [("a", 1), ("b", 2)] {
+            host_dir(&r.core.tree, p, ver);
+        }
+        for d in ["a/out", "a/x", "b/out", "b/y"] {
+            std::fs::create_dir_all(held.join(d)).unwrap();
+        }
+        // both have a file of that name, or one of them a folder
+        let files = [
+            "a/env", "b/env", "a/out/f", "b/out/f", "a/x/g", "b/x", "a/y", "b/y/g",
+        ];
+        for p in files {
+            std::fs::write(held.join(p), p).unwrap();
+        }
+        let moved = Change::Rename {
+            from: rp("b"),
+            to: rp("a"),
+        };
+        r.core.tw().apply(&moved, &mut Vec::new());
+        r.core.carry_local(&rp("b"), &rp("a"), &mut Vec::new());
+        for p in files {
+            let (dir, name) = p.split_once('/').unwrap();
+            let now = if dir == "a" { "b" } else { "a" };
+            let now = held.join(now).join(name);
+            assert_eq!(std::fs::read(&now).unwrap(), p.as_bytes(), "{now:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_only_changes_its_spelling_keeps_its_empty_folders() {
+        let r = rig("spelled");
+        let held = r.scratch.0.join("overlay");
+        std::fs::create_dir_all(held.join("Lib/target/tmp")).unwrap();
+        let up = r.core.overlay.as_fd();
+        move_entry(up, "Lib", up, "lib", 0);
+        assert!(held.join("lib/target/tmp").exists());
+        let names = std::fs::read_dir(&held).unwrap();
+        let names: Vec<_> = names.map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["lib"]);
+    }
+
+    #[test]
+    fn a_change_sent_after_one_that_went_astray_is_not_lost_with_it() {
+        let r = rig("two-under-way");
+        let has = |b: u8| timed(i64::from(b), Some([b; 32]));
+        let (node, born) = replaced_anew(&r, has(1));
+        let was = {
+            let mut t = r.core.tw();
+            let n = t.get_mut(node).unwrap();
+            (n.attrs, n.sets) = (2, (1, 1));
+            n.was()
+        };
+        let at = || SentFor {
+            node,
+            born,
+            path: path(),
+        };
+        let set = |perm, mtime_ns| AttrSet {
+            expect: Expect::Is(has(1).version().unwrap()),
+            perm,
+            mtime_ns,
+            was,
+        };
+        // a rename from here had got to the host after all, so the mode is sent again
+        r.core
+            .writer
+            .lost_there(&path(), has(2).version().unwrap(), None);
+        let mode = Landing::Conflict(Some(has(2)));
+        r.core.landed(at(), Some(set(Some(0o600), None)), mode);
+        let left = || {
+            let t = r.core.t();
+            t.get(t.resolve(&path()).unwrap()).unwrap().attrs
+        };
+        wait_for("the mode again", || {
+            pump_all(&r.core);
+            !r.fake.sent().is_empty() && left() == 1
+        });
+        assert!(refused(&r).is_empty());
+        let time = Landing::Failed(libc::EACCES);
+        r.core.landed(at(), Some(set(None, Some(5))), time);
+        assert_eq!((refused(&r), left()), (vec![path()], 0));
+        let t = r.core.t();
+        assert_ne!(t.resolve(&path()), Some(node));
+        assert_eq!(t.heir_of((node, born)), (node, born));
+    }
+
+    #[test]
+    fn a_change_that_waits_for_its_file_finds_what_replaced_it() {
+        let has = |b: u8| timed(i64::from(b), Some([b; 32]));
+        let mode = |perm| Meta { perm, ..has(1) };
+        // the host had only another mode, or somebody else's content came, and was told of it before the answer or after
+        let cases = [
+            (mode(0o755), (Some(0o600), None)),
+            (mode(0o755), (None, Some(7))),
+            (has(2), (Some(0o600), None)),
+            (has(2), (None, Some(7))),
+        ];
+        let both = cases
+            .into_iter()
+            .flat_map(|(m, w)| [(m.clone(), w, true), (m, w, false)]);
+        for (next, wants, before) in both {
+            let r = rig("astray-replaced");
+            let (node, born) = replaced_anew(&r, has(1));
+            let was = {
+                let mut t = r.core.tw();
+                let n = t.get_mut(node).unwrap();
+                (n.attrs, n.sets) = (1, (1, 1));
+                Was {
+                    attrs: None,
+                    ..n.was()
+                }
+            };
+            let set = AttrSet {
+                expect: Expect::Is(has(1).version().unwrap()),
+                perm: wants.0,
+                mtime_ns: wants.1,
+                was,
+            };
+            let at = SentFor {
+                node,
+                born,
+                path: path(),
+            };
+            let same = next.hash == has(1).hash;
+            if before {
+                host_entry(&r.core.tree, next.clone(), 2);
+            }
+            r.core.landed(at, Some(set), Landing::Gone);
+            if !before {
+                host_entry(&r.core.tree, next, 2);
+            }
+            let now = r.core.t().resolve(&path()).unwrap();
+            assert_eq!(now == node, before && same, "a mode under way is shown");
+            r.core.told_all(&mut r.core.tw());
+            pump(&r.core);
+            if same {
+                wait_for("it again", || r.fake.sent().len() == 1);
+                pump(&r.core);
+            }
+            assert_eq!(refused(&r).is_empty(), same);
+            assert_eq!(r.fake.sent().is_empty(), !same);
+            let t = r.core.t();
+            let n = t.get(now).unwrap();
+            assert_eq!((n.attrs, n.astray), (0, 0));
+            assert_eq!(t.heir_of((node, born)), (node, born));
+        }
+    }
+
+    #[test]
+    fn a_mode_that_missed_a_file_renamed_here_just_then_is_set_under_its_new_name() {
+        let r = rig("mode-renamed");
+        let meta = timed(1, Some([1; 32]));
+        host_entry(&r.core.tree, meta.clone(), 1);
+        let gfs = GuestFs::new(r.core.clone());
+        r.fake.plan("mv a.rs b.rs", Ans::Hold);
+        std::thread::scope(|s| {
+            let (a, b) = (OsStr::new("a.rs"), OsStr::new("b.rs"));
+            let mv = s.spawn(|| gfs.do_rename(ROOT, a, ROOT, b, RenameFlags::empty()));
+            wait_for("the rename", || r.fake.sent().len() == 1);
+            let (at, was) = {
+                let mut t = r.core.tw();
+                let node = t.resolve(&path()).unwrap();
+                let n = t.get_mut(node).unwrap();
+                n.attrs = 1;
+                let (born, path) = (n.r#gen, path());
+                (SentFor { node, born, path }, n.was())
+            };
+            let set = AttrSet {
+                expect: Expect::Any,
+                perm: Some(0o600),
+                mtime_ns: None,
+                was,
+            };
+            // the host had moved the file, which does not show here yet
+            r.core.landed(at, Some(set), Landing::Gone);
+            r.fake.answer(Ok(Reply::Done { meta }));
+            assert_eq!(mv.join().unwrap(), Ok(()));
+        });
+        pump(&r.core);
+        wait_for("the mode", || r.fake.sent().len() == 2);
+        assert_eq!(r.fake.sent()[1], "attr b.rs");
+    }
+
+    fn told_file(r: &Rig, b: u8) {
+        let up = Change::Upsert {
+            path: rp("f"),
+            meta: timed(b.into(), Some([b; 32])),
+            ver: b.into(),
+        };
+        r.core.tw().apply(&up, &mut Vec::new());
+    }
+
+    // a delete of `f` the host has spoken of since, answered with what it kept, if anything. as it is then asked what
+    // is there, `meanwhile` happens, given how many questions came before
+    fn delete_answered(r: &Rig, keeps: Option<Meta>, meanwhile: impl Fn(usize)) {
+        held_file(r, "f", 1);
+        let gfs = GuestFs::new(r.core.clone());
+        r.fake.plan("rm f", Ans::Hold);
+        unlink(&gfs, ROOT, "f").unwrap();
+        wait_for("the delete", || r.fake.sent() == ["rm f"]);
+        told_file(r, 2);
+        r.core
+            .tw()
+            .apply(&Change::Remove { path: rp("f") }, &mut Vec::new());
+        r.fake.holds("f", keeps.clone().ok_or(WireErr::NotFound));
+        let (asked, ask) = crossbeam_channel::bounded(0);
+        let (go_on, goes_on) = crossbeam_channel::bounded(0);
+        *lock(&r.fake.meanwhile) = Some(Box::new(move |n| {
+            if asked.send(n).is_ok() {
+                let _ = goes_on.recv();
+            }
+        }));
+        r.fake.answer(keeps.map_or_else(|| host_done(0o644), kept));
+        std::thread::scope(|s| {
+            let ends = s.spawn(|| pump(&r.core));
+            while !ends.is_finished() {
+                if let Ok(n) = ask.recv_timeout(Duration::from_millis(20)) {
+                    meanwhile(n);
+                    go_on.send(()).unwrap();
+                }
+            }
+            ends.join().unwrap();
+        });
+        *lock(&r.fake.meanwhile) = None;
+    }
+
+    fn shown_file(r: &Rig) -> Option<Meta> {
+        let t = r.core.t();
+        let f = t.resolve(&rp("f")).and_then(|id| t.get(id));
+        f.map(|n| n.meta.clone())
+    }
+
+    #[test]
+    fn a_file_the_host_tells_of_as_a_delete_of_its_name_ends_is_shown() {
+        let r = rig("rm-told");
+        delete_answered(&r, None, |n| {
+            if n == 0 {
+                told_file(&r, 3);
+                r.fake.holds("f", Ok(timed(3, Some([3; 32]))));
+            }
+        });
+        assert_eq!(shown_file(&r).and_then(|m| m.hash), Some([3; 32]));
+        // it goes on telling for as long as it is asked, and once more after the last answer was on its way
+        let r = rig("rm-told-on");
+        delete_answered(&r, None, |n| told_file(&r, 3 + u8::try_from(n).unwrap()));
+        let last = u8::try_from(LOOK_TRIES).unwrap() + 2;
+        r.fake.holds("f", Ok(timed(last.into(), Some([last; 32]))));
+        pump(&r.core);
+        assert_eq!(shown_file(&r).and_then(|m| m.hash), Some([last; 32]));
+    }
+
+    #[test]
+    fn a_delete_the_host_refused_shows_what_the_host_has_there_by_now() {
+        // a link took the place of the file it kept
+        let r = rig("rm-kept-link");
+        let link = Meta {
+            kind: Kind::Symlink,
+            hash: None,
+            link: Some(LinkTarget::new("t").unwrap()),
+            ..timed(3, None)
+        };
+        let file = || Some(timed(2, Some([2; 32])));
+        delete_answered(&r, file(), |n| {
+            if n == 0 {
+                r.fake.holds("f", Err(WireErr::Invalid));
+                let up = Change::Upsert {
+                    path: rp("f"),
+                    meta: link.clone(),
+                    ver: 3,
+                };
+                r.core.tw().apply(&up, &mut Vec::new());
+            }
+        });
+        assert_eq!(shown_file(&r).and_then(|m| m.link), link.link);
+        assert_eq!(refused(&r), [rp("f")]);
+        // the host deleted it as well, and then nothing was refused
+        let r = rig("rm-kept-gone");
+        delete_answered(&r, file(), |n| {
+            if n == 0 {
+                r.fake.holds("f", Err(WireErr::NotFound));
+                r.core
+                    .tw()
+                    .apply(&Change::Remove { path: rp("f") }, &mut Vec::new());
+            }
+        });
+        assert_eq!(shown_file(&r), None);
+        assert_eq!(refused(&r), []);
+        assert!(!r.core.writer.take_refused_name(&rp("f")));
+    }
+
+    #[test]
+    fn a_mode_with_no_room_to_wait_for_its_file_is_told_of() {
+        let r = rig("strays-full");
+        let name = |i: usize| format!("s{i}");
+        for i in 0..=STRAYS_MAX {
+            assert!(refused(&r).is_empty());
+            host_file(&r.core.tree, &name(i), 1);
+            let (at, was) = {
+                let mut t = r.core.tw();
+                let node = t.resolve(&rp(&name(i))).unwrap();
+                let n = t.get_mut(node).unwrap();
+                n.attrs = 1;
+                let path = rp(&name(i));
+                let born = n.r#gen;
+                (SentFor { node, born, path }, n.was())
+            };
+            let set = AttrSet {
+                expect: Expect::Any,
+                perm: Some(0o601),
+                mtime_ns: None,
+                was,
+            };
+            r.core.landed(at, Some(set), Landing::Gone);
+        }
+        assert_eq!(refused(&r), [rp("s0")]);
+        assert_eq!(lock(&r.core.strays).len(), STRAYS_MAX);
+        let t = r.core.t();
+        let left = |i| t.get(t.resolve(&rp(&name(i))).unwrap()).unwrap().astray;
+        assert_eq!((left(0), left(1)), (0, 1));
+    }
+
+    #[test]
+    fn a_mode_set_as_the_host_saves_the_file_is_set_on_what_it_saved() {
+        let r = rig("mode-saved");
+        host_entry(&r.core.tree, timed(1, Some([1; 32])), 1);
+        let gfs = GuestFs::new(r.core.clone());
+        let f = r.core.t().resolve(&path()).unwrap();
+        let name = format!("attr {}", path().as_str());
+        r.fake.plan(&name, Ans::Hold);
+        std::thread::scope(|s| {
+            let set =
+                s.spawn(|| gfs.do_setattr(f, Some(0o600), None, None, None, None, None, None));
+            wait_for("the mode", || r.fake.sent().len() == 1);
+            r.fake.answer(kept(timed(2, Some([2; 32]))));
+            wait_for("it again", || r.fake.sent().len() == 2);
+            let meta = Meta {
+                perm: 0o600,
+                ..timed(3, Some([2; 32]))
+            };
+            r.fake.holds(path().as_str(), Ok(meta.clone()));
+            r.fake.answer(Ok(Reply::Done { meta }));
+            assert_eq!(set.join().unwrap(), Ok(()));
+        });
+        let t = r.core.t();
+        let n = t.resolve(&path()).and_then(|id| t.get(id)).unwrap();
+        assert_eq!((n.meta.perm, n.meta.hash), (0o600, Some([2; 32])));
+        drop(t);
+        assert!(refused(&r).is_empty());
     }
 
     #[test]
@@ -11070,6 +14101,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_new_file_the_host_would_not_take_goes_once_the_host_can_be_asked() {
+        for moves in [false, true] {
+            let r = rig("lost-commit-later");
+            host_dir(&r.core.tree, "b", 1);
+            let b = r.core.t().resolve(&rp("b")).unwrap();
+            let gfs = GuestFs::new(r.core.clone());
+            r.fake.plan("commit b/f", Ans::Hold);
+            write_new(&r, &gfs, b, "f", b"x");
+            wait_for("the save", || r.fake.sent() == ["commit b/f"]);
+            r.fake.answer(Err(RpcError::Wire(WireErr::Denied)));
+            pump(&r.core);
+            assert!(there(&r, "b/f"), "nobody knows yet what the host has");
+            // in a directory that has another name by then, too
+            let at = if moves { "a/f" } else { "b/f" };
+            if moves {
+                assert_eq!(rename(&gfs, "b", "a"), Ok(()));
+            }
+            assert!(there(&r, at));
+            r.fake.holds("a/f", Err(WireErr::NotFound));
+            r.fake.holds("b/f", Err(WireErr::NotFound));
+            r.core.writer.resume();
+            pump(&r.core);
+            assert!(!there(&r, at), "{moves}");
+        }
+    }
+
     // the link goes and comes back; requests made meanwhile reach the next host in order
     fn offline(r: &Rig) {
         r.core.cache.remote().set(None);
@@ -11112,6 +14170,7 @@ mod tests {
             perm: 0o644,
             trunc: true,
             staging,
+            over: None,
         };
         let (sid, fd) = gfs.open_staged(node, o, false).unwrap();
         put(r, node, sid, &fd, data);
@@ -11288,6 +14347,7 @@ mod tests {
             perm: 0o644,
             trunc: true,
             staging: None,
+            over: None,
         };
         let (_, copy) = gfs.open_staged(node, o, false).unwrap();
         pwrite_all(copy.as_fd(), b"written here", 0).unwrap();
@@ -11297,6 +14357,324 @@ mod tests {
         assert_eq!(&got, b"written here");
         // what goes round the page cache keeps the version it was opened with
         assert!(gfs.being_saved(&opened(Io::Direct)).is_none());
+    }
+
+    // a host can tell of a file at its new name first and of the move there after
+    #[cfg(unix)]
+    #[test]
+    fn a_move_told_of_late_leaves_the_file_being_written_there_in_view() {
+        let version = |b: &[u8]| Version {
+            hash: *blake3::hash(b).as_bytes(),
+            size: b.len() as u64,
+        };
+        let known = |v: Version| Meta {
+            hash: Some(v.hash),
+            ..pending_meta(v.size)
+        };
+        let (text, other, saved) = (b"text".as_slice(), b"another", b"text and more");
+        for moved in [text, other] {
+            let r = rig("late-move");
+            let gfs = GuestFs::new(r.core.clone());
+            lock(&r.fake.blobs).insert(version(text).hash, Some(text.to_vec()));
+            for (name, b) in [("f.n", moved), ("f", text)] {
+                let up = Change::Upsert {
+                    path: rp(name),
+                    meta: known(version(b)),
+                    ver: 1,
+                };
+                r.core.tw().apply(&up, &mut Vec::new());
+            }
+            let f = r.core.t().resolve(&rp("f")).unwrap();
+            let o = OpenW {
+                path: &rp("f"),
+                base: Some(version(text)),
+                perm: 0o644,
+                trunc: false,
+                staging: None,
+                over: None,
+            };
+            let (sid, fd) = gfs.open_staged(f, o, false).unwrap();
+            let late = Change::Rename {
+                from: rp("f.n"),
+                to: rp("f"),
+            };
+            r.core.tw().apply(&late, &mut Vec::new());
+            r.fake.holds("f", Ok(known(version(saved))));
+            put(&r, f, sid, &fd, saved);
+            let t = r.core.t();
+            let shown = t.resolve(&rp("f")).and_then(|id| t.get(id)).unwrap();
+            assert_eq!(shown.meta.version(), Some(version(saved)));
+            assert!(t.resolve(&rp("f.n")).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_of_a_file_that_lost_its_name_meanwhile_is_shown_there() {
+        let version = |b: &[u8]| Version {
+            hash: *blake3::hash(b).as_bytes(),
+            size: b.len() as u64,
+        };
+        let known = |v: Version| Meta {
+            hash: Some(v.hash),
+            ..pending_meta(v.size)
+        };
+        let (text, saved) = (version(b"text"), b"saved".as_slice());
+        let r = rig("nameless-save");
+        let gfs = GuestFs::new(r.core.clone());
+        lock(&r.fake.blobs).insert(text.hash, Some(b"text".to_vec()));
+        let tell = |c: Change| r.core.tw().apply(&c, &mut Vec::new());
+        let there = |ver| Change::Upsert {
+            path: rp("f"),
+            meta: known(text),
+            ver,
+        };
+        tell(there(1));
+        let f = r.core.t().resolve(&rp("f")).unwrap();
+        let o = OpenW {
+            path: &rp("f"),
+            base: Some(text),
+            perm: 0o644,
+            trunc: true,
+            staging: None,
+            over: None,
+        };
+        let (sid, fd) = gfs.open_staged(f, o, false).unwrap();
+        tell(Change::Remove { path: rp("f") });
+        tell(there(2));
+        assert_ne!(r.core.t().resolve(&rp("f")), Some(f));
+        r.fake.holds("f", Ok(known(version(saved))));
+        put(&r, f, sid, &fd, saved);
+        let t = r.core.t();
+        let shown = t.resolve(&rp("f")).and_then(|id| t.get(id)).unwrap();
+        assert_eq!(shown.meta.version(), Some(version(saved)));
+    }
+
+    #[test]
+    fn what_a_rename_merged_in_is_shown_to_the_kernel() {
+        let version = |b: &[u8]| Version {
+            hash: *blake3::hash(b).as_bytes(),
+            size: b.len() as u64,
+        };
+        let known = |b: &[u8]| Meta {
+            hash: Some(version(b).hash),
+            ..pending_meta(b.len() as u64)
+        };
+        let (was, ours) = (b"1\n2\n3\n4\n".as_slice(), b"one\n2\n3\n4\n".as_slice());
+        let (theirs, both) = (
+            b"1\n2\n3\nfour\n".as_slice(),
+            b"one\n2\n3\nfour\n".as_slice(),
+        );
+        for merges in [false, true] {
+            let r = rig("merged-rename");
+            let gfs = GuestFs::new(r.core.clone());
+            for b in [was, ours, theirs] {
+                lock(&r.fake.blobs).insert(version(b).hash, Some(b.to_vec()));
+            }
+            for (name, b) in [("f", was), ("f~", ours)] {
+                let up = Change::Upsert {
+                    path: rp(name),
+                    meta: known(b),
+                    ver: 1,
+                };
+                r.core.tw().apply(&up, &mut Vec::new());
+            }
+            let saved = r.core.t().resolve(&rp("f~")).unwrap();
+            {
+                let mut t = r.core.tw();
+                t.replace_files(true);
+                t.tell(saved, (7, ours.len() as u64));
+            }
+            r.fake.plan("mv f~ f", Ans::Hold);
+            std::thread::scope(|s| {
+                let h = s.spawn(|| rename(&gfs, "f~", "f"));
+                let held = || lock(&r.fake.held).len() == 1;
+                wait_for("the rename", held);
+                if merges {
+                    r.fake.answer(kept(known(theirs)));
+                    wait_for("the merge", held);
+                }
+                let left = if merges { both } else { ours };
+                r.fake.answer(Ok(Reply::Done { meta: known(left) }));
+                assert_eq!(h.join().unwrap(), Ok(()));
+            });
+            let t = r.core.t();
+            let f = t.resolve(&rp("f")).and_then(|id| t.get(id)).unwrap();
+            // with the date it was closed with, the kernel would go on showing the text from before
+            assert_eq!(f.stale.load(Relaxed) || f.told((1, 1)).0 == 1, merges);
+        }
+    }
+
+    #[test]
+    fn a_mode_set_on_a_file_the_host_has_just_moved_goes_after_it() {
+        // whether the host tells of the move before it answers, or after, and whether its next version is another file
+        for (told_first, anew) in [(true, false), (false, false), (true, true), (false, true)] {
+            let r = rig("mode-after-move");
+            let gfs = GuestFs::new(r.core.clone());
+            let (from, to) = (rp("f"), rp("g"));
+            r.fake.plan("commit f", Ans::Hold);
+            r.fake.plan("attr f", Ans::Hold);
+            write_new(&r, &gfs, ROOT, "f", b"text");
+            wait_for("the save", || r.fake.sent() == ["commit f"]);
+            let f = r.core.t().resolve(&from).unwrap();
+            let mode = Some(0o600);
+            gfs.do_setattr(f, mode, None, None, None, None, None, None)
+                .unwrap();
+            wait_for("the mode", || r.fake.sent().len() == 2);
+            let meta = Meta {
+                hash: Some(*blake3::hash(b"text").as_bytes()),
+                ..pending_meta(4)
+            };
+            r.fake.answer(Ok(Reply::Done { meta: meta.clone() }));
+            pump(&r.core);
+            if anew {
+                let mut t = r.core.tw();
+                t.replace_files(true);
+                t.set_mounted(true);
+                t.add_lookup(f);
+            }
+            let tell = || {
+                let (from, to) = (from.clone(), to.clone());
+                let up = Change::Upsert {
+                    path: to.clone(),
+                    meta: meta.clone(),
+                    ver: 3,
+                };
+                {
+                    let mut t = r.core.tw();
+                    t.apply(&Change::Rename { from, to }, &mut Vec::new());
+                    // the mode it had there comes along with the news
+                    t.apply(&up, &mut Vec::new());
+                }
+                r.core.moved_by_host(&rp("f"), &rp("g"), &[up]);
+            };
+            if told_first {
+                tell();
+            }
+            r.fake.answer(Err(RpcError::Wire(WireErr::NotFound)));
+            pump(&r.core);
+            if !told_first {
+                assert_eq!(r.fake.sent().len(), 2, "nothing tells where it went yet");
+                tell();
+            }
+            pump(&r.core);
+            wait_for("the mode again", || r.fake.sent().len() == 3);
+            pump(&r.core);
+            assert_eq!(r.fake.sent(), ["commit f", "attr f", "attr g"]);
+            assert!(refused(&r).is_empty());
+            let t = r.core.t();
+            let g = t.resolve(&to).and_then(|id| t.get(id)).unwrap();
+            assert_eq!((g.meta.perm, g.attrs), (0o600, 0));
+        }
+    }
+
+    #[test]
+    fn a_mode_that_is_still_to_find_its_file_gives_way_to_what_came_since() {
+        for theirs in [true, false] {
+            let r = rig("mode-outdated");
+            let gfs = GuestFs::new(r.core.clone());
+            r.fake.plan("commit f", Ans::Hold);
+            r.fake.plan("attr f", Ans::Hold);
+            write_new(&r, &gfs, ROOT, "f", b"text");
+            wait_for("the save", || r.fake.sent() == ["commit f"]);
+            let f = r.core.t().resolve(&rp("f")).unwrap();
+            let mode = |m| gfs.do_setattr(f, Some(m), None, None, None, None, None, None);
+            mode(0o600).unwrap();
+            wait_for("the mode", || r.fake.sent().len() == 2);
+            let known = |b: &[u8]| Meta {
+                hash: Some(*blake3::hash(b).as_bytes()),
+                ..pending_meta(b.len() as u64)
+            };
+            let meta = known(b"text");
+            r.fake.answer(Ok(Reply::Done { meta }));
+            pump(&r.core);
+            r.fake.answer(Err(RpcError::Wire(WireErr::NotFound)));
+            pump(&r.core);
+            assert_eq!(lock(&r.core.strays).len(), 1);
+            r.fake.plan("attr f", Ans::Done);
+            let sent = if theirs {
+                // somebody deleted it and made another by that name
+                let up = Change::Upsert {
+                    path: rp("f"),
+                    meta: known(b"other"),
+                    ver: 2,
+                };
+                let mut t = r.core.tw();
+                t.apply(&up, &mut Vec::new());
+                r.core.told_all(&mut t);
+                2
+            } else {
+                mode(0o640).unwrap();
+                r.core.writer.recheck();
+                3
+            };
+            pump(&r.core);
+            assert_eq!(r.fake.sent().len(), sent);
+            assert!(lock(&r.core.strays).is_empty());
+            // a program heard that its mode was set
+            assert_eq!(refused(&r).is_empty(), !theirs);
+        }
+    }
+
+    #[test]
+    fn a_file_the_host_moves_that_was_not_known_by_its_old_name_is_looked_for_by_its_new() {
+        let r = rig("moved-unknown");
+        r.fake.holds("g", Ok(timed(3, Some([7; 32]))));
+        let (from, to) = (rp("f"), rp("g"));
+        let moved = Change::Rename {
+            from: from.clone(),
+            to: to.clone(),
+        };
+        r.core.tw().apply(&moved, &mut Vec::new());
+        r.core.moved_by_host(&from, &to, &[]);
+        pump(&r.core);
+        assert!(there(&r, "g"));
+    }
+
+    #[test]
+    fn a_new_file_in_a_directory_the_host_moves_is_saved_where_that_is_now() {
+        let r = rig("moved-before-save");
+        let gfs = GuestFs::new(r.core.clone());
+        host_dir(&r.core.tree, "d", 1);
+        let d = r.core.t().resolve(&rp("d")).unwrap();
+        r.fake.plan("commit d/f", Ans::Hold);
+        write_new(&r, &gfs, d, "f", b"text");
+        wait_for("the save", || r.fake.sent() == ["commit d/f"]);
+        let (from, to) = (rp("d"), rp("e"));
+        let moved = Change::Rename {
+            from: from.clone(),
+            to: to.clone(),
+        };
+        r.core.tw().apply(&moved, &mut Vec::new());
+        r.core.moved_by_host(&from, &to, &[]);
+        r.fake.answer(Err(RpcError::Wire(WireErr::NotFound)));
+        pump(&r.core);
+        wait_for("the save again", || r.fake.sent().len() == 2);
+        assert_eq!(r.fake.sent(), ["commit d/f", "commit e/f"]);
+        pump(&r.core);
+        assert!(there(&r, "e/f") && refused(&r).is_empty());
+        assert_eq!(r.core.queued(), 0);
+    }
+
+    #[test]
+    fn a_name_looked_up_during_a_save_has_the_size_of_what_is_saved() {
+        let r = rig("lookup-saving");
+        let gfs = GuestFs::new(r.core.clone());
+        let (f, src) = gfs.new_file(ROOT, &nm("f"), 0o644).unwrap();
+        let Src::Staged { id, fd } = src else {
+            panic!("a synced file is staged");
+        };
+        pwrite_all(fd.as_fd(), b"hello", 0).unwrap();
+        r.fake.plan("commit f", Ans::Hold);
+        std::thread::scope(|s| {
+            let h = s.spawn(|| r.core.writer.flush(id, true));
+            wait_for("the save", || r.fake.sent() == ["commit f"]);
+            let t = r.core.t();
+            assert_eq!(r.core.entry_attr(&t, f, t.get(f).unwrap()).size, 5);
+            drop(t);
+            r.fake.answer(host_done(0o644));
+            assert!(h.join().unwrap().is_ok());
+        });
     }
 
     #[cfg(unix)]
@@ -11340,6 +14718,7 @@ mod tests {
                     perm: 0o644,
                     trunc,
                     staging: None,
+                    over: None,
                 };
                 gfs.open_staged(f, o, false).map(|(sid, _)| sid)
             };
@@ -11604,7 +14983,11 @@ mod tests {
             pump(&r.core);
             assert_eq!(refused(&r), [rp("d")], "{tag}");
             assert_eq!(sync(&s), End::Refused(1), "{tag}");
-            assert_eq!(sync(&s), End::Settled, "{tag}");
+            // the name is asked about once more
+            wait_for("settled", || {
+                pump_all(&r.core);
+                sync(&s) == End::Settled
+            });
         }
     }
 
@@ -11837,8 +15220,13 @@ mod tests {
                     let (from, to) = (on(from_expect), on(to_expect));
                     format!("{} {from} over {to} with {new:?}", verb(op))
                 }
-                WireOp::SetAttr { expect, perm, .. } => {
-                    format!("{} {} {perm:?}", verb(op), on(expect))
+                WireOp::SetAttr {
+                    expect,
+                    perm,
+                    mtime_ns,
+                    ..
+                } => {
+                    format!("{} {} {perm:?} {mtime_ns:?}", verb(op), on(expect))
                 }
                 op => verb(op),
             }
@@ -11866,7 +15254,10 @@ mod tests {
                     kind: m.kind,
                     hash: m.hash,
                     link: m.link.as_ref().map(|l| l.as_str().to_owned()),
-                    perm: if m.kind == Kind::Symlink { 0 } else { m.perm },
+                    perm: match m.kind {
+                        Kind::Symlink => dated(m),
+                        _ => m.perm,
+                    },
                 }
             }
 
@@ -11894,6 +15285,11 @@ mod tests {
                     Self::Link(to) => write!(f, "-> {to}"),
                 }
             }
+        }
+
+        // a link has no mode, and a date a program gave it stands in for one: those are all in the first hours of 1970
+        fn dated(m: &Meta) -> u16 {
+            u16::try_from(m.mtime_ns / 1_000_000_000).unwrap_or(0)
         }
 
         // one link: after `left` more ops the host still takes them but its answers are lost, and
@@ -12099,6 +15495,8 @@ mod tests {
         #[derive(Clone, Debug)]
         enum Theirs {
             Write(usize),
+            // a line put before what is there, which merges with one that is added after it
+            Edit(usize),
             Mkdir(usize),
             Remove(usize),
             Rename(usize, usize),
@@ -12139,6 +15537,7 @@ mod tests {
                 5 => act(),
                 1 => prop_oneof![
                     4 => p().prop_map(Theirs::Write),
+                    4 => p().prop_map(Theirs::Edit),
                     1 => p().prop_map(Theirs::Mkdir),
                     2 => p().prop_map(Theirs::Remove),
                     1 => (p(), p()).prop_map(|(a, b)| Theirs::Rename(a, b)),
@@ -12160,6 +15559,8 @@ mod tests {
             path: String,
             data: Vec<u8>,
             old: Option<Holds>,
+            // what it was opened with, when an answer changed that after the tree was listed
+            base: Vec<Holds>,
             // where a rename that failed may have put it
             maybe: Vec<String>,
         }
@@ -12182,6 +15583,16 @@ mod tests {
             seen: BTreeSet<Hash32>,
             alone: bool,
             n: u32,
+            // what the kernel of a mac was told of each file it has closed: another date or length of one can hang it
+            noted: Mutex<BTreeMap<(NodeId, u64), (u64, i64)>>,
+            macos: bool,
+            retold: Option<String>,
+            // what was refused as somebody else's though there was nobody else
+            unjust: Option<String>,
+            // both names of each rename that failed, which the host may have done all the same
+            drifted: Vec<String>,
+            // what such a rename may have put there is all that is left of that file, and no save takes its place
+            brought: Vec<String>,
             sync: Settler,
             r: Rig,
         }
@@ -12242,13 +15653,19 @@ mod tests {
                     seen: BTreeSet::new(),
                     alone: true,
                     n: 0,
+                    noted: Mutex::default(),
+                    macos: false,
+                    retold: None,
+                    unjust: None,
+                    drifted: Vec::new(),
+                    brought: Vec::new(),
                     sync: outbox(&r),
                     r,
                 }
             }
 
             // an empty project and a guest that knows nothing of the last case
-            fn begin(&mut self, alone: bool) {
+            fn begin(&mut self, alone: bool, files: u8) {
                 self.down();
                 for (p, e) in self.host.list().iter().rev() {
                     let expect = match e.kind {
@@ -12266,11 +15683,22 @@ mod tests {
                     *t = GTree::new();
                     t.set_mounted(true);
                 }
+                // as on macos, where a new version of a file is another file
+                self.macos = files > 0;
+                self.core().writer.keep_copies(false);
+                if self.macos {
+                    self.core().replace_files(files == 1);
+                }
+                lock(&self.noted).clear();
+                self.retold = None;
                 self.core().take_kicked();
                 lock(&self.r.notes).clear();
                 self.claims.clear();
                 self.failed.clear();
                 self.astray.clear();
+                self.unjust = None;
+                self.drifted.clear();
+                self.brought.clear();
                 self.contents.clear();
                 self.theirs.clear();
                 self.taken.clear();
@@ -12278,6 +15706,8 @@ mod tests {
                 (self.alone, self.n) = (alone, 0);
                 // losses of the last case are told of once
                 sync(&self.sync);
+                self.core().writer.forget();
+                lock(&self.core().strays).clear();
                 self.up(true);
             }
 
@@ -12296,9 +15726,22 @@ mod tests {
                     for e in fx.drain(..) {
                         if let Effect::Synth(s) = e {
                             self.core().tw().settle(&s, &mut more);
+                            self.resize(&s);
                         }
                     }
                     fx = more;
+                }
+            }
+
+            // the injector holds a file open while it gives it another length, and the kernel notes that as it lets go
+            fn resize(&self, s: &Synth) {
+                let Synth::Modify { node } = *s else { return };
+                let mut t = self.core().tw();
+                let n = t.get(node).filter(|n| n.staging.is_none());
+                if let Some(n) = n.filter(|_| self.macos && t.rel_path(node).is_some()) {
+                    let (now, born) = ((n.meta.mtime_ns, n.kernel_size()), n.r#gen);
+                    t.tell(node, now);
+                    lock(&self.noted).insert((node, born), (now.1, now.0));
                 }
             }
 
@@ -12325,8 +15768,96 @@ mod tests {
                 self.patience();
             }
 
-            fn shown(&self) -> Tree {
+            fn told(&self, id: NodeId) -> Option<((NodeId, u64), (u64, i64))> {
+                let (a, _, born) = self.core().live_attr(id).ok()?;
+                Some(((id, born), (a.size, ns_of(a.mtime))))
+            }
+
+            fn check_told(&mut self) {
+                if self.retold.is_none() {
+                    self.retold = self.misfits().pop();
+                }
+                for (&(id, born), &had) in &*lock(&self.noted) {
+                    let now = self.told(id).filter(|(of, _)| *of == (id, born));
+                    if let Some((_, now)) = now.filter(|(_, now)| *now != had) {
+                        self.retold = Some(format!("{id} was closed with {had:?} and has {now:?}"));
+                    }
+                }
+            }
+
+            // whether each file nobody writes to has the length of what it holds
+            fn misfits(&self) -> Vec<String> {
+                let ids: Vec<NodeId> = self.files();
+                let odd = |id: &NodeId| {
+                    let (_, (size, _)) = self.told(*id)?;
+                    let t = self.core().t();
+                    let n = t.get(*id).filter(|n| n.held.is_none() && !n.owed)?;
+                    let at = t.rel_path(*id)?;
+                    (n.meta.size != size)
+                        .then(|| format!("{at:?} holds {} and has {size}", n.meta.size))
+                };
+                ids.iter().filter_map(odd).collect()
+            }
+
+            fn files(&self) -> Vec<NodeId> {
+                let t = self.core().t();
+                let (mut out, mut dirs) = (Vec::new(), vec![ROOT]);
+                while let Some(d) = dirs.pop() {
+                    let mut kids = Vec::new();
+                    t.list_now(d, &mut kids);
+                    for (id, _) in kids {
+                        let n = t.get(id).unwrap();
+                        match n.meta.kind {
+                            Kind::Dir => dirs.push(id),
+                            Kind::File if n.staging.is_none() => out.push(id),
+                            _ => {}
+                        }
+                    }
+                }
+                out
+            }
+
+            // a program opens every file there is and closes it again, and finds each it closed before as it was
+            fn read_all(&mut self) {
+                if !self.macos {
+                    return;
+                }
                 self.effects(Vec::new());
+                self.check_told();
+                for id in self.files() {
+                    if self
+                        .told(id)
+                        .is_none_or(|(of, _)| lock(&self.noted).contains_key(&of))
+                    {
+                        continue;
+                    }
+                    {
+                        let t = self.core().t();
+                        t.add_lookup(id);
+                        t.add_open(id);
+                    }
+                    if let Some((of, has)) = self.told(id) {
+                        lock(&self.noted).insert(of, has);
+                    }
+                    self.core().drop_open(id);
+                }
+            }
+
+            // what the host told of a file while its save was dealt with shows a moment later
+            fn shown(&self) -> Tree {
+                let end = Instant::now() + PATIENT;
+                loop {
+                    let (tree, behind) = self.list();
+                    if !behind || Instant::now() > end {
+                        return tree;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+
+            fn list(&self) -> (Tree, bool) {
+                self.effects(Vec::new());
+                let mut behind = false;
                 let t = self.core().t();
                 let (mut out, mut dirs) = (Tree::new(), vec![(ROOT, String::new())]);
                 while let Some((dir, base)) = dirs.pop() {
@@ -12341,10 +15872,11 @@ mod tests {
                         if n.is_dir() {
                             dirs.push((id, p.clone()));
                         }
+                        behind |= n.held.is_some();
                         out.insert(p, Entry::of(&n.meta));
                     }
                 }
-                out
+                (out, behind)
             }
 
             fn node(&self, p: &str) -> Option<NodeId> {
@@ -12353,7 +15885,11 @@ mod tests {
                 }
                 let (dir, name) = split(p);
                 let up = self.node(dir)?;
-                self.core().t().lookup(up, name).map(|(id, _)| id)
+                let t = self.core().t();
+                let id = t.lookup(up, name)?.0;
+                // only a file the kernel knows is replaced
+                t.add_lookup(id);
+                Some(id)
             }
 
             // an answer still being dealt with may have changed it since the tree was listed
@@ -12385,26 +15921,37 @@ mod tests {
 
             // what was shown there is given up, and with it what a merge had put into it
             fn release(&mut self, p: &str, h: &Holds) {
-                let wrote = lock(&self.host.wrote);
-                let shown: Option<BTreeSet<&[u8]>> = match h {
-                    Holds::File(h) if !self.alone => {
-                        wrote.get(h).map(|b| b.split(|c| *c == b'\n').collect())
-                    }
-                    _ => None,
-                };
-                let contents = &self.contents;
-                let within = |x: &Holds| match (x, &shown) {
-                    (Holds::File(x), Some(shown)) => contents
-                        .get(x)
-                        .is_some_and(|b| b.split(|c| *c == b'\n').all(|l| shown.contains(l))),
-                    _ => false,
-                };
+                let within = self.within(p, h);
                 let astray = &self.astray;
                 self.claims.retain(|c| {
                     !c.any_of
                         .iter()
-                        .any(|(q, x)| is_at(astray, q, p) && (x == h || within(x)))
+                        .any(|(q, x)| is_at(astray, q, p) && (x == h || within.contains(x)))
                 });
+            }
+
+            // what was written at a name and is part of what it holds, which somebody else's lines went into
+            fn within(&self, p: &str, h: &Holds) -> BTreeSet<Holds> {
+                let wrote = lock(&self.host.wrote);
+                let shown: BTreeSet<&[u8]> = match h {
+                    Holds::File(h) if !self.alone => match wrote.get(h) {
+                        Some(b) => b.split(|c| *c == b'\n').collect(),
+                        None => return BTreeSet::new(),
+                    },
+                    _ => return BTreeSet::new(),
+                };
+                let part = |x: &Holds| match x {
+                    Holds::File(x) => self
+                        .contents
+                        .get(x)
+                        .is_some_and(|b| b.split(|c| *c == b'\n').all(|l| shown.contains(l))),
+                    _ => false,
+                };
+                let there = self.claims.iter().flat_map(|c| &c.any_of);
+                there
+                    .filter(|(q, x)| is_at(&self.astray, q, p) && part(x))
+                    .map(|(_, x)| x.clone())
+                    .collect()
             }
 
             fn also(&mut self, p: &str, h: &Holds, at: (String, Holds)) {
@@ -12449,6 +15996,17 @@ mod tests {
                 }
             }
 
+            fn just(&mut self, what: &str, p: &str, e: Errno) {
+                let drifted = match what {
+                    "save" => &self.brought,
+                    _ => &self.drifted,
+                };
+                let drifted = drifted.iter().any(|d| below(p, d));
+                if self.alone && !drifted && e == en(REFUSED) {
+                    self.unjust.get_or_insert(format!("{what} {p}"));
+                }
+            }
+
             fn fail(&mut self, p: &str) {
                 self.host.say(format!("  failed at {p}"));
                 self.failed.insert(p.to_owned());
@@ -12460,6 +16018,7 @@ mod tests {
                 let up = self.node(dir)?;
                 let old = before.get(p).cloned();
                 let mut data = self.fresh("w");
+                let mut opened_with = Vec::new();
                 let (node, sid, fd) = match &old {
                     None => {
                         let (id, src) = self.gfs.new_file(up, &nm(name), 0o644).ok()?;
@@ -12470,10 +16029,16 @@ mod tests {
                     }
                     Some(_) => {
                         let node = self.node(p)?;
-                        let (base, perm, staging) = {
+                        let found = {
                             let t = self.core().t();
                             let n = t.get(node)?;
-                            (n.meta.version(), n.meta.perm, n.staging)
+                            let file = n.meta.kind == Kind::File;
+                            file.then(|| (n.meta.version(), n.meta.perm, n.staging))
+                        };
+                        // no kernel opens what has become a directory since it was listed
+                        let Some((base, perm, staging)) = found else {
+                            self.fail(p);
+                            return None;
                         };
                         let path = rp(p);
                         let o = OpenW {
@@ -12482,6 +16047,7 @@ mod tests {
                             perm,
                             trunc: !append,
                             staging,
+                            over: None,
                         };
                         self.seen.extend(base.map(|v| v.hash));
                         let opened = self.gfs.open_staged(node, o, false);
@@ -12491,6 +16057,10 @@ mod tests {
                             self.fail(p);
                             return None;
                         };
+                        // it can have become another just before it was opened
+                        let on = self.core().writer.edited(sid);
+                        let on = base.into_iter().chain(on).map(|v| Holds::File(v.hash));
+                        opened_with.extend(on);
                         (node, sid, fd)
                     }
                 };
@@ -12509,12 +16079,15 @@ mod tests {
                     crate::sys::fs::ftruncate(&*fd, 0).unwrap();
                     pwrite_all(fd.as_fd(), &data, at).unwrap();
                 }
+                lock(&self.noted).retain(|(id, _), _| *id != node);
+                self.gfs.loosen(node);
                 Some(Open {
                     node,
                     sid,
                     path: p.to_owned(),
                     data,
                     old: old.map(|e| e.holds()),
+                    base: opened_with,
                     maybe: Vec::new(),
                 })
             }
@@ -12522,31 +16095,33 @@ mod tests {
             // flush and release as the kernel sends them; the flush is what close(2) returns
             fn close(&mut self, o: Open) {
                 let core = self.r.core.clone();
-                let saved = {
-                    let _turn = core.stage_turn(o.node);
-                    core.place(o.node, o.sid);
-                    core.finish(o.node, core.writer.flush(o.sid, false))
-                };
-                {
-                    let _turn = core.stage_turn(o.node);
-                    let _ = self.gfs.close_staged(o.node, o.sid);
+                // the kernel works out both by itself as a program writes, and nobody here hears of it before
+                let has = self.macos.then(|| (now_ns(), o.data.len() as u64));
+                let born = core.t().get(o.node).map(|n| n.r#gen);
+                let saved = core.save_closed(o.node, o.sid, has);
+                if let (Some((date, size)), Some(born)) = (has, born) {
+                    lock(&self.noted).insert((o.node, born), (size, date));
+                    self.check_told();
                 }
+                self.gfs.let_go_staged(o.node, o.sid);
                 core.drop_open(o.node);
                 let new = Holds::File(*blake3::hash(&o.data).as_bytes());
                 match (saved, o.old) {
                     (Ok(()), old) => {
-                        if let Some(h) = old {
-                            self.release(&o.path, &h);
+                        for h in old.iter().chain(&o.base) {
+                            self.release(&o.path, h);
                         }
                         self.claim(&o.path, new.clone(), None);
                         for at in o.maybe {
                             self.also(&o.path, &new, (at, new.clone()));
                         }
                     }
-                    (Err(_), old) => {
+                    (Err(e), old) => {
+                        self.just("save", &o.path, e);
                         self.fail(&o.path);
-                        if let Some(h) = old {
-                            self.also(&o.path.clone(), &h, (o.path, new));
+                        let was: BTreeSet<Holds> = old.into_iter().chain(o.base).collect();
+                        for h in was {
+                            self.also(&o.path, &h, (o.path.clone(), new.clone()));
                         }
                     }
                 }
@@ -12635,16 +16210,17 @@ mod tests {
                     }
                     Work::Chmod(i, mode) => {
                         let p = PATHS[i];
-                        if !(file(p) || is_dir(p)) {
+                        let link = before.get(p).map(|e| e.kind) == Some(Kind::Symlink);
+                        if !(file(p) || is_dir(p) || link) {
                             return;
                         }
                         let id = self.node(p).unwrap();
                         // a directory its owner cannot search refuses what is made in it, as it should
                         let mode = if is_dir(p) { mode | 0o700 } else { mode };
-                        let m = Some(u32::from(mode));
-                        let r = self
-                            .gfs
-                            .do_setattr(id, m, None, None, None, None, None, None);
+                        let m = (!link).then_some(u32::from(mode));
+                        let at = UNIX_EPOCH + Duration::from_secs(mode.into());
+                        let at = link.then_some(TimeOrNow::SpecificTime(at));
+                        let r = self.gfs.do_setattr(id, m, None, None, None, at, at, None);
                         let held = before[p].holds();
                         if r.is_err() {
                             self.fail(p);
@@ -12668,13 +16244,22 @@ mod tests {
                         let up = self.node(split(p).0).unwrap();
                         self.look_at(p);
                         let r = self.gfs.do_unlink(up, OsStr::new(split(p).1), dir);
-                        self.seen.extend(IN_VIEW.take());
-                        if r.is_err() {
+                        if let Err(e) = r {
+                            self.just("delete", p, e);
                             self.fail(p);
                         }
                         self.release(p, &e.holds());
+                        self.replaced(p);
                     }
                     Work::Rename(i, j) => self.rename(PATHS[i], PATHS[j], &before),
+                }
+            }
+
+            // an answer can have changed what is at the name since the tree was listed: that is what was given up
+            fn replaced(&mut self, p: &str) {
+                if let Some(m) = IN_VIEW.take() {
+                    self.seen.extend(m.hash);
+                    self.release(p, &Entry::of(&m).holds());
                 }
             }
 
@@ -12710,20 +16295,55 @@ mod tests {
                     if let Some(o) = &over {
                         self.release(to, o);
                     }
+                    self.replaced(to);
                     for (q, at, h) in &moves {
+                        // a save the program heard had failed is told of by the name it has by then
+                        if self.failed.contains(q) {
+                            self.failed.insert(at.clone());
+                        }
+                        let within = self.within(q, h);
                         let may = self.may_hold(q, h);
                         for c in &mut self.claims {
-                            if c.any_of.iter().any(|(p, x)| p == q && x == h) {
-                                let there = may.iter().map(|x| (at.clone(), x.clone()));
-                                c.any_of = there.collect();
+                            let there = |of: &dyn Fn(&Holds) -> bool| {
+                                c.any_of.iter().any(|(p, x)| p == q && of(x))
+                            };
+                            let (whole, part) =
+                                (there(&|x| x == h), there(&|x| within.contains(x)));
+                            if whole || part {
+                                let part = within.iter().filter(|_| part);
+                                let there = may.iter().chain(part);
+                                // the host is asked for what is moved, not for all that is in it
+                                c.any_of.retain(|(p, _)| p != q && q != from);
+                                for (p, _) in &mut c.any_of {
+                                    if below(p, from) {
+                                        *p = format!("{to}{}", &p[from.len()..]);
+                                    }
+                                }
+                                c.any_of.extend(there.map(|x| (at.clone(), x.clone())));
                             }
                         }
                     }
                     self.locate();
                     return;
                 }
+                if let Err(e) = r
+                    && !self.drifted.iter().any(|d| below(from, d) || below(to, d))
+                {
+                    self.just("rename", from, e);
+                }
+                self.drifted.extend([from.to_owned(), to.to_owned()]);
+                self.brought.push(to.to_owned());
                 if e.kind == Kind::Dir {
                     self.astray.push((from.to_owned(), to.to_owned()));
+                }
+                // a link is moved as whatever is there by then
+                if e.kind == Kind::Symlink {
+                    for c in &mut self.claims {
+                        let there = c.any_of.iter().filter(|(p, _)| p == from);
+                        let there: Vec<_> =
+                            there.map(|(_, x)| (to.to_owned(), x.clone())).collect();
+                        c.any_of.extend(there);
+                    }
                 }
                 for (q, at, h) in &moves {
                     let open = self.open.iter_mut().filter(|o| o.path == *q);
@@ -12761,14 +16381,23 @@ mod tests {
                     Some(m) => expect_of(&m),
                 };
                 let (op, wrote) = match *a {
-                    Theirs::Write(i) => {
+                    Theirs::Write(i) | Theirs::Edit(i) => {
                         let p = PATHS[i];
                         let kind = before.get(p).map(|e| e.kind);
                         if !is_dir(split(p).0) || !matches!(kind, None | Some(Kind::File)) {
                             return;
                         }
                         let base = expect(p);
-                        let data = self.fresh("t");
+                        let mut data = self.fresh("t");
+                        if matches!(a, Theirs::Edit(_)) {
+                            let wrote = lock(&self.host.wrote);
+                            let has = |h| self.contents.get(h).or_else(|| wrote.get(h)).cloned();
+                            let was = before.get(p).and_then(|e| e.hash.as_ref().and_then(has));
+                            let Some(was) = was else { return };
+                            drop(wrote);
+                            data.extend(was);
+                            self.note(&data);
+                        }
                         let new = Version {
                             hash: *blake3::hash(&data).as_bytes(),
                             size: data.len() as u64,
@@ -12857,9 +16486,17 @@ mod tests {
                         changes.extend(host.changes_since(seq).unwrap());
                         let mut t = self.core().tw();
                         for c in &changes {
+                            self.core().told_of(&t, c);
                             t.apply(c, &mut fx);
                         }
+                        self.core().told_all(&mut t);
                         t.set_version(host.index_id(), host.seq());
+                    }
+                    for (i, c) in changes.iter().enumerate() {
+                        if let Change::Rename { from, to } = c {
+                            self.core().carry_local(from, to, &mut fx);
+                            self.core().moved_by_host(from, to, &changes[i + 1..]);
+                        }
                     }
                     self.effects(fx);
                 }
@@ -12959,6 +16596,12 @@ mod tests {
                     prop_assert!(self.core().writer.drain(Instant::now() + PATIENT));
                     shown = self.shown();
                 }
+                self.read_all();
+                prop_assert_eq!(&self.retold, &None);
+                prop_assert_eq!(&self.unjust, &None);
+                if self.macos {
+                    prop_assert_eq!(self.misfits(), Vec::<String>::new());
+                }
                 if self.alone {
                     let unasked: Vec<_> = told.difference(&self.failed).collect();
                     prop_assert!(
@@ -13008,9 +16651,17 @@ mod tests {
                     }
                     c
                 });
+                // nothing tells one empty file from another, so a save over one can go over the next at its name
+                let empty = *blake3::hash(b"").as_bytes();
+                let over_empty = lock(&self.host.named).contains(&empty);
+                let filled = |p: &str, h: &Holds| {
+                    let there = host.get(p).map(|e| e.kind);
+                    over_empty && *h == Holds::File(empty) && there == Some(Kind::File)
+                };
                 for c in claims {
                     let at = c.any_of.iter().find(|(p, h)| {
                         host.get(p).map(Entry::holds).as_ref() == Some(h)
+                            || filled(p, h)
                             || !self.alone && merged(p, h)
                     });
                     if at.is_none() && !self.alone {
@@ -13060,7 +16711,10 @@ mod tests {
                     Some(cs) => {
                         let past = crate::guest::tree::outdated(&cs);
                         let now = cs.iter().zip(past).filter(|(_, past)| !past);
-                        now.for_each(|(c, _)| t.apply(c, &mut fx));
+                        for (c, _) in now {
+                            core.told_of(&t, c);
+                            t.apply(c, &mut fx);
+                        }
                     }
                     None => {
                         let mut all = Vec::new();
@@ -13092,16 +16746,19 @@ mod tests {
             }
         }
 
-        fn play(w: &mut World, alone: bool, acts: &[Act]) -> Result<(), TestCaseError> {
-            w.begin(alone);
+        // `files`: 0 where a new version of a file is the same file, 1 and 2 where it is another, on a kernel that drops
+        // the names it is told to and one that keeps them
+        fn play(w: &mut World, alone: bool, files: u8, acts: &[Act]) -> Result<(), TestCaseError> {
+            w.begin(alone, files);
             for a in acts {
                 w.act(a);
+                w.read_all();
             }
             w.host.say("the end".to_owned());
             w.finish().map_err(|e| {
                 let told = refused(&w.r);
                 let log = lock(&w.host.log).join("\n");
-                TestCaseError::fail(format!("{e}\nrefused {told:?}\n{log}\n"))
+                TestCaseError::fail(format!("{e}, files {files}\nrefused {told:?}\n{log}\n"))
             })
         }
 
@@ -13122,9 +16779,9 @@ mod tests {
                             });
                             // one mount and one host for a run of cases; a case that fails leaves neither
                             let lane = RefCell::new(None);
-                            runner.run(&acts(), |a| {
+                            runner.run(&(0..3u8, acts()), |(files, a)| {
                                 let mut w = lane.take().unwrap_or_else(World::new);
-                                play(&mut w, alone, &a)?;
+                                play(&mut w, alone, files, &a)?;
                                 lane.replace(Some(w));
                                 Ok(())
                             })
@@ -13154,8 +16811,8 @@ mod tests {
         // a case the model once failed on; what depends on timing gets a few chances
         fn holds(alone: bool, acts: &[Act]) {
             let mut w = World::new();
-            for _ in 0..8 {
-                if let Err(e) = play(&mut w, alone, acts) {
+            for k in 0..9 {
+                if let Err(e) = play(&mut w, alone, k % 3, acts) {
                     panic!("{e}");
                 }
             }
@@ -13163,6 +16820,148 @@ mod tests {
 
         const UP: Act = Act::Up { snapshot: false };
         const FRESH: Act = Act::Up { snapshot: true };
+
+        #[test]
+        fn what_a_lost_answer_left_on_the_host_is_replaced_by_the_next_save() {
+            holds(
+                true,
+                &[
+                    Act::Do(Work::Append(0)),
+                    Act::Do(Work::Mkdir(1)),
+                    Act::Do(Work::Write(7)),
+                    UP,
+                    Act::Cut(3),
+                    Act::Do(Work::Write(0)),
+                    under(Work::Rename(7, 0), 1, false),
+                    Act::Do(Work::Chmod(0, 0o755)),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_folder_the_host_removed_goes_although_its_mode_was_on_the_way() {
+            holds(
+                false,
+                &[
+                    Act::Do(Work::Mkdir(2)),
+                    under(Work::Chmod(2, 0o755), 1, false),
+                    Act::Cut(4),
+                    Act::Theirs(Theirs::Mkdir(5)),
+                    Act::Cut(1),
+                    Act::Down,
+                    Act::Settle,
+                    Act::Theirs(Theirs::Remove(2)),
+                    Act::Do(Work::Mkdir(10)),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_file_written_after_its_rename_seemed_to_fail_keeps_its_name() {
+            holds(
+                true,
+                &[
+                    Act::Do(Work::Append(2)),
+                    Act::Settle,
+                    Act::Cut(1),
+                    Act::Do(Work::Rename(2, 0)),
+                    under(Work::Write(2), 0, false),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_folder_whose_rename_seemed_to_fail_shows_what_somebody_put_in_it() {
+            holds(
+                false,
+                &[
+                    Act::Do(Work::Mkdir(0)),
+                    Act::Do(Work::Chmod(0, 0o600)),
+                    Act::Cut(1),
+                    Act::Theirs(Theirs::Write(3)),
+                    Act::Do(Work::Rename(0, 1)),
+                    under(Work::Mkdir(1), 0, true),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_mode_goes_to_what_a_rename_that_seemed_to_fail_left_there() {
+            holds(
+                true,
+                &[
+                    Act::Do(Work::Mknod(0)),
+                    Act::Up { snapshot: true },
+                    Act::Settle,
+                    Act::Cut(0),
+                    Act::Do(Work::Write(1)),
+                    Act::Up { snapshot: true },
+                    Act::Cut(2),
+                    Act::Do(Work::Rename(0, 1)),
+                    Act::Do(Work::Chmod(1, 0o755)),
+                    Act::Settle,
+                    under(Work::Mkdir(8), 1, true),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_file_is_deleted_with_what_a_lost_answer_left_in_it() {
+            holds(
+                true,
+                &[
+                    Act::Do(Work::Mkdir(2)),
+                    Act::Do(Work::Write(9)),
+                    FRESH,
+                    Act::Cut(0),
+                    Act::Do(Work::Write(9)),
+                    under(Work::Rename(2, 1), 3, false),
+                    Act::Cut(4),
+                    Act::Do(Work::Unlink(6)),
+                ],
+            );
+        }
+
+        #[test]
+        fn files_moved_over_each_other_on_bad_links_end_as_the_last_move_has_them() {
+            holds(
+                true,
+                &[
+                    Act::Cut(4),
+                    Act::Do(Work::Write(1)),
+                    Act::Do(Work::CloseAll),
+                    under(Work::Write(2), 1, true),
+                    Act::Cut(3),
+                    Act::Do(Work::Rename(0, 1)),
+                    Act::Do(Work::Rename(2, 1)),
+                    Act::Cut(0),
+                    under(Work::Mknod(0), 0, false),
+                    under(Work::Chmod(5, 0o600), 1, true),
+                    Act::Do(Work::Rename(0, 1)),
+                    UP,
+                    under(Work::Unlink(1), 0, false),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_mode_set_on_a_file_somebody_moved_on_a_bad_link_goes_after_it() {
+            holds(
+                false,
+                &[
+                    Act::Theirs(Theirs::Mkdir(1)),
+                    Act::Do(Work::Write(2)),
+                    under(Work::Unlink(9), 3, true),
+                    under(Work::Write(6), 1, false),
+                    Act::Down,
+                    Act::Do(Work::CloseAll),
+                    Act::Do(Work::Unlink(2)),
+                    under(Work::Chmod(6, 0o755), 2, false),
+                    UP,
+                    Act::Theirs(Theirs::Rename(6, 7)),
+                ],
+            );
+        }
 
         #[test]
         fn a_file_someone_made_in_a_directory_told_of_twice_is_shown() {
@@ -13192,6 +16991,38 @@ mod tests {
                     under(Work::Rename(at("c"), at("b")), 2, true),
                 ],
             );
+        }
+
+        #[test]
+        fn a_links_date_set_before_the_host_answered_for_it_is_set_there() {
+            let (link, date) = (Work::Symlink(at("a")), |m| Work::Chmod(at("a"), m));
+            for then in [Act::Settle, Act::Do(date(0o640)), Act::Down, Act::Cut(1)] {
+                let made = [Act::Do(link.clone()), Act::Do(date(0o600))];
+                let ends = [then.clone(), UP, Act::Do(Work::Rename(at("a"), at("b")))];
+                let off = [Act::Down].into_iter().chain(made.clone()).chain([UP]);
+                holds(true, &off.chain(ends.clone()).collect::<Vec<_>>());
+                holds(true, &made.into_iter().chain(ends).collect::<Vec<_>>());
+            }
+        }
+
+        #[test]
+        fn what_is_made_in_a_folder_as_the_host_deletes_it_is_not_lost_unsaid() {
+            let made = [Work::Symlink(at("a/a")), Work::Mkdir(at("a/a"))];
+            for w in made.into_iter().chain([Work::Write(at("a/a"))]) {
+                holds(
+                    false,
+                    &[
+                        Act::Do(Work::Mkdir(at("a"))),
+                        Act::Settle,
+                        Act::Theirs(Theirs::Write(at("a/a"))),
+                        Act::Do(Work::Unlink(at("a/a"))),
+                        Act::Cut(2),
+                        Act::Do(Work::Write(at("a/a"))),
+                        Act::Theirs(Theirs::Remove(at("a"))),
+                        under(w, 0, false),
+                    ],
+                );
+            }
         }
 
         #[test]
@@ -13348,6 +17179,103 @@ mod tests {
         }
 
         #[test]
+        fn a_file_saved_again_after_its_second_save_failed_goes_over_what_landed() {
+            for (cut, more) in (1..5).flat_map(|c| [(c, false), (c, true)]) {
+                let c = || at("c");
+                let mut acts = vec![
+                    Act::Cut(cut),
+                    Act::Do(Work::Write(c())),
+                    Act::Do(Work::Append(c())),
+                    under(Work::Unlink(at("b/b")), 0, false),
+                    Act::Cut(2),
+                    Act::Up { snapshot: true },
+                    Act::Down,
+                ];
+                if more {
+                    acts.extend([
+                        under(Work::Append(c()), 2, false),
+                        under(Work::Mkdir(at("b/a")), 2, false),
+                        Act::Down,
+                        Act::Do(Work::Append(c())),
+                        UP,
+                        UP,
+                    ]);
+                }
+                acts.push(Act::Do(Work::Write(c())));
+                holds(true, &acts);
+            }
+        }
+
+        #[test]
+        fn a_file_renamed_onto_one_that_an_earlier_rename_took_away_unheard_is_not_lost() {
+            holds(
+                true,
+                &[
+                    Act::Do(Work::Write(at("a"))),
+                    Act::Do(Work::Write(at("c"))),
+                    Act::Do(Work::Write(at("b"))),
+                    FRESH,
+                    Act::Settle,
+                    Act::Cut(2),
+                    Act::Do(Work::Rename(at("b"), at("c"))),
+                    under(Work::Rename(at("a"), at("b")), 3, false),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_folder_whose_rename_landed_unheard_is_not_shown_at_its_old_name_as_well() {
+            for cut in 2..5 {
+                holds(
+                    true,
+                    &[
+                        Act::Cut(0),
+                        Act::Do(Work::Write(at("c"))),
+                        under(Work::Mkdir(at("b")), 0, false),
+                        Act::Do(Work::WriteOpen(at("b/c"))),
+                        Act::Cut(cut),
+                        Act::Do(Work::Rename(at("b"), at("a"))),
+                        UP,
+                        Act::Do(Work::Write(at("b/b"))),
+                        under(Work::Chmod(at("c"), 0o755), 0, true),
+                    ],
+                );
+            }
+        }
+
+        #[test]
+        fn a_file_is_kept_when_its_new_name_has_what_a_rename_that_seemed_to_fail_left_there() {
+            let first = [
+                &[Act::Do(Work::Write(at("a")))][..],
+                &[Act::Do(Work::Symlink(at("a")))],
+                &[Act::Do(Work::Mkdir(at("a")))],
+            ];
+            for (made, cut) in first.into_iter().flat_map(|f| (1..5).map(move |c| (f, c))) {
+                let then = [
+                    Act::Cut(cut),
+                    Act::Do(Work::Rename(at("a"), at("b"))),
+                    under(Work::Rename(at("c"), at("b")), 0, false),
+                ];
+                let acts = [&[Act::Do(Work::Write(at("c")))], made, &then].concat();
+                holds(true, &acts);
+            }
+        }
+
+        #[test]
+        fn somebody_elses_file_shows_once_the_one_before_it_is_refused_with_its_rename() {
+            holds(
+                false,
+                &[
+                    Act::Do(Work::WriteOpen(at("b"))),
+                    Act::Do(Work::Write(at("a"))),
+                    Act::Theirs(Theirs::Write(at("a"))),
+                    Act::Theirs(Theirs::Write(at("b"))),
+                    under(Work::Rename(at("b"), at("a")), 0, false),
+                ],
+            );
+        }
+
+        #[test]
         fn a_file_rewritten_and_renamed_after_a_lost_answer_is_under_its_new_name_alone() {
             for snapshot in [true, false] {
                 holds(
@@ -13488,9 +17416,9 @@ mod tests {
                     Act::Theirs(Theirs::Remove(b)),
                     Act::Do(Work::CloseAll),
                 ];
-                for then in [&deleted[..], &saved] {
+                for (files, then) in (0..3).flat_map(|f| [(f, &deleted[..]), (f, &saved)]) {
                     let acts = [std::slice::from_ref(&made), then].concat();
-                    if let Err(e) = play(&mut w, false, &acts) {
+                    if let Err(e) = play(&mut w, false, files, &acts) {
                         panic!("{e}");
                     }
                 }
@@ -13507,6 +17435,41 @@ mod tests {
                     Act::Settle,
                     Act::Do(Work::WriteOpen(at("b/c"))),
                     under(Work::Rename(at("b"), at("c")), 3, true),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_save_waiting_in_a_directory_renamed_meanwhile_goes_where_it_is_now() {
+            holds(
+                true,
+                &[
+                    Act::Do(Work::Mkdir(at("c"))),
+                    Act::Cut(4),
+                    Act::Settle,
+                    Act::Do(Work::Write(at("c/c"))),
+                    Act::Cut(0),
+                    Act::Do(Work::Write(at("c/c"))),
+                    UP,
+                    Act::Down,
+                    UP,
+                    under(Work::Rename(at("c"), at("a")), 3, false),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_later_save_of_what_a_rename_replaces_does_not_get_in_its_way() {
+            holds(
+                true,
+                &[
+                    Act::Cut(3),
+                    Act::Do(Work::Write(at("a"))),
+                    Act::Do(Work::Write(at("a"))),
+                    Act::Do(Work::Append(at("b"))),
+                    FRESH,
+                    Act::Do(Work::Rename(at("b"), at("a"))),
+                    UP,
                 ],
             );
         }

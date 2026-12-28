@@ -28,7 +28,7 @@ mod linux {
         process::{Child, ChildStdin, Command, Stdio},
         sync::mpsc::{self, Receiver},
         thread,
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime},
     };
 
     const START: Duration = Duration::from_secs(60);
@@ -563,7 +563,52 @@ mod linux {
         fs::remove_dir_all(mnt.join("half")).unwrap();
     }
 
+    // a build on the guest has to notice a file that was only touched on the host
+    fn touched_on_the_host(proj: &Path, mnt: &Path) {
+        let (here, there) = (proj.join("touched.c"), mnt.join("touched.c"));
+        fs::write(&here, "int x;\n").unwrap();
+        eventually("the file", SYNC, || {
+            read(&there).as_deref() == Some("int x;\n")
+        });
+        for ago in [86_400, 60] {
+            let at = SystemTime::now() - Duration::from_secs(ago);
+            let f = fs::File::options().write(true).open(&here).unwrap();
+            f.set_modified(at).unwrap();
+            drop(f);
+            let at = fs::metadata(&here).unwrap().modified().unwrap();
+            eventually("the date the host gave it", SYNC, || {
+                fs::metadata(&there).unwrap().modified().unwrap() == at
+            });
+        }
+        assert_eq!(read(&there).as_deref(), Some("int x;\n"));
+    }
+
     // the kernel resizes no file that is being run, so a new build of it must not be read at the old one's length
+    // what a folder has that is ignored is this guest's alone, and is found in it whatever name the host gives it
+    fn ignored_in_a_renamed_folder(proj: &Path, mnt: &Path) {
+        fs::create_dir_all(proj.join("pkg/sub")).unwrap();
+        fs::write(proj.join("pkg/sub/kept"), "kept\n").unwrap();
+        eventually("the folder", SYNC, || {
+            mnt.join("pkg/sub/kept").exists() && !mnt.join("lib").exists()
+        });
+        for d in ["pkg/target", "pkg/sub/target"] {
+            fs::create_dir(mnt.join(d)).unwrap();
+            fs::write(mnt.join(d).join("out"), d).unwrap();
+            assert!(!proj.join(d).exists(), "{d} is ignored");
+        }
+        fs::rename(proj.join("pkg"), proj.join("lib")).unwrap();
+        for d in ["target", "sub/target"] {
+            let (was, out) = (format!("pkg/{d}"), mnt.join("lib").join(d).join("out"));
+            eventually("the ignored file", SYNC, || {
+                read(&out).as_deref() == Some(was.as_str())
+            });
+        }
+        eventually("the old name to go", SYNC, || !mnt.join("pkg").exists());
+        fs::write(mnt.join("lib/target/more"), "more").unwrap();
+        fs::remove_dir_all(mnt.join("lib")).unwrap();
+        eventually("the folder to go", SYNC, || !proj.join("lib").exists());
+    }
+
     fn rebuilt_while_it_runs(proj: &Path, mnt: &Path) {
         let (h, g) = (proj.join("tool"), mnt.join("tool"));
         let bash = fs::read("/bin/bash").unwrap();
@@ -882,6 +927,8 @@ mod linux {
         quick_moves(&proj, &mnt);
         met_half_way(&proj, &mnt);
         rebuilt_while_it_runs(&proj, &mnt);
+        touched_on_the_host(&proj, &mnt);
+        ignored_in_a_renamed_folder(&proj, &mnt);
 
         // host restart: cached reads keep working, then the guest reconnects and catches up
         host.quit(SYNC);

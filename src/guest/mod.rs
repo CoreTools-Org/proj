@@ -8,6 +8,8 @@ pub mod base;
 pub mod cache;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod coherence;
+#[cfg(target_os = "macos")]
+mod dates;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub mod fs;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -23,8 +25,12 @@ pub mod gitindex;
 pub mod inject;
 #[cfg(target_os = "macos")]
 mod mount_mac;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub mod moves;
 #[cfg(target_os = "macos")]
 mod names;
+#[cfg(any(target_os = "macos", test))]
+mod opens;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod peek;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -917,8 +923,8 @@ mod live {
             staging_done: Condvar::new(),
             promote_later: Mutex::new(FxHashSet::default()),
             own_scopes: Mutex::new(FxHashSet::default()),
-            moves: Mutex::default(),
-            moved: Condvar::new(),
+            strays: Mutex::default(),
+            names: RwLock::default(),
             git: fs::GitView::default(),
             #[cfg(target_os = "macos")]
             redrives: Mutex::default(),
@@ -1140,7 +1146,7 @@ mod live {
                 None => coherence::run_unverified(backend),
             };
             if backend == BackendKind::Native {
-                core.tw().replace_files(done.entries);
+                core.replace_files(done.entries);
             }
             done.ident
         })
@@ -1625,9 +1631,9 @@ mod live {
             let m = match (&self.rpc, i) {
                 // later pushes name a moved entry's new path, so the move lands first
                 (Some(r), In::Msg(Msg::Resp { id, res })) => {
-                    let moves = |m: &_| self.core.moves_answered(m);
+                    let moves = |m: &_| self.core.writer.moves.answered(m);
                     if let Some(any) = r.route_ordered(id, res, moves) {
-                        self.core.await_move(&any);
+                        self.core.writer.moves.await_any(&any);
                     }
                     None
                 }
@@ -1754,6 +1760,13 @@ mod live {
                     loop {
                         let pause = pauses.as_mut().and_then(|(_, at)| at.next());
                         let to = pause.unwrap_or(changes.len());
+                        let moved = || {
+                            changes[from..to].iter().filter_map(|c| match c {
+                                Change::Rename { from, to } => Some((from, to)),
+                                _ => None,
+                            })
+                        };
+                        let names = moved().next().map(|_| self.core.names_move());
                         {
                             let mut t = self.core.tw();
                             for (i, c) in changes.iter().enumerate().take(to).skip(from) {
@@ -1770,14 +1783,28 @@ mod live {
                                     continue;
                                 }
                                 if !past[i] {
+                                    self.core.told_of(&t, c);
                                     t.apply(c, &mut fx);
                                 }
                             }
+                            self.core.told_all(&mut t);
                             if pause.is_none() {
                                 let index = t.index_id();
                                 t.set_version(index, seq);
-                                break;
                             }
+                        }
+                        for (from, to) in moved() {
+                            self.core.carry_local(from, to, &mut fx);
+                        }
+                        drop(names);
+                        for (i, c) in changes[from..to].iter().enumerate() {
+                            if let Change::Rename { from: was, to: now } = c {
+                                let after = &changes[from + i + 1..];
+                                self.core.moved_by_host(was, now, after);
+                            }
+                        }
+                        if pause.is_none() {
+                            break;
                         }
                         from = to;
                         self.queue(std::mem::take(&mut fx));
@@ -1955,6 +1982,11 @@ mod live {
             let backend = m
                 .backend()
                 .ok_or_else(|| io::Error::other("the mount ended before it began"))?;
+            // the self-test has yet to say what becomes of names there; a new version is another file either way
+            #[cfg(target_os = "macos")]
+            if backend == BackendKind::Native && !self.core.t().replaces() {
+                self.core.replace_files(true);
+            }
             #[cfg(target_os = "macos")]
             let (inj, thread, back) = Injector::start_probed(
                 &self.cfg.mount,

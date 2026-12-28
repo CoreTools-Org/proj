@@ -392,7 +392,8 @@ final class ProjVolume: FSVolume, FSVolume.Handler, FSVolume.DataCacheHandler, F
 
     func enumerateDirectory(_ directory: FSItem, startingAt cookie: FSDirectoryCookie, verifier: FSDirectoryVerifier, attributes: FSItem.GetAttributesRequest?, packer: FSDirectoryEntryPacker, context: FSContext, replyHandler: @escaping (FSEnumerateDirectoryResult?, (any Error)?) -> Void) {
         guard let dir = resolve(directory) else { return replyHandler(nil, fs_errorForPOSIXError(EINVAL)) }
-        let raw = UInt64(verifier)
+        // a plain number before the 27.3 sdk, a type of its own since
+        let raw = unsafeBitCast(verifier, to: UInt64.self)
         let cursor = raw == Mapping.noListingVerifier ? 0 : raw
         DirectoryEnumeration(
             transport: transport, dir: dir, cookie: cookie.rawValue, cursor: cursor, wanted: attributes,

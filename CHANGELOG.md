@@ -23,8 +23,25 @@
 * A macOS guest no longer locks up when a file it is editing changes on the host. Every program that touched the file
   then hung until the Mac was restarted. The host's version of a file is now a new file under the same name, as when an
   editor saves it, and never a change to one that is being read.
-* On a macOS guest, a program that reads a file while the host replaces it gets one whole version of it. It could fail
-  with `Bad file descriptor`, read a mix of two versions or crash.
+* Several programs on a macOS guest can open a file at once right after it was saved, cut short or touched there or on
+  the host. macOS could hang them for good, until the Mac was restarted, when the date or length of a file was not the
+  one it was last closed with. A save took a new date from the host each time, and one the host refused or merged took
+  the host's length as well. Three programs that watched one file could hang within a second. A program that writes to a
+  file now waits a moment for those that are just opening it. In rare cases, with several programs writing and reading
+  one file without a pause, macOS may still hang.
+* On a macOS guest, a program that opens a file to read it in the instant another one there replaces it gets the old or
+  the new one. It could fail with `Stale NFS file handle` or `No such file or directory`.
+* On a macOS guest, a file the host saves again before macOS was shown the last save no longer gets stuck. Programs went
+  on finding an older version, a rename over it or a `chmod` failed with `No such file or directory`, and other changes
+  from the host could wait behind it until that file changed once more.
+* A file cut short by its name has its new length at once. A macOS guest waited up to a second for it each time and
+  could then fail with `No such file or directory`.
+* `chmod` of a file the host saves in the same moment sets the mode on what was saved. It failed with
+  `Operation canceled`.
+* On a Linux guest, a program that opens a file in an ignored folder in the instant another one there replaces it gets
+  the old or the new one. It could fail with `Stale file handle`, and closing such a file with `Input/output error`.
+* On a macOS guest, a program that reads a file while the host replaces it gets one whole version of it, from the first
+  moment after mounting. It could fail with `Bad file descriptor`, read a mix of two versions or crash.
 * A guest on macOS 27.0 no longer shows an old file for good. That system keeps names and lengths it is told to forget,
   so proj now looks at each changed name again and puts it right. macOS 27.2 does not have the fault, and `proj doctor`
   suggests the update.
@@ -48,6 +65,8 @@
 * A very large file the host has only just made can be read on a guest right away. The host reads all of it once before it
   hands it out, and a guest gave up with `Input/output error` when that took more than five seconds.
 * A new build of a program that is still running on a Linux guest is read at its own length, not at the old one's.
+* A `touch` on the host reaches a Linux guest that was not mounted by root. The guest went on showing the old time, so
+  `make` there did not rebuild.
 * The file system extension of Proj.app no longer grows for as long as a project is mounted. Every folder listing left a
   few kilobytes behind until the project was unmounted.
 * Deleting a file you just made never takes somebody else's file of the same name. When both made one while the guest was
@@ -55,11 +74,61 @@
 * A guest shows what the host has when somebody renames a folder while something in it is being made, saved or deleted
   on the guest. A deleted file could stay on the host unseen, and a new one be missing until the next mount.
 * What somebody saved in a file you are editing stays in view when your edit is then renamed.
+* A save on a guest stays in view when a file was renamed onto that name on the host in the same instant. The host had
+  the save, and the guest went on showing the older text until the file changed again.
+* A file saved on a guest while the link is coming back does not go back to its older text when the link drops again
+  right after. The next save of it there was then refused.
+* A file saved in a folder that is renamed in the same moment arrives in the renamed folder. After a dropped link it
+  could be refused, or show the text before. When somebody at once made another folder by the old name and what the guest
+  made went into that, the guest shows it there.
+* Renaming a file over one whose last save is still on its way is no longer refused, which lost what was renamed.
+* A file is no longer lost when it is renamed onto a name that holds what an earlier rename left there. When a dropped link
+  made that earlier rename look failed, the later one was refused as a conflict and took its own file with it. It now
+  fails and the file stays, and the guest shows what the host has at that name. When the file that was to be replaced is
+  gone from the host by then, by such a rename or by somebody else, the rename goes through.
+* Moving, replacing or deleting a link never takes a file somebody else put at its name while the connection was down. A
+  link has no content to tell it by, so a guest now asks the host what is there first. It does the same for a new file
+  whose first save failed.
+* When a rename is refused, a file somebody else made under the old name shows again. It stayed out of view until the
+  next mount.
+* A file or link made in a folder that turns out to be a file on the host is told of when the host cannot keep it.
 * Renaming a folder onto an empty one in the moment the link drops is no longer reported as failed when the host did it.
   What was then saved in the folder was refused.
-* A folder's mode set twice in a row on a bad link shows as it was set last.
+* A folder's mode set twice in a row on a bad link shows as it was set last, and a folder whose mode was on its way as
+  the host removed it no longer stays in view.
+* A mode set on a file after a rename onto it seemed to fail on a dropped link is no longer refused because the rename
+  had reached the host after all.
+* A file saved, renamed or deleted again after its last save got lost on a dropped link is no longer refused because the
+  host had that save after all. The guest took its own older text for somebody else's.
+* A mode or date set on a new file that somebody renames in the same moment goes to the file under its new name.
+* A file, folder or link made in a folder in the instant the host deletes that folder is no longer lost without a word. Its
+  program now hears that the folder is gone, or a notice follows.
+* A file somebody makes on the host in the instant after a guest deleted the one by that name shows on the guest. It could
+  stay out of view until it changed again.
+* What a program writes to a file while an earlier save of it is being merged with a change on the host is saved as well.
+  It was lost without a word.
+* Deleting or replacing a file in the moment somebody else's version of it arrives never takes that one, which nobody on
+  the guest had seen yet. A rename is merged or refused like a save. A delete, or a rename onto another file that came to
+  the name just then, fails with `Operation canceled` and changes nothing.
+* Deleting a folder on a guest just as somebody puts a file in it fails with `Directory not empty`. The folder went, the
+  host refused, and it came back with a notice.
+* A folder renamed on a guest as the link drops no longer stays in view under its old name as well once the link is back.
+  A file saved in it there was refused. What is being written or deleted in the folder goes along, and so do its ignored
+  files.
+* Ignored files stay with their folder when somebody renames it on the host while the guest is connected. The guest still
+  listed `target` or `node_modules` in it, but opening anything there failed with `No such file or directory`.
+* Renaming a file whose last save the host had refused no longer leaves its older version on the host under the old name.
+* Saving a file that somebody has deleted or moved away on the host meanwhile makes it anew, if its folder is still
+  there. The save was refused and what was written was lost, which could happen without anybody else after a rename that
+  seemed to fail on a slow or dropped link.
+* A guest shows how a rename ended that took the host too long to answer, with all that is in a folder. It showed the old
+  name until the next connection.
+* When a save that waited for the link is failed by the host, for example with a full disk, the guest shows what the host
+  has. It could go on showing the content that was never saved.
 * On Windows, a command that asks a running session for something gets the whole answer, also when it sent input that
   the session had no more use for. The connection could be reset before the answer was read, or its end go unnoticed.
+* Connecting to a machine that is not paired yet, just after a request to it in the background was turned down, no longer
+  fails now and then. The code compare was refused because the one before it had not quite ended.
 * On macOS, `proj exec -i` ends as soon as its command does while input still pours in, when another session of the
   project on the same Mac runs it. It hung for a minute.
 

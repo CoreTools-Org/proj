@@ -1567,20 +1567,22 @@ pub(crate) mod tests {
     struct Window<'a> {
         inner: Direct<'a>,
         open: Arc<AtomicUsize>,
-        max: AtomicUsize,
+        max: Arc<AtomicUsize>,
     }
 
     struct Counted {
         body: Box<dyn Read + Send>,
         open: Arc<AtomicUsize>,
-        started: bool,
+        max: Arc<AtomicUsize>,
     }
 
     impl Read for Counted {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if !self.started {
-                self.started = true;
-                std::thread::sleep(Duration::from_millis(10));
+            // none ends before as many as there are to be were asked for
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while self.max.load(Ordering::SeqCst) <= PULL_AHEAD && std::time::Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(1));
             }
             self.body.read(buf)
         }
@@ -1604,7 +1606,7 @@ pub(crate) mod tests {
             Ok(Box::new(Counted {
                 body,
                 open: self.open.clone(),
-                started: false,
+                max: self.max.clone(),
             }))
         }
     }
@@ -1717,7 +1719,7 @@ pub(crate) mod tests {
         let src = Window {
             inner: Direct::new(&o),
             open: Arc::new(AtomicUsize::new(0)),
-            max: AtomicUsize::new(0),
+            max: Arc::new(AtomicUsize::new(0)),
         };
         let got = pull_into(&d, "data.bin", Existing::Refuse, &offer, &src).unwrap();
         assert_eq!(fs::read(&got).unwrap(), data);

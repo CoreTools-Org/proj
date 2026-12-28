@@ -108,17 +108,22 @@ A replaced host file keeps its extended attributes and ACL, such as Finder tags 
 1. The host answers with a conflict and the current version.
 2. The guest runs a three-way merge of the base, its own content and the host's content.
 3. A clean merge is committed again against the host's version, at most three times.
-4. Anything else is refused.
+4. When the file is gone from the host by then and its folder is not, the save makes it anew.
+5. Anything else is refused.
 
 Only UTF-8 text without NUL bytes, at most 8 MiB per side, is merged. Edits on neighbouring lines conflict, as in
 `git merge`.
 
 A refused save means:
 
-- the guest's staging copy is replaced with the host's content, or emptied if that is not available;
+- the guest's staging copy is replaced with the host's content, or emptied if that is not available, except on proj's own
+  macOS volume (see below);
 - the call that triggered the commit fails with `ECANCELED`;
 - a `refused` notice appears on both sides;
 - no backup, conflict copy or marker file is written. **The refused content is gone.**
+
+On proj's own macOS volume, what the host has after a refused, merged or failed save is a new file under the same name. A
+program that still has the old one open goes on reading what was written there, without the host's part of a merge.
 
 ### New files, directories and symlinks
 
@@ -138,12 +143,19 @@ handle still open there fails once on its next `flush`, `fsync` or `write`.
 
 Editors often write a temporary file and rename it over the original. The temporary file is sent like any new file, and
 the `rename` carries the version of the destination that was last opened. On a conflict the guest merges as above, and if
-it cannot, `rename` fails with `ECANCELED` and the temporary file is removed on both sides.
+it cannot, `rename` fails with `ECANCELED` and the temporary file is removed on both sides. If the original is gone from
+the host by then, the rename goes through.
 
 Deletes also return before the host answers. At most 64 can be unanswered, and a delete the host refuses reappears in
 the mount with a notice.
 
-Renames, and `chmod` or time changes of files the host already has, wait for the host.
+A rename or delete often waits a moment for an earlier save of the file. If somebody else's version of it arrives
+meanwhile, that was never seen on the guest and is not taken: the rename is merged or refused as above, and the delete
+fails with `ECANCELED`. When it is another file altogether, the rename fails with `ECANCELED` too and both files stay.
+
+Renames, and `chmod` or time changes of files the host already has, wait for the host. Moving, replacing or deleting a
+symlink, and moving or replacing a new file whose first save failed, takes one more round trip: the guest first asks
+what the host has at that name.
 
 ### Kinds of write refusal
 
@@ -153,6 +165,9 @@ Renames, and `chmod` or time changes of files the host already has, wait for the
 | Rename that cannot merge | `rename` fails with `ECANCELED` | Temporary file removed on both sides |
 | New file, directory or symlink | Already returned; open handles fail once | Removed from the guest, with a notice |
 | Delete | Already returned | The entry comes back, with a notice |
+| Delete of a file or link somebody else changed as it began | `unlink` fails with `ECANCELED` | Nothing changes |
+| Rename onto a file or link somebody else made as it began | `rename` fails with `ECANCELED` | Nothing changes |
+| Rename onto a file that an earlier rename, reported as failed, did bring there | `rename` fails with `ECANCELED` or `EIO` | Nothing changes; both files stay |
 | Host disk full or over quota | `EFBIG` at `close` or `fsync` | Host keeps the previous version; the new content is lost |
 | Write into `.git` | `EROFS`, or `EBUSY` if another machine holds the claim | Nothing changes |
 | Symlink that leaves the project | `EPERM` | Nothing changes |
@@ -244,6 +259,7 @@ the link, and each machine keeps its own.
 | A path becomes synced | Scanned and sent |
 | A guest's ignored file becomes synced | Committed to the host; if the host has that path, **the guest copy is discarded** |
 | A guest's own edit ignores visible files | They move into its overlay, keeping content and times |
+| A folder with ignored files gets another name, on the host or a guest | Each connected guest's ignored files stay in it. A guest that was offline then sees a new folder, and its ignored files stay out of view under the old name until it stops |
 
 A guest can only narrow what is synced. Until the host changes a rule file itself, it also applies the rules it last
 trusted, so a guest cannot expose `.env` by deleting a `.gitignore`.
@@ -573,6 +589,8 @@ Read this before you adopt proj. Items are grouped by the machine they apply to.
   up to 48 KiB are not affected.
 - Whoever opens a synced file the host has just changed waits for a program that opened it shortly before and still has
   it open: for 0.3 seconds at most, or a second if the file is over 1 MiB.
+- On a mount not made by root, a file changed on the host has the moment the change arrived as its modification time,
+  usually a few milliseconds later than on the host. A `touch` on the host gives it the same time on both.
 - Opening a file to write in it can fail with `ESTALE` if the host changes its length, or another program on the guest
   replaces it, more often than one round trip takes. Opening it again works.
 
@@ -588,6 +606,14 @@ Read this before you adopt proj. Items are grouped by the machine they apply to.
 - A program that reads a file through `mmap` crashes with `SIGBUS` when another program on the same guest cuts that file
   short, as an editor that saves in place does. macOS does the same on ExFAT and MS-DOS drives and does not ask proj for
   the old content. Saves that replace the file, and changes on the host, are not affected.
+- On a very busy Mac, opening a file to save it can fail with `ESTALE` (`Stale NFS file handle`) when it is replaced in
+  that instant. Opening it again works.
+- A file saved on a guest keeps the date macOS gave it there until the host changes it, so its modification time can be
+  a moment off from the one other machines show. macOS can hang when a closed file is given another date or length.
+- Opening a file to write in it, or changing its length or date, waits for a few hundredths of a second when a program
+  opened it in the same moment. macOS can hang when a file changes while it is still being opened. That was seen once
+  before this wait was added, under a stress test, and it is not proven to rule it out: programs stuck on one file then
+  need a restart of the Mac.
 - The macFUSE paths have run only in CI, not on real mounts. Cache coherence with files open during host edits, and
   whether watchers see replayed events, are unmeasured there.
 - No passthrough, writeback cache or `readdirplus`, so it is slower than Linux.
