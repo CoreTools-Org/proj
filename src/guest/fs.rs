@@ -13400,16 +13400,21 @@ mod tests {
     #[test]
     fn the_injector_gives_a_file_only_the_date_it_still_has() {
         let r = rig("inj-date");
-        host_entry(&r.core.tree, timed(7, Some([1; 32])), 1);
+        // windows keeps a date in steps of 100 ns
+        let at = 500;
+        let meta = Meta {
+            mtime_ns: at,
+            ..timed(7, Some([1; 32]))
+        };
+        host_entry(&r.core.tree, meta, 1);
         let f = r.core.t().resolve(&path()).unwrap();
-        let at = r.core.t().get(f).unwrap().meta.mtime_ns;
         let time = |at| {
             let at = UNIX_EPOCH + Duration::from_nanos(at as u64);
             Some(TimeOrNow::SpecificTime(at))
         };
         let dated = |at| r.core.is_dated(f, time(at), time(at));
-        assert!(dated(at) && !dated(at + 1));
-        assert!(r.core.is_dated(f, None, time(at + 1)), "the kernel's own");
+        assert!(dated(at) && !dated(at + 100));
+        assert!(r.core.is_dated(f, None, time(at + 100)), "the kernel's own");
         r.core.tw().get_mut(f).unwrap().staging = Some(1);
         assert!(!dated(at), "somebody writes to it");
     }
