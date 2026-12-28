@@ -1302,7 +1302,8 @@ impl Core {
                 own,
             }) => {
                 self.ctr.commits.fetch_add(1, Relaxed);
-                self.own_rule(node, meta.version());
+                let saved = meta.version();
+                self.own_rule(node, saved);
                 {
                     let mut t = self.tw();
                     if let Some(n) = t.get_mut(node) {
@@ -1330,7 +1331,14 @@ impl Core {
                     self.writer.path_of(n.staging?)
                 };
                 if let Some(path) = anew.or_else(unseen) {
-                    self.look_again(path);
+                    self.look_again(path.clone());
+                    // the file that took its name holds what was saved here, which counts as read
+                    let mut t = self.tw();
+                    let there = t.resolve(&path).and_then(|id| t.get_mut(id));
+                    if let Some(n) = there.filter(|n| saved.is_some() && n.meta.version() == saved)
+                    {
+                        n.read_ver = saved;
+                    }
                 }
                 Ok(())
             }
@@ -12207,6 +12215,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_rename_goes_over_what_a_file_that_had_the_name_before_saved_there_late() {
+        for replaces in [false, true] {
+            let r = rig("mv-late");
+            cached_file(&r, "f", b"old\0", 1);
+            r.core.tw().set_mounted(true);
+            if replaces {
+                r.core.replace_files(true);
+            }
+            let gfs = GuestFs::new(r.core.clone());
+            let at = |name: &str| r.core.t().resolve(&rp(name)).unwrap();
+            let read = |id| {
+                let mut t = r.core.tw();
+                let n = t.get_mut(id).unwrap();
+                n.read_ver = n.meta.version();
+            };
+            let first = at("f");
+            r.core.t().add_lookup(first);
+            let path = rp("f");
+            let o = OpenW {
+                path: &path,
+                base: r.core.t().get(first).unwrap().meta.version(),
+                perm: 0o644,
+                trunc: false,
+                staging: None,
+                over: None,
+            };
+            gfs.open_staged(first, o, false).unwrap();
+            r.core.tw().remove(first);
+            cached_file(&r, "f", b"next\0", 2);
+            cached_file(&r, "t", b"last\0", 3);
+            read(at("f"));
+            let late = b"late\0";
+            let late = Meta {
+                hash: Some(*blake3::hash(late).as_bytes()),
+                ..pending_meta(late.len() as u64)
+            };
+            r.fake.holds("f", Ok(late.clone()));
+            let done = Flushed::Committed {
+                meta: late.clone(),
+                merged: false,
+                anew: None,
+                own: None,
+            };
+            r.core.finish(first, Ok(done)).unwrap();
+            assert_eq!(r.core.t().get(at("f")).unwrap().meta.hash, late.hash);
+            rename(&gfs, "t", "f").unwrap();
+            let over = Expect::Is(late.version().unwrap());
+            assert_eq!(*lock(&r.fake.moves), [("f".to_owned(), over)], "{replaces}");
+        }
+    }
+
     // the host never heard of it, whatever it holds here
     #[test]
     fn a_new_file_whose_save_failed_is_no_file_of_the_hosts() {
@@ -15688,8 +15748,8 @@ mod tests {
                     *t = GTree::new();
                     t.set_mounted(true);
                 }
-                // as on macos, where a new version of a file is another file
-                self.macos = files > 0;
+                // as on macos, where a new version of a file is another file. an open on windows is not made for that
+                self.macos = files > 0 && !cfg!(windows);
                 self.core().writer.keep_copies(false);
                 if self.macos {
                     self.core().replace_files(files == 1);
