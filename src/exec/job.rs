@@ -751,11 +751,12 @@ trait Source: Read + Send + 'static {}
 #[cfg(windows)]
 impl<T: Read + Send + 'static> Source for T {}
 
-// copies one pipe or terminal into the ring until it ends, or until told to stop once the job is over
-fn pump<R: Source>(mut r: R, stream: Stream, ring: &Ring, stop: &Stop, _alive: Sender<()>) {
+// copies one pipe or terminal into the ring until it ends, or until told to stop once the job is over. `_alive` comes
+// first and so is dropped last: whoever hears that this ended finds the ring let go of
+fn pump<R: Source>(_alive: Sender<()>, mut r: R, stream: Stream, ring: Arc<Ring>, stop: Arc<Stop>) {
     let mut buf = vec![0u8; FRAME_MAX];
     while !stop.is_set() {
-        if !ready(&r, stop) {
+        if !ready(&r, &stop) {
             continue;
         }
         match r.read(&mut buf) {
@@ -1204,12 +1205,12 @@ impl Table {
             } => {
                 let (r, s, a) = (ring.clone(), stop.clone(), alive_tx.clone());
                 readers.push((
-                    Box::new(move || pump(stdout, Stream::Out, &r, &s, a)),
+                    Box::new(move || pump(a, stdout, Stream::Out, r, s)),
                     "proj-exec-out",
                 ));
                 let (r, s, a) = (ring.clone(), stop.clone(), alive_tx.clone());
                 readers.push((
-                    Box::new(move || pump(stderr, Stream::Err, &r, &s, a)),
+                    Box::new(move || pump(a, stderr, Stream::Err, r, s)),
                     "proj-exec-err",
                 ));
                 writer = pipe.map(|p| Box::new(p) as Box<dyn Write + Send>);
@@ -1217,7 +1218,7 @@ impl Table {
             Io::Pty { reader, master: m } => {
                 let (r, s, a) = (ring.clone(), stop.clone(), alive_tx.clone());
                 readers.push((
-                    Box::new(move || pump(reader, Stream::Pty, &r, &s, a)),
+                    Box::new(move || pump(a, reader, Stream::Pty, r, s)),
                     "proj-exec-pty",
                 ));
                 if stdin {
@@ -1229,7 +1230,7 @@ impl Table {
                 master = Some(Arc::new(m));
             }
         }
-        drop(alive_tx);
+        drop((alive_tx, ring));
         let grace = self.sh.limits().kill_grace;
         {
             let mut g = self.sh.lock();
@@ -1968,6 +1969,52 @@ mod tests {
             Err(Error::NotFound)
         ));
         assert!(f.table.attach(Actor::Local, ids[1], 0).is_ok());
+    }
+
+    // output that looks, as it is let go of, at whether its buffer is gone and whether its end was heard of
+    struct Watching {
+        pipe: io::PipeReader,
+        ring: std::sync::Weak<Ring>,
+        over: Receiver<()>,
+        seen: Sender<(bool, bool)>,
+    }
+
+    impl Read for Watching {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.pipe.read(buf)
+        }
+    }
+
+    #[cfg(unix)]
+    impl std::os::fd::AsFd for Watching {
+        fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            self.pipe.as_fd()
+        }
+    }
+
+    impl Drop for Watching {
+        fn drop(&mut self) {
+            let heard = self.over.try_recv() == Err(crossbeam_channel::TryRecvError::Disconnected);
+            let _ = self.seen.send((self.ring.upgrade().is_none(), heard));
+        }
+    }
+
+    #[test]
+    fn output_lets_go_of_its_buffer_before_its_end_is_heard_of() {
+        let (pipe, w) = io::pipe().unwrap();
+        drop(w);
+        let ring = Arc::new(Ring::new(FRAME_MAX as u64, None));
+        let (alive, over) = bounded::<()>(1);
+        let (seen, saw) = bounded(1);
+        let r = Watching {
+            pipe,
+            ring: Arc::downgrade(&ring),
+            over: over.clone(),
+            seen,
+        };
+        pump(alive, r, Stream::Out, ring, Arc::new(Stop::new().unwrap()));
+        assert_eq!(saw.recv(), Ok((true, false)));
+        assert!(over.recv().is_err());
     }
 
     #[test]

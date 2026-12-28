@@ -131,6 +131,8 @@
   fails now and then. The code compare was refused because the one before it had not quite ended.
 * On macOS, `proj exec -i` ends as soon as its command does while input still pours in, when another session of the
   project on the same Mac runs it. It hung for a minute.
+* Starting a command with `proj exec` just as another one ends no longer fails now and then with `output buffers are
+  full` when that one had the last of the space.
 
 ### Changed
 
