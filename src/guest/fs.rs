@@ -11853,9 +11853,9 @@ mod tests {
     #[test]
     fn a_directory_the_host_has_just_put_something_in_is_not_empty() {
         let r = rig("rm-told");
-        r.core.tw().set_mounted(true);
         host_dir(&r.core.tree, "d", 1);
         host_dir(&r.core.tree, "e", 2);
+        r.core.tw().set_mounted(true);
         let put = Change::Upsert {
             path: rp("d/x"),
             meta: pending_meta(1),
