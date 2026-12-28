@@ -16388,6 +16388,13 @@ mod tests {
                             }
                         }
                     }
+                    // what a lost answer may have left in it goes along unseen
+                    for c in &mut self.claims {
+                        let inside = c.any_of.iter().filter(|(p, _)| p != from && below(p, from));
+                        let at = |p: &str| format!("{to}{}", &p[from.len()..]);
+                        let along: Vec<_> = inside.map(|(p, x)| (at(p), x.clone())).collect();
+                        c.any_of.extend(along);
+                    }
                     self.locate();
                     return;
                 }
@@ -17268,6 +17275,25 @@ mod tests {
                 }
                 acts.push(Act::Do(Work::Write(c())));
                 holds(true, &acts);
+            }
+        }
+
+        #[test]
+        fn a_file_that_a_lost_answer_left_in_a_folder_goes_along_with_it() {
+            let gone = Work::Rename(at("b/c"), at("a/c"));
+            for snapshot in [false, true] {
+                holds(
+                    true,
+                    &[
+                        Act::Do(Work::Mkdir(at("b"))),
+                        Act::Do(Work::Write(at("b/c"))),
+                        Act::Do(Work::Mkdir(at("a"))),
+                        Act::Up { snapshot },
+                        Act::Cut(3),
+                        Act::Do(gone.clone()),
+                        under(Work::Rename(at("a"), at("c")), 0, snapshot),
+                    ],
+                );
             }
         }
 
