@@ -1,10 +1,16 @@
+use super::write::Was;
 use crate::ignore::rules::Class;
 use crate::proto::{
     Change, DEPTH_MAX, Expect, Hash32, IndexId, Kind, Meta, Name, RelPath, Seq, SnapEntry, VerKey,
     Version, check_snapshot_part,
 };
+#[cfg(target_os = "linux")]
+use crate::sys::fd::OwnedFd;
 use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Weak};
 use std::{
     borrow::Borrow,
@@ -16,8 +22,11 @@ pub type NodeId = u64;
 pub const ROOT: NodeId = 1;
 pub const DETACHED: NodeId = 0;
 // what a kernel that asks again right away has long given up by
-const LEFT_DIRS_MAX: usize = 64;
+const LEFT_DIRS_MAX: usize = 1024;
 const WENT: Duration = Duration::from_secs(1);
+#[cfg(target_os = "linux")]
+const LASTS_MAX: usize = 64;
+const SENT_MAX: usize = 8;
 const SNAP_MAX: usize = 1 << 24;
 // what a new version of a file is called until the kernel has moved it over the old one
 pub const NEW_PREFIX: &str = ".proj-new~";
@@ -75,6 +84,18 @@ pub struct GNode {
     pub size_pending: bool,
     // the kernel is still to be told of a change of the host's, which waits while the file is written here
     pub owed: bool,
+    // what the host keeps instead of a save from here is to take the name, whoever still writes to this one
+    ceded: bool,
+    // what a save that failed had written, for whoever still has this one open as another takes its name
+    pub lost: Option<Box<Version>>,
+    // the last save of it failed: what that was to go over, which the next one goes over instead of what it holds
+    pub over: Option<Expect>,
+    // it is shown to hold what was sent from here, and the host has said nothing of it since
+    pub unheard: bool,
+    // what was saved here last, and over what: word of any of it can come after the answer to a later one
+    sent: Vec<Version>,
+    // the first of the versions of this file that each had a node of their own
+    first: Option<(NodeId, u64)>,
     // someone here is part way through a change of it and goes on with this node after, so a new version that would take
     // its place waits
     pub turn: AtomicBool,
@@ -85,17 +106,38 @@ pub struct GNode {
     pub staging: Option<u32>,
     // errno of a commit that failed after its last handle closed, for the next flush, fsync or write; 0 when none
     pub werr: i32,
+    // what took its name is still to be shown, and until then this is what stands there for the kernel
+    stands_in: bool,
+    // a program found it under its name before the kernel was shown it there, so that is what the kernel has
+    found: AtomicBool,
     // made here and not answered for by the host: the pipe ticket of an mk (0 until the push returns), 0 for a file.
     // host removes and sweeps leave the entry alone
     pub unacked: Option<u64>,
     // how often somebody else's content took the place of what was here
     pub others: u32,
+    // the same as a rename from here gave it its name
+    pub put: Option<u32>,
     // what the host said of the name while the entry was left alone
     pub word: Option<Word>,
     pub renaming: Renaming,
     pub attrs: u32,
+    // how often programs set its mode, and its times
+    pub sets: (u32, u32),
+    // how many of those are still to find where the host moved the file
+    pub astray: u32,
+    // the date the kernel was last told, or gave it as it closed it; 0 for none
+    pub dated: AtomicI64,
+    // and the length with it
+    sized: AtomicU64,
+    // the kernel can have noted both at a close: it is told no other but while the file is held open
+    pub noted: AtomicBool,
+    // and the host has another by now
+    pub stale: AtomicBool,
     // the mode and times the host told of while one of those was on its way there
     pub said: Option<Box<Meta>>,
+    // a guest's own file whose name another took, for whoever found it just before
+    #[cfg(target_os = "linux")]
+    last: Option<Arc<OwnedFd>>,
     pub special: Special,
     pub children: Option<Children>,
 }
@@ -157,6 +199,37 @@ pub struct Showing {
     pub size: Option<u64>,
 }
 
+// what a file that is replaced leaves to the one that has its name from then on
+struct Left {
+    at: (NodeId, u64),
+    line: (NodeId, u64),
+    attrs: u32,
+    sets: (u32, u32),
+    astray: u32,
+    others: u32,
+    put: Option<u32>,
+    said: Option<Box<Meta>>,
+    over: Option<Expect>,
+    sent: Vec<Version>,
+}
+
+impl Left {
+    fn of(id: NodeId, n: &GNode) -> Self {
+        Self {
+            at: (id, n.r#gen),
+            line: n.line(id),
+            attrs: n.attrs,
+            sets: n.sets,
+            astray: n.astray,
+            others: n.others,
+            put: n.put,
+            said: n.said.clone(),
+            over: n.over,
+            sent: n.sent.clone(),
+        }
+    }
+}
+
 // a file and the one that took its name, each with its generation
 struct Went {
     old: (NodeId, u64),
@@ -196,7 +269,7 @@ impl Word {
             }
     }
 
-    fn new(holds: Option<(Meta, Seq)>, sure: bool) -> Self {
+    pub fn new(holds: Option<(Meta, Seq)>, sure: bool) -> Self {
         Self {
             at: Instant::now(),
             holds,
@@ -232,16 +305,33 @@ impl GNode {
             size_pending: false,
             making: false,
             owed: false,
+            ceded: false,
+            lost: None,
+            over: None,
+            unheard: false,
+            sent: Vec::new(),
+            first: None,
             turn: AtomicBool::new(false),
             held: None,
             staging: None,
             werr: 0,
+            stands_in: false,
+            found: AtomicBool::new(false),
             unacked: None,
             others: 0,
+            put: None,
             word: None,
             renaming: Renaming::No,
             attrs: 0,
+            sets: (0, 0),
+            astray: 0,
+            dated: AtomicI64::new(0),
+            sized: AtomicU64::new(0),
+            noted: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
             said: None,
+            #[cfg(target_os = "linux")]
+            last: None,
             special: Special::None,
             children,
         }
@@ -256,15 +346,126 @@ impl GNode {
         self.meta.kind == Kind::Dir
     }
 
+    // the host has nothing there any more, whatever it said before
+    fn gone_there(&mut self, sure: bool) {
+        self.word = Some(Word::new(None, sure));
+        self.said = None;
+    }
+
+    pub fn was(&self) -> Was {
+        let known = self.unacked.is_none();
+        Was {
+            others: self.others,
+            ver: self.meta.version(),
+            sets: self.sets,
+            attrs: known.then_some((self.meta.perm, self.meta.mtime_ns)),
+        }
+    }
+
+    fn redate(&mut self) {
+        // a kernel that forgot the file has noted nothing of it
+        if *self.nlookup.get_mut() == 0 && *self.open.get_mut() == 0 {
+            *self.noted.get_mut() = false;
+        }
+        if *self.noted.get_mut() {
+            *self.stale.get_mut() = true;
+        } else {
+            *self.dated.get_mut() = 0;
+        }
+    }
+
+    // a write gives it another date, and so does the next
+    pub fn loosen(&self) {
+        self.noted.store(false, Relaxed);
+        self.stale.store(false, Relaxed);
+    }
+
+    // the date and length the kernel is told
+    pub fn told(&self, (date, size): (i64, u64)) -> (i64, u64) {
+        let told = self.dated.load(Acquire);
+        if told != 0 && self.noted.load(Relaxed) {
+            return (told, self.sized.load(Relaxed));
+        }
+        // whoever finds the date finds the length that goes with it
+        self.sized.store(size, Relaxed);
+        if told != date {
+            self.dated.store(date, Release);
+        }
+        (date, size)
+    }
+
     // the last the host told of it, shown here or not yet
     pub fn latest(&self) -> (&Meta, Seq) {
         let held = self.held.as_deref();
         held.map_or((&self.meta, self.ver), |h| (&h.now, h.ver))
     }
 
+    // what is to be shown as the turn on it ends
+    pub fn waits_for_turn(&self) -> bool {
+        self.ceded || (self.held.is_some() || self.owed) && self.staging.is_none()
+    }
+
     // an answer is what the host has there now, so what it told of before is overtaken
     pub fn answered(&mut self, meta: Meta) {
-        (self.meta, self.held) = (meta, None);
+        self.saved(self.meta.version());
+        self.saved(meta.version());
+        (self.meta, self.held, self.over) = (meta, None, None);
+        self.unheard = false;
+    }
+
+    // a save of it is on its way
+    pub fn sends(&mut self, v: Version) {
+        self.saved(self.meta.version());
+        (self.meta.hash, self.meta.size) = (Some(v.hash), v.size);
+        self.unheard = true;
+    }
+
+    // somebody else changed it, so what it had before is theirs if it has that again
+    pub fn theirs(&mut self) {
+        self.others = self.others.wrapping_add(1);
+        self.sent.clear();
+    }
+
+    // what a failed save was to go over matters only while nothing newer is known of the host
+    pub fn goes_over(&self, was: Option<Expect>) -> Option<Expect> {
+        let ours = self.unheard || self.unacked.is_some();
+        was.filter(|_| ours).or(self.over)
+    }
+
+    pub fn saved(&mut self, v: Option<Version>) {
+        if let Some(v) = v.filter(|v| !self.sent.contains(v)) {
+            if self.sent.len() >= SENT_MAX {
+                self.sent.remove(0);
+            }
+            self.sent.push(v);
+        }
+    }
+
+    // the same for every node that was a version of one file
+    pub fn line(&self, id: NodeId) -> (NodeId, u64) {
+        self.first.unwrap_or((id, self.r#gen))
+    }
+
+    // the length the kernel noted as it closed it
+    fn closed_at(&self) -> Option<u64> {
+        let known = self.noted.load(Relaxed) && self.dated.load(Relaxed) != 0;
+        known.then(|| self.sized.load(Relaxed))
+    }
+
+    // it is told with that length whatever it holds
+    fn may_hold(&self, v: &Version) -> bool {
+        self.closed_at().is_none_or(|s| s == v.size)
+    }
+
+    // what the host has is about to take its name
+    pub fn gives_way(&self) -> bool {
+        self.ceded
+    }
+
+    // what the host has of it, where that is still to take its name
+    pub fn there(&self) -> (&Meta, Seq) {
+        let theirs = self.held.as_deref().filter(|_| self.ceded);
+        theirs.map_or((&self.meta, self.ver), |h| (&h.now, h.ver))
     }
 
     // the one version the kernel's i_size and page cache describe
@@ -315,15 +516,24 @@ impl GNode {
 
     // what a host operation on this node must find; a file is never matched with Any
     pub fn expect(&self, index: IndexId) -> Expect {
-        match self.meta.kind {
+        self.expect_of(index, (&self.meta, self.ver))
+    }
+
+    // the same for a change of what the host has, whatever is in view here yet
+    pub fn expect_there(&self, index: IndexId) -> Expect {
+        self.expect_of(index, self.there())
+    }
+
+    fn expect_of(&self, index: IndexId, (meta, ver): (&Meta, Seq)) -> Expect {
+        match meta.kind {
             Kind::Dir => Expect::Dir,
             Kind::Symlink => Expect::Any,
-            Kind::File => match self.meta.version() {
+            Kind::File => match meta.version() {
                 Some(v) => Expect::Is(v),
                 None => Expect::Ver(VerKey {
                     index,
-                    ver: self.ver,
-                    size: self.meta.size,
+                    ver,
+                    size: meta.size,
                 }),
             },
         }
@@ -491,8 +701,21 @@ struct Slot {
 #[derive(Clone, Copy)]
 struct Buried {
     id: NodeId,
-    // the host said something about the path since, so a done delete may not be the last word
-    touched: bool,
+    // how often the host spoke of the path since: a done delete may not be the last word
+    told: u32,
+}
+
+// what the host said of a name being deleted, to tell whether it spoke of it again
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spoken {
+    told: u32,
+    kids: usize,
+}
+
+impl Spoken {
+    pub fn touched(self) -> bool {
+        self.told > 0 || self.kids > 0
+    }
 }
 
 pub struct GTree {
@@ -509,6 +732,13 @@ pub struct GTree {
     shadows: FxHashMap<NodeId, Option<(NodeId, u64)>>,
     // files another took the place of a moment ago: the kernel may still open one by the name they had
     went: VecDeque<Went>,
+    // replaced while a mode or time set on them was on its way to the host, and what the answer is for by now
+    heirs: FxHashMap<(NodeId, u64), (NodeId, u64)>,
+    // the host told of an entry that a mode or time set here has yet to find
+    pub astray_told: bool,
+    // the ones that are held open since, oldest first
+    #[cfg(target_os = "linux")]
+    lasts: VecDeque<(NodeId, u64)>,
     // left in a directory that was moved here after the host had said it was gone
     unsure: Vec<Stood>,
     snap: Option<Vec<NodeId>>,
@@ -569,16 +799,33 @@ impl GTree {
             size_pending: false,
             making: false,
             owed: false,
+            ceded: false,
+            lost: None,
+            over: None,
+            unheard: false,
+            sent: Vec::new(),
+            first: None,
             turn: AtomicBool::new(false),
             held: None,
             staging: None,
             werr: 0,
+            stands_in: false,
+            found: AtomicBool::new(false),
             unacked: None,
             others: 0,
+            put: None,
             word: None,
             renaming: Renaming::No,
             attrs: 0,
+            sets: (0, 0),
+            astray: 0,
+            dated: AtomicI64::new(0),
+            sized: AtomicU64::new(0),
+            noted: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
             said: None,
+            #[cfg(target_os = "linux")]
+            last: None,
             special: Special::None,
             children: Some(Children::default()),
         };
@@ -598,6 +845,10 @@ impl GTree {
             moving: FxHashMap::default(),
             shadows: FxHashMap::default(),
             went: VecDeque::new(),
+            heirs: FxHashMap::default(),
+            astray_told: false,
+            #[cfg(target_os = "linux")]
+            lasts: VecDeque::new(),
             unsure: Vec::new(),
             snap: None,
             acked: rustc_hash::FxHashSet::default(),
@@ -663,22 +914,40 @@ impl GTree {
             }
         }
         if std::mem::take(&mut n.owed) {
-            self.host_won(id, fx);
+            self.show_owed(id, fx);
         }
         self.end_turn(id, fx);
+    }
+
+    fn show_owed(&mut self, id: NodeId, fx: &mut Vec<Effect>) {
+        if self.replaces {
+            self.show_theirs(id, fx);
+        } else {
+            self.host_won(id, fx);
+        }
     }
 
     // what the host did to the file during a change made here
     pub fn end_turn(&mut self, id: NodeId, fx: &mut Vec<Effect>) {
         let Some(n) = self.get_mut(id) else { return };
-        if *n.turn.get_mut() || n.staging.is_some() {
+        if *n.turn.get_mut() || n.staging.is_some() && !n.ceded {
             return;
         }
+        let ceded = std::mem::take(&mut n.ceded);
         let (held, owed) = (n.held.take(), std::mem::take(&mut n.owed));
         if !n.attached() {
             return;
         }
         let (parent, name) = (n.parent, n.name.clone());
+        if ceded {
+            if let Some(h) = held.filter(|_| self.child(parent, name.as_str()) == Some(id))
+                && let Some(new) = self.replace(id, h.now, true, fx)
+                && let Some(n) = self.get_mut(new)
+            {
+                n.ver = h.ver;
+            }
+            return;
+        }
         if let Some(h) = held
             && self.child(parent, name.as_str()) == Some(id)
             && self.upsert_at(parent, name.as_str(), h.now, h.ver, fx) != Some(id)
@@ -686,8 +955,61 @@ impl GTree {
             return;
         }
         if owed {
-            self.host_won(id, fx);
+            self.show_owed(id, fx);
         }
+    }
+
+    // what was written here went nowhere: the file has what it had before, and the kernel has pages and a length of the
+    // copy yet
+    pub fn save_failed(&mut self, id: NodeId, fx: &mut Vec<Effect>) {
+        if let Some(n) = self.get_mut(id) {
+            n.page = None;
+        }
+        if self.replaces {
+            self.show_theirs(id, fx);
+        } else {
+            fx.push(Effect::InvalInode(id));
+        }
+    }
+
+    // the host has what was saved here, and nothing it told of before that is to be shown any more
+    pub fn answered(&mut self, id: NodeId, meta: Meta) {
+        let replaces = self.replaces;
+        if let Some(n) = self.get_mut(id) {
+            n.answered(meta);
+            n.owed &= !replaces;
+        }
+    }
+
+    // the host keeps `theirs` and not what was saved here: that is another file under the name, at once or when the turn
+    // on this one ends. this one stays as its programs have it, and holds `own`. false where files are not replaced
+    pub fn cede(
+        &mut self,
+        id: NodeId,
+        own: Option<Version>,
+        theirs: Meta,
+        fx: &mut Vec<Effect>,
+    ) -> bool {
+        let (replaces, takes) = (self.replaces, self.gives_name(id));
+        let Some(n) = self.get_mut(id) else {
+            return false;
+        };
+        // another has the name by now, and only whoever has this one open can still ask for it
+        let passed = replaces && own.is_some() && !n.attached();
+        if !takes && !passed {
+            return false;
+        }
+        if let Some(v) = own {
+            (n.meta.hash, n.meta.size) = (Some(v.hash), v.size);
+        }
+        if passed {
+            return true;
+        }
+        let ver = n.latest().1;
+        n.held = Some(Box::new(Held { now: theirs, ver }));
+        (n.ceded, n.owed) = (true, false);
+        self.end_turn(id, fx);
+        true
     }
 
     // on proj's own macos volume; `forgets`: the kernel drops the names it is told to
@@ -705,6 +1027,16 @@ impl GTree {
     }
 
     fn replaceable(&self, id: NodeId) -> bool {
+        self.replaceable_after(id) && self.get(id).is_some_and(|n| n.staging.is_none())
+    }
+
+    // a file the host deleted meanwhile is not brought back by what it had before
+    fn gives_name(&self, id: NodeId) -> bool {
+        self.replaceable_after(id) && self.get(id).is_some_and(|n| n.vis != Vis::PendingDelete)
+    }
+
+    // once nobody writes to it any more
+    fn replaceable_after(&self, id: NodeId) -> bool {
         self.replaces
             && self.mounted
             && !self.has_links(id)
@@ -713,29 +1045,107 @@ impl GTree {
                 n.meta.kind == Kind::File
                     && self.by_injector(n.domain)
                     && n.vis != Vis::PendingCreate
-                    && n.staging.is_none()
                     && n.unacked.is_none()
                     && n.nlookup.load(Relaxed) > 0
             })
     }
 
     // the new version under the file's name, as an editor saves it: moved there from a name of its own. whoever has
-    // the old one open keeps it
-    fn replace(&mut self, id: NodeId, meta: Meta, fx: &mut Vec<Effect>) -> Option<NodeId> {
+    // the old one open keeps it. `content`: it is somebody else's, not only another number or mode
+    fn replace(
+        &mut self,
+        id: NodeId,
+        meta: Meta,
+        content: bool,
+        fx: &mut Vec<Effect>,
+    ) -> Option<NodeId> {
         let n = self.get(id)?;
-        let (parent, name, r#gen) = (n.parent, n.name.clone(), n.r#gen);
+        let (parent, name) = (n.parent, n.name.clone());
         let domain = n.domain;
         let (read_ver, ver) = (n.read_ver, n.ver);
+        let left = Left::of(id, n);
+        let over = self.shown_at(id);
         self.detach_at(id, parent, name.as_str(), fx);
         let new = self.insert(parent, name, meta, domain, Vis::Live);
         let n = self.get_mut(new)?;
         (n.edited, n.read_ver, n.ver) = (true, read_ver, ver);
-        self.taken_over(id, new);
-        if self.acked.remove(&id) {
+        self.hand_on(left, new, content);
+        self.move_in(new, over, fx);
+        Some(new)
+    }
+
+    // what a file had on its way to the host and was known by is its next version's
+    fn hand_on(&mut self, left: Left, new: NodeId, content: bool) {
+        let Some(n) = self.get_mut(new) else { return };
+        (n.attrs, n.sets, n.astray) = (left.attrs, left.sets, left.astray);
+        n.others = left.others.wrapping_add(u32::from(content));
+        (n.first, n.put) = (Some(left.line), left.put);
+        n.said = left.said.filter(|_| !content);
+        n.over = left.over.filter(|_| !content);
+        if !content {
+            n.sent = left.sent;
+        }
+        let heir = (new, n.r#gen);
+        if left.attrs > 0 || left.astray > 0 {
+            let mut past = self.heirs.values_mut();
+            let mine = past.by_ref().filter(|h| **h == left.at);
+            mine.for_each(|h| *h = heir);
+            self.heirs.insert(left.at, heir);
+        }
+        if self.acked.remove(&left.at.0) {
             self.acked.insert(new);
         }
-        self.move_in(new, Some((id, r#gen)), fx);
-        Some(new)
+    }
+
+    // what the kernel has at a file's name as that is replaced: the one before it, while it was still to be shown there.
+    // a move over anything else is one the kernel never makes and never gives up either
+    fn shown_at(&self, id: NodeId) -> Option<(NodeId, u64)> {
+        let n = self.get(id)?;
+        if !self.moving.contains_key(&id) || n.found.load(Relaxed) {
+            return Some((id, n.r#gen));
+        }
+        self.shadows.get(&id).copied().flatten()
+    }
+
+    // the node an answer for this one goes to: a new version of the file takes over what is still on its way
+    pub fn heir_of(&self, old: (NodeId, u64)) -> (NodeId, u64) {
+        self.heirs.get(&old).copied().unwrap_or(old)
+    }
+
+    // once nothing is on its way for it any more
+    pub fn end_heirs(&mut self, of: (NodeId, u64)) {
+        let waits = |n: &GNode| n.r#gen == of.1 && n.attached() && (n.attrs > 0 || n.astray > 0);
+        if !self.get(of.0).is_some_and(waits) {
+            self.heirs.retain(|_, h| *h != of);
+        }
+    }
+
+    pub fn path_born(&self, (id, born): (NodeId, u64)) -> Option<RelPath> {
+        self.get(id).filter(|n| n.r#gen == born)?;
+        self.rel_path(id)
+    }
+
+    // whether a program has the file under its name already, before the kernel made its move there
+    #[cfg(target_os = "macos")]
+    pub fn is_found(&self, id: NodeId) -> bool {
+        self.get(id).is_some_and(|n| n.found.load(Relaxed))
+    }
+
+    fn nameless(&self, (id, born): (NodeId, u64)) -> bool {
+        self.get(id)
+            .is_some_and(|n| n.r#gen == born && !n.attached())
+    }
+
+    // a program was given what is at this name
+    pub fn found(&self, parent: NodeId, name: &str) {
+        let waits = |id: &NodeId| self.shadows.contains_key(id);
+        if let Some(n) = self
+            .child(parent, name)
+            .filter(waits)
+            .and_then(|id| self.get(id))
+        {
+            n.found.store(true, Relaxed);
+        }
     }
 
     // has the kernel find an entry under a name of its own, and move it from there to the one it has
@@ -746,9 +1156,10 @@ impl GTree {
         let Ok(from) = Name::new(&format!("{NEW_PREFIX}{id:x}.{stamp:x}")) else {
             return;
         };
+        *n.found.get_mut() = false;
         self.ghosts.insert((parent, from.clone()), id);
         self.moving.insert(id, (parent, from.clone()));
-        self.shadows.insert(id, over);
+        self.shadow(id, over);
         fx.push(Effect::InvalInode(parent));
         fx.push(Effect::Synth(Synth::Move {
             from_parent: parent,
@@ -773,17 +1184,18 @@ impl GTree {
         if self.replaceable(id)
             && let Some(meta) = meta
         {
-            return self.replace(id, meta, fx);
+            return self.replace(id, meta, false, fx);
         }
         fx.push(Effect::Synth(Synth::Modify { node: id }));
         None
     }
 
-    // the kernel shows something else where this is
+    // the kernel shows something else where this is: `has`, if that is a file
     #[cfg(any(target_os = "macos", test))]
-    pub fn show_again(&mut self, id: NodeId, fx: &mut Vec<Effect>) {
+    pub fn show_again(&mut self, id: NodeId, has: Option<NodeId>, fx: &mut Vec<Effect>) {
         if !self.moving.contains_key(&id) && !self.has_links(id) {
-            self.move_in(id, None, fx);
+            let has = has.and_then(|h| Some((h, self.get(h)?.r#gen)));
+            self.move_in(id, has, fx);
         }
     }
 
@@ -854,10 +1266,16 @@ impl GTree {
             })
     }
 
-    fn renew(&mut self, id: NodeId, meta: Meta, fx: &mut Vec<Effect>) -> Option<NodeId> {
+    fn renew(
+        &mut self,
+        id: NodeId,
+        meta: Meta,
+        content: bool,
+        fx: &mut Vec<Effect>,
+    ) -> Option<NodeId> {
         let n = self.get(id)?;
         let (parent, name, was, domain) = (n.parent, n.name.clone(), n.vis, n.domain);
-        let r#gen = n.r#gen;
+        let left = Left::of(id, n);
         let show = was == Vis::Live && self.reachable(id);
         self.detach_at(id, parent, name.as_str(), fx);
         fx.push(Effect::InvalEntry(parent, name.clone()));
@@ -868,7 +1286,8 @@ impl GTree {
             Vis::Live
         };
         let new = self.insert(parent, name, meta, domain, vis);
-        self.gone((id, r#gen), new);
+        self.gone(left.at, new);
+        self.hand_on(left, new, content);
         self.get_mut(new)?.edited = true;
         if show {
             fx.push(Effect::Synth(Synth::Modify { node: new }));
@@ -893,15 +1312,10 @@ impl GTree {
             return;
         }
         let (meta, ver, read_ver) = (n.meta.clone(), n.ver, n.read_ver);
-        let Some(new) = self.renew(id, meta, fx) else {
-            return;
-        };
-        if let Some(n) = self.get_mut(new) {
+        if let Some(new) = self.renew(id, meta, false, fx)
+            && let Some(n) = self.get_mut(new)
+        {
             (n.ver, n.read_ver) = (ver, read_ver);
-        }
-        self.taken_over(id, new);
-        if self.acked.remove(&id) {
-            self.acked.insert(new);
         }
     }
 
@@ -915,21 +1329,106 @@ impl GTree {
         }
     }
 
-    fn unshadow(&mut self, id: NodeId) {
-        if let Some(Some(old)) = self.shadows.remove(&id) {
-            self.gone(old, id);
+    // the kernel forgets such a file soon after, and this ends with it
+    #[cfg(target_os = "linux")]
+    pub fn keep_last(&mut self, id: NodeId, file: OwnedFd) {
+        let Some(n) = self.get_mut(id).filter(|n| !n.attached()) else {
+            return;
+        };
+        n.last = Some(Arc::new(file));
+        let born = n.r#gen;
+        self.lasts.push_back((id, born));
+        if self.lasts.len() > LASTS_MAX
+            && let Some((id, born)) = self.lasts.pop_front()
+            && let Some(n) = self.get_mut(id).filter(|n| n.r#gen == born)
+        {
+            n.last = None;
         }
     }
 
-    // the file that has the name this one had: since a moment ago, or the kernel is still to be told
-    pub fn taken_by(&self, id: NodeId) -> Option<NodeId> {
-        let is = |(id, g): (NodeId, u64)| self.get(id).is_some_and(|n| n.r#gen == g);
-        let near = |w: &&Went| w.old.0 == id && is(w.old) && w.at.elapsed() < WENT;
-        let lately = self.went.iter().rev().find(near).map(|w| w.new);
-        self.shadowed_by(id)
-            .or(lately.filter(|&n| is(n)).map(|n| n.0))
+    #[cfg(target_os = "linux")]
+    pub fn last_of(&self, id: NodeId) -> Option<Arc<OwnedFd>> {
+        self.get(id)?.last.clone()
     }
 
+    // a program's question for the name can pass for the injector's, so there is something in its place at any time
+    fn nobody(&mut self, id: NodeId) -> Option<(NodeId, u64)> {
+        let file = |n: &&GNode| self.replaces && n.meta.kind == Kind::File;
+        let n = self.get(id).filter(file)?;
+        let same = GNode::fresh(DETACHED, n.name.clone(), n.meta.clone(), n.domain, n.vis);
+        let old = self.alloc(same);
+        self.get(old).map(|n| (old, n.r#gen))
+    }
+
+    fn shadow(&mut self, id: NodeId, over: Option<(NodeId, u64)>) {
+        let over = over.filter(|&old| self.nameless(old));
+        let over = over.or_else(|| self.nobody(id));
+        let before = self.shadows.insert(id, over).flatten();
+        self.stand_in_for(before.filter(|_| before != over), false);
+        self.stand_in_for(over, true);
+    }
+
+    fn unshadow(&mut self, id: NodeId) {
+        if let Some(Some(old)) = self.shadows.remove(&id) {
+            self.gone(old, id);
+            self.stand_in_for(Some(old), false);
+        }
+    }
+
+    // the kernel may have forgotten it by then, and asks what the name has as it moves the new one there
+    fn stand_in_for(&mut self, old: Option<(NodeId, u64)>, on: bool) {
+        let Some((id, g)) = old else { return };
+        let Some(n) = self.get_mut(id).filter(|n| n.r#gen == g) else {
+            return;
+        };
+        n.stands_in = on;
+        if !on {
+            self.reap(id);
+        }
+    }
+
+    // the file that has the name this one had: since a moment ago, or the kernel is still to be told. what took the
+    // name can have been replaced itself by now
+    pub fn taken_by(&self, id: NodeId) -> Option<NodeId> {
+        let mut at = (id, self.get(id)?.r#gen);
+        let (mut known, mut since) = (None, 0);
+        while let Some(next) = self.next_there(at, &mut since) {
+            at = next;
+            let n = self.get(at.0).filter(|n| n.r#gen == at.1);
+            known = n.map(|_| at.0).or(known);
+            if n.is_some_and(GNode::attached) {
+                break;
+            }
+        }
+        known
+    }
+
+    pub fn was_replaced(&self, id: NodeId) -> bool {
+        self.get(id)
+            .is_some_and(|n| self.next_there((id, n.r#gen), &mut 0).is_some())
+    }
+
+    // `since` is how many of the replacements are behind it: one with two names can be replaced by a file it replaced
+    fn next_there(&self, old: (NodeId, u64), since: &mut usize) -> Option<(NodeId, u64)> {
+        let shown = self.shadows.iter().find(|(_, s)| **s == Some(old));
+        let shown = shown.and_then(|(&new, _)| Some((new, self.get(new)?.r#gen)));
+        shown.or_else(|| {
+            let mut later = self.went.iter().enumerate().skip(*since);
+            let near = |(_, w): &(usize, &Went)| w.old == old && w.at.elapsed() < WENT;
+            let (i, w) = later.find(near)?;
+            *since = i + 1;
+            Some(w.new)
+        })
+    }
+
+    // the same for one that nothing refers to any more, while its number has not been given to another: its generation
+    pub fn went_with_its_name(&self, id: NodeId) -> Option<u64> {
+        let near = |w: &&Went| w.old.0 == id && w.at.elapsed() < WENT;
+        let last = || self.went.iter().rev().find(near);
+        self.get(id).is_none().then(last)?.map(|w| w.old.1)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
     fn shadowed_by(&self, old: NodeId) -> Option<NodeId> {
         let was = Some((old, self.get(old)?.r#gen));
         self.shadows
@@ -960,16 +1459,49 @@ impl GTree {
     // what the host has at an entry is not what was written here. a writeback cache ignores the size told with it, so
     // only the injected truncate gives the kernel the host's
     pub fn host_won(&mut self, id: NodeId, fx: &mut Vec<Effect>) {
-        self.taken_over(id, id);
-        if self.replaceable(id)
-            && let Some(n) = self.get_mut(id)
+        if let Some(n) = self.get_mut(id) {
+            n.theirs();
+            n.redate();
+        }
+        self.show_theirs(id, fx);
+    }
+
+    fn show_theirs(&mut self, id: NodeId, fx: &mut Vec<Effect>) {
+        // a file is not given another length while it is written to: that would come after its close
+        let (replaces, takes) = (self.replaces, self.gives_name(id));
+        if let Some(n) = self.get_mut(id)
+            && (replaces && n.staging.is_some() || takes && *n.turn.get_mut())
         {
-            if *n.turn.get_mut() {
-                n.owed = true;
-                return;
+            n.owed = true;
+            return;
+        }
+        // one the host has yet to answer for has nothing else to show until it is asked
+        if replaces
+            && let Some(n) = self.get_mut(id)
+            && (n.unacked.is_some() || n.over == Some(Expect::Absent))
+            && let Some(v) = n.lost.take().filter(|v| n.may_hold(v))
+        {
+            (n.meta.hash, n.meta.size) = (Some(v.hash), v.size);
+            fx.push(Effect::InvalInode(id));
+            fx.push(Effect::Synth(Synth::Modify { node: id }));
+            return;
+        }
+        if takes && let Some(n) = self.get_mut(id) {
+            let mut meta = n.meta.clone();
+            // it can have been shown as saved already
+            if let Some(Expect::Is(v)) = n.over {
+                (meta.hash, meta.size) = (Some(v.hash), v.size);
             }
-            let meta = n.meta.clone();
-            if self.replace(id, meta, fx).is_some() {
+            // whoever finds the old one yet is not given this under the length of what it was
+            let sized = n.closed_at();
+            let lost = n.lost.take().map(|v| *v).filter(|v| n.may_hold(v));
+            let own = n.read_ver.filter(|v| meta.version() != Some(*v));
+            if let Some(own) = lost.or(own.filter(|v| n.may_hold(v))) {
+                (n.meta.hash, n.meta.size) = (Some(own.hash), own.size);
+            } else if let Some(sized) = sized.filter(|s| *s != meta.size) {
+                (n.meta.hash, n.meta.size) = (None, sized);
+            }
+            if self.replace(id, meta, false, fx).is_some() {
                 return;
             }
         }
@@ -1063,7 +1595,7 @@ impl GTree {
                 return Some((id, n));
             }
             match self.shadows.get(&id) {
-                Some(_) if !inj => return Some((id, n)),
+                Some(_) if !inj || n.found.load(Relaxed) => return Some((id, n)),
                 Some(&Some((r, g))) => {
                     if let Some(rn) = self.get(r)
                         && rn.r#gen == g
@@ -1083,6 +1615,45 @@ impl GTree {
         self.get(id)
             .filter(|n| inj || !self.moved_git(id, n))
             .map(|n| (id, n))
+    }
+
+    // the kernel moves a file only over what it has at the name itself, which can be an older one than it was shown
+    // last: what had the name, one after the other
+    #[cfg(any(target_os = "macos", test))]
+    pub fn once_there(&self, parent: NodeId, name: &str) -> Vec<(NodeId, u64)> {
+        let now = self.child(parent, name);
+        let Some((id, n)) = now.and_then(|id| Some((id, self.get(id)?))) else {
+            return Vec::new();
+        };
+        let line = n.line(id);
+        let mut all = vec![(id, n.r#gen)];
+        let mut at = 0;
+        while let Some(&new) = all.get(at) {
+            let over = self.shadows.get(&new.0).copied().flatten();
+            let went = self.went.iter().filter(|w| w.new == new).map(|w| w.old);
+            for old in over.into_iter().chain(went) {
+                if !all.contains(&old) {
+                    all.push(old);
+                }
+            }
+            at += 1;
+        }
+        for (i, s) in self.slots.iter().enumerate().skip(1) {
+            let old = i as NodeId + 1;
+            let of = |n: &&GNode| !n.attached() && n.line(old) == line;
+            let n = s.node.as_ref().filter(of);
+            if let Some(old) = n.map(|n| (old, n.r#gen))
+                && !all.contains(&old)
+            {
+                all.push(old);
+            }
+        }
+        let had = |i, g| {
+            let n = self.get(i).filter(|n| n.r#gen == g);
+            i == id || n.is_some_and(|n| n.nlookup.load(Relaxed) > 0)
+        };
+        all.retain(|&(i, g)| had(i, g));
+        all
     }
 
     // git expects a rename in .git to show at once, so only the injector still finds the old name
@@ -1131,6 +1702,14 @@ impl GTree {
             }
         }
         true
+    }
+
+    // whether anything is in dir, counting what is not listed as the kernel is still to be told of it. none: not loaded
+    pub fn holds_any(&self, dir: NodeId) -> Option<bool> {
+        let kids = self.get(dir)?.children.as_ref()?;
+        let ghost =
+            |(p, name): &(NodeId, Name)| *p == dir && !name.as_str().starts_with(NEW_PREFIX);
+        Some(!kids.is_empty() || self.ghosts.keys().any(ghost))
     }
 
     pub fn path_of(&self, id: NodeId, out: &mut String) -> bool {
@@ -1217,6 +1796,12 @@ impl GTree {
         Some(cur)
     }
 
+    // the host moved something here that was not known by its old name
+    pub fn lacks(&self, p: &RelPath) -> bool {
+        let up = self.resolve_parent(p).and_then(|(d, _)| self.get(d));
+        up.is_some_and(|d| d.attached() && d.children.is_some()) && self.host_resolve(p).is_none()
+    }
+
     // changes whenever a change to the path would find something else there
     pub fn standing(&self, p: &RelPath) -> Standing {
         self.stood(self.host_resolve(p)?)
@@ -1271,7 +1856,8 @@ impl GTree {
         node.ver = ver;
         let stand = self.alloc(node);
         self.attached += 1;
-        let entry = Buried { id: stand, touched };
+        let told = u32::from(touched);
+        let entry = Buried { id: stand, told };
         self.buried.insert((up, key), entry);
         for (n, b) in kids {
             if let Some(k) = self.get_mut(b.id) {
@@ -1293,16 +1879,19 @@ impl GTree {
         let domain = self.place(up, name, domain_of(&meta));
         let id = self.alloc(GNode::fresh(up, key.1.clone(), meta, domain, Vis::Live));
         self.attached += 1;
-        self.buried.insert(key, Buried { id, touched: false });
+        self.buried.insert(key, Buried { id, told: 0 });
         self.get(id).map(|n| (id, n.r#gen))
     }
 
-    // None once the stand-in is gone; else whether the host spoke of the path since, and its latest word
-    pub fn buried_state(&self, at: (NodeId, u64)) -> Option<(bool, Meta)> {
+    // None once the stand-in is gone; else what the host said of the path since, and its latest word
+    pub fn buried_state(&self, at: (NodeId, u64)) -> Option<(Spoken, Meta)> {
         let n = self.get(at.0).filter(|n| n.r#gen == at.1)?;
         let b = self.buried.get(&(n.parent, n.name.clone()))?;
-        let filled = n.children.as_ref().is_some_and(|k| !k.is_empty());
-        (b.id == at.0).then(|| (b.touched || filled, n.meta.clone()))
+        let stood = Spoken {
+            told: b.told,
+            kids: n.children.as_ref().map_or(0, Children::len),
+        };
+        (b.id == at.0).then(|| (stood, n.meta.clone()))
     }
 
     // where the host has what is being deleted, as far as it told. None with something new at the name by now
@@ -1382,7 +1971,7 @@ impl GTree {
         }
         // even a change that looks like nothing may be the entry made again after the delete landed
         if let Some(b) = self.buried.get_mut(&(parent, name)) {
-            b.touched = true;
+            b.told = b.told.wrapping_add(1).max(1);
         }
     }
 
@@ -1511,6 +2100,8 @@ impl GTree {
             return;
         }
         self.stamp += 1;
+        // the next file of this number was not made here
+        self.acked.remove(&id);
         if let Some(i) = idx(id)
             && let Some(s) = self.slots.get_mut(i)
             && s.node.take().is_some()
@@ -1806,9 +2397,7 @@ impl GTree {
         let Some(node) = self.get_mut(id) else { return };
         let left = node.nlookup.get_mut();
         *left = left.saturating_sub(n);
-        if *left == 0 && *node.open.get_mut() == 0 && !node.attached() {
-            self.release_slot(id);
-        }
+        self.reap(id);
     }
 
     // true when this forget took a node nothing else holds to zero; reap() then frees it under the write lock
@@ -1843,6 +2432,25 @@ impl GTree {
     pub fn add_open(&self, id: NodeId) {
         if let Some(n) = self.get(id) {
             n.open.fetch_add(1, Relaxed);
+            self.note(id);
+        }
+    }
+
+    // from its first open on the kernel can have noted a date for it. one being written to gets a new one all the time
+    pub fn note(&self, id: NodeId) {
+        let kept = |n: &&GNode| self.replaces && !n.is_dir() && n.staging.is_none();
+        if let Some(n) = self.get(id).filter(kept) {
+            n.noted.store(true, Relaxed);
+        }
+    }
+
+    // the date and length it is told of from now on, which the kernel gave it, or takes as it holds the file open. with
+    // no date, those it asks for next
+    pub fn tell(&mut self, id: NodeId, (date, size): (i64, u64)) {
+        let replaces = self.replaces;
+        if let Some(n) = self.get_mut(id).filter(|n| replaces && !n.is_dir()) {
+            (*n.sized.get_mut(), *n.dated.get_mut()) = (size, date);
+            (*n.stale.get_mut(), *n.noted.get_mut()) = (false, true);
         }
     }
 
@@ -1861,39 +2469,21 @@ impl GTree {
 
     pub fn reap(&mut self, id: NodeId) {
         let Some(n) = self.get_mut(id) else { return };
-        if *n.open.get_mut() == 0 && *n.nlookup.get_mut() == 0 && !n.attached() {
+        let known = *n.open.get_mut() > 0 || *n.nlookup.get_mut() > 0 || n.stands_in;
+        if !known && !n.attached() {
             self.release_slot(id);
         }
     }
 
     // entries of one directory go to another where their names are free
     fn adopt(&mut self, into: NodeId, from: NodeId, fx: &mut Vec<Effect>) {
-        let kids: Vec<(Name, NodeId)> = self
-            .get(from)
-            .and_then(|n| n.children.as_ref())
-            .map(|k| k.iter().map(|(n, &c)| (n.clone(), c)).collect())
-            .unwrap_or_default();
-        for (name, k) in kids {
+        for (name, k) in self.kids(from) {
             let goes = self.child(into, name.as_str()).is_none()
                 && self
                     .get(k)
                     .is_some_and(|n| n.parent == from && n.vis != Vis::PendingDelete);
-            if !goes {
-                continue;
-            }
-            if let Some(c) = self.get_mut(from).and_then(|n| n.children.as_mut()) {
-                c.remove(name.as_str());
-            }
-            if let Some(c) = self.get_mut(into).and_then(|n| n.children.as_mut()) {
-                c.insert(name.clone(), k);
-            }
-            if let Some(n) = self.get_mut(k) {
-                n.parent = into;
-                // the event that was to show it names the directory it was in
-                if n.vis == Vis::PendingCreate {
-                    n.vis = Vis::Live;
-                    fx.push(Effect::InvalEntry(into, name));
-                }
+            if goes {
+                self.carry(k, from, into, &name, fx);
             }
         }
     }
@@ -1919,22 +2509,178 @@ impl GTree {
         if !dirs || !self.left(old) {
             return false;
         }
-        self.adopt(new, old, fx);
+        let whole = self.get_mut(old).is_some_and(|n| {
+            let gone = n.renaming == Renaming::Gone;
+            if gone {
+                n.renaming = Renaming::No;
+            }
+            gone
+        });
+        self.take_waiting(new, old, fx);
+        // the rest of what the host had in it went with it
+        if whole {
+            self.remove_settled(old, fx);
+        }
+        self.take_rest(new, old, fx);
         fx.push(Effect::InvalInode(old));
         fx.push(Effect::InvalInode(new));
         self.prune(old, fx);
         true
     }
 
+    // what waits in a directory, or is being written, goes to the one the host has its entries in by now. what the host
+    // listed there under the same names can be the very files, so it meets them as if it was told of now
+    fn take_waiting(&mut self, new: NodeId, old: NodeId, fx: &mut Vec<Effect>) {
+        for (name, k) in self.kids(old) {
+            let Some(theirs) = self.child(new, name.as_str()) else {
+                if self.get(k).is_some_and(|n| n.domain == GDomain::Local) {
+                    self.carry(k, old, new, &name, fx);
+                }
+                continue;
+            };
+            let kind = |id| self.get(id).map(|n| n.meta.kind);
+            let alike = kind(k) == kind(theirs);
+            if alike && kind(k) == Some(Kind::Dir) {
+                self.take_waiting(theirs, k, fx);
+                continue;
+            }
+            // one the host has now as well loses to that
+            if self.get(k).is_some_and(|n| n.domain == GDomain::Local) {
+                let up = self.rel_path(new);
+                let path = up.and_then(|p| p.join(&name).ok());
+                fx.extend(path.map(Effect::LocalDiscarded));
+                continue;
+            }
+            let waits = self.holds_waiting(k);
+            let goes = self.get(k).is_some_and(|n| n.vis != Vis::PendingDelete);
+            let holds = self.get(theirs).map(GNode::latest);
+            let holds = holds.map(|(m, ver)| (m.clone(), ver));
+            let Some((meta, ver)) = holds.filter(|_| goes && (waits || self.in_hand(k))) else {
+                continue;
+            };
+            let settled = !self.holds_waiting(theirs) && !self.in_hand(theirs);
+            if alike && settled {
+                self.detach_at(theirs, new, name.as_str(), fx);
+                self.carry(k, old, new, &name, fx);
+                fx.push(Effect::InvalEntry(new, name.clone()));
+                self.upsert_at(new, name.as_str(), meta, ver, fx);
+            } else if waits {
+                // both cannot be right, and it is told when the host refuses what was made here
+                if !self.waits(k) {
+                    self.remove_settled(k, fx);
+                }
+                self.carry_aside(k, old, new, &name, fx);
+                if settled {
+                    self.told_of_aside(new, name.as_str(), &meta, ver, fx);
+                }
+            }
+        }
+    }
+
+    // the same for what waits under names the host has nothing at
+    fn take_rest(&mut self, new: NodeId, old: NodeId, fx: &mut Vec<Effect>) {
+        for (name, k) in self.kids(old) {
+            let dir = |id| self.get(id).is_some_and(GNode::is_dir);
+            match self.child(new, name.as_str()) {
+                Some(theirs) if dir(k) && dir(theirs) => self.take_rest(theirs, k, fx),
+                None if self.holds_waiting(k) => self.carry(k, old, new, &name, fx),
+                _ => {}
+            }
+        }
+        self.take_hidden(new, old, fx);
+        // the host answered for the directory before it was sent the rename
+        if let Some(n) = self.get_mut(old) {
+            n.unacked = None;
+        }
+    }
+
+    // and for what is out of view in it: entries behind the host's own, and those being deleted
+    fn take_hidden(&mut self, new: NodeId, old: NodeId, fx: &mut Vec<Effect>) {
+        let of = |(p, name): &(NodeId, Name)| (*p == old).then(|| name.clone());
+        let behind: Vec<Name> = self.aside.keys().filter_map(of).collect();
+        let deleted: Vec<Name> = self.buried.keys().filter_map(of).collect();
+        for name in behind {
+            let Some(k) = self.aside.remove(&(old, name.clone())) else {
+                continue;
+            };
+            self.carry_aside(k, old, new, &name, fx);
+            if self.child(new, name.as_str()).is_none() {
+                self.bring_back(k, fx);
+            }
+        }
+        for name in deleted {
+            let there = self.buried.contains_key(&(new, name.clone()));
+            let Some(b) = self.buried.get(&(old, name.clone())).copied() else {
+                continue;
+            };
+            if there {
+                self.remove(b.id);
+                continue;
+            }
+            self.buried.remove(&(old, name.clone()));
+            if let Some(n) = self.get_mut(b.id) {
+                n.parent = new;
+            }
+            self.buried.insert((new, name.clone()), b);
+            if let Some(theirs) = self.child(new, name.as_str())
+                && !self.holds_waiting(theirs)
+                && !self.in_hand(theirs)
+            {
+                self.rename_into_buried(theirs, b.id, fx);
+            }
+        }
+    }
+
+    fn kids(&self, dir: NodeId) -> Vec<(Name, NodeId)> {
+        let kids = self.get(dir).and_then(|n| n.children.as_ref());
+        kids.map(|k| k.iter().map(|(n, &c)| (n.clone(), c)).collect())
+            .unwrap_or_default()
+    }
+
+    // an entry leaves a directory for the same name in another
+    fn carry(&mut self, k: NodeId, from: NodeId, into: NodeId, name: &Name, fx: &mut Vec<Effect>) {
+        if let Some(c) = self.get_mut(from).and_then(|n| n.children.as_mut()) {
+            c.remove(name.as_str());
+        }
+        if let Some(c) = self.get_mut(into).and_then(|n| n.children.as_mut()) {
+            c.insert(name.clone(), k);
+        }
+        if let Some(n) = self.get_mut(k) {
+            n.parent = into;
+            // the event that was to show it names the directory it was in
+            if n.vis == Vis::PendingCreate {
+                n.vis = Vis::Live;
+                fx.push(Effect::InvalEntry(into, name.clone()));
+            }
+        }
+    }
+
+    // the same for one that is to stand behind what the host has at that name
+    fn carry_aside(
+        &mut self,
+        k: NodeId,
+        from: NodeId,
+        into: NodeId,
+        name: &Name,
+        fx: &mut Vec<Effect>,
+    ) {
+        if self.child(from, name.as_str()) == Some(k)
+            && let Some(c) = self.get_mut(from).and_then(|n| n.children.as_mut())
+        {
+            c.remove(name.as_str());
+        }
+        if let Some(n) = self.get_mut(k) {
+            (n.parent, n.vis) = (into, Vis::Live);
+        }
+        if let Some(was) = self.aside.insert((into, name.clone()), k) {
+            self.detach(was, fx);
+        }
+    }
+
     // guest-originated rename of the name `from` after the host (or the overlay) accepted it
     // the directory holds what the host listed for it under another node, and what still waits here
     fn take_listing(&mut self, dir: NodeId, listed: NodeId, fx: &mut Vec<Effect>) {
-        let kids: Vec<(Name, NodeId)> = self
-            .get(dir)
-            .and_then(|n| n.children.as_ref())
-            .map(|k| k.iter().map(|(n, &c)| (n.clone(), c)).collect())
-            .unwrap_or_default();
-        for (name, k) in kids {
+        for (name, k) in self.kids(dir) {
             let theirs = self.child(listed, name.as_str());
             let there = theirs.and_then(|t| self.get(t));
             let holds = there.map(|n| (n.meta.clone(), n.ver));
@@ -2046,7 +2792,13 @@ impl GTree {
                 self.take_listing(id, old, &mut fx);
                 gone = false;
             }
+            // the kernel can still be opening it by that name
+            let file = |n: &&GNode| !n.is_dir();
+            let was = self.get(old).filter(file).map(|n| (old, n.r#gen));
             self.detach_at(old, to_parent, to.as_str(), &mut fx);
+            if let Some(was) = was {
+                self.gone(was, id);
+            }
         }
         self.deferred = fx;
         // it was gone before the move then, and what was moved is another one the host has yet to tell of
@@ -2084,6 +2836,7 @@ impl GTree {
         if let Some(n) = self.get_mut(id) {
             n.parent = to_parent;
             n.name = to;
+            n.put = Some(n.others);
             // what the host said of the old name, when the rename landed on a lost link, is not of this entry. nor is
             // an event of its making there to come
             if matches!(n.vis, Vis::PendingDelete | Vis::PendingCreate) {
@@ -2158,8 +2911,29 @@ impl GTree {
         }
         let key = self.get(stand).map(|n| (n.parent, n.name.clone()));
         if let Some(b) = key.and_then(|k| self.buried.get_mut(&k)) {
-            b.touched = true;
+            b.told = b.told.wrapping_add(1).max(1);
         }
+    }
+
+    // a file with a copy somebody here writes to, or is about to
+    fn in_hand(&self, id: NodeId) -> bool {
+        self.get(id).is_some_and(|n| {
+            n.meta.kind == Kind::File
+                && n.domain != GDomain::Local
+                && (n.staging.is_some() || n.turn.load(Relaxed))
+        })
+    }
+
+    fn holds_written(&self, id: NodeId) -> bool {
+        let mut walk = vec![id];
+        while let Some(x) = walk.pop() {
+            let Some(n) = self.get(x) else { continue };
+            if n.staging.is_some() && n.domain != GDomain::Local {
+                return true;
+            }
+            walk.extend(n.children.iter().flatten().map(|(_, &k)| k));
+        }
+        false
     }
 
     // the entry or something below it waits for the host to answer for it, or for its delete
@@ -2192,12 +2966,13 @@ impl GTree {
             n.renaming = Renaming::Gone;
             return;
         }
-        if !self.holds_waiting(id) {
+        // while a new link tells of what changed, the rename of a folder that is written in can turn out to have landed
+        if !self.holds_waiting(id) && !(self.catching_up && self.holds_written(id)) {
             return self.remove_node(id, fx);
         }
         let sure = self.catching_up;
         let Some(n) = self.get_mut(id) else { return };
-        n.word = Some(Word::new(None, sure));
+        n.gone_there(sure);
         let kids: Vec<NodeId> = n.children.iter().flatten().map(|(_, &k)| k).collect();
         for k in kids {
             if self.get(k).is_some_and(|c| c.parent == id) {
@@ -2217,7 +2992,7 @@ impl GTree {
             let Some(up) = left.map(|n| n.parent) else {
                 return;
             };
-            if self.holds_waiting(id) {
+            if self.holds_waiting(id) || self.holds_written(id) {
                 return;
             }
             if aside {
@@ -2226,6 +3001,17 @@ impl GTree {
             }
             self.remove_node(id, fx);
             id = up;
+        }
+    }
+
+    // the same for the one set aside that `id` is in
+    pub fn prune_aside(&mut self, id: NodeId, fx: &mut Vec<Effect>) {
+        let mut at = self.get(id).map(|n| n.parent);
+        while let Some(up) = at.filter(|&up| up != ROOT && !self.aside.is_empty()) {
+            if self.is_aside(up) {
+                return self.prune(up, fx);
+            }
+            at = self.get(up).map(|n| n.parent);
         }
     }
 
@@ -2254,10 +3040,17 @@ impl GTree {
         let Some((parent, name)) = self.get(id).map(|n| (n.parent, n.name.clone())) else {
             return;
         };
-        if let Some(theirs) = self.child(parent, name.as_str()) {
-            self.detach_at(theirs, parent, name.as_str(), fx);
+        let theirs = self.child(parent, name.as_str());
+        // what was made in theirs and still waits is told of when the host refuses it
+        let kept = theirs.filter(|&t| self.holds_waiting(t));
+        if let Some(t) = theirs.filter(|_| kept.is_none()) {
+            self.detach_at(t, parent, name.as_str(), fx);
         }
-        self.aside.remove(&(parent, name.clone()));
+        let at = (parent, name.clone());
+        match kept {
+            Some(t) => self.aside.insert(at, t),
+            None => self.aside.remove(&at),
+        };
         if let Some(k) = self.get_mut(parent).and_then(|p| p.children.as_mut()) {
             k.insert(name.clone(), id);
         }
@@ -2439,6 +3232,7 @@ impl GTree {
     ) -> Option<NodeId> {
         let on = self.mounted;
         self.told_while_renamed(id, fx);
+        self.astray_told |= self.get(id)?.astray > 0;
         let n = self.get(id)?;
         if n.domain == GDomain::Local && n.is_dir() && meta.kind == Kind::Dir {
             // the host made the same directory: both sides' entries stay, and the guest's now-synced ones go up
@@ -2489,6 +3283,8 @@ impl GTree {
             let nid = self.insert(parent, nm, meta, domain, Vis::Live);
             return (nid != DETACHED).then_some(nid);
         }
+        let over = self.get_mut(id)?.over.take();
+        let n = self.get(id)?;
         // the same host entry seen again without its hash is the content already learned
         let (last, told) = n.latest();
         if meta.hash.is_none()
@@ -2501,6 +3297,11 @@ impl GTree {
             _ => meta.kind == Kind::File && n.ver != ver,
         };
         let content = hash_moved || n.meta.size != meta.size || n.meta.link != meta.link;
+        // a file the host has only hashed by now is nobody's change, nor is what a save from here was to replace
+        let hashed = n.is_pending() && n.meta.same_file(&meta);
+        let own = |v| n.sent.contains(&v) || over.and_then(|e| e.version()) == Some(v);
+        let theirs = content && !hashed && !meta.version().is_some_and(own);
+        let ceded = n.ceded;
         // a mode or time set here and still on its way is newer than what the host says of the same content
         let mut said = None;
         if n.attrs > 0 && !content {
@@ -2526,7 +3327,7 @@ impl GTree {
         let waits = n.turn.load(Relaxed) && was != Vis::PendingDelete;
         let renews = content && self.renews(id, &meta);
         if renews && !waits {
-            let nid = self.renew(id, meta, fx)?;
+            let nid = self.renew(id, meta, theirs, fx)?;
             if warm {
                 fx.push(hash.map_or(Effect::WarmPending(nid), |h| Effect::Warm(nid, h)));
             }
@@ -2536,11 +3337,13 @@ impl GTree {
         let seen = content || perm || mtime || was == Vis::PendingDelete;
         let keeps =
             renews || kind == Kind::File && self.by_injector(domain) && self.replaceable(id);
-        if keeps && seen && waits {
+        // this one is not to become it: the newest is what takes the name
+        if ceded || keeps && seen && waits {
             let sure = self.catching_up;
             let n = self.get_mut(id)?;
             n.word = Some(Word::new(Some((meta.clone(), ver)), sure));
             n.held = Some(Box::new(Held { now: meta, ver }));
+            n.over = over;
             if warm && let Some(h) = hash {
                 fx.push(Effect::Warm(id, h));
             }
@@ -2548,8 +3351,9 @@ impl GTree {
         }
         if keeps
             && seen
-            && let Some(new) = self.replace(id, meta.clone(), fx)
+            && let Some(new) = self.replace(id, meta.clone(), theirs, fx)
         {
+            self.get_mut(new)?.said = said;
             if warm {
                 fx.push(hash.map_or(Effect::WarmPending(new), |h| Effect::Warm(new, h)));
             }
@@ -2566,8 +3370,13 @@ impl GTree {
             n.size_pending = true;
             n.size_gen = n.size_gen.wrapping_add(1);
         }
-        n.meta = meta;
-        n.others = n.others.wrapping_add(u32::from(content));
+        (n.meta, n.unheard) = (meta, false);
+        if theirs {
+            n.theirs();
+        }
+        if content || mtime {
+            n.redate();
+        }
         n.held = None;
         // a kernel that forgot the inode has no pages of it, and the next lookup must not get the size they had
         if *n.nlookup.get_mut() == 0 && *n.open.get_mut() == 0 {
@@ -2579,7 +3388,8 @@ impl GTree {
             n.word = word;
         }
         n.edited |= on && content;
-        n.said = said.or(n.said.take());
+        // its newest word stands, and one that agrees leaves nothing of those before it
+        n.said = said;
         if was == Vis::PendingDelete {
             n.vis = Vis::Live;
             if kind == Kind::Dir {
@@ -2589,8 +3399,14 @@ impl GTree {
         if !on || keeps || !(seen || times || gitro) {
             return Some(id);
         }
-        fx.push(Effect::InvalInode(id));
-        if show {
+        // its programs have the copy they write to, which keeps its length: what the host has is shown after that
+        let written = self.replaceable_after(id) && !self.replaceable(id);
+        if written {
+            self.get_mut(id)?.owed |= seen;
+        } else {
+            fx.push(Effect::InvalInode(id));
+        }
+        if show && !written {
             match kind {
                 Kind::File if content => fx.push(Effect::Synth(Synth::Modify { node: id })),
                 // a ctime-only change (a rename, a link) raises no IN_ATTRIB natively either
@@ -2752,6 +3568,19 @@ impl GTree {
             self.move_buried(id, tp, tname, fx);
             return;
         }
+        // a file being written here keeps its place, as it does when the host writes to it
+        if let Some(r) = self.child(tp, tname.as_str())
+            && r != id
+            && self.in_hand(r)
+            && !self.in_hand(id)
+            && let Some(n) = self.get(id).filter(|n| n.meta.kind == Kind::File)
+        {
+            let (meta, ver) = n.latest();
+            let (meta, ver) = (meta.clone(), ver);
+            self.remove_settled(id, fx);
+            self.upsert_at(tp, tname.as_str(), meta, ver, fx);
+            return;
+        }
         self.finish_move(id, fx);
         let Some(n) = self.get_mut(id) else { return };
         let (fp, fname, vis) = (n.parent, n.name.clone(), n.vis);
@@ -2765,13 +3594,18 @@ impl GTree {
         if let Some(r) = self.child(tp, tname.as_str())
             && r != id
         {
-            stood = self
-                .get(r)
-                .map(|n| (n.vis, n.nlookup.load(Relaxed) > 0, (r, n.r#gen)));
+            let shown = self.shown_at(r);
+            stood = self.get(r).map(|n| {
+                let known = n.nlookup.load(Relaxed) > 0 || shown.is_some_and(|(k, _)| k != r);
+                (n.vis, known, shown.unwrap_or((r, n.r#gen)))
+            });
+            let live = |n: &GNode| n.vis == Vis::Live;
+            let known =
+                |&(k, _): &(NodeId, u64)| self.get(k).is_some_and(|n| n.nlookup.load(Relaxed) > 0);
             shadow = Some(
-                self.get(r)
-                    .filter(|n| n.vis == Vis::Live && n.nlookup.load(Relaxed) > 0)
-                    .map(|n| (r, n.r#gen)),
+                shown
+                    .filter(known)
+                    .filter(|_| self.get(r).is_some_and(live)),
             );
             self.detach_at(r, tp, tname.as_str(), fx);
         }
@@ -2809,7 +3643,7 @@ impl GTree {
             self.ghosts.insert(key, id);
             self.moving.insert(id, (fp, fname.clone()));
             if let Some(s) = shadow {
-                self.shadows.insert(id, s);
+                self.shadow(id, s);
             }
             fx.push(Effect::Synth(Synth::Move {
                 from_parent: fp,
@@ -2882,7 +3716,7 @@ impl GTree {
                 if let Some(id) = self.child(*parent, name.as_str())
                     && self.get(id).is_some_and(|n| n.vis == Vis::PendingDelete)
                 {
-                    self.detach(id, fx);
+                    self.take_away(id, fx);
                     fx.push(Effect::InvalEntry(*parent, name.clone()));
                     fx.push(Effect::InvalInode(*parent));
                 }
@@ -2921,8 +3755,24 @@ impl GTree {
         if !self.get(id).is_some_and(|n| n.vis == Vis::PendingDelete) {
             return false;
         }
-        self.remove(id);
-        true
+        let mut fx = std::mem::take(&mut self.deferred);
+        let gone = self.take_away(id, &mut fx);
+        self.deferred = fx;
+        gone
+    }
+
+    // what was made or moved in a directory while its delete was shown is still to be answered for, so the
+    // directory stays as if the host told of the delete only now, and the answer is false
+    fn take_away(&mut self, id: NodeId, fx: &mut Vec<Effect>) -> bool {
+        if !self.holds_waiting(id) {
+            self.detach(id, fx);
+            return true;
+        }
+        if let Some(n) = self.get_mut(id) {
+            n.vis = Vis::Live;
+        }
+        self.remove_settled(id, fx);
+        false
     }
 
     pub fn complete_move(
@@ -3040,13 +3890,6 @@ impl GTree {
         (staging, told)
     }
 
-    fn taken_over(&mut self, from: NodeId, id: NodeId) {
-        let before = self.get(from).map_or(0, |n| n.others);
-        if let Some(n) = self.get_mut(id) {
-            n.others = before.wrapping_add(1);
-        }
-    }
-
     // the name of something in a directory that the host has there as well
     pub fn known_inside(&self, dir: NodeId) -> Option<Name> {
         let kids = self.get(dir)?.children.as_ref()?;
@@ -3067,8 +3910,43 @@ impl GTree {
         self.acked.contains(&id)
     }
 
+    // how often somebody else had changed a file by when it was made, put under its name or last read here, if it was
+    pub fn known_here(&self, id: NodeId, n: &GNode) -> Option<u32> {
+        let made = n.unacked.is_some() || self.was_acked(id);
+        let read = n.read_ver.is_some() && n.read_ver == n.meta.version();
+        let read = read.then_some(n.others);
+        read.or(n.put).or(made.then_some(0))
+    }
+
     pub fn note_acked(&mut self, id: NodeId) {
         self.acked.insert(id);
+    }
+
+    // the names of a few things the host has in a directory
+    pub fn some_synced(&self, id: NodeId) -> Vec<Name> {
+        let kids = self.get(id).and_then(|n| n.children.as_ref());
+        let synced = |&id: &NodeId| {
+            let n = self.get(id);
+            n.is_some_and(|n| n.domain != GDomain::Local && n.unacked.is_none())
+        };
+        let kids = kids.into_iter().flatten().filter(|(_, id)| synced(id));
+        kids.map(|(k, _)| k.clone()).take(4).collect()
+    }
+
+    // the entry at a path and all the host knows below it, with the meta of each link
+    pub fn with_below(&self, path: &RelPath) -> Vec<(RelPath, Option<Meta>)> {
+        let mut out = Vec::new();
+        let mut stack = Vec::from_iter(self.resolve(path).map(|id| (path.clone(), id)));
+        while let Some((p, id)) = stack.pop() {
+            let Some(n) = self.get(id).filter(|n| n.domain != GDomain::Local) else {
+                continue;
+            };
+            let kids = n.children.iter().flatten();
+            stack.extend(kids.filter_map(|(k, &id)| Some((p.join(k).ok()?, id))));
+            let link = (n.meta.kind == Kind::Symlink).then(|| n.meta.clone());
+            out.push((p, link));
+        }
+        out
     }
 
     // a new link: its snapshot is taken before any request on it is served
@@ -3211,7 +4089,7 @@ impl GTree {
                 && let Some(n) = self.get_mut(id)
                 && n.domain != GDomain::Local
             {
-                n.word = Some(Word::new(None, sure));
+                n.gone_there(sure);
             }
         }
     }
@@ -3312,9 +4190,14 @@ mod tests {
         let gd = t.resolve(&rp(".git")).unwrap();
         let old = t.resolve(&rp(".git/index")).unwrap();
         t.add_lookup(old);
+        t.get_mut(old).unwrap().attrs = 1;
         let fx = up(&mut t, ".git/index", git(file(2)));
         let new = t.resolve(&rp(".git/index")).unwrap();
         assert_ne!(new, old, "a held inode is replaced, not rewritten");
+        let n = t.get(new).unwrap();
+        assert_eq!((n.attrs, n.others), (1, 1), "a mode is still on its way");
+        let was = (old, t.get(old).unwrap().r#gen);
+        assert_eq!(t.heir_of(was), (new, n.r#gen));
         let o = t.get(old).unwrap();
         assert!(!o.attached(), "the old inode is detached");
         assert_eq!(o.meta.size, 1, "the old inode keeps its own version");
@@ -3471,6 +4354,10 @@ mod tests {
 
         let seen = |t: &GTree, name: &str, inj| t.lookup_as(src, name, inj).map(|(id, _)| id);
         assert_eq!(seen(&t, "a.rs", false), Some(new));
+        // a program's question can pass for the injector's, so it is never told that nothing is there
+        if t.drop_lookups(old, 1) {
+            t.reap(old);
+        }
         assert_eq!(
             seen(&t, "a.rs", true),
             Some(old),
@@ -3732,7 +4619,345 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_file_whose_second_save_failed_in_the_queue_is_shown_as_the_first_one() {
+        let mut t = mounted_tree();
+        t.replace_files(true);
+        up(&mut t, "x", file(3));
+        t.complete_create(ROOT, "x");
+        let x = t.resolve(&rp("x")).unwrap();
+        t.add_lookup(x);
+        let (first, second) = (file(3).version().unwrap(), file(6).version().unwrap());
+        t.tell(x, (5, second.size));
+        let n = t.get_mut(x).unwrap();
+        // told as saved when it was closed
+        n.sends(second);
+        (n.lost, n.read_ver) = (Some(Box::new(second)), Some(second));
+        n.over = Some(Expect::Is(first));
+        t.save_failed(x, &mut Vec::new());
+        let now = t.resolve(&rp("x")).unwrap();
+        let ver = |id| t.get(id).unwrap().meta.version();
+        assert_ne!(now, x);
+        assert_eq!((ver(now), ver(x)), (Some(first), Some(second)));
+    }
+
+    #[test]
+    fn a_new_file_whose_save_failed_holds_what_was_written_until_the_host_is_asked() {
+        let mut t = mounted_tree();
+        t.replace_files(true);
+        up(&mut t, "x", file(3));
+        t.complete_create(ROOT, "x");
+        let x = t.resolve(&rp("x")).unwrap();
+        t.add_lookup(x);
+        let written = file(6).version().unwrap();
+        t.tell(x, (5, written.size));
+        let n = t.get_mut(x).unwrap();
+        (n.unacked, n.lost) = (Some(0), Some(Box::new(written)));
+        n.over = Some(Expect::Absent);
+        t.save_failed(x, &mut Vec::new());
+        assert_eq!(t.resolve(&rp("x")), Some(x));
+        assert_eq!(t.get(x).unwrap().meta.version(), Some(written));
+
+        // nor is the host taken to have it once nobody waits for the answer any more, or it is saved in vain again
+        let blind =
+            |t: &GTree| crate::guest::write::node_expect(t.get(x).unwrap(), 9) == Expect::Any;
+        let again = Version {
+            hash: [7; 32],
+            size: written.size,
+        };
+        let n = t.get_mut(x).unwrap();
+        (n.unacked, n.read_ver) = (None, Some(written));
+        assert!(blind(&t));
+        let over = |t: &GTree| crate::guest::write::dest_expect(t.get(x), 9);
+        assert_eq!(over(&t), Expect::Any);
+        t.get_mut(x).unwrap().lost = Some(Box::new(again));
+        t.save_failed(x, &mut Vec::new());
+        assert_eq!(t.resolve(&rp("x")), Some(x));
+        assert_eq!(t.get(x).unwrap().meta.version(), Some(again));
+        assert!(blind(&t));
+        up(
+            &mut t,
+            "x",
+            Meta {
+                hash: Some(again.hash),
+                ..file(6)
+            },
+        );
+        let now = t.resolve(&rp("x")).unwrap();
+        assert_eq!(
+            crate::guest::write::dest_expect(t.get(now), 9),
+            Expect::Is(written)
+        );
+        assert_eq!(t.get(now).unwrap().over, None);
+    }
+
+    #[test]
+    fn a_file_the_host_has_only_hashed_since_was_not_changed_by_anybody() {
+        for replaces in [false, true] {
+            let mut t = mounted_tree();
+            t.replace_files(replaces);
+            let had = Meta {
+                ctime_ns: 3,
+                hash: None,
+                ..file(3)
+            };
+            let told = |t: &mut GTree, meta: &Meta, ver| {
+                let (path, meta) = (rp("x"), meta.clone());
+                t.apply(&Change::Upsert { path, meta, ver }, &mut Vec::new());
+                let x = t.resolve(&rp("x")).unwrap();
+                t.complete_create(ROOT, "x");
+                t.add_lookup(x);
+                t.get(x).unwrap().others
+            };
+            let was = told(&mut t, &had, 5);
+            let hashed = Meta {
+                hash: Some([3; 32]),
+                ..had.clone()
+            };
+            assert_eq!(told(&mut t, &hashed, 6), was, "{replaces}");
+            let changed = |n: i64| Meta {
+                ctime_ns: n,
+                hash: Some([n as u8; 32]),
+                ..had.clone()
+            };
+            let was = told(&mut t, &changed(4), 7);
+            assert_eq!(was, 1, "{replaces}");
+            // shown as saved here, which failed, and it is what it was before
+            let x = t.resolve(&rp("x")).unwrap();
+            let n = t.get_mut(x).unwrap();
+            n.over = changed(4).version().map(Expect::Is);
+            n.meta.hash = Some([5; 32]);
+            assert_eq!(told(&mut t, &changed(4), 8), was, "{replaces}");
+            // word of the first of two saves from here comes after the answer for the second
+            let x = t.resolve(&rp("x")).unwrap();
+            t.answered(x, changed(6));
+            t.answered(x, changed(7));
+            assert_eq!(told(&mut t, &changed(6), 9), was, "{replaces}");
+            // which is somebody else's once they saved in between
+            assert_eq!(told(&mut t, &changed(8), 10), was + 1, "{replaces}");
+            assert_eq!(told(&mut t, &changed(6), 11), was + 2, "{replaces}");
+            // or once a save from here was refused for theirs
+            let x = t.resolve(&rp("x")).unwrap();
+            t.answered(x, changed(9));
+            t.answered(x, changed(8));
+            t.host_won(x, &mut Vec::new());
+            assert_eq!(told(&mut t, &changed(9), 12), was + 4, "{replaces}");
+            // nor does it count as theirs for having waited until a change made here was done
+            let x = t.resolve(&rp("x")).unwrap();
+            let n = t.get_mut(x).unwrap();
+            n.over = changed(6).version().map(Expect::Is);
+            n.meta.hash = Some([5; 32]);
+            n.turn.store(true, Relaxed);
+            told(&mut t, &changed(6), 13);
+            t.get_mut(x).unwrap().turn.store(false, Relaxed);
+            t.end_turn(x, &mut Vec::new());
+            let n = t.get(t.resolve(&rp("x")).unwrap()).unwrap();
+            assert_eq!((n.others, n.meta.hash), (was + 4, Some([6; 32])));
+        }
+    }
+
+    #[test]
+    fn a_number_given_to_another_file_does_not_say_that_it_was_made_here() {
+        let mut t = mounted_tree();
+        up(&mut t, "x", file(1));
+        let x = t.resolve(&rp("x")).unwrap();
+        t.complete_create(ROOT, "x");
+        t.note_acked(x);
+        t.remove_at(x, ROOT, "x");
+        assert!(t.get(x).is_none());
+        up(&mut t, "y", file(2));
+        assert_eq!(t.resolve(&rp("y")), Some(x));
+        assert_eq!(t.known_here(x, t.get(x).unwrap()), None);
+    }
+
+    // the host answered for the folder before it was sent the rename, and that can still be waiting to be dealt with
+    #[test]
+    fn a_folder_the_host_moved_is_gone_from_its_old_name_at_once() {
+        // what the host lists in the folder by then
+        for listed in [&["a"][..], &["a", "a/c"], &["a", "a/c", "a/d", "a/d/e"]] {
+            let mut t = mounted_tree();
+            let made = ["b", "b/c", "b/d", "b/d/e"];
+            for p in made {
+                up(
+                    &mut t,
+                    p,
+                    if p.len() == 5 || p == "b/c" {
+                        file(1)
+                    } else {
+                        dir()
+                    },
+                );
+            }
+            let ids = made.map(|p| t.resolve(&rp(p)).unwrap());
+            for id in ids {
+                t.get_mut(id).unwrap().unacked = Some(0);
+            }
+            t.catch_up(true);
+            let mut fx = Vec::new();
+            for p in listed {
+                let m = t.get(ids[made.iter().position(|m| m[1..] == p[1..]).unwrap()]);
+                let m = m.unwrap().meta.clone();
+                up(&mut t, p, m);
+            }
+            t.apply(&Change::Remove { path: rp("b") }, &mut fx);
+            assert_eq!(t.resolve(&rp("b")), Some(ids[0]));
+            assert!(t.follow_move(&rp("b"), &rp("a"), &mut fx));
+            assert_eq!(t.resolve(&rp("b")), None, "{listed:?}");
+            let now = ["a/c", "a/d/e"].map(|p| t.resolve(&rp(p)));
+            assert_eq!(now, [Some(ids[1]), Some(ids[3])], "{listed:?}");
+        }
+    }
+
+    // a folder with things in it that wait or are written, moved on the host to where it lists all of them
+    fn moved_on_the_host(put: impl Fn(&mut GTree)) -> GTree {
+        let mut t = mounted_tree();
+        let all = [
+            ("", dir()),
+            ("/kept", file(1)),
+            ("/busy", file(2)),
+            ("/x", file(3)),
+        ];
+        for (p, m) in &all {
+            up(&mut t, &format!("b{p}"), m.clone());
+        }
+        put(&mut t);
+        t.catch_up(true);
+        for (p, m) in &all {
+            up(&mut t, &format!("a{p}"), m.clone());
+        }
+        t.apply(&Change::Remove { path: rp("b") }, &mut Vec::new());
+        t.catch_up(false);
+        t
+    }
+
+    #[test]
+    fn a_file_that_is_written_goes_along_with_the_folder_the_host_moved() {
+        // with something else in the folder that waits, and alone
+        for waits in [true, false] {
+            let mut t = moved_on_the_host(|t| {
+                let at = |p: &str| t.resolve(&rp(p)).unwrap();
+                let (busy, x) = (at("b/busy"), at("b/x"));
+                t.get_mut(busy).unwrap().staging = Some(1);
+                t.get_mut(x).unwrap().unacked = waits.then_some(0);
+            });
+            let busy = t.resolve(&rp("b/busy")).unwrap();
+            assert!(
+                t.follow_move(&rp("b"), &rp("a"), &mut Vec::new()),
+                "{waits}"
+            );
+            assert_eq!(t.resolve(&rp("a/busy")), Some(busy));
+            let n = t.get(busy).unwrap();
+            assert_eq!((n.staging, n.word.is_some()), (Some(1), false));
+            assert!(t.resolve(&rp("a/kept")).is_some());
+            assert_eq!(t.resolve(&rp("b")), None);
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_what_the_host_has_in_a_folder_it_moved_waits_behind_that() {
+        // one made here as another kind, and one made at the new name as well
+        for both in [false, true] {
+            let mut t = moved_on_the_host(|t| {
+                let x = t.resolve(&rp("b/x")).unwrap();
+                t.remove(x);
+                let link = Meta {
+                    kind: Kind::Symlink,
+                    link: Some(crate::proto::LinkTarget::new("kept").unwrap()),
+                    ..file(3)
+                };
+                up(t, "b/x", if both { file(3) } else { link });
+                let x = t.resolve(&rp("b/x")).unwrap();
+                t.get_mut(x).unwrap().unacked = Some(0);
+            });
+            let (x, theirs) = (rp("b/x"), rp("a/x"));
+            let (x, theirs) = (t.resolve(&x).unwrap(), t.resolve(&theirs).unwrap());
+            if both {
+                t.get_mut(theirs).unwrap().unacked = Some(0);
+            }
+            let born = t.get(theirs).unwrap().r#gen;
+            assert!(t.follow_move(&rp("b"), &rp("a"), &mut Vec::new()));
+            assert_eq!(t.resolve(&rp("a/x")), Some(theirs), "{both}");
+            assert_eq!(t.get(theirs).unwrap().r#gen, born, "it was made anew");
+            assert_eq!((t.is_aside(x), t.rel_path(x)), (true, Some(rp("a/x"))));
+            assert_eq!(t.resolve(&rp("b")), None);
+        }
+    }
+
+    #[test]
+    fn what_is_out_of_view_in_a_folder_goes_along_when_the_host_moved_it() {
+        let mut t = moved_on_the_host(|t| {
+            let at = |p: &str| t.resolve(&rp(p)).unwrap();
+            let (b, kept, x) = (at("b"), at("b/kept"), at("b/x"));
+            t.bury(kept, b, "kept").unwrap();
+            t.get_mut(x).unwrap().unacked = Some(0);
+            t.set_aside(x, &mut Vec::new());
+        });
+        let b = t.resolve(&rp("b")).unwrap();
+        let stand = t.buried[&(b, nm("kept"))].id;
+        let x = t.aside[&(b, nm("x"))];
+        let stand = (stand, t.get(stand).unwrap().r#gen);
+        assert!(t.resolve(&rp("a/kept")).is_some());
+        assert!(t.follow_move(&rp("b"), &rp("a"), &mut Vec::new()));
+        assert_eq!(t.resolve(&rp("b")), None);
+        assert_eq!(t.resolve(&rp("a/kept")), None, "it is being deleted");
+        assert_eq!(t.buried_path(stand), Some(rp("a/kept")));
+        assert_eq!((t.is_aside(x), t.rel_path(x)), (true, Some(rp("a/x"))));
+        // and the host kept it
+        t.unbury(stand).unwrap();
+        assert_eq!(t.resolve(&rp("a/kept")), Some(stand.0));
+    }
+
+    // the rename is still under way here when the host tells what became of it
+    #[test]
+    fn what_the_host_no_longer_has_does_not_come_along_with_a_folder_it_moved() {
+        let mut t = mounted_tree();
+        for p in ["b", "b/old", "b/mine", "a"] {
+            up(&mut t, p, if p.len() > 1 { file(1) } else { dir() });
+        }
+        let (b, mine) = (rp("b"), rp("b/mine"));
+        let (b, mine) = (t.resolve(&b).unwrap(), t.resolve(&mine).unwrap());
+        t.get_mut(mine).unwrap().unacked = Some(0);
+        t.get_mut(b).unwrap().renaming = Renaming::Sent;
+        t.apply(&Change::Remove { path: rp("b") }, &mut Vec::new());
+        assert!(t.follow_move(&rp("b"), &rp("a"), &mut Vec::new()));
+        assert_eq!(t.resolve(&rp("a/mine")), Some(mine));
+        assert_eq!(t.resolve(&rp("a/old")), None);
+        assert_eq!(t.resolve(&rp("b")), None);
+    }
+
     // macos keeps the answer to every lookup, and the injector makes one for each name it is about to make
+    #[test]
+    fn a_kernel_that_kept_an_older_file_at_a_name_is_given_that_in_the_end() {
+        let mut t = mounted_tree();
+        t.replace_files(true);
+        let src = t.resolve(&rp("src")).unwrap();
+        let mut all = Vec::new();
+        for v in 2..6 {
+            let id = t.resolve(&rp("src/a.rs")).unwrap();
+            t.add_lookup(id);
+            all.push(id);
+            up(&mut t, "src/a.rs", file(v));
+        }
+        let now = t.resolve(&rp("src/a.rs")).unwrap();
+        let given = |t: &GTree| -> Vec<NodeId> {
+            let all = t.once_there(src, "a.rs");
+            all.into_iter().map(|(id, _)| id).collect()
+        };
+        let mut got = given(&t);
+        assert_eq!(got[0], now);
+        got.sort_unstable();
+        all.push(now);
+        all.sort_unstable();
+        assert_eq!(got, all, "each of them, one after the other");
+        // however long ago that was, but none the kernel has let go of
+        t.went.clear();
+        let gone = *all.iter().find(|&&id| id != now).unwrap();
+        t.forget(gone, 1);
+        assert!(!given(&t).contains(&gone));
+        assert_eq!(given(&t).len(), 4);
+        assert_eq!(t.once_there(src, "none"), Vec::new());
+    }
+
     #[test]
     fn a_new_version_waits_for_a_change_that_is_being_made_here() {
         let mut t = mounted_tree();
@@ -4016,10 +5241,10 @@ mod tests {
         };
         assert_eq!(t.showing(src, &a), Some(Some(shows)));
         let mut fx = Vec::new();
-        t.show_again(new, &mut fx);
+        t.show_again(new, None, &mut fx);
         assert_eq!(t.showing(src, &a), None);
         let n = fx.len();
-        t.show_again(new, &mut fx);
+        t.show_again(new, None, &mut fx);
         assert_eq!(fx.len(), n, "once is enough");
         assert!(
             t.visible_at(new)
@@ -4054,6 +5279,301 @@ mod tests {
         assert_eq!(t.showing(src, &nm("none")), Some(None));
         t.apply(&Change::Remove { path: rp("src") }, &mut fx);
         assert_eq!(t.showing(ROOT, &nm("src")), None);
+    }
+
+    #[test]
+    fn a_new_version_is_moved_over_the_one_the_kernel_has() {
+        let mut t = mounted_tree();
+        t.replace_files(true);
+        let src = t.resolve(&rp("src")).unwrap();
+        let first = t.resolve(&rp("src/a.rs")).unwrap();
+        t.add_lookup(first);
+        let now = |t: &GTree| t.resolve(&rp("src/a.rs")).unwrap();
+        let moves_over = |t: &GTree| t.lookup_as(src, "a.rs", true).unwrap().0;
+        // each comes before the kernel was shown the last
+        up(&mut t, "src/a.rs", file(8));
+        t.add_lookup(now(&t));
+        up(&mut t, "src/a.rs", file(9));
+        assert_eq!(moves_over(&t), first);
+        assert_eq!(t.taken_by(first), Some(now(&t)));
+        // a program asks for it, and has the new one under the name from then on
+        let found = t.lookup(src, "a.rs").unwrap().0;
+        assert_eq!(found, now(&t));
+        t.add_lookup(found);
+        t.found(src, "a.rs");
+        assert_eq!(moves_over(&t), found);
+        up(&mut t, "src/a.rs", file(10));
+        assert!(now(&t) != found && moves_over(&t) == found);
+
+        // once shown, the next is moved over that
+        let last = now(&t);
+        t.add_lookup(last);
+        let from = t.visible_at(last).unwrap().1;
+        assert!(t.complete_move(src, from.as_str(), src, "a.rs"));
+        up(&mut t, "src/a.rs", file(11));
+        assert_eq!(moves_over(&t), last);
+
+        // the kernel was told and has another all the same
+        let from = t.visible_at(now(&t)).unwrap().1;
+        assert!(t.complete_move(src, from.as_str(), src, "a.rs"));
+        let shown = now(&t);
+        t.show_again(shown, Some(last), &mut Vec::new());
+        assert_eq!(moves_over(&t), last);
+        assert_eq!(now(&t), shown);
+    }
+
+    #[test]
+    fn a_name_that_is_shown_again_is_never_told_to_be_empty() {
+        let mut t = mounted_tree();
+        t.replace_files(true);
+        let src = t.resolve(&rp("src")).unwrap();
+        let id = t.resolve(&rp("src/a.rs")).unwrap();
+        let known = t.known_names().len();
+        t.show_again(id, None, &mut Vec::new());
+        // a program's question can pass for the injector's
+        let (old, n) = t.lookup_as(src, "a.rs", true).unwrap();
+        assert!(old != id && !n.attached() && n.meta == file(1));
+        assert_eq!(t.lookup(src, "a.rs").unwrap().0, id);
+        assert_eq!(t.taken_by(old), Some(id));
+        t.add_lookup(old);
+        let from = t.visible_at(id).unwrap().1;
+        assert!(t.complete_move(src, from.as_str(), src, "a.rs"));
+        assert_eq!(t.lookup_as(src, "a.rs", true).unwrap().0, id);
+        t.forget(old, 1);
+        assert!(t.get(old).is_none(), "it goes once the kernel let go of it");
+        assert_eq!(t.known_names().len(), known);
+    }
+
+    #[test]
+    fn a_file_a_program_moved_another_over_is_known_to_have_been_replaced() {
+        let mut t = mounted_tree();
+        up(&mut t, "src/new", file(2));
+        let src = t.resolve(&rp("src")).unwrap();
+        let (old, new) = (
+            t.resolve(&rp("src/a.rs")).unwrap(),
+            t.resolve(&rp("src/new")).unwrap(),
+        );
+        let born = t.get(old).unwrap().r#gen;
+        t.add_lookup(old);
+        assert!(t.relink(new, (src, "new"), src, nm("a.rs")));
+        assert_eq!(t.taken_by(old), Some(new));
+        assert_eq!(t.went_with_its_name(old), None, "the kernel has it still");
+        // and that one was replaced right after, which nobody asked for yet
+        up(&mut t, "src/newer", file(3));
+        let newer = t.resolve(&rp("src/newer")).unwrap();
+        assert!(t.relink(newer, (src, "newer"), src, nm("a.rs")));
+        assert!(t.get(new).is_none() && t.was_replaced(old) && !t.was_replaced(newer));
+        assert_eq!(t.taken_by(old), Some(newer));
+        t.forget(old, 1);
+        assert_eq!(t.went_with_its_name(old), Some(born));
+        for n in ["src/other", "src/others"] {
+            up(&mut t, n, file(1));
+        }
+        assert!(t.get(old).is_some() && t.get(new).is_some(), "used again");
+        assert_eq!(t.went_with_its_name(old), None);
+        assert!(!t.was_replaced(old));
+    }
+
+    #[test]
+    fn files_that_replaced_each_other_end_with_the_last_of_them() {
+        let mut t = mounted_tree();
+        up(&mut t, "src/b", file(2));
+        let ids = ["src/a.rs", "src/b"].map(|p| t.resolve(&rp(p)).unwrap());
+        // each had a second name to take the other's with
+        ids.iter().for_each(|&id| t.add_lookup(id));
+        t.remove(ids[0]);
+        t.remove(ids[1]);
+        let at = ids.map(|id| (id, t.get(id).unwrap().r#gen));
+        t.gone(at[0], ids[1]);
+        t.gone(at[1], ids[0]);
+        assert_eq!(t.taken_by(ids[0]), Some(ids[0]));
+        assert_eq!(t.taken_by(ids[1]), Some(ids[0]));
+    }
+
+    #[test]
+    fn the_kernel_is_told_another_date_only_while_the_file_is_held_open() {
+        let mut t = mounted_tree();
+        let at = rp("src/a.rs");
+        let id = t.resolve(&at).unwrap();
+        let date = |t: &GTree, now| t.get(id).unwrap().told((now, 1)).0;
+        t.add_open(id);
+        assert_eq!((date(&t, 1), date(&t, 2)), (1, 2), "of another file system");
+
+        t.replace_files(true);
+        assert_eq!((date(&t, 3), date(&t, 4)), (3, 4), "nobody closed it yet");
+        t.add_open(id);
+        assert_eq!(date(&t, 5), 4, "the one it may be closed with");
+        assert!(!t.get(id).unwrap().stale.load(Relaxed));
+        let later = Meta {
+            mtime_ns: 9,
+            ..file(1)
+        };
+        up(&mut t, "src/a.rs", later);
+        assert!(
+            t.get(id).unwrap().stale.load(Relaxed),
+            "the host has another"
+        );
+        assert_eq!(date(&t, 9), 4);
+        // whoever opens it meanwhile
+        t.add_open(id);
+        t.tell(id, (9, 1));
+        t.add_open(id);
+        assert_eq!((date(&t, 9), date(&t, 10)), (9, 9));
+        assert!(!t.get(id).unwrap().stale.load(Relaxed));
+
+        t.get(id).unwrap().loosen();
+        t.get_mut(id).unwrap().staging = Some(1);
+        t.add_open(id);
+        assert_eq!((date(&t, 11), date(&t, 12)), (11, 12), "it is written to");
+
+        let src = t.resolve(&rp("src")).unwrap();
+        t.note(src);
+        assert!(!t.get(src).unwrap().noted.load(Relaxed), "a directory");
+    }
+
+    #[test]
+    fn a_file_whose_save_lost_stays_as_it_was_closed_and_another_takes_its_name() {
+        for written in [false, true] {
+            let mut t = mounted_tree();
+            t.replace_files(true);
+            let at = rp("src/a.rs");
+            let id = t.resolve(&at).unwrap();
+            t.add_lookup(id);
+            t.add_open(id);
+            t.get(id).unwrap().loosen();
+            t.get_mut(id).unwrap().staging = Some(1);
+            assert_eq!(t.get(id).unwrap().told((4, 1)), (4, 1));
+            // the kernel's own by the time it closes it
+            t.tell(id, (5, 30));
+            let own = Version {
+                hash: [9; 32],
+                size: 30,
+            };
+            let theirs = file(5);
+            let mut fx = Vec::new();
+            // the turn of whoever saves it, and then of whoever still has it open to write to it
+            t.get(id).unwrap().turn.store(true, Relaxed);
+            assert!(t.cede(id, Some(own), file(4), &mut fx));
+            assert_eq!((t.resolve(&at), fx.len()), (Some(id), 0));
+            assert_eq!(
+                t.get(id).unwrap().expect_there(9),
+                Expect::Is(file(4).version().unwrap())
+            );
+            // the host saves it again meanwhile
+            up(&mut t, "src/a.rs", theirs.clone());
+            assert_eq!(t.resolve(&at), Some(id));
+            assert_eq!(t.get(id).unwrap().meta.version(), Some(own));
+            t.get(id).unwrap().turn.store(false, Relaxed);
+            if !written {
+                t.get_mut(id).unwrap().staging = None;
+            }
+            t.end_turn(id, &mut fx);
+            let new = t.resolve(&at).unwrap();
+            assert_ne!(new, id);
+            assert_eq!(t.get(new).unwrap().meta, theirs);
+            let n = t.get(id).unwrap();
+            assert_eq!(n.told((7, 4)), (5, 30));
+            assert_eq!(n.meta.version(), Some(own));
+            // nothing gives the old one another length
+            let resized = |e: &Effect| matches!(e, Effect::Synth(Synth::Modify { .. }));
+            assert!(!fx.iter().any(resized), "{fx:?}");
+            // saved once more by whoever still has it open
+            let own = Version {
+                hash: [8; 32],
+                size: 40,
+            };
+            fx.clear();
+            assert!(t.cede(id, Some(own), file(6), &mut fx));
+            assert_eq!((t.resolve(&at), fx.len()), (Some(new), 0));
+            assert_eq!(t.get(id).unwrap().meta.version(), Some(own));
+            assert_eq!(t.get(new).unwrap().meta, theirs);
+        }
+    }
+
+    #[test]
+    fn a_file_another_takes_the_place_of_keeps_no_content_of_another_length() {
+        let own = |size| Version {
+            hash: [9; 32],
+            size,
+        };
+        for (told, holds, size) in [
+            ((5, 7), Some(own(7)), 7),
+            ((5, 30), None, 30),
+            // the kernel gave no answer
+            ((0, 0), Some(own(7)), 7),
+        ] {
+            let mut t = mounted_tree();
+            t.replace_files(true);
+            let id = t.resolve(&rp("src/a.rs")).unwrap();
+            t.add_lookup(id);
+            t.get_mut(id).unwrap().read_ver = Some(own(7));
+            // closed with what a save that failed had written
+            t.tell(id, told);
+            t.save_failed(id, &mut Vec::new());
+            assert_ne!(t.resolve(&rp("src/a.rs")), Some(id));
+            let n = t.get(id).unwrap();
+            assert_eq!((n.meta.version(), n.meta.size), (holds, size));
+        }
+    }
+
+    #[test]
+    fn a_change_of_a_file_whose_save_lost_is_of_what_the_host_has() {
+        let mut t = mounted_tree();
+        t.replace_files(true);
+        let id = t.resolve(&rp("src/a.rs")).unwrap();
+        t.add_lookup(id);
+        t.get(id).unwrap().turn.store(true, Relaxed);
+        let of = |hash| Meta { hash, ..file(4) };
+        let mut fx = Vec::new();
+        assert!(t.cede(id, file(1).version(), of(None), &mut fx));
+        let up = Change::Upsert {
+            path: rp("src/a.rs"),
+            meta: of(None),
+            ver: 77,
+        };
+        t.apply(&up, &mut fx);
+        let key = VerKey {
+            index: 9,
+            ver: 77,
+            size: file(4).size,
+        };
+        assert_eq!(t.get(id).unwrap().expect_there(9), Expect::Ver(key));
+        // and what is deleted or replaced is what was in view
+        let own = Expect::Is(file(1).version().unwrap());
+        assert_eq!(t.get(id).unwrap().expect(9), own);
+    }
+
+    #[test]
+    fn a_git_file_somebody_still_writes_to_is_given_the_hosts_length_after() {
+        let mut t = GTree::new();
+        up(&mut t, ".git", git(dir()));
+        up(&mut t, ".git/config", git(file(1)));
+        t.set_mounted(true);
+        t.replace_files(true);
+        let id = t.resolve(&rp(".git/config")).unwrap();
+        t.add_lookup(id);
+        t.get_mut(id).unwrap().staging = Some(1);
+        let mut fx = Vec::new();
+        t.answered(id, git(file(2)));
+        assert!(!t.cede(id, None, git(file(2)), &mut fx));
+        t.host_won(id, &mut fx);
+        assert_eq!(fx, []);
+        t.end_copy(id, &mut fx);
+        assert!(!fx.is_empty());
+    }
+
+    #[test]
+    fn a_change_told_of_during_a_write_is_shown_after_it_where_files_keep_their_number() {
+        let mut t = mounted_tree();
+        let id = t.resolve(&rp("src/a.rs")).unwrap();
+        t.add_lookup(id);
+        t.get_mut(id).unwrap().staging = Some(1);
+        t.get_mut(id).unwrap().owed = true;
+        t.answered(id, file(2));
+        let (mut fx, was) = (Vec::new(), t.get(id).unwrap().others);
+        t.end_copy(id, &mut fx);
+        assert!(fx.contains(&Effect::InvalInode(id)));
+        assert_ne!(t.get(id).unwrap().others, was);
     }
 
     #[test]
@@ -5150,6 +6670,33 @@ mod tests {
         let id = t.insert_dir(parent, nm(name), dir(), GDomain::Synced);
         t.get_mut(id).unwrap().unacked = Some(ticket);
         id
+    }
+
+    #[test]
+    fn a_directory_shown_as_deleted_stays_for_what_was_made_in_it_since() {
+        for by_kernel in [false, true] {
+            let mut t = mounted_tree();
+            let src = t.resolve(&rp("src")).unwrap();
+            t.add_lookup(src);
+            let mut fx = Vec::new();
+            t.apply(&Change::Remove { path: rp("src") }, &mut fx);
+            assert_eq!(t.get(src).unwrap().vis, Vis::PendingDelete);
+            let made = pending_dir(&mut t, src, "new", 7);
+            if by_kernel {
+                // or the kernel would take the directory for a dead one
+                assert!(!t.complete_delete(ROOT, "src"));
+            } else {
+                let (parent, name, dir) = (ROOT, nm("src"), true);
+                t.settle(&Synth::Delete { parent, name, dir }, &mut fx);
+            }
+            assert_eq!(t.resolve(&rp("src/new")), Some(made));
+            let old = t.resolve(&rp("src/a.rs")).and_then(|id| t.get(id));
+            assert!(old.is_none_or(|n| n.vis == Vis::PendingDelete));
+            // the host refuses it, and nothing keeps the directory any more
+            t.rollback(made, libc::EIO, &mut fx);
+            t.prune(src, &mut fx);
+            assert_eq!(t.get(src).unwrap().vis, Vis::PendingDelete);
+        }
     }
 
     #[test]

@@ -678,7 +678,10 @@ fn screen_text(app: &mut App, w: u16, h: u16, now: Instant) -> String {
 fn closing_on_a_task(tag: &str, level: Level, t0: Instant) -> (App, PathBuf) {
     let dir = tmp(tag);
     let flag = dir.join("release");
-    let _ = std::fs::remove_file(&flag);
+    let ready = dir.join("ready");
+    for f in [&flag, &ready] {
+        let _ = std::fs::remove_file(f);
+    }
     let mut app = make(
         Opts {
             level,
@@ -689,7 +692,7 @@ fn closing_on_a_task(tag: &str, level: Level, t0: Instant) -> (App, PathBuf) {
     );
     app.begin(t0);
     let script = format!(
-        "trap '' INT TERM; while [ ! -e '{}' ]; do sleep 0.05; done",
+        "trap '' INT TERM; : > ready; while [ ! -e '{}' ]; do sleep 0.05; done",
         flag.display()
     );
     app.runs
@@ -700,6 +703,11 @@ fn closing_on_a_task(tag: &str, level: Level, t0: Instant) -> (App, PathBuf) {
             env_cache: false,
         })
         .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() {
+        assert!(Instant::now() < until, "the task never began");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     drain(&mut app);
     app.key(ctrl('c'), t0);
     assert!(app.modals.open(), "stopping tasks asks first");

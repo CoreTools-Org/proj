@@ -2,7 +2,7 @@
 // after each change what it shows is compared with the tree, and put right by one more change
 use super::{
     coherence,
-    inject::{Act, Shared, ino_of, open_dir},
+    inject::{Act, Shared, id_of, ino_of, open_dir},
     tree::{Effect, GTree, NEW_PREFIX, NodeId, ROOT, Showing, Synth},
 };
 use crate::proto::Name;
@@ -97,7 +97,10 @@ impl Queue {
     fn put(&self, at: At, wait: Duration, twice: bool) {
         let mut s = self.lock();
         let idle = s.due.is_empty();
-        s.due.insert(at, (Instant::now() + wait, twice));
+        let when = Instant::now() + wait;
+        // a name that changes all the time has its turn as well
+        let due = s.due.entry(at).or_insert((when, twice));
+        *due = (due.0.min(when), due.1 || twice);
         if idle {
             self.more.notify_one();
         }
@@ -258,7 +261,7 @@ impl Checker {
                             self.q.renumbered(&at, new);
                         }
                     }
-                    _ => t.show_again(w.id, &mut fx),
+                    _ => t.show_again(w.id, shown.and_then(|s| id_of(s.ino)), &mut fx),
                 }
             }
         }
@@ -396,6 +399,25 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_changes_all_the_time_is_looked_at_all_the_same() {
+        let q = Queue::default();
+        let name = || Name::new("f").unwrap();
+        let end = Instant::now() + SOON * 4;
+        let mut looked = Vec::new();
+        while Instant::now() < end {
+            q.changed(1, name());
+            thread::sleep(SOON / 10);
+            let now = Instant::now();
+            let due = q.lock().due.get(&(1, name())).copied();
+            if due.is_some_and(|(when, _)| when <= now) {
+                looked.extend(q.take());
+            }
+        }
+        assert!(!looked.is_empty());
+        assert!(looked.iter().flatten().all(|(_, twice)| *twice));
+    }
+
+    #[test]
     fn a_name_that_cannot_be_put_right_is_left_until_it_changes_again() {
         let q = Queue::default();
         let at = (1, Name::new("f").unwrap());
@@ -420,16 +442,17 @@ mod tests {
     }
 
     #[test]
-    fn names_are_looked_at_once_they_have_been_left_alone() {
+    fn names_are_looked_at_when_the_first_of_their_changes_is_due() {
         let q = Queue::default();
         let at = |n: &str| (1, Name::new(n).unwrap());
         let (now, ms) = (Instant::now(), Duration::from_millis);
         q.put(at("a"), ms(0), true);
         q.put(at("b"), ms(60), true);
         q.put(at("b"), ms(30), false);
+        q.put(at("b"), ms(90), false);
         assert_eq!(q.take().unwrap(), [(at("a"), true)]);
-        assert_eq!(q.take().unwrap(), [(at("b"), false)]);
-        assert!(now.elapsed() >= ms(30));
+        assert_eq!(q.take().unwrap(), [(at("b"), true)]);
+        assert!(now.elapsed() >= ms(30) && q.lock().due.is_empty());
         thread::scope(|s| {
             let h = s.spawn(|| q.take());
             q.lock().over = true;

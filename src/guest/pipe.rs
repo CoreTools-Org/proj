@@ -4,7 +4,8 @@ use super::tree::NodeId;
 use crate::delta;
 use crate::net::rpc::RpcError;
 use crate::proto::{
-    Body, CHUNK_MAX, DeltaOp, Expect, Kind, Meta, Mk, Op, RelPath, Reply, ReqId, Version, WireErr,
+    Body, CHUNK_MAX, DeltaOp, Expect, Kind, LinkTarget, Meta, Mk, Op, RelPath, Reply, ReqId,
+    Version, WireErr,
 };
 use crate::sys::fd::{AsFd, OwnedFd};
 use crossbeam_channel::Sender;
@@ -44,6 +45,57 @@ const REPLAYS: u32 = 1;
 const READ_BLOCK: usize = CHUNK_MAX * 16;
 // a new file's commit that is last in the queue waits this long, so the chmod or utimes that follows a close folds into it
 pub const LINGER: Duration = Duration::from_millis(1);
+
+// no file has this content, so the host changes nothing and answers with what is there
+pub const NOTHING: Expect = Expect::Is(Version {
+    hash: [0; 32],
+    size: 0,
+});
+
+// an op that takes whatever is at a name, as it goes on a link where nobody asked what that is
+fn asking(mut op: Op) -> Op {
+    let ask = |e: &mut Expect| {
+        if *e == Expect::Any {
+            *e = NOTHING;
+        }
+    };
+    match &mut op {
+        Op::Commit { base: e, .. }
+        | Op::Remove { expect: e, .. }
+        | Op::SetAttr { expect: e, .. } => {
+            ask(e);
+        }
+        Op::Rename {
+            from_expect,
+            to_expect,
+            ..
+        } => {
+            ask(from_expect);
+            ask(to_expect);
+        }
+        _ => {}
+    }
+    op
+}
+
+// the answer to an op somebody waited for
+pub struct Heard {
+    pub res: Result<Reply, RpcError>,
+    // whether a send of it that was not answered may have landed
+    pub resent: bool,
+    // the link the host answered on
+    pub on: Option<u64>,
+    pub at: Instant,
+}
+
+// what an op goes by besides what it expects
+#[derive(Default)]
+struct Behind<'a> {
+    after: Option<Ticket>,
+    made: &'a [Ticket],
+    sure: Option<u64>,
+    symlink: Option<LinkTarget>,
+}
 
 // who is told when the op completes; Sync means a caller blocks in wait()
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,6 +189,10 @@ struct Item {
     durable: bool,
     // the creation this changes the mode or times of
     after: Option<Ticket>,
+    // the link on which the host said what is there, for an op that takes whatever that is
+    sure: Option<u64>,
+    // where the symlink it is for points: hearing of that one, it goes again at once, and for real
+    symlink: Option<LinkTarget>,
     queued: Instant,
     time: Patience,
     streamed: bool,
@@ -177,8 +233,7 @@ struct State {
     queue: VecDeque<Item>,
     flight: BTreeMap<Ticket, Flight>,
     replies: VecDeque<Back>,
-    // with whether a send of the op that was not answered may have landed
-    results: FxHashMap<Ticket, (Answer, bool)>,
+    results: FxHashMap<Ticket, Heard>,
     streams: usize,
     waiters: BTreeSet<Ticket>,
     durables: usize,
@@ -220,14 +275,17 @@ impl State {
             let by_version = matches!(from_expect, Expect::Is(_) | Expect::Absent);
             return sent.any(|op| touches(op, to) || !by_version && touches(op, from));
         }
-        // it would take whatever is there, should the link it follows be refused
+        // it would take whatever is there, should the link it follows be refused. and a date of the link can go twice
         if let Op::Remove {
             path,
-            expect: Expect::Any,
+            expect: Expect::Any | NOTHING,
         } = &front.op
         {
             return sent.any(|op| match op {
                 Op::Mk { path: p, what } => p == path && matches!(what, Mk::Symlink { .. }),
+                Op::SetAttr {
+                    path: p, expect, ..
+                } => p == path && *expect == Expect::Any,
                 _ => false,
             });
         }
@@ -421,7 +479,7 @@ fn on_dir(op: &Op) -> bool {
     )
 }
 
-fn moved(p: &RelPath, from: &RelPath, to: &RelPath) -> Option<RelPath> {
+pub(super) fn moved(p: &RelPath, from: &RelPath, to: &RelPath) -> Option<RelPath> {
     if !p.starts_with(from) {
         return None;
     }
@@ -556,7 +614,7 @@ fn leave(g: &mut State, t: Ticket) -> Option<Flight> {
 }
 
 fn complete(g: &mut State, fires: &mut Vec<Fire>, ticket: Ticket, sink: Sink, res: Answer) {
-    complete_sent(g, fires, ticket, sink, res, (false, Instant::now()));
+    complete_sent(g, fires, ticket, sink, res, (false, Instant::now()), None);
 }
 
 fn complete_sent(
@@ -566,6 +624,7 @@ fn complete_sent(
     sink: Sink,
     res: Answer,
     (resent, at): (bool, Instant),
+    on: Option<u64>,
 ) {
     match sink {
         Sink::Wait => drop(g.waiters.remove(&ticket)),
@@ -573,7 +632,13 @@ fn complete_sent(
     }
     match sink {
         Sink::Wait => {
-            g.results.insert(ticket, (res, resent));
+            let heard = Heard {
+                res,
+                resent,
+                on,
+                at,
+            };
+            g.results.insert(ticket, heard);
         }
         Sink::Land(tag) => fires.push(Fire::Land(Landed { ticket, tag, res })),
         Sink::Call(d) => fires.push(Fire::Call(d, res)),
@@ -613,7 +678,7 @@ fn fail_unmade(g: &mut State, fires: &mut Vec<Fire>, path: &RelPath) {
         }
         Op::Remove {
             path: p,
-            expect: Expect::Any,
+            expect: Expect::Any | NOTHING,
         } => p == path,
         _ => false,
     };
@@ -656,6 +721,14 @@ fn on_reply(g: &mut State, b: Back, now: Instant, fires: &mut Vec<Fire>) -> Opti
         {
             requeue(&mut g.queue, f.item);
         }
+        // it only asked, and the symlink it is for is there
+        Ok(Reply::Conflict {
+            current: Some(Meta { link: Some(to), .. }),
+            ..
+        }) if f.item.sure != Some(f.slot_gen) && f.item.symlink.as_ref() == Some(&to) => {
+            f.item.sure = Some(f.slot_gen);
+            requeue(&mut g.queue, f.item);
+        }
         res => {
             let done = matches!(res, Ok(Reply::Done { .. }));
             // what was queued below a directory meanwhile goes where the directory went
@@ -689,7 +762,8 @@ fn on_reply(g: &mut State, b: Back, now: Instant, fires: &mut Vec<Fire>) -> Opti
                 _ => res,
             };
             let resent = f.item.replays > 0;
-            complete_sent(g, fires, b.ticket, f.item.sink, res, (resent, b.at));
+            let on = Some(f.slot_gen);
+            complete_sent(g, fires, b.ticket, f.item.sink, res, (resent, b.at), on);
         }
     }
     None
@@ -719,7 +793,7 @@ fn move_landed(g: &mut State, b: Back, fires: &mut Vec<Fire>) -> Option<Back> {
     {
         g.queue.iter_mut().for_each(|i| i.rebase(from, to));
     }
-    complete_sent(g, fires, b.ticket, it.sink, b.res, (true, b.at));
+    complete_sent(g, fires, b.ticket, it.sink, b.res, (true, b.at), None);
     None
 }
 
@@ -750,12 +824,12 @@ fn expire(
                 cancels.push((f.remote, id));
             }
             let err = expiry_error(&f.item);
-            complete_sent(g, fires, t, f.item.sink, Err(err), (true, now));
+            complete_sent(g, fires, t, f.item.sink, Err(err), (true, now), None);
             any = true;
         } else if let Some(it) = g.find(t).and_then(|i| g.queue.remove(i)) {
             let err = expiry_error(&it);
             let sent = (it.replays > 0, now);
-            complete_sent(g, fires, t, it.sink, Err(err), sent);
+            complete_sent(g, fires, t, it.sink, Err(err), sent, None);
             any = true;
         }
     }
@@ -865,8 +939,7 @@ impl Shared {
         payload: Payload,
         sink: Sink,
         deadline: Instant,
-        after: Option<Ticket>,
-        made: &[Ticket],
+        by: Behind<'_>,
     ) -> Result<Ticket, i32> {
         let streamed = uploads(&op);
         let durable = !matches!(sink, Sink::Wait);
@@ -901,7 +974,7 @@ impl Shared {
             }
             g = park(&self.done, g, left.min(POLL));
         }
-        if made.iter().any(|&t| !g.pending(t)) {
+        if by.made.iter().any(|&t| !g.pending(t)) {
             return Err(libc::EAGAIN);
         }
         let ticket = g.next;
@@ -918,7 +991,9 @@ impl Shared {
             payload: Arc::new(payload),
             sink,
             durable,
-            after,
+            after: by.after,
+            sure: by.sure,
+            symlink: by.symlink,
             queued: Instant::now(),
             time,
             streamed,
@@ -939,12 +1014,12 @@ impl Shared {
             let mut g = lock(&self.st);
             if let Some(it) = g.find(t).and_then(|i| g.queue.remove(i)) {
                 let (late, sent) = (Err(RpcError::Timeout), (it.replays > 0, Instant::now()));
-                complete_sent(&mut g, &mut fires, t, it.sink, late, sent);
+                complete_sent(&mut g, &mut fires, t, it.sink, late, sent, None);
             } else if let Some(f) = leave(&mut g, t) {
                 wire = f.id.map(|id| (f.remote, id));
                 let late = Err(RpcError::Timeout);
                 let sent = (true, Instant::now());
-                complete_sent(&mut g, &mut fires, t, f.item.sink, late, sent);
+                complete_sent(&mut g, &mut fires, t, f.item.sink, late, sent, None);
             }
         }
         if let Some((r, id)) = wire {
@@ -1127,7 +1202,11 @@ impl Worker {
             if item.streamed {
                 g.streams += 1;
             }
-            let sent = (epoch, item.op.clone(), item.payload.clone());
+            let op = match item.sure == Some(slot_gen) {
+                true => item.op.clone(),
+                false => asking(item.op.clone()),
+            };
+            let sent = (epoch, op, item.payload.clone());
             g.flight.insert(
                 ticket,
                 Flight {
@@ -1199,7 +1278,7 @@ impl Worker {
                 f.item.replays += u32::from(f.id.is_some());
                 if f.item.replays > REPLAYS && !f.item.durable {
                     let lost = Err(RpcError::Closed);
-                    complete_sent(&mut g, &mut fires, t, f.item.sink, lost, (true, now));
+                    complete_sent(&mut g, &mut fires, t, f.item.sink, lost, (true, now), None);
                 } else {
                     f.item.not_before = None;
                     requeue(&mut g.queue, f.item);
@@ -1304,7 +1383,7 @@ impl Pipe {
             Tag::Sync => Sink::Wait,
             other => Sink::Land(other),
         };
-        self.sh.push(op, payload, sink, deadline, None, &[])
+        self.sh.push(op, payload, sink, deadline, Behind::default())
     }
 
     // like push, but the answer is handed to `done` on the sender thread instead of a waiter or the channel
@@ -1316,10 +1395,11 @@ impl Pipe {
         done: Done,
     ) -> Result<Ticket, i32> {
         self.sh
-            .push(op, payload, Sink::Call(done), deadline, None, &[])
+            .push(op, payload, Sink::Call(done), deadline, Behind::default())
     }
 
-    // like push_with; a change to what `after` creates goes, moves and is dropped with it
+    // like push_with; a change to what `after` creates goes, moves and is dropped with it, and one to a
+    // symlink needs to know where that points
     pub fn push_told(
         &self,
         op: Op,
@@ -1327,21 +1407,33 @@ impl Pipe {
         deadline: Instant,
         done: Told,
         after: Option<Ticket>,
+        symlink: Option<LinkTarget>,
     ) -> Result<Ticket, i32> {
-        self.sh
-            .push(op, payload, Sink::Told(done), deadline, after, &[])
+        let by = Behind {
+            after,
+            symlink,
+            ..Behind::default()
+        };
+        self.sh.push(op, payload, Sink::Told(done), deadline, by)
     }
 
     // like push with Tag::Sync, for an op that takes whatever these creations left at its names: should
-    // one be refused it fails, and with an answer to one in already it is not taken and the error is EAGAIN
+    // one be refused it fails, and with an answer to one in already it is not taken and the error is EAGAIN. on any
+    // link but `sure`, where the host said what is there, it takes nothing and hears that
     pub fn push_behind(
         &self,
         op: Op,
         payload: Payload,
         deadline: Instant,
         made: &[Ticket],
+        sure: Option<u64>,
     ) -> Result<Ticket, i32> {
-        self.sh.push(op, payload, Sink::Wait, deadline, None, made)
+        let by = Behind {
+            made,
+            sure,
+            ..Behind::default()
+        };
+        self.sh.push(op, payload, Sink::Wait, deadline, by)
     }
 
     pub fn is_pending(&self, t: Ticket) -> bool {
@@ -1383,18 +1475,23 @@ impl Pipe {
 
     // for a Tag::Sync ticket; past the deadline the op is cancelled and its timeout is the answer
     pub fn wait(&self, t: Ticket, deadline: Instant) -> Result<Reply, RpcError> {
-        self.wait_sent(t, deadline).0
+        self.wait_sent(t, deadline).res
     }
 
-    // also tells whether a send of it that was not answered may have landed
-    pub fn wait_sent(&self, t: Ticket, deadline: Instant) -> (Result<Reply, RpcError>, bool) {
+    pub fn wait_sent(&self, t: Ticket, deadline: Instant) -> Heard {
+        let unheard = |e| Heard {
+            res: Err(e),
+            resent: false,
+            on: None,
+            at: Instant::now(),
+        };
         let mut g = lock(&self.sh.st);
         loop {
             if let Some(r) = g.results.remove(&t) {
                 return r;
             }
             let Some(time) = g.item(t).map(|i| i.time) else {
-                return (Err(RpcError::Closed), false);
+                return unheard(RpcError::Closed);
             };
             // what held the op up is not held against the host
             let deadline = if time.moved() {
@@ -1409,7 +1506,7 @@ impl Pipe {
                 return lock(&self.sh.st)
                     .results
                     .remove(&t)
-                    .unwrap_or((Err(RpcError::Timeout), false));
+                    .unwrap_or_else(|| unheard(RpcError::Timeout));
             }
             g = park(&self.sh.done, g, deadline - now);
         }
@@ -1850,6 +1947,48 @@ mod tests {
     }
 
     #[test]
+    fn what_takes_whatever_is_there_takes_it_only_on_the_link_that_told_what_that_is() {
+        let first = Fake::scripted(vec![done()]);
+        let (slot, pipe, _rx) = rig(&first);
+        let on = pipe.wait_sent(push(&pipe, "f"), later()).on;
+        assert!(on.is_some());
+        let wants = |f: &Fake| match lock(&f.log).last() {
+            Some(
+                Op::Rename { to_expect, .. }
+                | Op::Remove {
+                    expect: to_expect, ..
+                },
+            ) => *to_expect,
+            o => panic!("unexpected {o:?}"),
+        };
+        for sure in [None, on] {
+            let op = Op::Rename {
+                from: RelPath::new("a").unwrap(),
+                to: RelPath::new("b").unwrap(),
+                from_expect: Expect::Absent,
+                to_expect: Expect::Any,
+                body: None,
+            };
+            let sent = first.sent();
+            pipe.push_behind(op, Payload::None, later(), &[], sure)
+                .unwrap();
+            until("it to be sent", || first.sent() == sent + 1);
+            let want = if sure.is_some() { Expect::Any } else { NOTHING };
+            assert_eq!(wants(&first), want);
+            if sure.is_none() {
+                first.answer(done());
+            }
+        }
+        slot.set(None);
+        first.drop_link();
+        let next = Arc::new(Fake::default());
+        slot.set(Some(next.clone() as Arc<dyn Remote>));
+        until("the replay", || next.sent() == 1);
+        assert_eq!(wants(&next), NOTHING);
+        next.answer(done());
+    }
+
+    #[test]
     fn a_move_whose_answer_was_read_after_its_link_dropped_does_not_go_again() {
         let fake = Arc::new(Fake::default());
         let (slot, pipe, _rx) = rig(&fake);
@@ -1981,7 +2120,7 @@ mod tests {
         let done = Box::new(move |r, _| {
             let _ = tx.send(r);
         });
-        p.push_told(op, Payload::None, later(), done, Some(made))
+        p.push_told(op, Payload::None, later(), done, Some(made), None)
             .unwrap();
         rx
     }
@@ -2096,7 +2235,7 @@ mod tests {
         let new = |i: usize, limit| {
             let by = Instant::now() + Duration::from_millis(limit);
             let done = Box::new(|_, _| {});
-            pipe.push_told(mkdir(&format!("d{i}")), Payload::None, by, done, None)
+            pipe.push_told(mkdir(&format!("d{i}")), Payload::None, by, done, None, None)
         };
         for i in 0..WINDOW {
             new(i, 5000).unwrap();
@@ -2255,7 +2394,8 @@ mod tests {
         let by = Instant::now() + Duration::from_millis(100);
         let op = mv("d", "e", Expect::Dir);
         let t = pipe.push(op, Payload::None, Tag::Sync, by).unwrap();
-        let (r, may_have_landed) = pipe.wait_sent(t, by);
+        let heard = pipe.wait_sent(t, by);
+        let (r, may_have_landed) = (heard.res, heard.resent);
         assert!(r.is_err() && !may_have_landed);
     }
 
@@ -2310,6 +2450,69 @@ mod tests {
         for r in [made, set] {
             assert!(is_done(r.recv_timeout(Duration::from_secs(5)).unwrap()));
         }
+    }
+
+    #[test]
+    fn a_symlinks_date_goes_for_real_once_the_host_has_that_one_and_before_anything_newer() {
+        let to = |t: &str| Some(LinkTarget::new(t).unwrap());
+        let has = |t: &str| {
+            let link = Meta {
+                kind: Kind::Symlink,
+                link: to(t),
+                ..removed(Expect::Any)
+            };
+            Ok(Reply::Conflict {
+                current: Some(link),
+                inline: None,
+            })
+        };
+        let by = |f: &Fake| {
+            let log = lock(&f.log);
+            let by = |op: &Op| match op {
+                Op::SetAttr { expect, .. } => Some(*expect),
+                _ => None,
+            };
+            log.iter().map(by).collect::<Vec<_>>()
+        };
+        let set = |pipe: &Pipe| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let op = Op::SetAttr {
+                path: RelPath::new("l").unwrap(),
+                expect: Expect::Any,
+                perm: None,
+                mtime_ns: Some(5),
+            };
+            let heard = Box::new(move |r, _| {
+                let _ = tx.send(r);
+            });
+            let link = to("one");
+            pipe.push_told(op, Payload::None, later(), heard, None, link)
+                .unwrap();
+            rx
+        };
+        let first = Fake::scripted(Vec::new());
+        let (slot, pipe, _rx) = rig(&first);
+        let date = set(&pipe);
+        let gone = push(&pipe, "l");
+        until("the question", || first.sent() == 1);
+        first.answer(has("one"));
+        until("the date", || first.sent() == 2);
+        assert_eq!(by(&first), [Some(NOTHING), Some(Expect::Any)]);
+        // what the host said there counts for nothing on the next link
+        slot.set(None);
+        first.drop_link();
+        let second = Fake::scripted(vec![has("one"), done(), done()]);
+        slot.set(Some(second.clone() as Arc<dyn Remote>));
+        let soon = Duration::from_secs(5);
+        assert!(is_done(date.recv_timeout(soon).unwrap()));
+        assert!(is_done(pipe.wait(gone, later())));
+        assert_eq!(by(&second), [Some(NOTHING), Some(Expect::Any), None]);
+
+        let other = Fake::scripted(vec![has("two")]);
+        let (_slot, pipe, _rx) = rig(&other);
+        let r = set(&pipe).recv_timeout(soon).unwrap();
+        assert!(matches!(r, Ok(Reply::Conflict { .. })), "{r:?}");
+        assert_eq!(by(&other), [Some(NOTHING)]);
     }
 
     #[test]
@@ -2797,6 +3000,8 @@ mod tests {
             sink: Sink::Wait,
             durable: false,
             after: None,
+            sure: None,
+            symlink: None,
             queued: at,
             time: Patience::new(at, at),
             streamed: false,

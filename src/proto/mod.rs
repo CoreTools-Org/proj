@@ -95,6 +95,15 @@ pub enum Expect {
     Any,
 }
 
+impl Expect {
+    pub fn version(&self) -> Option<Version> {
+        match self {
+            Self::Is(v) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ChunkSig {
     pub len: u32,

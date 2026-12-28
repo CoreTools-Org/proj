@@ -72,6 +72,8 @@ const HOUR: Duration = Duration::from_secs(3600);
 // a machine that asked a dial which may not compare codes for a compare is not dialed by one again for this long
 const UNPAIRED_FOR: Duration = Duration::from_secs(30);
 const SLOT_POLL: Duration = Duration::from_millis(20);
+// a machine can ask for a compare before the end of the one it just gave up was dealt with here
+const COMPARE_ENDS: Duration = Duration::from_secs(2);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1128,6 +1130,18 @@ impl NodeInner {
         })
     }
 
+    // the same for one that another machine asks for
+    fn next_compare(&self, key: PeerKey) -> Result<Comparing<'_>, PeerError> {
+        let until = Instant::now() + COMPARE_ENDS;
+        loop {
+            let r = self.start_compare(key, None);
+            if r.is_ok() || self.stopping() || Instant::now() >= until {
+                return r;
+            }
+            thread::sleep(SLOT_POLL);
+        }
+    }
+
     // the relay host's ceiling now, on a session that resumed with exactly its pinned keys and asked for no compare
     fn host_ceiling(&self, conn: &Conn) -> Option<Ceiling> {
         let h = self.relay_host.as_ref()?;
@@ -1643,13 +1657,18 @@ impl NodeInner {
         let resumed = sess.conn.mode() == HsMode::Resume;
         let host = self.host_ceiling(&sess.conn);
         if host.is_none() && (!resumed || sess.conn.hello().verify || !approved) {
-            let _comparing = self.start_compare(offer.peer, None).map_err(refuse)?;
+            let comparing = self.next_compare(offer.peer).map_err(refuse)?;
             if !sess.conn.send(Msg::Pair(PairStep::Verify)) {
                 return Err(PeerError::Offline("the session closed".into()));
             }
             let ask = self.verify_ask(&sess.conn, offer, &entry.name, true);
-            let granted = session::confirm(&sess, &self.verifier, ask, Side::Target)
-                .map_err(|n| refuse(n.err))?;
+            let granted = match session::confirm(&sess, &self.verifier, ask, Side::Target) {
+                Ok(g) => g,
+                Err(n) => {
+                    drop(comparing);
+                    return Err(refuse(n.err));
+                }
+            };
             self.pin(
                 &sess.conn,
                 &entry.name,
@@ -2567,6 +2586,8 @@ mod tests {
         let (hub, a, _b) = two(true, true, 0);
         eventually("a beacon", || !lock(&hub.beacons).is_empty());
         assert_eq!(lock(&hub.beacons)[0].seq, 1);
+        // the beacon does not wait for the hello that names the machine
+        eventually("the hello", || a.node.machine().is_some());
         let me = a.node.machine().unwrap();
         let seen = |machine: &str, n: u8, age: Option<Duration>| NodeSeen {
             machine: machine.into(),
@@ -2985,6 +3006,19 @@ mod tests {
         a.node.inner.on_event(SigEvent::Online(true));
         a.node.connect_known(&b.key()).unwrap().inventory().unwrap();
         assert!(lock(&a.ask.asked).is_empty() && lock(&b.ask.asked).is_empty());
+    }
+
+    #[test]
+    fn a_compare_asked_for_as_the_one_before_it_ends_is_taken_up() {
+        let (_hub, a, b) = two(true, true, 0);
+        let before = b.node.inner.start_compare(a.key(), None).unwrap();
+        thread::scope(|s| {
+            let c = s.spawn(|| a.node.connect(&b.key()).map(|_| ()));
+            thread::sleep(SLOT_POLL * 10);
+            assert!(!c.is_finished(), "refused at once");
+            drop(before);
+            c.join().unwrap().unwrap();
+        });
     }
 
     // declines every code compare once the test lets it
